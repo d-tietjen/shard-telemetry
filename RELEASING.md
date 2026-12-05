@@ -13,8 +13,8 @@ normalized crates.io manifest.
    repository. The exact `shard-stream-core`, `shard-stream-protocol`, and
    `shard-stream-engine` versions must be visible in the crates.io index
    before ShardTelemetry can be packaged.
-3. Run `bash scripts/release-gate.sh` on Linux with Python 3, Cargo Audit
-   0.22.2, and Cargo Deny 0.20.2. Retain its output with the release evidence.
+3. Run `bash scripts/release-gate.sh` on Linux with Python 3.11 or newer,
+   Cargo Audit 0.22.2, and Cargo Deny 0.20.2. Retain the release gate output.
 4. Run `cargo publish --dry-run --locked`. Inspect the normalized manifest and
    package file list; do not proceed if Cargo selects a different shard-stream
    version or includes repository-only material.

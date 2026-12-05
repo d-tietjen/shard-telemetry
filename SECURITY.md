@@ -46,18 +46,13 @@ be exposed only to trusted health and monitoring infrastructure.
 
 ## Reviewed advisory exceptions
 
-`RUSTSEC-2025-0141` reports that `bincode` is unmaintained; it does not report
-a vulnerability, unsoundness, or affected function. RustSec records no patched
-version and states that the maintainers consider `1.3.3` complete. The pinned
-Apache-2.0 `promql-parser 0.10.0` dependency reaches `bincode 1.3.3` only through
-`lrlex/lrpar 0.13.10`.
-
-The release gate permits that exact dependency path. The executable
-`scripts/check-advisory-exceptions.sh` fails if the version, parent chain, or a
-direct ShardTelemetry use changes. Re-review or remove this exception by
-2026-11-11. Remove it immediately if RustSec changes the advisory
-classification or the parser stack offers a maintained replacement without a
-compatibility regression.
+The CI and release audit allows `RUSTSEC-2025-0141` for the unmaintained
+crates.io `bincode 2.0.1` through January 5, 2027 UTC. The allowance is bound
+to `promql-parser 0.11.0` and the complete locked reverse dependency graph.
+`scripts/check-advisory-exceptions.sh` checks every version, source and
+parent edge in that graph and rejects direct ShardTelemetry use. Reassess
+the dependency graph before expiry and remove the allowance when a maintained
+parser stack is available.
 
 The Arrow, PromQL, and `object_store` dependencies require `chrono`.
 `object_store` also requires `humantime`. The CI and release audit allows

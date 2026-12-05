@@ -6,6 +6,11 @@ and protocol interfaces when called out in release notes.
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the PromQL parser to 0.11.0 for ShardTelemetry 0.2.2, with an exact
+  maintenance allowance for its locked bincode dependency. (EDEN-4258)
+
 ### Fixed
 
 - Updated locked dependencies for the public release checks on Rust 1.93.

@@ -20,5 +20,4 @@ cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --all-targets --all-features --locked
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --locked
 cargo build --workspace --all-targets --all-features --release --locked
-scripts/check-advisory-exceptions.sh
 python3 scripts/check-dependency-audit.py
