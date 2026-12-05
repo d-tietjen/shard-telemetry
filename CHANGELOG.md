@@ -6,6 +6,12 @@ and protocol interfaces when called out in release notes.
 
 ## [Unreleased]
 
+### Fixed
+
+- Updated locked dependencies for the public release checks on Rust 1.93.
+- Run the pinned ClickHouse compatibility image by its immutable repository
+  digest across Docker image stores. (EDEN-4255)
+
 ## [0.2.0] - 2026-09-07
 
 ### Added
