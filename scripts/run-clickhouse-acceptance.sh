@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-: "${CLICKHOUSE_IMAGE:?set CLICKHOUSE_IMAGE to the pinned official ClickHouse image digest}"
+: "${CLICKHOUSE_IMAGE:?set CLICKHOUSE_IMAGE to the official ClickHouse repository digest or full local image ID}"
 : "${SHARD_TELEMETRY_SERVER:?set SHARD_TELEMETRY_SERVER to shard-telemetry-server}"
 : "${SHARD_TELEMETRY_FIXTURE_BIN:?set SHARD_TELEMETRY_FIXTURE_BIN to shard-telemetry-clickhouse-fixture}"
 : "${RESULT_DIR:?set RESULT_DIR to a new retained evidence directory}"
@@ -32,10 +32,16 @@ for executable in "$SHARD_TELEMETRY_SERVER" "$SHARD_TELEMETRY_FIXTURE_BIN"; do
 done
 
 IMAGE_ID=$(docker image inspect "$CLICKHOUSE_IMAGE" --format '{{.Id}}')
-[[ $IMAGE_ID == "$CLICKHOUSE_IMAGE" ]] || {
+if [[ $CLICKHOUSE_IMAGE == *@sha256:* ]]; then
+    REPO_DIGESTS=$(docker image inspect "$CLICKHOUSE_IMAGE" --format '{{range .RepoDigests}}{{println .}}{{end}}')
+    grep -Fxq -- "$CLICKHOUSE_IMAGE" <<<"$REPO_DIGESTS" || {
+        echo "ClickHouse image does not retain the required repository digest: $CLICKHOUSE_IMAGE" >&2
+        exit 2
+    }
+elif [[ $IMAGE_ID != "$CLICKHOUSE_IMAGE" ]]; then
     echo "ClickHouse image is not pinned by its local image ID" >&2
     exit 2
-}
+fi
 OBSERVED_CLICKHOUSE_VERSION=$(
     docker run --rm --network host "$CLICKHOUSE_IMAGE" clickhouse local --query 'SELECT version()'
 )

@@ -128,9 +128,10 @@ wait_for_json() {
 
 pull_oracle() {
     local image=$1
+    local repo_digests
     docker pull "$image" >"$RUN_DIR/$(tr '/:@' '____' <<<"$image").pull.log"
-    docker image inspect "$image" --format '{{range .RepoDigests}}{{println .}}{{end}}' \
-        | grep --fixed-strings --quiet "$image" || {
+    repo_digests=$(docker image inspect "$image" --format '{{range .RepoDigests}}{{println .}}{{end}}')
+    grep -Fxq -- "$image" <<<"$repo_digests" || {
         echo "pulled image does not retain the required digest: $image" >&2
         return 1
     }
@@ -152,7 +153,6 @@ record_image() {
 for image in "$CLICKHOUSE_PULL_IMAGE" "$PROMETHEUS_IMAGE" "$LOKI_IMAGE" "$TEMPO_IMAGE" "$DUCKDB_IMAGE"; do
     pull_oracle "$image"
 done
-test "$(docker image inspect "$CLICKHOUSE_IMAGE_ID" --format '{{.Id}}')" = "$CLICKHOUSE_IMAGE_ID"
 record_image clickhouse "$CLICKHOUSE_PULL_IMAGE"
 record_image prometheus "$PROMETHEUS_IMAGE"
 record_image loki "$LOKI_IMAGE"
@@ -174,6 +174,7 @@ chmod 0600 "$RUN_DIR/analytics-token"
     printf 'server=%s\nserver_sha256=%s\n' "$SERVER" "$(sha256sum "$SERVER" | awk '{ print $1 }')"
     printf 'fixture_binary=%s\nfixture_binary_sha256=%s\n' "$FIXTURE_BIN" "$(sha256sum "$FIXTURE_BIN" | awk '{ print $1 }')"
     printf 'mode=linux-amd64-functional-oracle\n'
+    printf 'clickhouse_config_digest=%s\n' "$CLICKHOUSE_CONFIG_DIGEST"
     printf 'clickhouse_version=%s\nprometheus_version=%s\nloki_version=%s\ntempo_version=%s\nduckdb_version=%s\n' \
         "$CLICKHOUSE_VERSION" "$PROMETHEUS_VERSION" "$LOKI_VERSION" "$TEMPO_VERSION" "$DUCKDB_VERSION"
     uname -a
@@ -310,7 +311,7 @@ SHARD_TELEMETRY_NATIVE_ADDRESS=127.0.0.1:42101 \
 SHARD_TELEMETRY_OTLP_GRPC_ADDRESS=127.0.0.1:44317 \
 SHARD_TELEMETRY_OTLP_HTTP_ADDRESS=127.0.0.1:44318 \
 SHARD_TELEMETRY_FIXTURE_TIMESTAMP_UNIX_NANOS="$FIXTURE_TIMESTAMP_NANOS" \
-CLICKHOUSE_IMAGE="$CLICKHOUSE_IMAGE_ID" \
+CLICKHOUSE_IMAGE="$CLICKHOUSE_PULL_IMAGE" \
 EXPECTED_CLICKHOUSE_VERSION="$CLICKHOUSE_VERSION" \
     "$REPOSITORY/scripts/run-clickhouse-acceptance.sh"
 for signal in logs metrics traces; do

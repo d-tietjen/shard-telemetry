@@ -22,6 +22,10 @@ ClickHouse acceptance evidence in a new directory. Any oracle mismatch fails
 the run. Pinned Linux/amd64 image digests are in [images.env](images.env); the
 campaign refuses a non-Linux or non-amd64 host.
 
+The campaign runs ClickHouse using its repository manifest digest. The evidence
+records that reference, the pinned manifest's config digest, and the image ID
+reported by the local Docker image store.
+
 Run it only on a disposable Linux Docker host:
 
 ```sh
