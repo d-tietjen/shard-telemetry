@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 
 EXPIRES_AFTER = date(2027, 1, 5)
 MAINTENANCE_ALLOWANCES = {
+    ("RUSTSEC-2025-0141", "bincode", "2.0.1"),
     ("RUSTSEC-2026-0543", "chrono", "0.4.45"),
     ("RUSTSEC-2026-0542", "humantime", "2.4.0"),
 }
@@ -20,7 +21,7 @@ def check_report(report, status, today):
     """Accept a complete strict audit, allowing only the listed maintenance warnings."""
     settings = report["settings"]
     if (
-        settings["ignore"] != ["RUSTSEC-2025-0141"]
+        settings["ignore"]
         or settings["target_arch"]
         or settings["target_os"]
         or settings["severity"] is not None
@@ -76,8 +77,12 @@ def run_cargo_deny(allowed):
 
 
 if __name__ == "__main__":
+    guard = subprocess.run(["scripts/check-advisory-exceptions.sh"], check=False)
+    if guard.returncode:
+        sys.exit(guard.returncode)
+
     audit = subprocess.run(
-        ["cargo", "audit", "--deny", "warnings", "--ignore", "RUSTSEC-2025-0141", "--json"],
+        ["cargo", "audit", "--deny", "warnings", "--json"],
         stdout=subprocess.PIPE,
         text=True,
         check=False,
