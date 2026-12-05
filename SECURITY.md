@@ -52,9 +52,17 @@ version and states that the maintainers consider `1.3.3` complete. The pinned
 Apache-2.0 `promql-parser 0.10.0` dependency reaches `bincode 1.3.3` only through
 `lrlex/lrpar 0.13.10`.
 
-The release gate permits only that exact dependency path. The executable
+The release gate permits that exact dependency path. The executable
 `scripts/check-advisory-exceptions.sh` fails if the version, parent chain, or a
-direct ShardTelemetry use changes. Every vulnerability and every other warning
-remains denied. Re-review or remove this exception by 2026-11-11, and remove it
-immediately if RustSec changes the advisory classification or the parser stack
-offers a maintained replacement without a compatibility regression.
+direct ShardTelemetry use changes. Re-review or remove this exception by
+2026-11-11. Remove it immediately if RustSec changes the advisory
+classification or the parser stack offers a maintained replacement without a
+compatibility regression.
+
+The Arrow, PromQL, and `object_store` dependencies require `chrono`.
+`object_store` also requires `humantime`. The CI and release audit allows
+only the maintenance warnings `RUSTSEC-2026-0543` for `chrono 0.4.45` and
+`RUSTSEC-2026-0542` for `humantime 2.4.0` from crates.io through January 5,
+2027 UTC. Cargo Deny applies the same deadline to the workspace `chrono`
+warning. Reassess the dependency graph before the expiry. The audit rejects
+all vulnerabilities and all other warnings outside the reviewed exceptions.

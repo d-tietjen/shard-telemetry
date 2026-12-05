@@ -5,6 +5,10 @@ all-features = true
 version = 2
 yanked = "deny"
 unmaintained = "workspace"
+# The paired audit checks the exact locked version and maintenance category.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Required by the current Arrow, PromQL, and object_store graph", expiry = "2027-01-06" },
+]
 
 [licenses]
 version = 2
