@@ -63,6 +63,7 @@ The Arrow, PromQL, and `object_store` dependencies require `chrono`.
 `object_store` also requires `humantime`. The CI and release audit allows
 only the maintenance warnings `RUSTSEC-2026-0543` for `chrono 0.4.45` and
 `RUSTSEC-2026-0542` for `humantime 2.4.0` from crates.io through January 5,
-2027 UTC. Cargo Deny applies the same deadline to the workspace `chrono`
-warning. Reassess the dependency graph before the expiry. The audit rejects
-all vulnerabilities and all other warnings outside the reviewed exceptions.
+2027 UTC. The gate applies the Cargo Deny allowance for `chrono` only when
+that exact warning passes the audit. Reassess the dependency graph before
+expiry. The audit rejects all vulnerabilities and all other warnings outside
+the reviewed exceptions.

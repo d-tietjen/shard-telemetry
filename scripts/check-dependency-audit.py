@@ -1,9 +1,11 @@
-"""Run the strict release audit with temporary, version-specific maintenance allowances."""
+"""Run the release dependency checks with version-specific maintenance allowances."""
 
 from datetime import date, datetime, timezone
 import json
+from pathlib import Path
 import subprocess
 import sys
+from tempfile import NamedTemporaryFile
 
 
 EXPIRES_AFTER = date(2027, 1, 5)
@@ -53,6 +55,26 @@ def check_report(report, status, today):
     return allowed
 
 
+def run_cargo_deny(allowed):
+    """Apply the workspace chrono allowance only after today's exact audit accepts it."""
+    if ("RUSTSEC-2026-0543", "chrono", "0.4.45") not in allowed:
+        return subprocess.run(["cargo", "deny", "--locked", "check"], check=False).returncode
+
+    config = Path("deny.toml").read_text(encoding="utf-8")
+    header = "[advisories]\n"
+    if config.count(header) != 1:
+        sys.exit("Expected one [advisories] table in deny.toml")
+
+    # Cargo Deny 0.20.2 supports an advisory ID but provides no date or version bound.
+    allowance = 'ignore = [{ id = "RUSTSEC-2026-0543", reason = "Exact chrono maintenance warning approved by the paired audit" }]\n'
+    with NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".toml") as temporary:
+        temporary.write(config.replace(header, header + allowance, 1))
+        temporary.flush()
+        return subprocess.run(
+            ["cargo", "deny", "--locked", "--config", temporary.name, "check"], check=False
+        ).returncode
+
+
 if __name__ == "__main__":
     audit = subprocess.run(
         ["cargo", "audit", "--deny", "warnings", "--ignore", "RUSTSEC-2025-0141", "--json"],
@@ -66,6 +88,7 @@ if __name__ == "__main__":
         print(audit.stdout, file=sys.stderr, end="")
         sys.exit(f"Dependency audit rejected: {error}")
 
-    print("Dependency audit passed with no reported vulnerabilities")
+    print("Dependency audit passed with no reported vulnerabilities", flush=True)
     for advisory, package, version in allowed:
-        print(f"{advisory}: {package} {version} maintenance allowance through {EXPIRES_AFTER} UTC")
+        print(f"{advisory}: {package} {version} maintenance allowance through {EXPIRES_AFTER} UTC", flush=True)
+    sys.exit(run_cargo_deny(allowed))

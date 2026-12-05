@@ -22,4 +22,3 @@ RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --lock
 cargo build --workspace --all-targets --all-features --release --locked
 scripts/check-advisory-exceptions.sh
 python3 scripts/check-dependency-audit.py
-cargo deny check
