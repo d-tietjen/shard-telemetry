@@ -1,0 +1,3 @@
+# Keep CI and release audits independent of user-level exceptions.
+[advisories]
+ignore = []
