@@ -1,13 +1,12 @@
 # Consuming log apply transaction
 
-EDEN-2505 adds the internal synchronous
-`LogStripe::apply_durable_log_until` producer. It consumes the actual stripe,
-owned native `DurableAppend`, original application expected/next coordinates,
-opaque anchored journal, and the same application-checkpoint and active-cache
-owners used by its caller. All enter retained custody before admission. This
-component alone does not install a factory callback, queue, worker, or serving
-host. The separate [owned log factory](BOUNDED-OWNED-LOG.md) now calls it from
-the actual strict trait callback on its real registered worker.
+The synchronous `LogStripe::apply_durable_log_until` transaction consumes the
+actual stripe, owned native `DurableAppend`, original application expected/next
+coordinates, opaque anchored journal, and the same application-checkpoint and
+active-cache owners used by its caller. All enter retained custody before
+admission. This component alone does not install a factory callback, queue,
+worker, or serving host. The separate [owned log factory](BOUNDED-OWNED-LOG.md)
+now calls it from the actual strict trait callback on its real registered worker.
 
 Only the real dispatcher's single Publish/non-atomic log mode is supported.
 Actual attached object-tier mode, other signals, atomic or Stage delivery,

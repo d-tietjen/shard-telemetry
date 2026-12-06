@@ -19,6 +19,8 @@ and protocol interfaces when called out in release notes.
   `830df7afe56259b78cb1f0c018488d9e6407bb08` for bounded recovery, query lineage and
   origin progress. Exact registry dependency requirements are `=0.3.0`;
   registry publication and release qualification remain pending.
+- Updated the PromQL parser to 0.11.0 for ShardTelemetry 0.2.2, with an exact
+  maintenance allowance for its locked bincode dependency. (EDEN-4258)
 
 ### Compatibility
 
@@ -34,6 +36,9 @@ and protocol interfaces when called out in release notes.
 - Preserve every requested identity in correlation intersections with three or
   more keys, including scope and typed attributes, before applying retention,
   cursors, and result limits.
+- Updated locked dependencies for the public release checks on Rust 1.93.
+- Run the pinned ClickHouse compatibility image by its immutable repository
+  digest across Docker image stores. (EDEN-4255)
 
 ## [0.2.0] - 2026-09-07
 

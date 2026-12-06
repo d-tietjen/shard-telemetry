@@ -45,8 +45,8 @@ impl ValidatedTransportLimits {
     }
 
     pub(super) fn apply(self, builder: AmazonS3Builder) -> AmazonS3Builder {
-        // Preserve every other from_env ClientOptions field. In object_store
-        // 0.14.1, from_env has no retry/backoff key and retains RetryConfig::default.
+        // Preserve the other ClientOptions fields set by from_env, which leaves
+        // RetryConfig at its defaults.
         let limits = self.0;
         builder
             .with_config(
