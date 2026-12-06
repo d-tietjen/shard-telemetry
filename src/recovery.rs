@@ -16,6 +16,9 @@ use std::time::Instant;
 use serde::Serialize;
 use serde::de::{DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+pub(crate) mod test_clock;
+
 #[derive(Clone, Copy)]
 pub(crate) enum RecoveryFileAccess {
     Read,
@@ -208,9 +211,18 @@ impl TelemetryRecoveryBudget {
         self.expired_after_operation
     }
 
+    /// Compares the ledger clock to its original deadline for admission and completion.
+    fn has_expired(&self) -> bool {
+        #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+        let now = test_clock::now(self.expiry);
+        #[cfg(not(all(test, any(target_os = "linux", target_os = "android"))))]
+        let now = Instant::now();
+        now >= self.expiry
+    }
+
     /// Refuses any later operation after expiry or an earlier refusal.
     pub fn check(&mut self) -> Result<(), TelemetryRecoveryError> {
-        if Instant::now() >= self.expiry {
+        if self.has_expired() {
             self.refused = true;
             return Err(TelemetryRecoveryError::Expired);
         }
@@ -372,7 +384,7 @@ impl TelemetryRecoveryBudget {
         result: io::Result<T>,
     ) -> Result<T, TelemetryRecoveryError> {
         self.last_io_error = result.as_ref().err().map(io::Error::kind);
-        self.expired_after_operation |= Instant::now() >= self.expiry;
+        self.expired_after_operation |= self.has_expired();
         match result {
             Err(error) => {
                 // Explicit read/write loops may retry EINTR only after another
@@ -430,7 +442,7 @@ impl TelemetryRecoveryBudget {
             match next {
                 Err(ref error) if error.kind() == io::ErrorKind::NotFound => {
                     self.last_io_error = Some(error.kind());
-                    self.expired_after_operation |= Instant::now() >= self.expiry;
+                    self.expired_after_operation |= self.has_expired();
                     self.check()?;
                     self.io(|| {
                         mkdirat(&parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR)
