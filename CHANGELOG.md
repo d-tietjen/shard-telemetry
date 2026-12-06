@@ -9,7 +9,7 @@ and protocol interfaces when called out in release notes.
 ### Fixed
 
 - Make the recovery deadline fixtures exercise expiry at the intended parser
-  phase regardless of setup time.
+  phase regardless of setup time. ([#77](https://github.com/d-tietjen/shard-telemetry/pull/77))
 
 ## [0.3.0] - Unreleased
 
