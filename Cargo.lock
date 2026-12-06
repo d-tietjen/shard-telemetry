@@ -2417,7 +2417,7 @@ dependencies = [
 [[package]]
 name = "ordered-segment-map"
 version = "0.3.0"
-source = "git+https://github.com/d-tietjen/shard-stream.git?rev=830df7afe56259b78cb1f0c018488d9e6407bb08#830df7afe56259b78cb1f0c018488d9e6407bb08"
+source = "git+https://github.com/d-tietjen/shard-stream.git?rev=107727c3a3d2fec8f6cd21670f9405a57a9eaf96#107727c3a3d2fec8f6cd21670f9405a57a9eaf96"
 dependencies = [
  "hashbrown 0.17.1",
  "xxhash-rust",
@@ -3270,7 +3270,7 @@ dependencies = [
 [[package]]
 name = "shard-stream-core"
 version = "0.3.0"
-source = "git+https://github.com/d-tietjen/shard-stream.git?rev=830df7afe56259b78cb1f0c018488d9e6407bb08#830df7afe56259b78cb1f0c018488d9e6407bb08"
+source = "git+https://github.com/d-tietjen/shard-stream.git?rev=107727c3a3d2fec8f6cd21670f9405a57a9eaf96#107727c3a3d2fec8f6cd21670f9405a57a9eaf96"
 dependencies = [
  "bytes",
  "rustix",
@@ -3281,7 +3281,7 @@ dependencies = [
 [[package]]
 name = "shard-stream-engine"
 version = "0.3.0"
-source = "git+https://github.com/d-tietjen/shard-stream.git?rev=830df7afe56259b78cb1f0c018488d9e6407bb08#830df7afe56259b78cb1f0c018488d9e6407bb08"
+source = "git+https://github.com/d-tietjen/shard-stream.git?rev=107727c3a3d2fec8f6cd21670f9405a57a9eaf96#107727c3a3d2fec8f6cd21670f9405a57a9eaf96"
 dependencies = [
  "blake3",
  "bytes",
@@ -3297,7 +3297,7 @@ dependencies = [
 [[package]]
 name = "shard-stream-protocol"
 version = "0.3.0"
-source = "git+https://github.com/d-tietjen/shard-stream.git?rev=830df7afe56259b78cb1f0c018488d9e6407bb08#830df7afe56259b78cb1f0c018488d9e6407bb08"
+source = "git+https://github.com/d-tietjen/shard-stream.git?rev=107727c3a3d2fec8f6cd21670f9405a57a9eaf96#107727c3a3d2fec8f6cd21670f9405a57a9eaf96"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3379,7 +3379,7 @@ dependencies = [
 [[package]]
 name = "shardlog"
 version = "0.3.0"
-source = "git+https://github.com/d-tietjen/shard-stream.git?rev=830df7afe56259b78cb1f0c018488d9e6407bb08#830df7afe56259b78cb1f0c018488d9e6407bb08"
+source = "git+https://github.com/d-tietjen/shard-stream.git?rev=107727c3a3d2fec8f6cd21670f9405a57a9eaf96#107727c3a3d2fec8f6cd21670f9405a57a9eaf96"
 dependencies = [
  "blake3",
  "bytes",

@@ -30,7 +30,7 @@ documentation="$(
 )"
 test "$documentation" = "https://docs.rs/shard-telemetry" || fail "docs.rs package metadata is missing"
 
-expected_shard_stream_rev="830df7afe56259b78cb1f0c018488d9e6407bb08"
+expected_shard_stream_rev="107727c3a3d2fec8f6cd21670f9405a57a9eaf96"
 expected_shard_stream_version="=0.3.0"
 shard_stream_dependencies=0
 while IFS=$'\t' read -r dependency requirement source; do
