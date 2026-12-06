@@ -1,7 +1,7 @@
 # Consuming log query-index publication
 
-EDEN-2505 adds the internal `LogStripe::publish_durable_log_until` producer.
-It consumes the actual stripe and `DurableAppend` before checking limits or
+`LogStripe::publish_durable_log_until` consumes the actual stripe and
+`DurableAppend` before checking limits or
 the supplied `NativeResumeWork`. The complete original work owner, input,
 existing query state and partial results remain in the returned owner. An
 error has no stripe or native-owner extractor. Only success can return its
