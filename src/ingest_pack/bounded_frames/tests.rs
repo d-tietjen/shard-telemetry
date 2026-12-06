@@ -2,6 +2,7 @@
 //! The harness deliberately refuses the rest of that native resume; it is not
 //! an implemented telemetry factory or a successful owned-host fixture.
 use super::*;
+use crate::recovery::test_clock::{FixtureClock, advance_to_expiry};
 use shard_stream_core::{
     DirectoryOwnership, LogicalPartitionId, NativeDirectoryBudget, NativeDirectoryLimits, ShardId,
     TopicId, TopicPartition,
@@ -963,6 +964,9 @@ pub(super) fn after_value(expiry: Instant, phase: &'static str, prefix: usize) {
     OBSERVED.set(true);
     if panic {
         panic!("actual grouped-frame observer unwind");
+    }
+    if advance_to_expiry(expiry) {
+        return;
     }
     while Instant::now() < expiry {
         std::thread::park_timeout(Duration::from_millis(1));
@@ -4221,7 +4225,8 @@ mod metadata_bytes {
             };
             for &phase in phases {
                 for panic in [false, true] {
-                    let expiry = Instant::now() + Duration::from_millis(200);
+                    let clock = FixtureClock::start(Duration::from_millis(200));
+                    let expiry = clock.expiry();
                     let index = parent(&frame.structural, &outer, expiry);
                     let pointer = index
                         .parent_timestamps()
@@ -4289,7 +4294,8 @@ mod metadata_bytes {
                 corrupt[8] |= 0x08;
                 let (source, outer) = with_lane(&frame.structural, &corrupt);
                 for panic in [false, true] {
-                    let expiry = Instant::now() + Duration::from_millis(200);
+                    let clock = FixtureClock::start(Duration::from_millis(200));
+                    let expiry = clock.expiry();
                     let index = parent(&source, &outer, expiry);
                     let _hook = Hook;
                     TARGET.set(Some(("decompression-step", 0, panic)));
@@ -4306,11 +4312,10 @@ mod metadata_bytes {
                     assert!(error.parent_index().parent_timestamps().has_end_source());
                 }
             }
-            let expiry = Instant::now() + Duration::from_millis(200);
+            let clock = FixtureClock::start(Duration::from_millis(200));
+            let expiry = clock.expiry();
             let index = parent(&frame.structural, &outer, expiry);
-            while Instant::now() < expiry {
-                std::thread::park_timeout(Duration::from_millis(1));
-            }
+            assert!(advance_to_expiry(expiry));
             let error = index
                 .prepare_metadata_bytes_until(recovery_decompression_policy())
                 .expect_err("same original expired E cannot be refreshed even on an absent lane");
@@ -5237,7 +5242,8 @@ mod packed_metadata {
             "packed-sequence-delivered",
         ] {
             for panic in [false, true] {
-                let expiry = Instant::now() + Duration::from_millis(200);
+                let clock = FixtureClock::start(Duration::from_millis(200));
+                let expiry = clock.expiry();
                 let metadata = parent(&frame.structural, &outer, expiry);
                 let pointer = metadata
                     .raw_bytes()
@@ -5340,7 +5346,8 @@ mod packed_metadata {
             let raw = raw(&Wire::Map(fields));
             let (source, outer) = with_raw(&frame, &raw);
             for panic in [false, true] {
-                let expiry = Instant::now() + Duration::from_millis(200);
+                let clock = FixtureClock::start(Duration::from_millis(200));
+                let expiry = clock.expiry();
                 let metadata = parent(&source, &outer, expiry);
                 let _hook = Hook;
                 TARGET.set(Some((phase, 0, panic)));
@@ -5394,7 +5401,8 @@ mod packed_metadata {
         ] {
             let (source, outer) = with_raw(&frame, &raw);
             for panic in [false, true] {
-                let expiry = Instant::now() + Duration::from_millis(200);
+                let clock = FixtureClock::start(Duration::from_millis(200));
+                let expiry = clock.expiry();
                 let metadata = parent(&source, &outer, expiry);
                 let pointer = metadata
                     .raw_bytes()
@@ -5447,7 +5455,8 @@ mod packed_metadata {
         }
         let (corrupt_source, corrupt_outer) = with_raw(&frame, &[0xc1]);
         for panic in [false, true] {
-            let expiry = Instant::now() + Duration::from_millis(200);
+            let clock = FixtureClock::start(Duration::from_millis(200));
+            let expiry = clock.expiry();
             let metadata = parent(&corrupt_source, &corrupt_outer, expiry);
             let _hook = Hook;
             TARGET.set(Some(("packed-result", 0, panic)));
@@ -5463,11 +5472,10 @@ mod packed_metadata {
             assert_eq!(error.raw_bytes(), Some(&[0xc1][..]));
             assert!(error.parent_metadata().has_native_context());
         }
-        let expiry = Instant::now() + Duration::from_millis(200);
+        let clock = FixtureClock::start(Duration::from_millis(200));
+        let expiry = clock.expiry();
         let metadata = parent(&frame.structural, &outer, expiry);
-        while Instant::now() < expiry {
-            std::thread::park_timeout(Duration::from_millis(1));
-        }
+        assert!(advance_to_expiry(expiry));
         let error = metadata
             .prepare_packed_metadata_until(limits())
             .expect_err("original E cannot be renewed");
@@ -6278,7 +6286,8 @@ mod messages {
             "structural-child-result",
         ] {
             for panic in [false, true] {
-                let expiry = Instant::now() + Duration::from_millis(200);
+                let clock = FixtureClock::start(Duration::from_millis(200));
+                let expiry = clock.expiry();
                 let packed = parent(&raw, &outer, COUNT, expiry);
                 let pointer = packed
                     .raw_bytes()
@@ -6408,11 +6417,10 @@ mod messages {
                 }
             }
         }
-        let expiry = Instant::now() + Duration::from_millis(200);
+        let clock = FixtureClock::start(Duration::from_millis(200));
+        let expiry = clock.expiry();
         let packed = parent(&raw, &outer, COUNT, expiry);
-        while Instant::now() < expiry {
-            std::thread::park_timeout(Duration::from_millis(1));
-        }
+        assert!(advance_to_expiry(expiry));
         let error = packed
             .prepare_messages_until(limits())
             .expect_err("original E already expired before message entry");
