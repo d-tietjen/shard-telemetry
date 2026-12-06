@@ -4,15 +4,38 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
-## [Unreleased]
+## [0.3.0] - Unreleased
+
+### Added
+
+- Bounded, explicitly admitted immutable STEL evidence publication using existing
+  object storage, original source identities and a manifest-last commit. Service
+  admission, durable export/retention lifecycle and central querying remain host
+  integration requirements; existing telemetry modes are unchanged.
 
 ### Changed
 
+- Pin source builds to shard-stream `0.3.0` release commit
+  `107727c3a3d2fec8f6cd21670f9405a57a9eaf96` for bounded recovery, query lineage and
+  origin progress. Exact registry dependency requirements are `=0.3.0`;
+  registry publication and release qualification remain pending.
 - Updated the PromQL parser to 0.11.0 for ShardTelemetry 0.2.2, with an exact
   maintenance allowance for its locked bincode dependency. (EDEN-4258)
 
+### Compatibility
+
+- The exhaustive public `NativeOpcode` enum adds `AppendUntracked`,
+  `QueryLogsPage` and `ProviderStatus`; downstream exhaustive matches must
+  handle them.
+- `DurableTelemetryLimits` and `OtlpSinkConfig` add public capacity and recovery
+  configuration fields. Existing complete struct literals need those fields.
+  These Rust API changes use the new `0.3` dependency line.
+
 ### Fixed
 
+- Preserve every requested identity in correlation intersections with three or
+  more keys, including scope and typed attributes, before applying retention,
+  cursors, and result limits.
 - Updated locked dependencies for the public release checks on Rust 1.93.
 - Run the pinned ClickHouse compatibility image by its immutable repository
   digest across Docker image stores. (EDEN-4255)

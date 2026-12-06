@@ -1119,7 +1119,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2416,8 +2416,8 @@ dependencies = [
 
 [[package]]
 name = "ordered-segment-map"
-version = "0.2.0"
-source = "git+https://github.com/d-tietjen/shard-stream.git?rev=fef8695b1724e04e10aa26e500e68b8b535efa13#fef8695b1724e04e10aa26e500e68b8b535efa13"
+version = "0.3.0"
+source = "git+https://github.com/d-tietjen/shard-stream.git?rev=107727c3a3d2fec8f6cd21670f9405a57a9eaf96#107727c3a3d2fec8f6cd21670f9405a57a9eaf96"
 dependencies = [
  "hashbrown 0.17.1",
  "xxhash-rust",
@@ -2458,9 +2458,9 @@ dependencies = [
 
 [[package]]
 name = "pco"
-version = "1.0.4"
+version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52f01ab51a847e7002371c2384b2c88f50dd45982cc2764e7997751971f1bfbf"
+checksum = "386342cad4c6e97f081568e5d910ea7d871314c843aa8fc564f2a6b64cab9456"
 dependencies = [
  "better_io",
  "dtype_dispatch",
@@ -2735,7 +2735,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3036,7 +3036,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3093,7 +3093,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3269,20 +3269,25 @@ dependencies = [
 
 [[package]]
 name = "shard-stream-core"
-version = "0.2.0"
-source = "git+https://github.com/d-tietjen/shard-stream.git?rev=fef8695b1724e04e10aa26e500e68b8b535efa13#fef8695b1724e04e10aa26e500e68b8b535efa13"
+version = "0.3.0"
+source = "git+https://github.com/d-tietjen/shard-stream.git?rev=107727c3a3d2fec8f6cd21670f9405a57a9eaf96#107727c3a3d2fec8f6cd21670f9405a57a9eaf96"
 dependencies = [
+ "bytes",
+ "rustix",
  "serde",
  "shardlog",
 ]
 
 [[package]]
 name = "shard-stream-engine"
-version = "0.2.0"
-source = "git+https://github.com/d-tietjen/shard-stream.git?rev=fef8695b1724e04e10aa26e500e68b8b535efa13#fef8695b1724e04e10aa26e500e68b8b535efa13"
+version = "0.3.0"
+source = "git+https://github.com/d-tietjen/shard-stream.git?rev=107727c3a3d2fec8f6cd21670f9405a57a9eaf96#107727c3a3d2fec8f6cd21670f9405a57a9eaf96"
 dependencies = [
+ "blake3",
  "bytes",
  "ordered-segment-map",
+ "serde",
+ "serde_json",
  "shard-stream-core",
  "shard-stream-protocol",
  "shardlog",
@@ -3291,8 +3296,8 @@ dependencies = [
 
 [[package]]
 name = "shard-stream-protocol"
-version = "0.2.0"
-source = "git+https://github.com/d-tietjen/shard-stream.git?rev=fef8695b1724e04e10aa26e500e68b8b535efa13#fef8695b1724e04e10aa26e500e68b8b535efa13"
+version = "0.3.0"
+source = "git+https://github.com/d-tietjen/shard-stream.git?rev=107727c3a3d2fec8f6cd21670f9405a57a9eaf96#107727c3a3d2fec8f6cd21670f9405a57a9eaf96"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3302,13 +3307,14 @@ dependencies = [
 
 [[package]]
 name = "shard-telemetry"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",
  "axum",
  "base64 0.23.1",
+ "better_io",
  "blake3",
  "brotli",
  "bytes",
@@ -3372,13 +3378,14 @@ dependencies = [
 
 [[package]]
 name = "shardlog"
-version = "0.2.0"
-source = "git+https://github.com/d-tietjen/shard-stream.git?rev=fef8695b1724e04e10aa26e500e68b8b535efa13#fef8695b1724e04e10aa26e500e68b8b535efa13"
+version = "0.3.0"
+source = "git+https://github.com/d-tietjen/shard-stream.git?rev=107727c3a3d2fec8f6cd21670f9405a57a9eaf96#107727c3a3d2fec8f6cd21670f9405a57a9eaf96"
 dependencies = [
  "blake3",
  "bytes",
  "crc32fast",
  "fs2",
+ "rustix",
  "serde",
  "serde_json",
  "xxhash-rust",
@@ -3553,7 +3560,7 @@ dependencies = [
  "fastrand",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4216,7 +4223,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
