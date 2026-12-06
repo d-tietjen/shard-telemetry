@@ -10,7 +10,7 @@ deployments.
 
 ## Project status
 
-This is a pre-release project. The package is versioned 0.3.1; published
+This is a pre-release project. The package is versioned 0.3.2; published
 releases use the `shard-telemetry` crate name. Storage formats, network
 protocol details, and operational defaults may change before a stable release.
 Evaluate it against a representative workload and follow the compatibility
@@ -283,6 +283,15 @@ overhead and process memory still require operational qualification.
 journal alone cannot release sealed trace and metric payloads from resident
 storage. Configurations that omit the RAM budget preserve their existing
 journal-only or memory-only choices.
+
+Standalone S3 callers can opt into `S3ObjectStore::open_with_limits` with
+`S3ObjectStoreTransportLimits` to set HTTP request/connect timeouts and provider
+retry count/window. Existing config struct literals and constructors retain their
+environment behavior; the opt-in policy preserves other proxy/TLS/client settings.
+These per-request controls do not bound credential refresh, queue waits or an
+entire upload. Retain ownership until each synchronous call actually returns. See
+[the transport contract](EVIDENCE_DATASET.md#explicit-s3-transport-policy) for
+retry, credential and late-success boundaries.
 
 RAM-budget mode supplies `DurableTelemetryLimits.native_resident` as well.
 For allowance `R` and the sum `N` of logical trace and metric partitions,
