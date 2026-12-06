@@ -4,6 +4,13 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.3.1] - Unreleased
+
+### Added
+
+- Let S3 object-store callers set request and connection timeouts and bound
+  provider retries. Existing configurations retain their defaults. (#73)
+
 ## [0.3.0] - Unreleased
 
 ### Added
@@ -15,8 +22,8 @@ and protocol interfaces when called out in release notes.
 
 ### Changed
 
-- Pin source builds to shard-stream `0.3.0` candidate commit
-  `830df7afe56259b78cb1f0c018488d9e6407bb08` for bounded recovery, query lineage and
+- Pin source builds to shard-stream `0.3.0` release commit
+  `107727c3a3d2fec8f6cd21670f9405a57a9eaf96` for bounded recovery, query lineage and
   origin progress. Exact registry dependency requirements are `=0.3.0`;
   registry publication and release qualification remain pending.
 - Updated the PromQL parser to 0.11.0 for ShardTelemetry 0.2.2, with an exact
