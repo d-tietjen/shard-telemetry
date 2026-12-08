@@ -11,4 +11,4 @@ if grep -R -n -E --include='*.rs' '\bbincode\b' src; then
   exit 1
 fi
 
-echo "RUSTSEC-2025-0141 remains confined to the approved promql-parser 0.11.0 graph"
+echo "RUSTSEC-2025-0141 remains confined to the approved promql-parser 0.11.1 graph"

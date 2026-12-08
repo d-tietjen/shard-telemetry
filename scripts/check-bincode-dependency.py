@@ -14,7 +14,7 @@ APPROVED = {
     "lrpar": ("0.14.2", {"lrlex", "promql-parser"}),
     "lrtable": ("0.14.2", {"lrpar"}),
     "packedvec": ("1.2.5", {"lrpar", "sparsevec"}),
-    "promql-parser": ("0.11.0", {ROOT}),
+    "promql-parser": ("0.11.1", {ROOT}),
     ROOT: (None, set()),
     "sparsevec": ("0.2.2", {"lrtable"}),
     "vob": ("3.0.6", {"cfgrammar", "lrpar", "lrtable", "sparsevec"}),
