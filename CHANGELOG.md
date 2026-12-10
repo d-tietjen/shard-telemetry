@@ -4,6 +4,13 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.3.5] - Unreleased
+
+### Fixed
+
+- Update the locked Serde packages to 1.0.230 after 1.0.229 was yanked.
+  ([CI failure](https://github.com/d-tietjen/shard-telemetry/actions/runs/48660417462/job/149559508027))
+
 ## [0.3.4] - Unreleased
 
 ### Fixed
