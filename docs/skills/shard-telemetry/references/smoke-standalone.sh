@@ -8,6 +8,9 @@ if [[ $# != 1 || ! -x $1 ]]; then
     exit 2
 fi
 server=$1
+if [[ $server != */* ]]; then
+    server=./$server
+fi
 base=${SHARD_TELEMETRY_SMOKE_PORT_BASE:-23100}
 if [[ ! $base =~ ^[1-9][0-9]{3,4}$ ]] || (( base < 1024 || base > 65532 )); then
     printf '%s\n' 'SHARD_TELEMETRY_SMOKE_PORT_BASE must be in 1024..65532' >&2
@@ -50,7 +53,7 @@ python3 -I -B "$here/fixtures.py" "$work" >"$work/inputs"
 read -r marker metric trace_id span_id timestamp log_start log_end query_time <"$work/inputs"
 query="http://127.0.0.1:$base"
 otlp="http://127.0.0.1:$((base + 3))"
-http=(curl --noproxy '*' --connect-timeout 2 --max-time 60 --fail --silent --show-error)
+http=(curl --disable --noproxy '*' --connect-timeout 2 --max-time 60 --fail --silent --show-error)
 
 "$server" --insecure-development-mode \
     --listen "127.0.0.1:$base" --native-listen "127.0.0.1:$((base + 1))" \
