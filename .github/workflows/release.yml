@@ -54,7 +54,9 @@ jobs:
           package="shard-telemetry-${version}-x86_64-unknown-linux-gnu"
           mkdir -p "dist/${package}"
           cp target/release/shard-telemetry-server "dist/${package}/"
-          cp LICENSE NOTICE THIRD_PARTY_NOTICES README.md CHANGELOG.md SECURITY.md "dist/${package}/"
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES README.md CHANGELOG.md SECURITY.md \
+            CONTRIBUTING.md CODE_OF_CONDUCT.md "dist/${package}/"
+          cp -R docs "dist/${package}/"
           tar -C dist -czf "dist/${package}.tar.gz" "${package}"
           sha256sum "dist/${package}.tar.gz" > dist/SHA256SUMS
       - name: Generate SPDX SBOM

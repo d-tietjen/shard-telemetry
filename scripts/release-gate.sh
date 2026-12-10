@@ -7,7 +7,7 @@ cd "$repo_root"
 test -s LICENSE
 test -s NOTICE
 test -s THIRD_PARTY_NOTICES
-test -s TELEMETRY_COMPATIBILITY.md
+test -s docs/compatibility/telemetry.md
 grep -q '^                                 Apache License$' LICENSE || {
   echo "LICENSE is not the Apache License 2.0 distribution text" >&2
   exit 1

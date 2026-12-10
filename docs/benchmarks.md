@@ -250,7 +250,7 @@ and supply-chain checks:
 scripts/release-gate.sh
 ~~~
 
-It does not replace a workload-specific benchmark. Compatibility and
-competitive checks are documented in CLICKHOUSE_COMPATIBILITY.md,
-LOKI_COMPATIBILITY.md, TELEMETRY_COMPATIBILITY.md, and
-competitive/README.md.
+For a workload-specific benchmark, use the matching compatibility guide
+and the [competitive harness](https://github.com/d-tietjen/shard-telemetry/blob/main/competitive/README.md).
+See [ClickHouse](compatibility/clickhouse.md), [Loki](compatibility/loki.md),
+and [telemetry interfaces](compatibility/telemetry.md).

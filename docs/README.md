@@ -1,0 +1,37 @@
+# ShardTelemetry documentation
+
+Use the [repository README](../README.md) to build and run ShardTelemetry.
+
+## Guides
+
+- [Embedded runtime](guides/embedded-runtime.md) covers deployment, retention,
+  memory limits, object storage, and the Fast Telemetry bridge.
+- [Embedded usage ledger](guides/embedded-usage.md) covers offline product usage
+  under a hard file quota.
+- [Host engine integration](guides/host-integration.md) covers attachment,
+  bounded recovery, worker ownership, and log replay.
+
+## Protocols and compatibility
+
+- [Telemetry interfaces](compatibility/telemetry.md) lists supported OTLP,
+  Prometheus, Tempo, Loki, and ClickHouse behavior.
+- [Native STEL protocol](protocols/native.md) defines framing, operations, and
+  acknowledgements.
+- [Loki compatibility](compatibility/loki.md) describes the HTTP API and LogQL
+  subset.
+- [ClickHouse compatibility](compatibility/clickhouse.md) describes comparison
+  fixtures and integration boundaries.
+
+## Architecture
+
+- [Compression](architecture/compression.md)
+- [Query planning and indexes](architecture/query.md)
+- [Tiered storage and recovery](architecture/tiered-storage.md)
+- [Immutable evidence datasets](architecture/evidence-dataset.md)
+
+## Project maintenance
+
+- [Benchmarks](benchmarks.md)
+- [Releasing](releasing.md)
+- [Contributing](../CONTRIBUTING.md)
+- [Security policy](../SECURITY.md)

@@ -20,9 +20,9 @@ formatting does not inherit unrelated configuration from a parent directory.
 
 Add regression tests for behavioral changes. Storage-format, recovery, query,
 and protocol changes require malformed-input and restart-boundary coverage.
-Benchmark claims must follow BENCHMARKS.md: include the command, corpus
-identity, machine, CPU allocation, build revision and profile, verification
-mode, and retained result artifact. Do not include private host names, paths,
+When reporting a benchmark, include the command, corpus identity, machine, CPU
+allocation, build revision and profile, verification mode, and retained result
+artifact. See the [benchmark guide](docs/benchmarks.md). Do not include private host names, paths,
 or non-redistributable data in a public pull request.
 
 ## Module ownership

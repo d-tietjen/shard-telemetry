@@ -82,7 +82,7 @@ generated cases and aggregate evidence.
 - Tempo routes: `stable_tempo_route_surface_has_no_missing_or_wrong_method_routes`
 - OTLP transports: `every_otlp_http_and_grpc_signal_accepts_an_empty_valid_export`
 - ClickHouse SQL boundary: the pinned stock-ClickHouse matrices documented in
-  [CLICKHOUSE_COMPATIBILITY.md](CLICKHOUSE_COMPATIBILITY.md)
+  [ClickHouse compatibility](clickhouse.md)
 - External competitive oracle campaign:
   `scripts/run-competitive-oracles.sh` on Linux/amd64, which sends one
   generated OTLP fixture to Prometheus, Loki, Tempo, and ShardTelemetry; runs

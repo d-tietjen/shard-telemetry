@@ -307,7 +307,7 @@ delta/run slices and expand only postings selected by a query; reducing
 materialization during multi-posting intersections remains the next scaling
 target.
 
-See [BENCHMARKS.md](BENCHMARKS.md) for the hot-index and real-pack harnesses,
+See [Benchmarks](../benchmarks.md) for the hot-index and real-pack harnesses,
 provenance requirements, and methodological caveats.
 
 ## Remaining optimization work
@@ -319,6 +319,6 @@ SSD cache. A further optimization can intersect compressed run/delta postings
 without materializing each selected segment's ordinal arrays. The monolithic
 benchmark file remains useful only for reproducible single-host comparisons.
 
-See [TIERED_STORAGE_ARCHITECTURE.md](TIERED_STORAGE_ARCHITECTURE.md) for the
+See [Tiered storage](tiered-storage.md) for the
 object hierarchy, publication order, SSD range cache, recovery, and
 petabyte-scale capacity model.
