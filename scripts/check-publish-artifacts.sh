@@ -64,7 +64,8 @@ cargo package "${package_args[@]}" --list > "$package_list"
 required_files=(
   Cargo.lock
   Cargo.toml
-  EMBEDDED_USAGE.md
+  docs/README.md
+  docs/guides/embedded-usage.md
   LICENSE
   NOTICE
   README.md

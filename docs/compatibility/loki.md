@@ -42,7 +42,7 @@ distribution.
 The authenticated `GET /shardtelemetry/api/v1/clickhouse/scan` Arrow source is a
 ShardTelemetry extension, not a Loki route. It is absent unless explicitly enabled
 with a bearer-token file. Its versioned schema and query contract are in
-`CLICKHOUSE_COMPATIBILITY.md`.
+[ClickHouse compatibility](clickhouse.md).
 
 The route matrix is executable in
 `loki_api::tests::stable_loki_route_surface_has_no_missing_or_wrong_method_routes`.
@@ -63,7 +63,7 @@ Accepted Loki pushes are encoded into ShardTelemetry's stream-grouped native bat
 before entering shard-stream. The sink therefore avoids an OTLP protobuf
 transcode while preserving the Loki wire contract. Native clients can bypass
 HTTP and JSON entirely on TCP port `3101`; that protocol is documented in
-`NATIVE_PROTOCOL.md`.
+[native protocol](../protocols/native.md).
 
 ## LogQL evaluator
 

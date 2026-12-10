@@ -196,7 +196,7 @@ binary or ClickHouse source checkout is accepted by the harness.
 Prometheus, Loki, Tempo, and DuckDB checks. Its DuckDB leg reads an explicitly
 projected NDJSON scan, so it validates the analytical interchange boundary
 rather than claiming that DuckDB is a telemetry ingestion server. See
-[competitive/README.md](competitive/README.md) for the equal-input assertions.
+[competitive harness](https://github.com/d-tietjen/shard-telemetry/blob/main/competitive/README.md) for the equal-input assertions.
 
 ## Compatibility status
 

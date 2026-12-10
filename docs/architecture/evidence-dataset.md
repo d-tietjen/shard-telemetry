@@ -166,5 +166,6 @@ discovery and pinned read-only snapshot querying are separate capabilities.
 
 Qualify deterministic local/fault/retry/restart tests first, then the canonical
 object-store contract and exact configured backend. S3-compatible emulator
-results are not real AWS S3 evidence. Follow CONTRIBUTING.md and RELEASING.md;
+results are not real AWS S3 evidence. Follow the [contribution guide](../../CONTRIBUTING.md)
+and [release procedure](../releasing.md);
 this format/API alone does not complete those deployment acceptance requirements.
