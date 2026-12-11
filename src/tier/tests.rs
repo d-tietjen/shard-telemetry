@@ -527,6 +527,85 @@ fn startup_preserves_a_committed_transaction_when_pending_cleanup_was_interrupte
 }
 
 #[test]
+fn startup_catalog_probes_preserve_transaction_selected_after_probe() {
+    let directory = TestDirectory::new("tier-pending-late-selection");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory is created");
+    let store = LocalObjectStore::open(directory.path.join("objects")).expect("object store opens");
+    let shard = ShardId::new(4);
+    let config = tier_config(2);
+    let mut writer =
+        TelemetryObjectTier::open(store.clone(), shard, partition(), config).expect("writer opens");
+    writer
+        .publish_group(group_source(&artifacts, 0, 0, 1_000))
+        .expect("prepare a valid published root and objects");
+    let namespace = &writer.namespace;
+    let current_key = format!("{namespace}/CURRENT");
+    let current = store
+        .get(&current_key, POINTER_READ_LIMIT)
+        .expect("CURRENT bytes");
+    store
+        .delete(&current_key)
+        .expect("rewind selection for the test");
+    let root = writer.current_root_key.clone().expect("published root");
+    let transaction_id = root
+        .strip_prefix(&format!("{namespace}/transactions/"))
+        .and_then(|path| path.split('/').next())
+        .expect("transaction identity")
+        .to_owned();
+    let transaction = CatalogTransaction {
+        format_version: TIER_FORMAT_VERSION,
+        transaction_id,
+        target_generation: writer.root().generation,
+        target_root_key: root.clone(),
+        reclaim_after_unix_millis: 1,
+        owned_objects: vec![root.clone()],
+    };
+    let pending_key = writer.pending_key();
+    store
+        .compare_and_swap(
+            &pending_key,
+            None,
+            &encode_json(&transaction, "test PENDING").expect("encode transaction"),
+        )
+        .expect("PENDING exists before the startup probes");
+
+    let startup = CatalogStartup::new(store.clone().into(), 2).expect("startup pool");
+    let partitions = [
+        TopicPartition::new(TopicId::new(91), LogicalPartitionId::new(2)),
+        partition(),
+    ];
+    let mut catalogs = startup
+        .open(shard, &partitions, config)
+        .expect("start catalog opens");
+    let (first, _) = catalogs
+        .next()
+        .expect("first catalog")
+        .expect("open first catalog");
+    assert_eq!(first, partitions[0]);
+    store
+        .compare_and_swap(&current_key, None, &current)
+        .expect("commit after prefetched HEAD");
+    assert!(matches!(
+        catalogs.next(),
+        Some(Err(TelemetryError::StaleCatalog { .. }))
+    ));
+    assert!(store.head(&root).expect("selected root head").is_some());
+    assert!(store.head(&pending_key).expect("pending head").is_some());
+
+    let recovered = TelemetryObjectTier::open(store.clone(), shard, partition(), config)
+        .expect("retry recovers the selected transaction");
+    assert_eq!(recovered.root().generation, 1);
+    assert!(store.head(&root).expect("root is durable").is_some());
+    assert!(
+        store
+            .head(&pending_key)
+            .expect("PENDING is cleared")
+            .is_none()
+    );
+}
+
+#[test]
 fn retention_relinquishes_only_catalog_owned_exact_keys() {
     let directory = TestDirectory::new("tier-retention-ownership");
     let artifacts = directory.path.join("sources");

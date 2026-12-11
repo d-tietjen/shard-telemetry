@@ -51,6 +51,11 @@ impl TelemetrySinkFactory {
         let mut recovered_transactions = Vec::new();
         let mut journals = HashMap::new();
         let object_store = config.object_tier.as_ref().map(|tier| tier.store.clone());
+        let catalog_startup = config
+            .object_tier
+            .as_ref()
+            .map(|tier| CatalogStartup::new(tier.store.clone(), tier.partitions.len()))
+            .transpose()?;
         let tier_caches = config
             .object_tier
             .as_ref()
@@ -80,7 +85,9 @@ impl TelemetrySinkFactory {
             if let Some(observer) = &realtime_dictionary {
                 logs.attach_realtime_dictionary(observer.clone());
             }
-            if let (Some(tier), Some(caches)) = (&config.object_tier, &tier_caches) {
+            if let (Some(tier), Some(caches), Some(startup)) =
+                (&config.object_tier, &tier_caches, &catalog_startup)
+            {
                 let log_partitions = tier
                     .partitions
                     .iter()
@@ -89,10 +96,10 @@ impl TelemetrySinkFactory {
                     .collect::<Vec<_>>();
                 if !log_partitions.is_empty() {
                     for checkpoint in logs.attach_object_tier(
-                        tier.store.clone(),
+                        startup,
                         tier.spool_directory.clone(),
                         (Arc::clone(&caches.control), Arc::clone(&caches.payload)),
-                        log_partitions,
+                        &log_partitions,
                         tier.tier,
                         tier.warm_local_cache_on_publish,
                     )? {
@@ -116,7 +123,9 @@ impl TelemetrySinkFactory {
             }
             let mut signal_tiers = HashMap::new();
             let mut metric_recovery_states = Vec::new();
-            if let (Some(tier), Some(caches)) = (&config.object_tier, &tier_caches) {
+            if let (Some(tier), Some(caches), Some(startup)) =
+                (&config.object_tier, &tier_caches, &catalog_startup)
+            {
                 for signal in [TelemetrySignal::Traces, TelemetrySignal::Metrics] {
                     let mut native_tier = tier.tier;
                     if let Some(resident) = config.native_resident {
@@ -136,7 +145,7 @@ impl TelemetrySinkFactory {
                     if let Some(opened) = SignalTierState::open(
                         signal,
                         shard_id,
-                        tier.store.clone(),
+                        startup,
                         tier.spool_directory.clone(),
                         caches,
                         partitions,
@@ -189,6 +198,9 @@ impl TelemetrySinkFactory {
             return Err(TelemetryError::InvalidConfig(
                 "log sink requires at least one shard",
             ));
+        }
+        if let Some(startup) = catalog_startup {
+            startup.report();
         }
         recovered_transactions.sort_unstable_by_key(|(_, transaction)| {
             (

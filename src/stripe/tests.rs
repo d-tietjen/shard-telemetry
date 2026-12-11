@@ -267,12 +267,13 @@ fn tier_page_head_generates_candidates_only_through_equal_timestamp_boundary() {
             .expect("payload cache"),
     );
     let mut stripe = LogStripe::new(ShardId::new(7), StripeConfig::default()).expect("stripe");
+    let startup = crate::tier::CatalogStartup::new(store.into(), 1).expect("catalog startup");
     stripe
         .attach_object_tier(
-            crate::SharedTelemetryObjectStore::from(store),
+            &startup,
             directory.join("spool"),
             (control, payload),
-            [partition()],
+            &[partition()],
             ObjectTierConfig::default(),
             false,
         )

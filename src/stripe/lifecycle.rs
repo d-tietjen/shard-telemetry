@@ -1,4 +1,5 @@
 use super::*;
+use crate::tier::CatalogStartup;
 
 impl LogStripe {
     /// Creates a stripe owned by one physical shard-stream shard.
@@ -102,10 +103,10 @@ impl LogStripe {
     /// durable recovery watermarks.
     pub(crate) fn attach_object_tier(
         &mut self,
-        store: SharedTelemetryObjectStore,
+        startup: &CatalogStartup,
         spool_directory: PathBuf,
         caches: (Arc<SsdObjectCache>, Arc<SsdObjectCache>),
-        partitions: impl IntoIterator<Item = TopicPartition>,
+        partitions: &[TopicPartition],
         config: ObjectTierConfig,
         warm_local_cache_on_publish: bool,
     ) -> TelemetryResult<Vec<DurableSinkCheckpoint>> {
@@ -120,9 +121,8 @@ impl LogStripe {
         let mut tiers = HashMap::new();
         let mut checkpoints = Vec::new();
         let mut next_frame_id = self.next_frame_id;
-        for partition in partitions {
-            let object_tier =
-                TelemetryObjectTier::open(store.clone(), self.stream_shard_id, partition, config)?;
+        for opened in startup.open(self.stream_shard_id, partitions, config)? {
+            let (partition, object_tier) = opened?;
             next_frame_id = next_frame_id.max(object_tier.root().next_block_id);
             if let Some(checkpoint) = object_tier.root().latest_checkpoint {
                 checkpoints.push(DurableSinkCheckpoint {

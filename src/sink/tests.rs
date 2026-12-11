@@ -31,6 +31,8 @@ use crate::{
 
 use super::*;
 
+mod startup_catalog_probes;
+
 pub(super) struct TempDir(pub(super) PathBuf);
 
 #[test]

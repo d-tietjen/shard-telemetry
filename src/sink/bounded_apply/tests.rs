@@ -1249,12 +1249,14 @@ fn actual_unsupported_mode_identity_codec_and_child_policy_refuse_before_io() {
                             )
                             .expect("actual cache"),
                         );
+                        let startup = crate::tier::CatalogStartup::new(store.into(), 1)
+                            .expect("catalog startup");
                         actual_stripe
                             .attach_object_tier(
-                                SharedTelemetryObjectStore::from(store),
+                                &startup,
                                 object_root.0.join("spool"),
                                 (control, payload),
-                                [partition()],
+                                &[partition()],
                                 ObjectTierConfig::default(),
                                 false,
                             )
