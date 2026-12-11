@@ -270,6 +270,7 @@ impl Fixture {
                 end: Some(now_nanos().to_string()),
                 ..QueryParams::default()
             },
+            None,
         )
         .await
         .expect("genuine initial Loki store query")
@@ -282,6 +283,7 @@ impl Fixture {
             live,
             shutdown: Some(self.lifecycle.subscribe_shutdown()),
             _permit: Some(self.runtime.try_tail().expect("original subscriber permit")),
+            _read_admission: None,
             gate,
         }
     }

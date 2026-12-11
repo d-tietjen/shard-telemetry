@@ -7,11 +7,13 @@ impl TelemetryService {
         let mut responses = Vec::with_capacity(workers.len());
         for (shard_id, sender) in workers {
             let (response, receiver) = sync_channel(1);
-            sender.send(SinkCommand::Flush { response }).map_err(|_| {
-                TelemetryError::QueryWorkerUnavailable(format!(
-                    "stripe {shard_id} stopped before accepting a flush"
-                ))
-            })?;
+            sender
+                .send(SinkCommand::Flush { response })
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting a flush")
+                    })
+                })?;
             responses.push((shard_id, receiver));
         }
         responses
@@ -63,10 +65,10 @@ impl TelemetryService {
                     max_payload_bytes_per_partition,
                     response,
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before accepting object retention"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting object retention")
+                    })
                 })?;
             responses.push((shard_id, receiver));
         }
@@ -97,10 +99,10 @@ impl TelemetryService {
             let (response, receiver) = sync_channel(1);
             sender
                 .send(SinkCommand::RetainedPayloadBytes { response })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before reporting resident bytes"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before reporting resident bytes")
+                    })
                 })?;
             responses.push((shard_id, receiver));
         }
@@ -111,7 +113,7 @@ impl TelemetryService {
                     TelemetryError::QueryWorkerUnavailable(format!(
                         "stripe {shard_id} stopped while reporting resident bytes"
                     ))
-                })?;
+                })??;
                 Ok(total.saturating_add(bytes))
             })
     }

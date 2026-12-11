@@ -4,6 +4,13 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.4.0] - Unreleased
+
+### Added
+
+- Configure an embedded or standalone memory budget that reserves capacity for
+  ingestion and S3 publication under read pressure. (EDEN-4384)
+
 ## [0.3.8] - Unreleased
 
 ### Fixed

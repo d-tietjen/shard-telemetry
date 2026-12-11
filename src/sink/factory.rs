@@ -446,7 +446,10 @@ impl DurableAppendSinkFactory for TelemetrySinkFactory {
             })?
             .remove(&shard_id)
             .ok_or(EngineError::UnknownShard(shard_id))?;
-        let (sender, receiver) = sync_channel(self.config.queue_slots);
+        let (sender, receiver) = sink_command_channel(
+            self.config.queue_slots,
+            self.config.native_query_work.is_some() || self.config.native_resident.is_some(),
+        );
         let checkpoints = Arc::clone(&self.checkpoints);
         let journal = self
             .journals

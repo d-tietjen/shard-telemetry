@@ -81,6 +81,31 @@ fn embedded_budget_builder_bounds_local_and_s3_managed_storage() {
     )
     .with_storage_budgets(256 * 1024 * 1024, 1024 * 1024 * 1024);
     archived.validate().expect("S3 budgets validate");
+    let publication = archived
+        .s3_publication_limits()
+        .expect("publication plan is valid")
+        .expect("explicit S3 reserve");
+    assert_eq!(publication.max_upload_bytes, 32 * 1024 * 1024);
+    assert_eq!(
+        archived
+            .local_limits
+            .native_query_work
+            .expect("query limits")
+            .max_winner_bytes,
+        (256 * 1024 * 1024 - publication.max_upload_bytes) / 16,
+    );
+    let mut unbudgeted = archived.clone();
+    unbudgeted.max_ram_bytes = None;
+    assert!(
+        unbudgeted
+            .s3_publication_limits()
+            .expect("unbudgeted S3")
+            .is_none()
+    );
+    let underfunded = archived.clone().with_max_ram_bytes(8 * 1024 * 1024);
+    let error =
+        EmbeddedTelemetryRuntime::open(underfunded).expect_err("one publication cannot fit");
+    assert!(error.to_string().contains("cannot reserve S3 publication"));
     assert!(archived.store.object_store_directory.is_none());
     assert!(archived.store.s3_object_store.is_some());
     assert!(

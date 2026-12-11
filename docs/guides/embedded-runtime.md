@@ -93,7 +93,7 @@ RAM-budget mode also supplies `DurableTelemetryLimits.native_query_work`.
 Its `NativeQueryWorkLimits` declare per-owner ceilings for encoded blocks,
 decoded sidecar/variable-value bytes and rows, control objects, distinct winners, and cumulative
 winner materialization. Each byte fragment is derived from one sixteenth of
-the configured RAM allowance divided across configured physical owner stripes; adding
+the store's RAM allowance divided across configured physical owner stripes; adding
 logical partitions does not multiply that allowance. Cache chunks/read bounds
 follow these ceilings. Cold native queries visit one catalog page, manifest and
 block at a time. Correlation pages retain the smallest exact references across
@@ -128,6 +128,11 @@ journal alone cannot release sealed trace and metric payloads from resident
 storage. Configurations that omit the RAM budget preserve their existing
 journal-only or memory-only choices.
 
+With an S3 tier, `with_max_ram_bytes` first reserves publication capacity for
+at least one multipart window. The remaining allowance determines the store's
+resident, append, and query limits. An embedded runtime refuses a budget that
+cannot fund both publication and local storage before opening the store.
+
 ## S3 request limits
 
 Standalone S3 callers can opt into `S3ObjectStore::open_with_limits` with
@@ -142,7 +147,7 @@ retry, credential and late-success boundaries.
 ## Append and resident limits
 
 RAM-budget mode supplies `DurableTelemetryLimits.native_resident` as well.
-For allowance `R` and the sum `N` of logical trace and metric partitions,
+For store allowance `R` and the sum `N` of logical trace and metric partitions,
 `NativeResidentLimits` reserves `R/4` for sealed payloads: each uniquely owned
 partition has ceiling `G = R/(4*N)`. The native publication target and encoded
 append ceiling are at most `G/4`; later group/request overrides cannot enlarge

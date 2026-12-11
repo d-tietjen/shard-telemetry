@@ -499,12 +499,12 @@ impl ValidatedSignalCache {
 
 #[derive(Debug, Default)]
 struct QueryWorkerRegistry {
-    by_shard: HashMap<ShardId, SyncSender<SinkCommand>>,
-    ordered: Vec<(ShardId, SyncSender<SinkCommand>)>,
+    by_shard: HashMap<ShardId, SinkCommandSender>,
+    ordered: Vec<(ShardId, SinkCommandSender)>,
 }
 
 impl QueryWorkerRegistry {
-    fn insert(&mut self, shard_id: ShardId, sender: SyncSender<SinkCommand>) {
+    fn insert(&mut self, shard_id: ShardId, sender: SinkCommandSender) {
         self.by_shard.insert(shard_id, sender);
         self.rebuild_ordered();
     }
@@ -783,13 +783,13 @@ enum SinkCommand {
         response: SyncSender<TelemetryResult<TierRetentionReport>>,
     },
     RetainedPayloadBytes {
-        response: SyncSender<u64>,
+        response: SyncSender<TelemetryResult<u64>>,
     },
 }
 
 struct SinkState {
     shard_id: ShardId,
-    sender: Mutex<Option<SyncSender<SinkCommand>>>,
+    sender: Mutex<Option<SinkCommandSender>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     query_workers: Arc<RwLock<QueryWorkerRegistry>>,
 }

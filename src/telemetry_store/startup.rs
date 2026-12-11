@@ -72,7 +72,22 @@ impl DurableTelemetryStore {
         object_tier_config: ObjectTierConfig,
         limits: DurableTelemetryLimits,
     ) -> Result<Self, LokiApiError> {
+        Self::open_with_storage_limits(config, object_tier_config, limits, None)
+    }
+
+    /// Opens a store with local resource limits and an optional S3 publication reserve.
+    pub fn open_with_storage_limits(
+        config: DurableTelemetryConfig,
+        object_tier_config: ObjectTierConfig,
+        limits: DurableTelemetryLimits,
+        s3_publication_limits: Option<crate::S3ObjectStorePublicationLimits>,
+    ) -> Result<Self, LokiApiError> {
         config.validate()?;
+        if s3_publication_limits.is_some() && config.s3_object_store.is_none() {
+            return Err(LokiApiError::configuration(
+                "an S3 publication reserve requires an S3 object tier",
+            ));
+        }
         if limits.append_submission_threads == Some(0)
             || limits
                 .append_submission_threads
@@ -204,10 +219,19 @@ impl DurableTelemetryStore {
                 LocalObjectStore::open(directory)
                     .map_err(|error| LokiApiError::internal(error.to_string()))?,
             )),
-            (None, Some(s3)) => Some(SharedTelemetryObjectStore::new(Arc::new(
-                S3ObjectStore::open_with_threads(s3, limits.object_store_threads)
-                    .map_err(|error| LokiApiError::internal(error.to_string()))?,
-            ))),
+            (None, Some(s3)) => {
+                let store = match s3_publication_limits {
+                    Some(publication) => S3ObjectStore::open_with_publication_limits(
+                        s3,
+                        limits.object_store_threads,
+                        None,
+                        publication,
+                    ),
+                    None => S3ObjectStore::open_with_threads(s3, limits.object_store_threads),
+                }
+                .map_err(|error| LokiApiError::internal(error.to_string()))?;
+                Some(SharedTelemetryObjectStore::new(Arc::new(store)))
+            }
             (None, None) => None,
             (Some(_), Some(_)) => unreachable!("configuration validation rejects two backends"),
         };
@@ -228,7 +252,7 @@ impl DurableTelemetryStore {
             })
             .transpose()
             .map_err(|error| LokiApiError::internal(error.to_string()))?;
-        let sink_config = OtlpSinkConfig {
+        let mut sink_config = OtlpSinkConfig {
             stripe: config.stripe,
             signals,
             correlations: limits.correlations,
@@ -242,6 +266,9 @@ impl DurableTelemetryStore {
             object_tier: sink_object_tier,
             ..OtlpSinkConfig::default()
         };
+        if limits.native_query_work.is_some() {
+            sink_config.queue_slots = limits.queue_slots_per_shard;
+        }
         let factory = Arc::new(
             TelemetrySinkFactory::new(engine_config.shard_ids(), sink_config)
                 .map_err(|error| LokiApiError::internal(error.to_string()))?,

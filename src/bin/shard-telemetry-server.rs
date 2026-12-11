@@ -5,12 +5,14 @@ use std::sync::Arc;
 use axum::serve::ListenerExt;
 use clap::Parser;
 use shard_telemetry::{
-    DurableTelemetryConfig, DurableTelemetryLimits, DurableTelemetryStore, LokiApiConfig,
-    NativeServerConfig, ObjectTierConfig, OtlpIngestService, OtlpReceiverConfig, ProductionRuntime,
-    PrometheusApiConfig, PrometheusService, S3ObjectStoreConfig, ServiceLifecycle,
-    ShardTelemetryConfig, SignalConfig, SingleTenantConfig, StripeConfig, TempoApiConfig,
-    TempoService, loki_router, loki_router_with_clickhouse, otlp_http_router, prometheus_router,
-    serve_native, serve_otlp_grpc, single_tenant_loki_router, tempo_router,
+    CatalogRoot, DurableTelemetryConfig, DurableTelemetryLimits, DurableTelemetryStore,
+    EmbeddedTelemetryConfig, LokiApiConfig, NativeServerConfig, ObjectTierConfig,
+    OtlpIngestService, OtlpReceiverConfig, ProductionRuntime, PrometheusApiConfig,
+    PrometheusService, S3ObjectStoreConfig, S3ObjectStorePublicationLimits, ServiceLifecycle,
+    ShardTelemetryConfig, SharedTelemetryObjectStore, SignalConfig, SingleTenantConfig,
+    StripeConfig, TelemetryObjectTier, TempoApiConfig, TempoService, loki_router,
+    loki_router_with_clickhouse, otlp_http_router, prometheus_router, serve_native,
+    serve_otlp_grpc, single_tenant_loki_router, tempo_router,
 };
 
 #[derive(Debug, Parser)]
@@ -43,6 +45,9 @@ struct Arguments {
     /// Maximum number of entries returned by one query.
     #[arg(long, default_value_t = 5_000)]
     max_query_limit: usize,
+    /// Optional memory allowance in bytes for the authenticated standalone store.
+    #[arg(long)]
+    max_ram_bytes: Option<u64>,
     /// Durable local data directory.
     #[arg(long, default_value = "./shard-telemetry-data")]
     data_directory: PathBuf,
@@ -153,6 +158,125 @@ const MAX_APPEND_SUBMISSION_WORKER_THREADS: usize = 64;
 const MAX_DURABLE_SINK_WORKER_THREADS: usize = 256;
 const MIN_OBJECT_STORE_WORKER_THREADS: usize = 4;
 const MAX_OBJECT_STORE_WORKER_THREADS: usize = 64;
+const HTTP_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const MIN_CONTROL_OBJECT_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy)]
+struct StandaloneRamPlan {
+    engine_bytes: usize,
+    ingest_bytes: usize,
+    query_bytes: usize,
+    bytes_per_read: u32,
+    publication_limits: Option<S3ObjectStorePublicationLimits>,
+    recovery_bytes: usize,
+    max_control_object_bytes: usize,
+}
+
+impl StandaloneRamPlan {
+    fn from_arguments(arguments: &Arguments) -> Result<Option<Self>, String> {
+        let Some(max_bytes) = arguments.max_ram_bytes else {
+            return Ok(None);
+        };
+        if arguments.insecure_development_mode {
+            return Err("--max-ram-bytes requires authenticated standalone mode".into());
+        }
+        if arguments.object_store_directory.is_none() && arguments.object_store_s3_bucket.is_none()
+        {
+            return Err("--max-ram-bytes requires a local or S3 immutable object tier".into());
+        }
+        let max_bytes = usize::try_from(max_bytes)
+            .map_err(|_| "--max-ram-bytes exceeds the platform address space")?;
+        let shards = u16::try_from(arguments.shards)
+            .ok()
+            .and_then(std::num::NonZeroU16::new)
+            .ok_or("--shards must be in 1..=65535")?;
+        let partitions = u16::try_from(arguments.tenant_partitions)
+            .ok()
+            .and_then(std::num::NonZeroU16::new)
+            .ok_or("--tenant-partitions must be in 1..=65535")?;
+        // The startup factory retains one catalog per signal, physical shard,
+        // and logical partition. Account for its fixed structures before
+        // granting transient root/object reads. Populated catalogs also need
+        // admission for the variable state they actually retain.
+        let minimum_catalog_bytes = usize::from(shards.get())
+            .checked_mul(usize::from(partitions.get()))
+            .and_then(|n| n.checked_mul(3))
+            .and_then(|n| {
+                n.checked_mul(
+                    std::mem::size_of::<TelemetryObjectTier<SharedTelemetryObjectStore>>()
+                        + std::mem::size_of::<CatalogRoot>(),
+                )
+            })
+            .ok_or("catalog topology exceeds the platform address space")?;
+        let publication_limits = arguments
+            .object_store_s3_bucket
+            .as_ref()
+            .map(|_| {
+                S3ObjectStorePublicationLimits::for_ram_budget(max_bytes)
+                    .ok_or("--max-ram-bytes cannot reserve one S3 publication")
+            })
+            .transpose()?;
+        let available = max_bytes - publication_limits.map_or(0, |limits| limits.max_upload_bytes);
+        let engine_bytes = available / 2;
+        let ingest_bytes = available / 8;
+        let query_bytes = available / 8;
+        let recovery_bytes = available - engine_bytes - ingest_bytes - query_bytes;
+        let max_control_object_bytes = recovery_bytes.saturating_sub(minimum_catalog_bytes) / 4;
+        if max_control_object_bytes < MIN_CONTROL_OBJECT_BYTES {
+            return Err(format!(
+                "--max-ram-bytes cannot reserve catalog recovery for {shards} shards and {partitions} partitions"
+            ));
+        }
+        // Embedded mode reserves three fragment-sized query working sets
+        // across the physical owners. At the request boundary charge at least
+        // that complete store-wide working set before admitting a read.
+        let bytes_per_read = u32::try_from(engine_bytes / 16 * 3)
+            .map_err(|_| "--max-ram-bytes exceeds the supported single-read allowance")?;
+        Ok(Some(Self {
+            engine_bytes,
+            ingest_bytes,
+            query_bytes,
+            bytes_per_read,
+            publication_limits,
+            recovery_bytes,
+            max_control_object_bytes,
+        }))
+    }
+
+    fn configure_store(
+        self,
+        store: DurableTelemetryConfig,
+        mut object_tier: ObjectTierConfig,
+        local_limits: DurableTelemetryLimits,
+    ) -> Result<
+        (
+            DurableTelemetryConfig,
+            ObjectTierConfig,
+            DurableTelemetryLimits,
+        ),
+        shard_telemetry::LokiApiError,
+    > {
+        // Leave room for the transport copy and decoding alongside the encoded
+        // control object. The tier's existing minimum applies to this limit.
+        object_tier.max_control_object_bytes = object_tier
+            .max_control_object_bytes
+            .min(u64::try_from(self.max_control_object_bytes).unwrap_or(u64::MAX));
+        EmbeddedTelemetryConfig {
+            store,
+            local_limits,
+            object_tier,
+            max_ram_bytes: None,
+            max_ssd_bytes: None,
+            shutdown_flush_timeout: std::time::Duration::from_secs(30),
+        }
+        .into_ram_bounded_store_config(u64::try_from(self.engine_bytes).unwrap_or(u64::MAX))
+    }
+
+    fn upload_bytes(self) -> usize {
+        self.publication_limits
+            .map_or(0, |limits| limits.max_upload_bytes)
+    }
+}
 
 fn runtime_worker_threads(
     shards: u32,
@@ -195,6 +319,7 @@ fn object_store_worker_threads(runtime_workers: usize) -> usize {
 #[cfg(feature = "dial9")]
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let arguments = Arguments::parse();
+    let memory = StandaloneRamPlan::from_arguments(&arguments)?;
     let worker_threads =
         runtime_worker_threads(arguments.shards, arguments.runtime_worker_threads)?;
     let blocking_threads = blocking_worker_threads(arguments.shards, worker_threads);
@@ -203,7 +328,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .worker_threads(worker_threads)
             .max_blocking_threads(blocking_threads);
     })?;
-    let result = dial9::block_on(&runtime, run(arguments, worker_threads));
+    let result = dial9::block_on(&runtime, run(arguments, worker_threads, memory));
     drop(runtime);
     recorder.graceful_shutdown(std::time::Duration::from_secs(1));
     result
@@ -212,6 +337,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 #[cfg(not(feature = "dial9"))]
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let arguments = Arguments::parse();
+    let memory = StandaloneRamPlan::from_arguments(&arguments)?;
     let worker_threads =
         runtime_worker_threads(arguments.shards, arguments.runtime_worker_threads)?;
     let blocking_threads = blocking_worker_threads(arguments.shards, worker_threads);
@@ -220,12 +346,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .max_blocking_threads(blocking_threads)
         .enable_all()
         .build()?;
-    runtime.block_on(run(arguments, worker_threads))
+    runtime.block_on(run(arguments, worker_threads, memory))
 }
 
 async fn run(
     arguments: Arguments,
     worker_threads: usize,
+    memory: Option<StandaloneRamPlan>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if arguments.max_query_limit == 0 {
         return Err("--max-query-limit must be nonzero".into());
@@ -258,7 +385,7 @@ async fn run(
     let production = match arguments.auth_token_file.as_ref() {
         Some(path) => {
             let token = read_secret(path, "production authentication")?;
-            Some(Arc::new(ProductionRuntime::new(
+            let runtime = ProductionRuntime::new(
                 SingleTenantConfig {
                     tenant: Arc::from(arguments.default_tenant.as_str()),
                     bearer_token: token,
@@ -275,7 +402,14 @@ async fn run(
                     ),
                 },
                 Arc::clone(&lifecycle),
-            )?))
+            )?;
+            let runtime = match memory {
+                Some(memory) => {
+                    runtime.with_read_memory_budget(memory.query_bytes, memory.bytes_per_read)?
+                }
+                None => runtime,
+            };
+            Some(Arc::new(runtime))
         }
         None if arguments.insecure_development_mode => None,
         None => {
@@ -343,40 +477,56 @@ async fn run(
             allow_http: arguments.object_store_s3_allow_http,
             virtual_hosted_style: arguments.object_store_s3_virtual_hosted_style,
         });
-    let listener = tokio::net::TcpListener::bind(arguments.listen).await?;
-    let native_listener = tokio::net::TcpListener::bind(arguments.native_listen).await?;
-    let otlp_http_listener = tokio::net::TcpListener::bind(arguments.otlp_http_listen).await?;
     let storage_limits = DurableTelemetryLimits {
         append_submission_threads: Some(worker_threads.min(MAX_APPEND_SUBMISSION_WORKER_THREADS)),
         durable_sink_threads: Some(worker_threads.min(MAX_DURABLE_SINK_WORKER_THREADS)),
         object_store_threads: Some(object_store_worker_threads(worker_threads)),
         ..DurableTelemetryLimits::default()
     };
-    let store = Arc::new(
-        DurableTelemetryStore::open_with_object_tier_config_and_local_limits(
-            DurableTelemetryConfig {
-                data_directory: arguments.data_directory,
-                object_store_directory: arguments.object_store_directory,
-                s3_object_store,
-                recovery_journal: arguments.recovery_journal && !arguments.no_recovery_journal,
-                retention: (arguments.retention_seconds > 0)
-                    .then(|| std::time::Duration::from_secs(arguments.retention_seconds)),
-                shard_count: arguments.shards,
-                tenant_partitions: arguments.tenant_partitions,
-                append_linger: std::time::Duration::from_micros(arguments.append_linger_micros),
-                stripe: StripeConfig::default(),
-                indexed_ack_timeout: std::time::Duration::from_secs(
-                    arguments.indexed_ack_timeout_seconds,
-                ),
-            },
-            object_tier_config,
-            storage_limits,
-        )?,
-    );
+    let store_config = DurableTelemetryConfig {
+        data_directory: arguments.data_directory,
+        object_store_directory: arguments.object_store_directory,
+        s3_object_store,
+        recovery_journal: arguments.recovery_journal && !arguments.no_recovery_journal,
+        retention: (arguments.retention_seconds > 0)
+            .then(|| std::time::Duration::from_secs(arguments.retention_seconds)),
+        shard_count: arguments.shards,
+        tenant_partitions: arguments.tenant_partitions,
+        append_linger: std::time::Duration::from_micros(arguments.append_linger_micros),
+        stripe: StripeConfig::default(),
+        indexed_ack_timeout: std::time::Duration::from_secs(arguments.indexed_ack_timeout_seconds),
+    };
+    let (store_config, object_tier_config, storage_limits) = match memory {
+        Some(memory) => {
+            let configured =
+                memory.configure_store(store_config, object_tier_config, storage_limits)?;
+            eprintln!(
+                "standalone memory allowances: engine={} ingest={} query={} upload={} recovery={}",
+                memory.engine_bytes,
+                memory.ingest_bytes,
+                memory.query_bytes,
+                memory.upload_bytes(),
+                memory.recovery_bytes,
+            );
+            configured
+        }
+        None => (store_config, object_tier_config, storage_limits),
+    };
+    let listener = tokio::net::TcpListener::bind(arguments.listen).await?;
+    let native_listener = tokio::net::TcpListener::bind(arguments.native_listen).await?;
+    let otlp_http_listener = tokio::net::TcpListener::bind(arguments.otlp_http_listen).await?;
+    let store = Arc::new(DurableTelemetryStore::open_with_storage_limits(
+        store_config,
+        object_tier_config,
+        storage_limits,
+        memory.and_then(|memory| memory.publication_limits),
+    )?);
     let api_config = LokiApiConfig {
         default_tenant: Arc::from(arguments.default_tenant.as_str()),
         max_query_limit: arguments.max_query_limit,
-        max_request_bytes: 16 * 1024 * 1024,
+        max_request_bytes: memory.map_or(HTTP_REQUEST_BYTES, |memory| {
+            HTTP_REQUEST_BYTES.min(memory.ingest_bytes / 4)
+        }),
     };
     let logical_partitions = u16::try_from(arguments.tenant_partitions)
         .ok()
@@ -643,7 +793,7 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use super::{blocking_worker_threads, object_store_worker_threads};
+    use super::*;
 
     #[test]
     fn blocking_worker_budget_tracks_runtime_and_shards() {
@@ -660,5 +810,106 @@ mod tests {
         assert_eq!(object_store_worker_threads(4), 4);
         assert_eq!(object_store_worker_threads(16), 16);
         assert_eq!(object_store_worker_threads(128), 64);
+    }
+
+    #[test]
+    fn ram_plan_is_opt_in_and_refuses_unfunded_s3_or_catalogs() {
+        let mut arguments = Arguments::parse_from(["shard-telemetry-server"]);
+        assert!(
+            StandaloneRamPlan::from_arguments(&arguments)
+                .expect("legacy configuration")
+                .is_none()
+        );
+
+        arguments.object_store_s3_bucket = Some("telemetry-test".into());
+        arguments.max_ram_bytes = Some(8 * 1024 * 1024);
+        assert!(
+            StandaloneRamPlan::from_arguments(&arguments)
+                .expect_err("the upload cannot fit")
+                .contains("reserve one S3 publication")
+        );
+
+        arguments.max_ram_bytes = Some(64 * 1024 * 1024);
+        arguments.tenant_partitions = u32::from(u16::MAX);
+        assert!(
+            StandaloneRamPlan::from_arguments(&arguments)
+                .expect_err("the catalog topology cannot fit")
+                .contains("cannot reserve catalog recovery")
+        );
+    }
+
+    #[test]
+    fn s3_ram_plan_reuses_embedded_limits_and_preserves_store_identity() {
+        let arguments = Arguments::parse_from([
+            "shard-telemetry-server",
+            "--max-ram-bytes",
+            "67108864",
+            "--object-store-s3-bucket",
+            "telemetry-test",
+        ]);
+        let memory = StandaloneRamPlan::from_arguments(&arguments)
+            .expect("funded plan")
+            .expect("budget configured");
+        assert_eq!(
+            memory.engine_bytes
+                + memory.ingest_bytes
+                + memory.query_bytes
+                + memory.upload_bytes()
+                + memory.recovery_bytes,
+            64 * 1024 * 1024,
+        );
+        assert_eq!(
+            memory.upload_bytes(),
+            S3ObjectStorePublicationLimits::MIN_UPLOAD_BYTES
+        );
+        assert_eq!(
+            memory
+                .publication_limits
+                .expect("S3 upload reserve")
+                .max_concurrent_uploads,
+            1
+        );
+        assert!(
+            usize::try_from(memory.bytes_per_read).expect("platform bytes") <= memory.query_bytes
+        );
+        let source = DurableTelemetryConfig {
+            data_directory: PathBuf::from("telemetry-budget-test"),
+            object_store_directory: None,
+            s3_object_store: arguments
+                .object_store_s3_bucket
+                .map(|bucket| S3ObjectStoreConfig {
+                    bucket,
+                    prefix: "test/standalone".into(),
+                    region: Some("us-east-1".into()),
+                    endpoint: None,
+                    allow_http: false,
+                    virtual_hosted_style: false,
+                }),
+            recovery_journal: true,
+            retention: None,
+            shard_count: arguments.shards,
+            tenant_partitions: arguments.tenant_partitions,
+            append_linger: std::time::Duration::from_micros(250),
+            stripe: StripeConfig::default(),
+            indexed_ack_timeout: std::time::Duration::from_secs(30),
+        };
+        let expected_s3 = source.s3_object_store.clone();
+        let (store, tier, limits) = memory
+            .configure_store(
+                source,
+                ObjectTierConfig::default(),
+                DurableTelemetryLimits::default(),
+            )
+            .expect("validated embedded limits");
+        assert_eq!(store.shard_count, arguments.shards);
+        assert_eq!(store.tenant_partitions, arguments.tenant_partitions);
+        assert_eq!(store.s3_object_store, expected_s3);
+        assert!(store.recovery_journal);
+        assert!(limits.native_resident.is_some());
+        assert!(limits.native_query_work.is_some());
+        assert!(limits.max_lifetime_rollup_series.is_none());
+        assert!(
+            tier.max_control_object_bytes < ObjectTierConfig::default().max_control_object_bytes
+        );
     }
 }

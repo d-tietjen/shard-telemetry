@@ -1,26 +1,31 @@
 use super::*;
+use crate::production::ReadAdmission;
 
 pub(crate) fn analytics_stream_response(
     store: Arc<dyn LokiStore>,
     request: AnalyticsScanRequest,
+    admission: Option<Arc<ReadAdmission>>,
 ) -> Response {
     match request.wire_format {
-        AnalyticsWireFormat::ArrowStream => arrow_stream_response(store, request),
-        AnalyticsWireFormat::RowBinary => rowbinary_stream_response(store, request),
-        AnalyticsWireFormat::JsonLines => jsonlines_stream_response(store, request),
+        AnalyticsWireFormat::ArrowStream => arrow_stream_response(store, request, admission),
+        AnalyticsWireFormat::RowBinary => rowbinary_stream_response(store, request, admission),
+        AnalyticsWireFormat::JsonLines => jsonlines_stream_response(store, request, admission),
     }
 }
 
 pub(super) fn arrow_stream_response(
     store: Arc<dyn LokiStore>,
     request: AnalyticsScanRequest,
+    admission: Option<Arc<ReadAdmission>>,
 ) -> Response {
     let relation = request.relation.name();
     let (sender, receiver) = mpsc::channel::<Result<Bytes, io::Error>>(8);
     tokio::task::spawn_blocking(move || {
-        if let Err(error) = write_arrow_stream(store, &request, sender.clone()) {
-            let _ = sender.blocking_send(Err(io::Error::other(error.to_string())));
-        }
+        ReadAdmission::with_current(admission.as_ref(), || {
+            if let Err(error) = write_arrow_stream(store, &request, sender.clone()) {
+                let _ = sender.blocking_send(Err(io::Error::other(error.to_string())));
+            }
+        });
     });
     let mut response = Response::new(Body::from_stream(ReceiverStream::new(receiver)));
     response.headers_mut().insert(
@@ -45,18 +50,21 @@ pub(super) fn arrow_stream_response(
 pub(super) fn rowbinary_stream_response(
     store: Arc<dyn LokiStore>,
     request: AnalyticsScanRequest,
+    admission: Option<Arc<ReadAdmission>>,
 ) -> Response {
     let relation = request.relation.name();
     let (sender, receiver) = mpsc::channel::<Result<Bytes, io::Error>>(8);
     tokio::task::spawn_blocking(move || {
-        let mut sink = ChannelWriter::new(sender.clone(), STREAM_CHUNK_BYTES);
-        let result = write_rowbinary_stream(store, &request, &mut sink).and_then(|()| {
-            sink.finish()
-                .map_err(|error| LokiApiError::internal(error.to_string()))
+        ReadAdmission::with_current(admission.as_ref(), || {
+            let mut sink = ChannelWriter::new(sender.clone(), STREAM_CHUNK_BYTES);
+            let result = write_rowbinary_stream(store, &request, &mut sink).and_then(|()| {
+                sink.finish()
+                    .map_err(|error| LokiApiError::internal(error.to_string()))
+            });
+            if let Err(error) = result {
+                let _ = sender.blocking_send(Err(io::Error::other(error.to_string())));
+            }
         });
-        if let Err(error) = result {
-            let _ = sender.blocking_send(Err(io::Error::other(error.to_string())));
-        }
     });
     let mut response = Response::new(Body::from_stream(ReceiverStream::new(receiver)));
     response.headers_mut().insert(
@@ -81,18 +89,21 @@ pub(super) fn rowbinary_stream_response(
 pub(super) fn jsonlines_stream_response(
     store: Arc<dyn LokiStore>,
     request: AnalyticsScanRequest,
+    admission: Option<Arc<ReadAdmission>>,
 ) -> Response {
     let relation = request.relation.name();
     let (sender, receiver) = mpsc::channel::<Result<Bytes, io::Error>>(8);
     tokio::task::spawn_blocking(move || {
-        let mut sink = ChannelWriter::new(sender.clone(), STREAM_CHUNK_BYTES);
-        let result = write_jsonlines_stream(store, &request, &mut sink).and_then(|()| {
-            sink.finish()
-                .map_err(|error| LokiApiError::internal(error.to_string()))
+        ReadAdmission::with_current(admission.as_ref(), || {
+            let mut sink = ChannelWriter::new(sender.clone(), STREAM_CHUNK_BYTES);
+            let result = write_jsonlines_stream(store, &request, &mut sink).and_then(|()| {
+                sink.finish()
+                    .map_err(|error| LokiApiError::internal(error.to_string()))
+            });
+            if let Err(error) = result {
+                let _ = sender.blocking_send(Err(io::Error::other(error.to_string())));
+            }
         });
-        if let Err(error) = result {
-            let _ = sender.blocking_send(Err(io::Error::other(error.to_string())));
-        }
     });
     let mut response = Response::new(Body::from_stream(ReceiverStream::new(receiver)));
     response.headers_mut().insert(

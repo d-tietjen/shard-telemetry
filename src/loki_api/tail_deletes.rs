@@ -4,6 +4,8 @@ use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use std::pin::Pin;
 use std::task::Poll;
 
+use crate::production::{ReadAdmission, ReadExecutionError};
+
 pub(super) async fn tail(
     websocket: WebSocketUpgrade,
     State(state): State<ApiState>,
@@ -20,6 +22,16 @@ pub(super) async fn tail(
                 .ok_or_else(|| LokiApiError::too_many_requests("tail subscriber limit exceeded"))
         })
         .transpose()?;
+    let read_admission = state
+        .production
+        .as_ref()
+        .filter(|runtime| runtime.has_read_memory_budget())
+        .map(|runtime| {
+            runtime
+                .try_budgeted_read()
+                .ok_or_else(|| LokiApiError::too_many_requests("tail query memory is busy"))
+        })
+        .transpose()?;
     let tenant_name = tenant(&headers, &state.config);
     let selector = parse_log_query(
         params
@@ -33,7 +45,9 @@ pub(super) async fn tail(
         .production
         .as_ref()
         .map(|runtime| runtime.lifecycle().subscribe_shutdown());
-    let result = execute_stream_query(state, headers, params).await?.0;
+    let result = execute_stream_query(state, headers, params, read_admission.clone())
+        .await?
+        .0;
     let query_gate = query_gate.map(|axum::Extension(gate)| gate);
     if let Some(gate) = &query_gate {
         gate.check_query()
@@ -47,6 +61,7 @@ pub(super) async fn tail(
         live,
         shutdown: service_shutdown,
         _permit: tail_permit,
+        _read_admission: read_admission,
         gate: query_gate,
     };
     Ok(websocket
@@ -65,6 +80,7 @@ struct TailSession {
     live: broadcast::Receiver<LivePush>,
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    _read_admission: Option<Arc<ReadAdmission>>,
     gate: Option<Arc<dyn crate::NativeRequestGate>>,
 }
 impl TailSession {
@@ -360,9 +376,15 @@ pub(super) async fn entries_for(
 ) -> Result<Vec<LokiEntry>, LokiApiError> {
     let store = Arc::clone(&state.store);
     let tenant = tenant.to_owned();
-    tokio::task::spawn_blocking(move || store.entries(&tenant))
+    let admission = ReadAdmission::current_http();
+    ReadAdmission::spawn_blocking(admission.as_ref(), move || store.entries(&tenant))
         .await
-        .map_err(|error| LokiApiError::internal(format!("query worker failed: {error}")))?
+        .map_err(|error| match error {
+            ReadExecutionError::Deadline => LokiApiError::timeout("query deadline exceeded"),
+            ReadExecutionError::Worker(error) => {
+                LokiApiError::internal(format!("query worker failed: {error}"))
+            }
+        })?
 }
 
 pub(super) fn format_label_set(labels: &BTreeMap<String, String>) -> String {
