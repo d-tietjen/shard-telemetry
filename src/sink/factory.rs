@@ -1,6 +1,42 @@
 use super::*;
 use crate::sink_journal::JournalRecoveryAdmission;
 
+struct JournalRecoveryPlan {
+    bytes: usize,
+    pending_bytes_per_stripe: usize,
+    partitions: usize,
+    max_append_bytes: usize,
+}
+
+impl JournalRecoveryPlan {
+    fn new(
+        recovery_bytes: usize,
+        shards: usize,
+        partitions: usize,
+        max_append_bytes: usize,
+    ) -> TelemetryResult<Self> {
+        let checkpoint_bytes = SinkJournal::recovery_checkpoint_bytes(partitions);
+        let append_bytes = SinkJournal::single_append_recovery_bytes(max_append_bytes)?;
+        let maps_and_scratch = checkpoint_bytes
+            .saturating_add(SinkJournal::recovery_scratch_bytes())
+            .saturating_mul(shards);
+        let minimum = maps_and_scratch.saturating_add(append_bytes.saturating_mul(shards));
+        let bytes = (recovery_bytes / 4).max(minimum);
+        if shards == 0 || bytes >= recovery_bytes {
+            return Err(TelemetryError::InvalidConfiguration(
+                "recovery allowance cannot fit the journal topology and one append per stripe"
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            bytes,
+            pending_bytes_per_stripe: (bytes - maps_and_scratch) / shards,
+            partitions,
+            max_append_bytes,
+        })
+    }
+}
+
 impl TelemetrySinkFactory {
     /// Creates a factory with one stripe available for each physical shard.
     pub fn new(
@@ -73,6 +109,24 @@ impl TelemetrySinkFactory {
         let mut journals = HashMap::new();
         let mut bounded_journal_shards = Vec::new();
         let object_store = config.object_tier.as_ref().map(|tier| tier.store.clone());
+        let journal_recovery = if config.state_directory.is_some()
+            && let Some((shards, bytes, max_append_bytes)) = catalog_recovery
+        {
+            let tier = config
+                .object_tier
+                .as_ref()
+                .ok_or(TelemetryError::InvalidConfig(
+                    "bounded sink journal recovery requires an immutable object tier",
+                ))?;
+            Some(JournalRecoveryPlan::new(
+                bytes,
+                shards,
+                tier.partitions.len(),
+                max_append_bytes,
+            )?)
+        } else {
+            None
+        };
         let catalog_startup = config
             .object_tier
             .as_ref()
@@ -86,7 +140,8 @@ impl TelemetrySinkFactory {
                                 "catalog recovery topology exceeds the address space",
                             ),
                         )?;
-                        startup.with_recovery_limit(max_bytes, namespaces)
+                        let reserved = journal_recovery.as_ref().map_or(0, |journal| journal.bytes);
+                        startup.with_recovery_limit(max_bytes - reserved, namespaces)
                     }
                     None => Ok(startup),
                 }
@@ -228,21 +283,17 @@ impl TelemetrySinkFactory {
                 "log sink requires at least one shard",
             ));
         }
-        if let (Some(directory), Some((_, _, max_append_bytes))) =
-            (&config.state_directory, catalog_recovery)
-        {
-            let budget = catalog_startup
-                .as_ref()
-                .and_then(CatalogStartup::recovery_budget)
-                .ok_or(TelemetryError::InvalidConfig(
-                    "bounded sink journal recovery requires a recovery allowance",
-                ))?;
+        if let (Some(directory), Some(journal)) = (&config.state_directory, &journal_recovery) {
+            // The selected catalogs cannot consume any journal headroom.
+            let budget = crate::tier::CatalogRecoveryBudget::new(journal.bytes, 0)?;
             // Compare every journal against the complete immutable catalog
             // checkpoint map, including checkpoints from later shards.
             let admission = JournalRecoveryAdmission {
-                budget,
+                budget: &budget,
                 catalog_checkpoints: &recovered_checkpoints,
-                max_append_bytes,
+                max_append_bytes: journal.max_append_bytes,
+                max_pending_bytes: journal.pending_bytes_per_stripe,
+                max_checkpoint_entries: journal.partitions,
             };
             for shard_id in bounded_journal_shards {
                 let (journal, recovered) = SinkJournal::open_with_recovery_admission(
@@ -326,6 +377,7 @@ impl TelemetrySinkFactory {
             active_log_partition_cache: Arc::new(Mutex::new(HashMap::new())),
             validated_signal_cache: Arc::new(validated_signal_cache),
             native_validation: Mutex::new(()),
+            journal_max_append_bytes: journal_recovery.map(|plan| plan.max_append_bytes),
             tier_caches,
             object_store,
         })
@@ -359,6 +411,14 @@ impl TelemetrySinkFactory {
 
 impl DurableAppendSinkFactory for TelemetrySinkFactory {
     fn validate_append(&self, payload: &[u8], record_count: NonZeroU32) -> EngineResult<()> {
+        if self
+            .journal_max_append_bytes
+            .is_some_and(|limit| payload.len() > limit)
+        {
+            return Err(EngineError::InvalidConfig(
+                "append exceeds the sink journal recovery allowance".into(),
+            ));
+        }
         let _materialization = if let Some(resident) = self.config.native_resident {
             if payload.len() > resident.append_work.max_encoded_block_bytes {
                 return Err(EngineError::InvalidConfig(

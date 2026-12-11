@@ -75,10 +75,6 @@ impl CatalogStartup {
         Ok(self)
     }
 
-    pub(crate) fn recovery_budget(&self) -> Option<&CatalogRecoveryBudget> {
-        self.recovery.as_ref()
-    }
-
     fn head(&self, key: &str) -> TelemetryResult<Option<ObjectMetadata>> {
         self.requests.fetch_add(1, Ordering::Relaxed);
         let active = self.active.fetch_add(1, Ordering::Relaxed) + 1;

@@ -19,6 +19,106 @@ use shard_stream_core::{LogicalOffset, LogicalPartitionId};
 use crate::{LocalObjectStore, ObjectMetadata, OtlpTelemetryDecoder, TelemetryObjectStore};
 
 #[test]
+fn full_journal_forces_publication_of_previous_trace_frontiers() {
+    const RECOVERY_BYTES: usize = 128 * 1024;
+    const MAX_APPEND_BYTES: usize = 4 * 1024;
+    let directory = TempDir::new("bounded-journal-publication");
+    let shard = ShardId::new(0);
+    let partition = TopicPartition::new(crate::TRACES_TOPIC_ID, LogicalPartitionId::new(0));
+    let object_store = Arc::new(UnavailableImmutableStore {
+        local: LocalObjectStore::open(directory.0.join("objects")).expect("real local tier"),
+        unavailable: AtomicBool::new(true),
+        failed_puts: AtomicUsize::new(0),
+    });
+    let config = OtlpSinkConfig {
+        state_directory: Some(directory.0.join("journal")),
+        object_tier: Some(SinkObjectTierConfig {
+            store: SharedTelemetryObjectStore::new(object_store.clone()),
+            spool_directory: directory.0.join("spool"),
+            control_cache_directory: directory.0.join("control"),
+            payload_cache_directory: directory.0.join("payload"),
+            partitions: vec![partition],
+            tier: ObjectTierConfig::default(),
+            control_cache: SsdCacheConfig::default(),
+            payload_cache: SsdCacheConfig::default(),
+            warm_local_cache_on_publish: false,
+        }),
+        ..OtlpSinkConfig::default()
+    };
+    let open = || {
+        TelemetrySinkFactory::new_with_catalog_recovery_limit(
+            [shard],
+            config.clone(),
+            RECOVERY_BYTES,
+            MAX_APPEND_BYTES,
+        )
+    };
+    let mut checkpoint = DurableSinkCheckpoint::initial(partition);
+    {
+        let factory = open().expect("bounded real sink");
+        let service = factory.service();
+        let sink = factory.open_shard(shard).expect("real owner");
+        let mut blocked = None;
+        for ordinal in 0..64 {
+            let (append, expected, next) = bounded_signal_append(partition, checkpoint, ordinal);
+            factory
+                .validate_append(&append.payload, append.reservation.record_count)
+                .expect("trace fits restart policy");
+            match sink.apply(expected, std::slice::from_ref(&append), next) {
+                Ok(DurableSinkApply::Applied) => checkpoint = next,
+                Err(shard_stream_engine::EngineError::DurableSinkUnavailable(_)) => {
+                    blocked = Some((append, expected, next));
+                    break;
+                }
+                other => panic!("unexpected journal outcome {other:?}"),
+            }
+        }
+        let (append, expected, next) = blocked.expect("journal pressure triggers immutable PUT");
+        assert!(checkpoint.next_offset.get() > 1);
+        assert!(object_store.failed_puts.load(Ordering::Relaxed) > 0);
+        assert_eq!(
+            factory.load_checkpoint(partition).expect("index frontier"),
+            Some(expected)
+        );
+        assert!(
+            sink.apply(expected, std::slice::from_ref(&append), next)
+                .is_err()
+        );
+        object_store.unavailable.store(false, Ordering::Release);
+        assert!(matches!(
+            sink.apply(expected, &[append], next)
+                .expect("writer resumes"),
+            DurableSinkApply::Applied
+        ));
+        checkpoint = next;
+        service.flush_object_tier().expect("flush final trace");
+    }
+    let factory = open().expect("same-cap restart");
+    let service = factory.service();
+    let _sink = factory.open_shard(shard).expect("reopened owner");
+    assert_eq!(
+        factory
+            .load_checkpoint(partition)
+            .expect("reopened frontier"),
+        Some(checkpoint)
+    );
+    let count = checkpoint.next_offset.get() as usize;
+    let spans = service
+        .query_traces(&TraceQuery {
+            tenant: Arc::from("tenant-a"),
+            partition: Some(partition),
+            limit: count + 1,
+            ..TraceQuery::default()
+        })
+        .expect("exact trace readback");
+    assert_eq!(spans.len(), count);
+    for (offset, span) in spans.iter().enumerate() {
+        assert_eq!(span.record_ref.offset.get(), offset as u64);
+        assert_eq!(span.name.as_ref(), format!("bounded-publication-{offset}"));
+    }
+}
+
+#[test]
 fn bounded_native_partitions_plateau_during_outage_and_recover_exactly() {
     let directory = TempDir::new("bounded-native-publication");
     let object_store = Arc::new(UnavailableImmutableStore {

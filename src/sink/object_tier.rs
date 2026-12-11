@@ -201,7 +201,12 @@ pub(super) fn flush_object_tiers(
         .collect::<Vec<_>>();
     partitions.sort_unstable();
     for partition in partitions {
-        let Some(checkpoint) = checkpoints.get(&partition).copied() else {
+        let Some(checkpoint) = stripe
+            .indexed_publications
+            .get(&partition)
+            .map(|publication| publication.next)
+            .or_else(|| checkpoints.get(&partition).copied())
+        else {
             continue;
         };
         published = published.saturating_add(offload_signal_partition(
@@ -215,6 +220,30 @@ pub(super) fn flush_object_tiers(
         }
     }
     Ok(published)
+}
+
+pub(super) fn release_journal_publications(
+    stripe: &TelemetryStripeState,
+    journal: &SinkJournal,
+) -> TelemetryResult<()> {
+    let release = |topic_partition, checkpoint: TierCheckpoint| {
+        journal.release_published(DurableSinkCheckpoint {
+            topic_partition,
+            next_placement_sequence: shard_stream_core::PlacementSequence::new(
+                checkpoint.next_placement_sequence,
+            ),
+            next_offset: shard_stream_core::LogicalOffset::new(checkpoint.next_offset),
+        })
+    };
+    stripe.logs.visit_published_checkpoints(release)?;
+    for state in stripe.signal_tiers.values() {
+        for (&partition, tier) in &state.tiers {
+            if let Some(checkpoint) = tier.root().latest_checkpoint {
+                release(partition, checkpoint)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn retain_object_tiers(

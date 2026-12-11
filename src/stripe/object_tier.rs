@@ -1,6 +1,20 @@
 use super::*;
 
 impl LogStripe {
+    pub(crate) fn visit_published_checkpoints(
+        &self,
+        mut visit: impl FnMut(TopicPartition, TierCheckpoint) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        if let Some(state) = &self.tier {
+            for (&partition, tier) in &state.tiers {
+                if let Some(checkpoint) = tier.root().latest_checkpoint {
+                    visit(partition, checkpoint)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Seals every active block and returns their immutable descriptors.
     pub fn seal_active_blocks(&mut self) -> TelemetryResult<Vec<BlockDescriptor>> {
         let active_blocks = std::mem::take(&mut self.active_blocks);

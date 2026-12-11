@@ -265,6 +265,18 @@ metadata. A logical partition that moved between physical shards may have
 catalogs in more than one shard namespace; the coordinator merges them by the
 same durable offset and timestamp order used by hot queries.
 
+The standalone memory plan reserves distinct recovery allowances for immutable
+catalogs and the local sink journal. A catalog publication accounts for every
+selected root and for either outcome of each unconfirmed `CURRENT` update.
+The writer leaves the previous selection in place when the proposed publication
+would exceed the restart allowance.
+
+Each physical stripe limits the journal bytes still needed for replay. A full
+stripe first tries to publish an already-indexed boundary and credits frames
+only when the selected catalog covers their partition, placement sequence, and
+offset. Work waiting on an unavailable object store remains pending in the
+source stream. Recovery verifies covered legacy frames with fixed scratch.
+
 ## Retention and deterministic reclamation
 
 Retention is metadata first:

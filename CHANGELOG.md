@@ -11,6 +11,12 @@ and protocol interfaces when called out in release notes.
 - Configure an embedded or standalone memory budget that reserves capacity for
   ingestion and S3 publication under read pressure. (EDEN-4384)
 
+### Fixed
+
+- Bound catalog and journal recovery separately in the standalone memory plan.
+  When a journal reaches its recovery allowance, publish already-indexed data
+  to free room for subsequent appends. (EDEN-4384)
+
 ## [0.3.8] - Unreleased
 
 ### Fixed

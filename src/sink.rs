@@ -313,6 +313,7 @@ pub struct TelemetrySinkFactory {
     active_log_partition_cache: Arc<Mutex<HashMap<Arc<str>, Vec<TopicPartition>>>>,
     validated_signal_cache: Arc<ValidatedSignalCache>,
     native_validation: Mutex<()>,
+    journal_max_append_bytes: Option<usize>,
     tier_caches: Option<TierCaches>,
     object_store: Option<SharedTelemetryObjectStore>,
 }

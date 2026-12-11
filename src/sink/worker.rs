@@ -469,7 +469,15 @@ pub(super) fn run_sink_worker(
                 ));
             }
             SinkCommand::Flush { response } => {
-                let result = flush_object_tiers(&mut stripe, &checkpoints);
+                let mut result = flush_object_tiers(&mut stripe, &checkpoints);
+                if let Some(journal) = &journal {
+                    let released = release_journal_publications(&stripe, journal);
+                    if result.is_ok()
+                        && let Err(error) = released
+                    {
+                        result = Err(error);
+                    }
+                }
                 let _ = response.send(result);
             }
             SinkCommand::RetainObjectTier {

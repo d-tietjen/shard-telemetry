@@ -1,3 +1,5 @@
+use crate::sink_journal::LegacyJournalAppendOutcome;
+
 use super::*;
 
 pub(super) fn apply_durable_appends(
@@ -43,9 +45,7 @@ pub(super) fn apply_durable_appends(
         }
     } else {
         if let Some(journal) = journal {
-            journal
-                .append(expected, appends, next)
-                .map_err(log_error_to_engine)?;
+            append_to_journal(stripe, checkpoints, journal, expected, appends, next)?;
         }
         // StreamEngine validated this unchanged payload before delivery.
         // Remember successful full indexing before any fallible offload:
@@ -68,16 +68,23 @@ pub(super) fn apply_durable_appends(
             },
         );
     }
-    stripe
+    let published_logs = stripe
         .logs
         .offload_indexed_groups(false)
         .map_err(log_error_to_engine)?;
-    if matches!(
+    let published_signals = if matches!(
         next.topic_partition.topic_id,
         crate::TRACES_TOPIC_ID | crate::METRICS_TOPIC_ID
     ) {
         offload_signal_partition(stripe, next.topic_partition, next, false)
-            .map_err(log_error_to_engine)?;
+            .map_err(log_error_to_engine)?
+    } else {
+        0
+    };
+    if (published_logs != 0 || published_signals != 0)
+        && let Some(journal) = journal
+    {
+        release_journal_publications(stripe, journal).map_err(log_error_to_engine)?;
     }
     checkpoints
         .lock()
@@ -87,6 +94,48 @@ pub(super) fn apply_durable_appends(
         .insert(next.topic_partition, next);
     stripe.indexed_publications.remove(&next.topic_partition);
     Ok(DurableSinkApply::Applied)
+}
+
+fn append_to_journal(
+    stripe: &mut TelemetryStripeState,
+    checkpoints: &Mutex<HashMap<TopicPartition, DurableSinkCheckpoint>>,
+    journal: &SinkJournal,
+    expected: DurableSinkCheckpoint,
+    appends: &[DurableAppend],
+    next: DurableSinkCheckpoint,
+) -> EngineResult<()> {
+    let append = || {
+        journal
+            .append(expected, appends, next)
+            .map_err(log_error_to_engine)
+    };
+    if matches!(append()?, LegacyJournalAppendOutcome::Appended) {
+        return Ok(());
+    }
+
+    // A previous publication can have selected CURRENT and still returned an
+    // error after selection. Credit actual selected boundaries before a flush.
+    release_journal_publications(stripe, journal).map_err(log_error_to_engine)?;
+    if matches!(append()?, LegacyJournalAppendOutcome::Appended) {
+        return Ok(());
+    }
+    let publication = flush_object_tiers(stripe, checkpoints);
+    release_journal_publications(stripe, journal).map_err(log_error_to_engine)?;
+    match append()? {
+        LegacyJournalAppendOutcome::Appended => Ok(()),
+        LegacyJournalAppendOutcome::RequiresPublication {
+            pending_bytes,
+            requested_bytes,
+            limit_bytes,
+        } => {
+            if let Err(error) = publication {
+                return Err(EngineError::DurableSinkUnavailable(error.to_string()));
+            }
+            Err(EngineError::DurableSinkUnavailable(format!(
+                "journal recovery reserve is full: {pending_bytes} retained, {requested_bytes} requested, {limit_bytes} allowed",
+            )))
+        }
+    }
 }
 
 pub(super) fn index_durable_appends(

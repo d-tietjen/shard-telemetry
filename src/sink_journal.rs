@@ -14,6 +14,9 @@ use shard_stream_engine::{DurableAppend, DurableSinkCheckpoint};
 use crate::tier::CatalogRecoveryBudget;
 use crate::{TelemetryError, TelemetryResult};
 
+mod pending;
+use pending::PendingJournal;
+
 #[cfg(test)]
 mod startup_admission_tests;
 
@@ -86,12 +89,25 @@ pub(crate) struct JournalRecoveryAdmission<'a> {
     pub(crate) budget: &'a CatalogRecoveryBudget,
     pub(crate) catalog_checkpoints: &'a HashMap<TopicPartition, DurableSinkCheckpoint>,
     pub(crate) max_append_bytes: usize,
+    pub(crate) max_pending_bytes: usize,
+    pub(crate) max_checkpoint_entries: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LegacyJournalAppendOutcome {
+    Appended,
+    RequiresPublication {
+        pending_bytes: usize,
+        requested_bytes: usize,
+        limit_bytes: usize,
+    },
 }
 
 #[derive(Default)]
 struct RecoveredJournal {
     checkpoints: HashMap<TopicPartition, DurableSinkCheckpoint>,
     transactions: Vec<RecoveredTransaction>,
+    pending: Option<PendingJournal>,
 }
 
 #[derive(Debug)]
@@ -100,6 +116,7 @@ struct JournalState {
     bytes: u64,
     unsynced_bytes: u64,
     checkpoints: HashMap<TopicPartition, DurableSinkCheckpoint>,
+    pending: Option<PendingJournal>,
     terminal_write_refused: bool,
 }
 
@@ -114,6 +131,29 @@ pub(crate) struct SinkJournal {
 }
 
 impl SinkJournal {
+    pub(crate) const fn recovery_checkpoint_bytes(partition_count: usize) -> usize {
+        // Leave room for checkpoint table growth while rehashing entries.
+        partition_count.saturating_mul(
+            4 * (size_of::<TopicPartition>() + size_of::<DurableSinkCheckpoint>() + 1),
+        )
+    }
+
+    pub(crate) const fn recovery_scratch_bytes() -> usize {
+        COVERED_FRAME_CHUNK_BYTES
+            + size_of::<blake3::Hasher>()
+            + TRANSACTION_HEADER_BYTES
+            + APPEND_HEADER_BYTES
+            + CHECKSUM_BYTES
+    }
+
+    pub(crate) fn single_append_recovery_bytes(payload_bytes: usize) -> TelemetryResult<usize> {
+        let length = (TRANSACTION_HEADER_BYTES + APPEND_HEADER_BYTES)
+            .checked_add(payload_bytes)
+            .filter(|&length| length <= MAX_FRAME_BYTES)
+            .ok_or(TelemetryError::RecordTooLarge)?;
+        PendingJournal::frame_recovery_bytes(length, 1)
+    }
+
     pub(crate) fn open(
         directory: &Path,
         shard_id: ShardId,
@@ -133,6 +173,15 @@ impl SinkJournal {
         if max_bytes < MAGIC.len() as u64 {
             return Err(TelemetryError::InvalidConfig(
                 "sink journal max bytes must fit its header",
+            ));
+        }
+        if let Some(recovery) = recovery
+            && (recovery.max_checkpoint_entries == 0
+                || Self::single_append_recovery_bytes(recovery.max_append_bytes)?
+                    > recovery.max_pending_bytes)
+        {
+            return Err(TelemetryError::InvalidConfig(
+                "sink journal recovery allowance must fit the configured append and checkpoints",
             ));
         }
         fs::create_dir_all(directory).map_err(|error| journal_io("create directory", error))?;
@@ -157,6 +206,7 @@ impl SinkJournal {
         let RecoveredJournal {
             checkpoints,
             transactions,
+            pending,
         } = recover(&mut file, shard_id, max_bytes, recovery)?;
         let bytes = file
             .metadata()
@@ -175,6 +225,7 @@ impl SinkJournal {
                     bytes,
                     unsynced_bytes: 0,
                     checkpoints,
+                    pending,
                     terminal_write_refused: false,
                 }),
             },
@@ -187,15 +238,15 @@ impl SinkJournal {
         expected: DurableSinkCheckpoint,
         appends: &[DurableAppend],
         next: DurableSinkCheckpoint,
-    ) -> TelemetryResult<()> {
+    ) -> TelemetryResult<LegacyJournalAppendOutcome> {
         if self.format != JournalFormat::Legacy {
             return Err(TelemetryError::InvalidConfig(
                 "application-edge journal requires the held global application transaction",
             ));
         }
-        let payload = encode_transaction(expected, appends, next)?;
+        let length = transaction_body_length(expected, appends, next)?;
         let frame_bytes = 4_usize
-            .checked_add(payload.len())
+            .checked_add(length as usize)
             .and_then(|value| value.checked_add(CHECKSUM_BYTES))
             .ok_or(TelemetryError::RecordTooLarge)?;
         let mut state = self
@@ -213,7 +264,7 @@ impl SinkJournal {
             .copied()
             .unwrap_or_else(|| DurableSinkCheckpoint::initial(expected.topic_partition));
         if checkpoint_covers(actual, next) {
-            return Ok(());
+            return Ok(LegacyJournalAppendOutcome::Appended);
         }
         if !checkpoint_allows_lane_gap(actual, expected) {
             return Err(TelemetryError::CorruptSinkJournal(
@@ -230,16 +281,31 @@ impl SinkJournal {
                 capacity: self.max_bytes,
             });
         }
-        let length = u32::try_from(payload.len())
-            .map_err(|_| TelemetryError::RecordTooLarge)?
-            .to_le_bytes();
-        let checksum = blake3::hash(&payload);
-        state
-            .file
-            .write_all(&length)
-            .and_then(|()| state.file.write_all(&payload))
-            .and_then(|()| state.file.write_all(checksum.as_bytes()))
-            .map_err(|error| journal_io("append transaction", error))?;
+        let new_checkpoint = !state.checkpoints.contains_key(&next.topic_partition);
+        let checkpoint_count = state.checkpoints.len();
+        if let Some(pending) = &mut state.pending {
+            pending.check_checkpoint_count(new_checkpoint, checkpoint_count)?;
+            pending.check_appends(appends, self.shard_id)?;
+            let charge = PendingJournal::frame_recovery_bytes(length as usize, appends.len())?;
+            if let Some(refusal) = pending.admit_live(charge)? {
+                return Ok(refusal);
+            }
+            pending.track(next, charge);
+            // A failed write or sync can leave bytes in the new frame. Keep
+            // its charge and require recovery before this file is written again.
+            state.terminal_write_refused = true;
+            write_streamed_transaction(&mut state.file, expected, appends, next, length)
+                .map_err(|error| journal_io("append transaction", error))?;
+        } else {
+            let payload = encode_transaction(expected, appends, next, length as usize);
+            let checksum = blake3::hash(&payload);
+            state
+                .file
+                .write_all(&length.to_le_bytes())
+                .and_then(|()| state.file.write_all(&payload))
+                .and_then(|()| state.file.write_all(checksum.as_bytes()))
+                .map_err(|error| journal_io("append transaction", error))?;
+        }
         state.unsynced_bytes = state.unsynced_bytes.saturating_add(frame_bytes as u64);
         if self.sync_each_append || state.unsynced_bytes >= BATCH_SYNC_BYTES {
             state
@@ -250,6 +316,22 @@ impl SinkJournal {
         }
         state.bytes = next_bytes;
         state.checkpoints.insert(next.topic_partition, next);
+        state.terminal_write_refused = false;
+        Ok(LegacyJournalAppendOutcome::Appended)
+    }
+
+    /// Frees recovery allowance only when the caller has confirmed immutable
+    /// catalog coverage of this partition and both checkpoint positions.
+    pub(crate) fn release_published(&self, covered: DurableSinkCheckpoint) -> TelemetryResult<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| TelemetryError::StorageIo("sink journal lock is poisoned".into()))?;
+        if !state.terminal_write_refused
+            && let Some(pending) = &mut state.pending
+        {
+            pending.release(covered);
+        }
         Ok(())
     }
 }
@@ -281,7 +363,10 @@ fn recover(
         ));
     }
 
-    let mut recovered = RecoveredJournal::default();
+    let mut recovered = RecoveredJournal {
+        pending: recovery.map(PendingJournal::new),
+        ..RecoveredJournal::default()
+    };
     let mut position = MAGIC.len() as u64;
     loop {
         let frame_start = position;
@@ -343,11 +428,23 @@ fn recover(
                 verify_covered_transaction(file, prefix, length, shard_id, coverage.budget)?;
             (expected, next, None)
         } else {
-            if let Some(recovery) = recovery {
-                recovery.budget.check(
-                    length.saturating_add(prefix.len()),
-                    "sink journal frame buffer",
-                )?;
+            if let Some(recovery) = recovery
+                && let Some(pending) = &mut recovered.pending
+            {
+                if prefix.is_empty() {
+                    recovery.budget.check(length, "sink journal frame buffer")?;
+                } else {
+                    let (_, next, count) = decode_transaction_header(prefix, length)?;
+                    let charge = PendingJournal::frame_recovery_bytes(length, count)?;
+                    recovery.budget.check(
+                        charge.saturating_add(prefix.len()),
+                        "sink journal frame buffer",
+                    )?;
+                    pending.track_recovered(next, charge)?;
+                    recovery
+                        .budget
+                        .retain(charge, "sink journal retained replay")?;
+                }
             }
             let mut payload = vec![0_u8; length];
             payload[..prefix.len()].copy_from_slice(prefix);
@@ -379,12 +476,14 @@ fn recover(
                 "journal checkpoint sequence or offset regressed".into(),
             ));
         }
+        if let Some(pending) = &recovered.pending {
+            pending.check_checkpoint_count(previous.is_none(), recovered.checkpoints.len())?;
+        }
         if previous.is_none()
             && let Some(recovery) = recovery
         {
-            // Include table-growth headroom for a newly admitted checkpoint.
             recovery.budget.retain(
-                4 * (size_of::<TopicPartition>() + size_of::<DurableSinkCheckpoint>() + 1),
+                SinkJournal::recovery_checkpoint_bytes(1),
                 "sink journal checkpoints",
             )?;
         }
@@ -414,50 +513,95 @@ fn checkpoint_covers(checkpoint: DurableSinkCheckpoint, candidate: DurableSinkCh
         && checkpoint.next_offset >= candidate.next_offset
 }
 
-fn encode_transaction(
+fn transaction_body_length(
     expected: DurableSinkCheckpoint,
     appends: &[DurableAppend],
     next: DurableSinkCheckpoint,
-) -> TelemetryResult<Vec<u8>> {
+) -> TelemetryResult<u32> {
     if expected.topic_partition != next.topic_partition {
         return Err(TelemetryError::CorruptSinkJournal(
             "transaction checkpoints refer to different partitions".into(),
         ));
     }
-    let mut encoded = Vec::new();
-    encode_checkpoint(&mut encoded, expected);
-    encode_checkpoint(&mut encoded, next);
-    encoded.extend_from_slice(
-        &u32::try_from(appends.len())
-            .map_err(|_| TelemetryError::RecordTooLarge)?
-            .to_le_bytes(),
-    );
+    let mut length = TRANSACTION_HEADER_BYTES;
     for append in appends {
         if append.topic_partition() != expected.topic_partition {
             return Err(TelemetryError::CorruptSinkJournal(
                 "transaction append belongs to another partition".into(),
             ));
         }
-        encoded.extend_from_slice(&append.physical_shard_id.get().to_le_bytes());
-        encoded.extend_from_slice(&append.reservation.first_offset.get().to_le_bytes());
-        encoded.extend_from_slice(
-            &u32::try_from(append.payload.len())
-                .map_err(|_| TelemetryError::RecordTooLarge)?
-                .to_le_bytes(),
-        );
-        encoded.extend_from_slice(&append.payload);
+        length = length
+            .checked_add(APPEND_HEADER_BYTES)
+            .and_then(|length| length.checked_add(append.payload.len()))
+            .filter(|&length| length <= MAX_FRAME_BYTES)
+            .ok_or(TelemetryError::RecordTooLarge)?;
     }
-    if encoded.len() > MAX_FRAME_BYTES {
-        return Err(TelemetryError::RecordTooLarge);
-    }
-    Ok(encoded)
+    u32::try_from(length).map_err(|_| TelemetryError::RecordTooLarge)
 }
 
-fn encode_checkpoint(encoded: &mut Vec<u8>, checkpoint: DurableSinkCheckpoint) {
-    encoded.extend_from_slice(&checkpoint.topic_partition.topic_id.get().to_le_bytes());
-    encoded.extend_from_slice(&checkpoint.topic_partition.partition_id.get().to_le_bytes());
-    encoded.extend_from_slice(&checkpoint.next_placement_sequence.get().to_le_bytes());
-    encoded.extend_from_slice(&checkpoint.next_offset.get().to_le_bytes());
+fn encode_transaction(
+    expected: DurableSinkCheckpoint,
+    appends: &[DurableAppend],
+    next: DurableSinkCheckpoint,
+    length: usize,
+) -> Vec<u8> {
+    let mut encoded = Vec::with_capacity(length);
+    encoded.extend_from_slice(&encode_transaction_header(expected, next, appends.len()));
+    for append in appends {
+        encoded.extend_from_slice(&encode_append_header(append));
+        encoded.extend_from_slice(&append.payload);
+    }
+    encoded
+}
+
+fn write_streamed_transaction(
+    file: &mut File,
+    expected: DurableSinkCheckpoint,
+    appends: &[DurableAppend],
+    next: DurableSinkCheckpoint,
+    length: u32,
+) -> std::io::Result<()> {
+    let mut prefix = [0; 4 + TRANSACTION_HEADER_BYTES];
+    prefix[..4].copy_from_slice(&length.to_le_bytes());
+    prefix[4..].copy_from_slice(&encode_transaction_header(expected, next, appends.len()));
+    file.write_all(&prefix)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update(&prefix[4..]);
+    for append in appends {
+        let header = encode_append_header(append);
+        file.write_all(&header)?;
+        file.write_all(&append.payload)?;
+        hash.update(&header);
+        hash.update(&append.payload);
+    }
+    file.write_all(hash.finalize().as_bytes())
+}
+
+fn encode_transaction_header(
+    expected: DurableSinkCheckpoint,
+    next: DurableSinkCheckpoint,
+    count: usize,
+) -> [u8; TRANSACTION_HEADER_BYTES] {
+    let mut header = [0; TRANSACTION_HEADER_BYTES];
+    encode_checkpoint(&mut header[..CHECKPOINT_BYTES], expected);
+    encode_checkpoint(&mut header[CHECKPOINT_BYTES..2 * CHECKPOINT_BYTES], next);
+    header[2 * CHECKPOINT_BYTES..].copy_from_slice(&(count as u32).to_le_bytes());
+    header
+}
+
+fn encode_checkpoint(encoded: &mut [u8], checkpoint: DurableSinkCheckpoint) {
+    encoded[..16].copy_from_slice(&checkpoint.topic_partition.topic_id.get().to_le_bytes());
+    encoded[16..20].copy_from_slice(&checkpoint.topic_partition.partition_id.get().to_le_bytes());
+    encoded[20..28].copy_from_slice(&checkpoint.next_placement_sequence.get().to_le_bytes());
+    encoded[28..].copy_from_slice(&checkpoint.next_offset.get().to_le_bytes());
+}
+
+fn encode_append_header(append: &DurableAppend) -> [u8; APPEND_HEADER_BYTES] {
+    let mut header = [0; APPEND_HEADER_BYTES];
+    header[..4].copy_from_slice(&append.physical_shard_id.get().to_le_bytes());
+    header[4..12].copy_from_slice(&append.reservation.first_offset.get().to_le_bytes());
+    header[12..].copy_from_slice(&(append.payload.len() as u32).to_le_bytes());
+    header
 }
 
 fn decode_transaction(
@@ -466,17 +610,6 @@ fn decode_transaction(
     recovery: Option<JournalRecoveryAdmission<'_>>,
 ) -> TelemetryResult<RecoveredTransaction> {
     let (expected, next, count) = decode_transaction_header(&bytes, bytes.len())?;
-    if let Some(recovery) = recovery {
-        // The appends slice this actual frame. Charge it once together with
-        // the append descriptors and the global replay ordering entries.
-        recovery.budget.retain(
-            bytes
-                .len()
-                .saturating_add(count.saturating_mul(size_of::<RecoveredAppend>()))
-                .saturating_add(8 * size_of::<(ShardId, RecoveredTransaction)>()),
-            "sink journal retained replay",
-        )?;
-    }
     let mut cursor = TRANSACTION_HEADER_BYTES;
     let mut appends = Vec::with_capacity(count);
     for _ in 0..count {
@@ -491,12 +624,7 @@ fn decode_transaction(
         }
         let payload = match recovery {
             Some(recovery) => {
-                if payload_bytes > recovery.max_append_bytes {
-                    return Err(TelemetryError::InvalidConfiguration(format!(
-                        "sink journal append of {payload_bytes} bytes exceeds replay limit of {} bytes",
-                        recovery.max_append_bytes,
-                    )));
-                }
+                pending::check_replay_append_bytes(payload_bytes, recovery.max_append_bytes)?;
                 bytes.slice(cursor..end)
             }
             None => Bytes::copy_from_slice(&bytes[cursor..end]),
@@ -528,11 +656,7 @@ fn verify_covered_transaction(
     budget: &CatalogRecoveryBudget,
 ) -> TelemetryResult<(DurableSinkCheckpoint, DurableSinkCheckpoint)> {
     budget.check(
-        COVERED_FRAME_CHUNK_BYTES
-            + size_of::<blake3::Hasher>()
-            + prefix.len()
-            + APPEND_HEADER_BYTES
-            + CHECKSUM_BYTES,
+        SinkJournal::recovery_scratch_bytes(),
         "sink journal covered frame scratch",
     )?;
     let (expected, next, count) = decode_transaction_header(prefix, length)?;
