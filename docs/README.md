@@ -35,3 +35,17 @@ Use the [repository README](../README.md) to build and run ShardTelemetry.
 - [Releasing](releasing.md)
 - [Contributing](../CONTRIBUTING.md)
 - [Security policy](../SECURITY.md)
+
+## Coding agent skill
+
+The [ShardTelemetry skill](skills/shard-telemetry/SKILL.md) contains public
+recipes for embedded Rust and standalone ingestion and queries. From a
+repository checkout, install the whole skill folder so its references travel
+with it.
+
+~~~sh
+mkdir -p ~/.codex/skills
+cp -R docs/skills/shard-telemetry ~/.codex/skills/
+~~~
+
+Use $shard-telemetry in Codex to select the recipe for your version.

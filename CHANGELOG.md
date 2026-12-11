@@ -4,6 +4,13 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.3.7] - Unreleased
+
+### Added
+
+- Add a public ShardTelemetry usage skill with versioned embedded and standalone
+  examples for logs, metrics, and traces. ([#86](https://github.com/d-tietjen/shard-telemetry/pull/86))
+
 ## [0.3.6] - Unreleased
 
 ### Changed
