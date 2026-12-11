@@ -345,7 +345,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             && self.root.generation == transaction.target_generation;
         if !committed {
             if unix_time_millis() < transaction.reclaim_after_unix_millis {
-                return Err(TelemetryError::ObjectStore(format!(
+                return Err(TelemetryError::ObjectStoreUnavailable(format!(
                     "catalog transaction {} is still owned by an active writer lease",
                     transaction.transaction_id
                 )));
@@ -397,9 +397,16 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             cleanup_error = Some(error);
         }
         if let Some(cleanup) = cleanup_error {
-            TelemetryError::ObjectStore(format!(
+            let retryable = matches!(&primary, TelemetryError::ObjectStoreUnavailable(_))
+                && matches!(&cleanup, TelemetryError::ObjectStoreUnavailable(_));
+            let message = format!(
                 "{primary}; exact-key transaction cleanup will retry from PENDING: {cleanup}"
-            ))
+            );
+            if retryable {
+                TelemetryError::ObjectStoreUnavailable(message)
+            } else {
+                TelemetryError::ObjectStore(message)
+            }
         } else {
             primary
         }

@@ -668,8 +668,10 @@ fn publication_backpressure_precedes_copy_enqueue_and_source_hashing() {
         store.put_file_if_absent("file", Path::new("/unused-publication-fixture")),
     ] {
         let error = refused.expect_err("occupied reserve");
-        assert!(matches!(error, TelemetryError::ObjectStore(message)
-            if message == "S3 publication backpressure: timed out waiting for upload capacity"));
+        assert!(
+            matches!(error, TelemetryError::ObjectStoreUnavailable(message)
+            if message == "S3 publication backpressure: timed out waiting for upload capacity")
+        );
     }
     let oversized = store.reserve_publication(PublicationRequest::Bytes(
         publication_limits().max_upload_bytes + 1,

@@ -3,14 +3,19 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::production::{ReadAdmission, ReadExecutionError};
+use crate::prometheus_api::read_response::{
+    finish_read, json_response, read_worker, wire_bytes_limit, worker_failure,
+};
 use crate::tempo_protocol::trace_by_id_response;
 use crate::{
     DurableSpan, DurableTelemetryStore, ProductionRuntime, ServiceState, TelemetryError,
@@ -118,10 +123,7 @@ impl TempoService {
     }
 
     #[allow(clippy::result_large_err)]
-    fn authorize(
-        &self,
-        headers: &HeaderMap,
-    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, Response> {
+    fn checked_runtime(&self, headers: &HeaderMap) -> Result<Option<&ProductionRuntime>, Response> {
         if headers
             .get("x-scope-orgid")
             .and_then(|value| value.to_str().ok())
@@ -154,6 +156,20 @@ impl TempoService {
                 "trace query service is unavailable",
             ));
         }
+        Ok(Some(runtime))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn authorize(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, Response> {
+        if ReadAdmission::current_http().is_some() {
+            return Ok(None);
+        }
+        let Some(runtime) = self.checked_runtime(headers)? else {
+            return Ok(None);
+        };
         runtime.try_query().map(Some).ok_or_else(|| {
             tempo_error(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -165,7 +181,7 @@ impl TempoService {
 
 /// Builds Tempo v2, search, tag-discovery, and TraceQL routes.
 pub fn tempo_router(service: TempoService) -> Router {
-    Router::new()
+    let router = Router::new()
         .route(
             "/api/shard-telemetry/v1/traces/{trace_id}/correlations",
             get(trace_correlations),
@@ -175,8 +191,49 @@ pub fn tempo_router(service: TempoService) -> Router {
         .route("/api/v2/search/tags", get(tags))
         .route("/api/v2/search/tag/{tag}/values", get(tag_values))
         .route("/api/metrics/query_range", get(metrics_query_range))
-        .route("/api/metrics/query", get(metrics_query_instant))
-        .with_state(service)
+        .route("/api/metrics/query", get(metrics_query_instant));
+    let router = if service
+        .production
+        .as_ref()
+        .is_some_and(|runtime| runtime.has_read_memory_budget())
+    {
+        router.layer(middleware::from_fn_with_state(service.clone(), read_gate))
+    } else {
+        router
+    };
+    router.with_state(service)
+}
+
+async fn read_gate(State(service): State<TempoService>, request: Request, next: Next) -> Response {
+    let runtime = match service.checked_runtime(request.headers()) {
+        Ok(Some(runtime)) => runtime,
+        Ok(None) => return next.run(request).await,
+        Err(response) => return response,
+    };
+    let Some(_http) = runtime.try_http_class(false) else {
+        return tempo_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "HTTP concurrency limit exceeded",
+        );
+    };
+    let Some(admission) = runtime.try_budgeted_read() else {
+        return tempo_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "trace query memory or concurrency limit exceeded",
+        );
+    };
+    if request
+        .uri()
+        .path_and_query()
+        .is_some_and(|target| target.as_str().len() > admission.reserved_bytes() / 4)
+    {
+        return tempo_capacity_error();
+    }
+    runtime.record_query();
+    finish_read(admission, next.run(request), || {
+        tempo_error(StatusCode::GATEWAY_TIMEOUT, "query deadline exceeded")
+    })
+    .await
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -232,19 +289,14 @@ async fn trace_by_id(
         Err(error) => return tempo_error(StatusCode::BAD_REQUEST, &error),
     };
     let engine = service.engine();
-    let result = tokio::task::spawn_blocking(move || engine.trace_by_id(trace_id)).await;
+    let result = read_worker(move || engine.trace_by_id(trace_id)).await;
     let trace = match result {
         Ok(Ok(Some(trace))) => trace,
         Ok(Ok(None)) => return tempo_error(StatusCode::NOT_FOUND, "trace not found"),
         Ok(Err(error)) => {
             return tempo_error(StatusCode::UNPROCESSABLE_ENTITY, &error.to_string());
         }
-        Err(error) => {
-            return tempo_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("trace worker failed: {error}"),
-            );
-        }
+        Err(error) => return tempo_worker_error(error, "trace"),
     };
     let response = trace_by_id_response(&trace);
     if headers
@@ -252,14 +304,26 @@ async fn trace_by_id(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.contains("json"))
     {
-        return (
-            StatusCode::OK,
-            axum::Json(json!({
-                "batches": response.trace.map_or_else(Vec::new, |trace| trace.batches),
-                "metrics": {"inspectedBytes": 0}
-            })),
-        )
-            .into_response();
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Metrics {
+            inspected_bytes: u64,
+        }
+        #[derive(serde::Serialize)]
+        struct TraceJson<T> {
+            batches: T,
+            metrics: Metrics,
+        }
+        return json_response(
+            TraceJson {
+                batches: response.trace.map_or_else(Vec::new, |trace| trace.batches),
+                metrics: Metrics { inspected_bytes: 0 },
+            },
+            tempo_capacity_error,
+        );
+    }
+    if wire_bytes_limit().is_some_and(|limit| response.encoded_len() > limit) {
+        return tempo_capacity_error();
     }
     (
         StatusCode::OK,
@@ -305,18 +369,13 @@ async fn trace_correlations(
         query = query.after(after);
     }
     let store = Arc::clone(&service.store);
-    let result = tokio::task::spawn_blocking(move || store.query_correlations(&query)).await;
+    let result = read_worker(move || store.query_correlations(&query)).await;
     let mut records = match result {
         Ok(Ok(records)) => records,
         Ok(Err(error)) => {
             return tempo_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
         }
-        Err(error) => {
-            return tempo_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("correlation worker failed: {error}"),
-            );
-        }
+        Err(error) => return tempo_worker_error(error, "correlation"),
     };
     let has_more = records.len() > limit;
     records.truncate(limit);
@@ -367,15 +426,11 @@ async fn search(
         .unwrap_or(service.config.max_traces)
         .min(service.config.max_traces);
     let engine = service.engine();
-    let result =
-        tokio::task::spawn_blocking(move || engine.search(&expression, start, end, limit)).await;
+    let result = read_worker(move || engine.search(&expression, start, end, limit)).await;
     match result {
         Ok(Ok(traces)) => tempo_search_success(traces),
         Ok(Err(error)) => tempo_error(StatusCode::UNPROCESSABLE_ENTITY, &error.to_string()),
-        Err(error) => tempo_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("TraceQL worker failed: {error}"),
-        ),
+        Err(error) => tempo_worker_error(error, "TraceQL"),
     }
 }
 
@@ -416,7 +471,7 @@ async fn metrics_query(
     let expression = parameters.q;
     let engine = service.engine();
     let max_series = service.config.max_metric_series;
-    let result = tokio::task::spawn_blocking(move || {
+    let result = read_worker(move || {
         let series = engine.query_metrics(&expression, start, end, step, instant, exemplars)?;
         if series.len() > max_series {
             return Err(crate::TraceqlError::new(
@@ -429,10 +484,7 @@ async fn metrics_query(
     match result {
         Ok(Ok(series)) => traceql_metrics_success(series),
         Ok(Err(error)) => tempo_error(StatusCode::UNPROCESSABLE_ENTITY, &error.to_string()),
-        Err(error) => tempo_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("TraceQL metrics worker failed: {error}"),
-        ),
+        Err(error) => tempo_worker_error(error, "TraceQL metrics"),
     }
 }
 
@@ -652,16 +704,13 @@ async fn all_traces(
     let _permit = service.authorize(headers)?;
     let engine = service.engine();
     let limit = service.config.max_traces;
-    match tokio::task::spawn_blocking(move || engine.search("{}", None, None, limit)).await {
+    match read_worker(move || engine.search("{}", None, None, limit)).await {
         Ok(Ok(traces)) => Ok(traces),
         Ok(Err(error)) => Err(tempo_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             &error.to_string(),
         )),
-        Err(error) => Err(tempo_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("trace discovery worker failed: {error}"),
-        )),
+        Err(error) => Err(tempo_worker_error(error, "trace discovery")),
     }
 }
 
@@ -808,7 +857,19 @@ fn parse_correlation_cursor(value: &str) -> Result<crate::TelemetryRecordRef, St
 }
 
 fn tempo_success(data: Value) -> Response {
-    (StatusCode::OK, axum::Json(data)).into_response()
+    json_response(data, tempo_capacity_error)
+}
+
+fn tempo_capacity_error() -> Response {
+    tempo_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "trace query response exceeds the read allowance",
+    )
+}
+
+fn tempo_worker_error(error: ReadExecutionError, operation: &str) -> Response {
+    let (status, message) = worker_failure(error, operation);
+    tempo_error(status, &message)
 }
 
 fn tempo_error(status: StatusCode, message: &str) -> Response {

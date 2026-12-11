@@ -592,7 +592,6 @@ struct SignalTierState {
 struct OpenedSignalTier {
     state: SignalTierState,
     checkpoints: Vec<DurableSinkCheckpoint>,
-    recovery_states: Vec<Vec<u8>>,
 }
 
 impl SignalTierState {
@@ -600,26 +599,22 @@ impl SignalTierState {
         signal: TelemetrySignal,
         shard_id: ShardId,
         startup: &CatalogStartup,
-        spool_directory: PathBuf,
+        object_tier: &SinkObjectTierConfig,
         caches: &TierCaches,
-        partitions: Vec<TopicPartition>,
-        publication: (ObjectTierConfig, bool),
+        config: ObjectTierConfig,
+        metrics: &mut MetricStripe,
     ) -> TelemetryResult<Option<OpenedSignalTier>> {
-        let (config, warm_local_cache_on_publish) = publication;
+        let partitions = object_tier
+            .partitions
+            .iter()
+            .copied()
+            .filter(|partition| partition.topic_id == signal.topic_id())
+            .collect::<Vec<_>>();
         if partitions.is_empty() {
             return Ok(None);
         }
         let mut tiers = HashMap::with_capacity(partitions.len());
         let mut checkpoints = Vec::new();
-        let mut recovery_states = Vec::new();
-        if partitions
-            .iter()
-            .any(|partition| partition.topic_id != signal.topic_id())
-        {
-            return Err(TelemetryError::InvalidConfig(
-                "signal object tier contains a partition from another signal",
-            ));
-        }
         for opened in startup.open(shard_id, &partitions, config)? {
             let (partition, tier) = opened?;
             if let Some(checkpoint) = tier.root().latest_checkpoint {
@@ -646,10 +641,9 @@ impl SignalTierState {
                     config.max_group_payload_bytes,
                     &caches.control,
                 )?;
-                recovery_states.push(decode_signal_recovery_state(
-                    &encoded,
-                    TelemetrySignal::Metrics,
-                )?);
+                let recovery_state =
+                    decode_signal_recovery_state(&encoded, TelemetrySignal::Metrics)?;
+                metrics.restore_accumulator_checkpoints(&recovery_state)?;
             }
             if tiers.insert(partition, tier).is_some() {
                 return Err(TelemetryError::InvalidConfig(
@@ -670,16 +664,16 @@ impl SignalTierState {
             state: Self {
                 signal,
                 tiers,
-                spool_directory: spool_directory
+                spool_directory: object_tier
+                    .spool_directory
                     .join(format!("shard-{}", shard_id.get()))
                     .join(signal_name),
                 control_cache: Arc::clone(&caches.control),
                 payload_cache: Arc::clone(&caches.payload),
-                warm_local_cache_on_publish,
+                warm_local_cache_on_publish: object_tier.warm_local_cache_on_publish,
                 config,
             },
             checkpoints,
-            recovery_states,
         }))
     }
 }

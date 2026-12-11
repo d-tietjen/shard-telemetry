@@ -663,6 +663,9 @@ async fn run(
                         .await;
                         match result {
                             Ok(Ok(())) => {}
+                            Ok(Err(error)) if memory.is_some() && error.is_backend_unavailable() => {
+                                eprintln!("object-tier maintenance deferred: {error}");
+                            }
                             Ok(Err(error)) => {
                                 maintenance_lifecycle.mark_failed(format!(
                                     "object-tier maintenance failed: {error}"
@@ -698,6 +701,9 @@ async fn run(
                         let store = Arc::clone(&retention_store);
                         match tokio::task::spawn_blocking(move || store.compact_retention()).await {
                             Ok(Ok(_)) => {}
+                            Ok(Err(error)) if memory.is_some() && error.is_backend_unavailable() => {
+                                eprintln!("retention compaction deferred: {error}");
+                            }
                             Ok(Err(error)) => {
                                 retention_lifecycle.mark_failed(format!(
                                     "retention compaction failed: {error}"

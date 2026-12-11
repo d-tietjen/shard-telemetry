@@ -21,7 +21,7 @@ pub(super) async fn execute_instant_query(
     headers: HeaderMap,
     parameters: InstantQueryParameters,
 ) -> Response {
-    let _permit = match service.authorize(&headers) {
+    let _permit = match service.authorize(&headers, false) {
         Ok(permit) => permit,
         Err(response) => return response,
     };
@@ -41,18 +41,14 @@ pub(super) async fn execute_instant_query(
         PromqlLimits::default(),
     );
     let expression = parameters.query;
-    match tokio::task::spawn_blocking(move || engine.query(&expression, time_ms)).await {
+    match read_worker(move || engine.query(&expression, time_ms)).await {
         Ok(Ok(value)) => query_success(value),
         Ok(Err(error)) => query_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "execution",
             &error.to_string(),
         ),
-        Err(error) => query_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            &format!("PromQL worker failed: {error}"),
-        ),
+        Err(error) => query_worker_error(error, "PromQL"),
     }
 }
 
@@ -77,7 +73,7 @@ pub(super) async fn execute_range_query(
     headers: HeaderMap,
     parameters: RangeQueryParameters,
 ) -> Response {
-    let _permit = match service.authorize(&headers) {
+    let _permit = match service.authorize(&headers, false) {
         Ok(permit) => permit,
         Err(response) => return response,
     };
@@ -99,22 +95,14 @@ pub(super) async fn execute_range_query(
         PromqlLimits::default(),
     );
     let expression = parameters.query;
-    match tokio::task::spawn_blocking(move || {
-        engine.query_range(&expression, start_ms, end_ms, step_ms)
-    })
-    .await
-    {
+    match read_worker(move || engine.query_range(&expression, start_ms, end_ms, step_ms)).await {
         Ok(Ok(value)) => query_success(value),
         Ok(Err(error)) => query_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "execution",
             &error.to_string(),
         ),
-        Err(error) => query_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            &format!("PromQL worker failed: {error}"),
-        ),
+        Err(error) => query_worker_error(error, "PromQL"),
     }
 }
 
@@ -149,7 +137,7 @@ pub(super) async fn execute_series(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    api_success(json!(series))
+    api_success(series)
 }
 
 pub(super) async fn labels_get(
@@ -181,7 +169,7 @@ pub(super) async fn execute_labels(
     for point in &points {
         labels.extend(metric_labels(point).into_keys());
     }
-    api_success(json!(labels))
+    api_success(labels)
 }
 
 pub(super) async fn label_values_get(
@@ -219,7 +207,7 @@ pub(super) async fn execute_label_values(
         .iter()
         .filter_map(|point| metric_labels(point).remove(&name))
         .collect::<BTreeSet<_>>();
-    api_success(json!(values))
+    api_success(values)
 }
 
 pub(super) async fn metadata_get(
@@ -227,7 +215,7 @@ pub(super) async fn metadata_get(
     headers: HeaderMap,
     Query(parameters): Query<MetadataParameters>,
 ) -> Response {
-    let _permit = match service.authorize(&headers) {
+    let _permit = match service.authorize(&headers, false) {
         Ok(permit) => permit,
         Err(response) => return response,
     };
@@ -241,27 +229,18 @@ pub(super) async fn metadata_get(
         .as_ref()
         .map(|metric| vec![metric.clone()])
         .unwrap_or_default();
-    let points = match tokio::task::spawn_blocking(move || {
-        engine.raw_points(&selectors, 0, current_time_ms())
-    })
-    .await
-    {
-        Ok(Ok(points)) => points,
-        Ok(Err(error)) => {
-            return query_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "execution",
-                &error.to_string(),
-            );
-        }
-        Err(error) => {
-            return query_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                &format!("metadata worker failed: {error}"),
-            );
-        }
-    };
+    let points =
+        match read_worker(move || engine.raw_points(&selectors, 0, current_time_ms())).await {
+            Ok(Ok(points)) => points,
+            Ok(Err(error)) => {
+                return query_error(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "execution",
+                    &error.to_string(),
+                );
+            }
+            Err(error) => return query_worker_error(error, "metadata"),
+        };
     let limit = parameters.limit.unwrap_or(usize::MAX);
     let mut metadata = BTreeMap::<String, BTreeSet<(String, String, String)>>::new();
     for point in points {
@@ -370,7 +349,7 @@ pub(super) async fn discovery_points(
     headers: &HeaderMap,
     parameters: &DiscoveryParameters,
 ) -> Result<Vec<crate::DurableMetricPoint>, Response> {
-    let _permit = service.authorize(headers)?;
+    let _permit = service.authorize(headers, false)?;
     let start_ms = parameters
         .start
         .as_deref()
@@ -391,18 +370,13 @@ pub(super) async fn discovery_points(
         PromqlLimits::default(),
     );
     let selectors = parameters.selectors.clone();
-    match tokio::task::spawn_blocking(move || engine.raw_points(&selectors, start_ms, end_ms)).await
-    {
+    match read_worker(move || engine.raw_points(&selectors, start_ms, end_ms)).await {
         Ok(Ok(points)) => Ok(points),
         Ok(Err(error)) => Err(query_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "execution",
             &error.to_string(),
         )),
-        Err(error) => Err(query_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            &format!("discovery worker failed: {error}"),
-        )),
+        Err(error) => Err(query_worker_error(error, "discovery")),
     }
 }

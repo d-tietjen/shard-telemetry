@@ -1237,9 +1237,13 @@ impl LokiStore for DurableTelemetryStore {
             }
             if stats.pending_items == 0 && stats.pending_bytes == 0 {
                 self.checkpoint_lifetime_rollups()?;
-                self.service
-                    .flush_object_tier()
-                    .map_err(|error| LokiApiError::internal(error.to_string()))?;
+                self.service.flush_object_tier().map_err(|error| {
+                    if matches!(error, crate::TelemetryError::ObjectStoreUnavailable(_)) {
+                        LokiApiError::backend_unavailable(error.to_string())
+                    } else {
+                        LokiApiError::internal(error.to_string())
+                    }
+                })?;
                 if self.object_tier_enabled {
                     let reclaimed = self.reclaim_source_packs()?;
                     self.source_reclaimed_offsets

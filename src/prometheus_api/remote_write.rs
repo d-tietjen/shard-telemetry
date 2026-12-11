@@ -5,7 +5,7 @@ pub(super) async fn remote_write(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let _http_permit = match service.authorize(&headers) {
+    let _http_permit = match service.authorize(&headers, true) {
         Ok(permit) => permit,
         Err(response) => return response,
     };

@@ -108,7 +108,9 @@ impl PublicationBudget {
             })
             .map_err(|_| backpressure("upload budget is unavailable"))?;
         if timeout.timed_out() {
-            return Err(backpressure("timed out waiting for upload capacity"));
+            return Err(TelemetryError::ObjectStoreUnavailable(
+                "S3 publication backpressure: timed out waiting for upload capacity".into(),
+            ));
         }
         let available = self.limits.max_upload_bytes - used.bytes;
         let (bytes, multipart) = match request {

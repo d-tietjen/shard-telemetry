@@ -502,6 +502,12 @@ impl LokiApiError {
         self.status == StatusCode::BAD_REQUEST
     }
 
+    /// Returns whether an availability failure permits another publish attempt.
+    #[must_use]
+    pub fn is_backend_unavailable(&self) -> bool {
+        self.status == StatusCode::SERVICE_UNAVAILABLE
+    }
+
     /// Creates a retryable storage/control-plane availability error for an
     /// embedded backend implementation.
     pub fn backend_unavailable(message: impl Into<String>) -> Self {

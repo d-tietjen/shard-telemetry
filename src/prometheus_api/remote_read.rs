@@ -5,7 +5,7 @@ pub(super) async fn remote_read(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let _permit = match service.authorize(&headers) {
+    let _permit = match service.authorize(&headers, false) {
         Ok(permit) => permit,
         Err(response) => return response,
     };
@@ -35,7 +35,17 @@ pub(super) async fn remote_read(
         }
         Err(error) => return write_error(StatusCode::BAD_REQUEST, &error.to_string()),
     };
-    let request = match tokio::task::spawn_blocking(move || {
+    let response_limit = wire_bytes_limit();
+    // Repeated empty protobuf messages can own much more than their encoded
+    // length. Leave room for the request body and the decoded message graph.
+    let message_size = std::mem::size_of::<prometheus_v1::Query>()
+        .max(std::mem::size_of::<prometheus_v1::LabelMatcher>());
+    if response_limit
+        .is_some_and(|limit| body.len() > limit || decompressed_len > limit / (2 * message_size))
+    {
+        return query_capacity_error();
+    }
+    let request = match read_worker(move || {
         let mut protobuf = vec![0_u8; decompressed_len];
         snap::raw::Decoder::new()
             .decompress(&body, &mut protobuf)
@@ -47,10 +57,8 @@ pub(super) async fn remote_read(
         Ok(Ok(request)) => request,
         Ok(Err(error)) => return write_error(StatusCode::BAD_REQUEST, &error),
         Err(error) => {
-            return write_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("Remote Read decode worker failed: {error}"),
-            );
+            let (status, message) = worker_failure(error, "Remote Read decode");
+            return write_error(status, &message);
         }
     };
     let response_type = if request.accepted_response_types.is_empty() {
@@ -75,8 +83,9 @@ pub(super) async fn remote_read(
         Arc::clone(&service.config.tenant),
         PromqlLimits::default(),
     );
-    let result = tokio::task::spawn_blocking(move || {
+    let result = read_worker(move || {
         let mut results = Vec::with_capacity(request.queries.len());
+        let mut response_bytes = 0usize;
         for query in request.queries {
             let selector = remote_read_selector(&query.matchers)?;
             let points = engine.raw_points(
@@ -124,43 +133,43 @@ pub(super) async fn remote_read(
                     }
                 })
                 .collect();
-            results.push(prometheus_v1::QueryResult { timeseries });
+            let result = prometheus_v1::QueryResult { timeseries };
+            // Each repeated result adds a tag and an encoded length prefix.
+            response_bytes = response_bytes
+                .saturating_add(result.encoded_len())
+                .saturating_add(11);
+            if response_limit.is_some_and(|limit| response_bytes > limit / 2) {
+                return Err(RemoteReadFailure::Capacity);
+            }
+            results.push(result);
         }
-        Ok::<_, crate::PromqlError>(prometheus_v1::ReadResponse { results })
+        Ok::<_, RemoteReadFailure>(prometheus_v1::ReadResponse { results })
     })
     .await;
     let response = match result {
         Ok(Ok(response)) => response,
-        Ok(Err(error)) => {
-            return query_error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "execution",
-                &error.to_string(),
-            );
-        }
-        Err(error) => {
-            return query_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                &format!("Remote Read worker failed: {error}"),
-            );
-        }
+        Ok(Err(error)) => return error.response(),
+        Err(error) => return query_worker_error(error, "Remote Read"),
     };
-    let compressed = match tokio::task::spawn_blocking(move || {
+    let compressed = match read_worker(move || {
+        let protobuf_len = response.encoded_len();
+        if response_limit.is_some_and(|limit| {
+            protobuf_len > limit / 2 || snap::raw::max_compress_len(protobuf_len) > limit / 2
+        }) {
+            return Err(RemoteReadFailure::Capacity);
+        }
         let protobuf = response.encode_to_vec();
         snap::raw::Encoder::new()
             .compress_vec(&protobuf)
-            .map_err(|error| error.to_string())
+            .map_err(RemoteReadFailure::Encode)
     })
     .await
     {
         Ok(Ok(compressed)) => compressed,
-        Ok(Err(error)) => return write_error(StatusCode::INTERNAL_SERVER_ERROR, &error),
+        Ok(Err(error)) => return error.response(),
         Err(error) => {
-            return write_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("Remote Read encode worker failed: {error}"),
-            );
+            let (status, message) = worker_failure(error, "Remote Read encode");
+            return write_error(status, &message);
         }
     };
     (
@@ -177,6 +186,34 @@ pub(super) async fn remote_read(
         .into_response()
 }
 
+enum RemoteReadFailure {
+    Capacity,
+    Query(crate::PromqlError),
+    Encode(snap::Error),
+}
+
+impl From<crate::PromqlError> for RemoteReadFailure {
+    fn from(error: crate::PromqlError) -> Self {
+        Self::Query(error)
+    }
+}
+
+impl RemoteReadFailure {
+    fn response(self) -> Response {
+        match self {
+            Self::Capacity => query_capacity_error(),
+            Self::Query(error) => query_error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "execution",
+                &error.to_string(),
+            ),
+            Self::Encode(error) => {
+                write_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string())
+            }
+        }
+    }
+}
+
 pub(super) async fn remote_read_streamed(
     service: PrometheusService,
     request: prometheus_v1::ReadRequest,
@@ -189,7 +226,8 @@ pub(super) async fn remote_read_streamed(
         Arc::clone(&service.config.tenant),
         PromqlLimits::default(),
     );
-    let result = tokio::task::spawn_blocking(move || {
+    let response_limit = wire_bytes_limit();
+    let result = read_worker(move || {
         let mut stream = Vec::new();
         for (query_index, query) in request.queries.into_iter().enumerate() {
             let selector = remote_read_selector(&query.matchers)?;
@@ -241,10 +279,11 @@ pub(super) async fn remote_read_streamed(
                     &labels,
                     chunks,
                     MAX_FRAME_BYTES,
+                    response_limit,
                 )?;
             }
         }
-        Ok::<_, crate::PromqlError>(stream)
+        Ok::<_, RemoteReadFailure>(stream)
     })
     .await;
     match result {
@@ -259,42 +298,44 @@ pub(super) async fn remote_read_streamed(
             stream,
         )
             .into_response(),
-        Ok(Err(error)) => query_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "execution",
-            &error.to_string(),
-        ),
-        Err(error) => query_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            &format!("streamed Remote Read worker failed: {error}"),
-        ),
+        Ok(Err(error)) => error.response(),
+        Err(error) => query_worker_error(error, "streamed Remote Read"),
     }
 }
 
-pub(super) fn append_chunked_series_frames(
+fn append_chunked_series_frames(
     stream: &mut Vec<u8>,
     query_index: i64,
     labels: &[prometheus_v1::Label],
     chunks: Vec<prometheus_v1::Chunk>,
     max_frame_bytes: usize,
-) -> Result<(), crate::PromqlError> {
+    response_limit: Option<usize>,
+) -> Result<(), RemoteReadFailure> {
     const CHUNKS_PER_FRAME: usize = 256;
     for frame_chunks in chunks.chunks(CHUNKS_PER_FRAME) {
-        let protobuf = prometheus_v1::ChunkedReadResponse {
+        let response = prometheus_v1::ChunkedReadResponse {
             chunked_series: vec![prometheus_v1::ChunkedSeries {
                 labels: labels.to_vec(),
                 chunks: frame_chunks.to_vec(),
             }],
             query_index,
-        }
-        .encode_to_vec();
-        if protobuf.len() > max_frame_bytes {
-            return Err(crate::PromqlError::new(
+        };
+        let frame_bytes = response.encoded_len();
+        if frame_bytes > max_frame_bytes {
+            return Err(RemoteReadFailure::Query(crate::PromqlError::new(
                 "one streamed Remote Read series frame exceeds 1 MiB",
-            ));
+            )));
         }
-        append_stream_frame(stream, &protobuf)?;
+        // A frame has a varint length prefix and a four-byte CRC.
+        let reserved = frame_bytes.saturating_add(14);
+        if let Some(limit) = response_limit {
+            if stream.len().saturating_add(reserved) > limit / 2
+                || stream.try_reserve_exact(reserved).is_err()
+            {
+                return Err(RemoteReadFailure::Capacity);
+            }
+        }
+        append_stream_frame(stream, &response.encode_to_vec())?;
     }
     Ok(())
 }

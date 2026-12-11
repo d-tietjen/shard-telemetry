@@ -472,7 +472,7 @@ fn startup_preserves_every_key_owned_by_an_active_writer_lease() {
             partition(),
             tier_config(2)
         ),
-        Err(TelemetryError::ObjectStore(message))
+        Err(TelemetryError::ObjectStoreUnavailable(message))
             if message.contains("active writer lease")
     ));
     assert!(store.head(&payload).expect("payload head").is_some());

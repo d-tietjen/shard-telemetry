@@ -122,7 +122,8 @@ impl TelemetrySinkFactory {
                 journals.insert(shard_id, Arc::new(journal));
             }
             let mut signal_tiers = HashMap::new();
-            let mut metric_recovery_states = Vec::new();
+            let mut metrics =
+                MetricStripe::new(config.signals.metrics.head_memory_bytes_per_stripe)?;
             if let (Some(tier), Some(caches), Some(startup)) =
                 (&config.object_tier, &tier_caches, &catalog_startup)
             {
@@ -136,33 +137,21 @@ impl TelemetrySinkFactory {
                             .max_group_payload_bytes
                             .min(resident.max_payload_bytes_per_partition);
                     }
-                    let partitions = tier
-                        .partitions
-                        .iter()
-                        .copied()
-                        .filter(|partition| partition.topic_id == signal.topic_id())
-                        .collect::<Vec<_>>();
                     if let Some(opened) = SignalTierState::open(
                         signal,
                         shard_id,
                         startup,
-                        tier.spool_directory.clone(),
+                        tier,
                         caches,
-                        partitions,
-                        (native_tier, tier.warm_local_cache_on_publish),
+                        native_tier,
+                        &mut metrics,
                     )? {
                         for checkpoint in opened.checkpoints {
                             merge_recovered_checkpoint(&mut recovered_checkpoints, checkpoint)?;
                         }
-                        metric_recovery_states.extend(opened.recovery_states);
                         signal_tiers.insert(signal, opened.state);
                     }
                 }
-            }
-            let mut metrics =
-                MetricStripe::new(config.signals.metrics.head_memory_bytes_per_stripe)?;
-            for recovery_state in metric_recovery_states {
-                metrics.restore_accumulator_checkpoints(&recovery_state)?;
             }
             let mut traces = TraceStripe::new(config.signals.traces.head_memory_bytes_per_stripe)?;
             traces.set_query_work_limits(config.native_query_work);

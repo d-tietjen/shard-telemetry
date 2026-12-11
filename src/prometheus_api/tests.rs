@@ -82,6 +82,115 @@ fn success_reports_all_required_written_headers() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_compatibility_read_blocks_another_read_but_preserves_remote_write() {
+    let (service, directory) = test_service();
+    let lifecycle = Arc::new(crate::ServiceLifecycle::new());
+    lifecycle.mark_ready();
+    let runtime = Arc::new(
+        ProductionRuntime::new(
+            crate::SingleTenantConfig {
+                tenant: Arc::from("tenant-a"),
+                bearer_token: Arc::from("0123456789abcdef"),
+                max_http_in_flight: 2,
+                max_ingest_in_flight: 1,
+                max_query_in_flight: 2,
+                ingest_bytes_per_second: 0,
+                ingest_burst_bytes: 0,
+                max_tail_subscribers: 1,
+                max_native_connections: 1,
+                query_timeout: Duration::from_secs(30),
+                native_auth_timeout: Duration::from_secs(5),
+            },
+            lifecycle,
+        )
+        .expect("production admission")
+        .with_read_memory_budget(64 * 1024, 64 * 1024)
+        .expect("one read fits"),
+    );
+    let tempo = crate::TempoService::new(
+        Arc::clone(&service.store),
+        crate::TempoApiConfig {
+            tenant: Arc::from("tenant-a"),
+            ..crate::TempoApiConfig::default()
+        },
+    )
+    .expect("Tempo service")
+    .with_production(Some(Arc::clone(&runtime)));
+    let app =
+        prometheus_router(service.with_production(Some(runtime))).merge(crate::tempo_router(tempo));
+    let request = |uri| {
+        Request::builder()
+            .uri(uri)
+            .header(header::AUTHORIZATION, "Bearer 0123456789abcdef")
+            .body(Body::empty())
+            .expect("query")
+    };
+    let pending = app
+        .clone()
+        .oneshot(request("/api/v1/query?query=1"))
+        .await
+        .expect("response");
+    assert_eq!(pending.status(), StatusCode::OK);
+    for uri in [
+        "/api/v1/query?query=1",
+        "/api/search",
+        "/api/v1/query?query=2",
+    ] {
+        let busy = app.clone().oneshot(request(uri)).await.expect("response");
+        assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    let write = prometheus_v1::WriteRequest {
+        timeseries: vec![prometheus_v1::TimeSeries {
+            labels: vec![prometheus_v1::Label {
+                name: "__name__".into(),
+                value: "budgeted_ingest".into(),
+            }],
+            samples: vec![prometheus_v1::Sample {
+                value: 3.0,
+                timestamp: 1_000,
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let compressed = snap::raw::Encoder::new()
+        .compress_vec(&write.encode_to_vec())
+        .expect("Snappy write");
+    let written = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/write")
+                .header(header::AUTHORIZATION, "Bearer 0123456789abcdef")
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .header(header::CONTENT_ENCODING, "snappy")
+                .header("x-prometheus-remote-write-version", "0.1.0")
+                .body(Body::from(compressed))
+                .expect("write"),
+        )
+        .await
+        .expect("write response");
+    assert_eq!(written.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        written.headers()["x-prometheus-remote-write-samples-written"],
+        "1"
+    );
+
+    drop(pending);
+    let allowed = app
+        .clone()
+        .oneshot(request("/api/search"))
+        .await
+        .expect("response");
+    assert_eq!(allowed.status(), StatusCode::OK);
+    drop(allowed);
+    drop(app);
+    fs::remove_dir_all(directory).expect("cleanup");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stable_prometheus_route_surface_has_no_missing_or_wrong_method_routes() {
     let (service, directory) = test_service();
     let app = prometheus_router(service.clone());

@@ -293,6 +293,7 @@ async fn dispatch(
         hash,
         Arc::clone(&fixture.store),
         config,
+        None,
     )
     .await
 }

@@ -272,7 +272,7 @@ impl S3ObjectStore {
                 })
             }))
             .map_err(|_| TelemetryError::ObjectStore("S3 runtime is unavailable".into()))?;
-        match deadline {
+        let result = match deadline {
             Some(deadline) => receiver
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(|error| match error {
@@ -280,6 +280,12 @@ impl S3ObjectStore {
                     RecvTimeoutError::Disconnected => abandoned_operation(),
                 })?,
             None => receiver.recv().map_err(|_| abandoned_operation())?,
+        };
+        match result {
+            Err(TelemetryError::ObjectStoreUnavailable(message)) if self.publication.is_none() => {
+                Err(TelemetryError::ObjectStore(message))
+            }
+            result => result,
         }
     }
 }
@@ -616,9 +622,16 @@ async fn abort_upload(
 ) -> TelemetryError {
     match upload.abort().await {
         Ok(()) => primary,
-        Err(error) => TelemetryError::ObjectStore(format!(
-            "{primary}; abort S3 multipart upload for {key}: {error}"
-        )),
+        Err(error) => {
+            let retryable = matches!(&primary, TelemetryError::ObjectStoreUnavailable(_))
+                && matches!(&error, CloudError::Generic { .. });
+            let message = format!("{primary}; abort S3 multipart upload for {key}: {error}");
+            if retryable {
+                TelemetryError::ObjectStoreUnavailable(message)
+            } else {
+                TelemetryError::ObjectStore(message)
+            }
+        }
     }
 }
 
@@ -728,7 +741,12 @@ fn expected_version_token(version: Option<&UpdateVersion>) -> Option<String> {
 }
 
 fn cloud_error(operation: &str, key: &str, error: CloudError) -> TelemetryError {
-    TelemetryError::ObjectStore(format!("{operation} S3 object {key}: {error}"))
+    let message = format!("{operation} S3 object {key}: {error}");
+    if matches!(error, CloudError::Generic { .. }) {
+        TelemetryError::ObjectStoreUnavailable(message)
+    } else {
+        TelemetryError::ObjectStore(message)
+    }
 }
 
 #[cfg(test)]

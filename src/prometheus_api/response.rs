@@ -31,6 +31,23 @@ pub(super) fn write_error(status: StatusCode, message: &str) -> Response {
 }
 
 pub(super) fn query_success(value: PromqlValue) -> Response {
+    if wire_bytes_limit().is_some() {
+        return match &value {
+            PromqlValue::Scalar {
+                timestamp_ms,
+                value,
+            } => bounded_query_success(
+                "scalar",
+                (timestamp_seconds(*timestamp_ms), format_sample(*value)),
+            ),
+            PromqlValue::String {
+                timestamp_ms,
+                value,
+            } => bounded_query_success("string", (timestamp_seconds(*timestamp_ms), value)),
+            PromqlValue::Vector(samples) => bounded_query_success("vector", Vector(samples)),
+            PromqlValue::Matrix(series) => bounded_query_success("matrix", Matrix(series)),
+        };
+    }
     let (result_type, result) = match value {
         PromqlValue::Scalar {
             timestamp_ms,
@@ -89,12 +106,108 @@ pub(super) fn query_success(value: PromqlValue) -> Response {
         .into_response()
 }
 
-pub(super) fn api_success(data: Value) -> Response {
-    (
-        StatusCode::OK,
-        axum::Json(json!({"status": "success", "data": data})),
+#[derive(serde::Serialize)]
+struct ApiSuccess<T> {
+    status: &'static str,
+    data: T,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QueryResult<T> {
+    result_type: &'static str,
+    result: T,
+}
+
+struct Vector<'a>(&'a [crate::PromqlSample]);
+
+impl serde::Serialize for Vector<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct Sample<'a> {
+            metric: &'a BTreeMap<String, String>,
+            value: (f64, String),
+        }
+        serializer.collect_seq(self.0.iter().map(|sample| Sample {
+            metric: &sample.labels,
+            value: (
+                timestamp_seconds(sample.timestamp_ms),
+                format_sample(sample.value),
+            ),
+        }))
+    }
+}
+
+struct Matrix<'a>(&'a [crate::PromqlSeries]);
+struct SeriesSamples<'a>(&'a [(i64, f64)]);
+
+impl serde::Serialize for SeriesSamples<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(
+            self.0
+                .iter()
+                .map(|(timestamp, value)| (timestamp_seconds(*timestamp), format_sample(*value))),
+        )
+    }
+}
+
+impl serde::Serialize for Matrix<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct Series<'a> {
+            metric: &'a BTreeMap<String, String>,
+            values: SeriesSamples<'a>,
+        }
+        serializer.collect_seq(self.0.iter().map(|series| Series {
+            metric: &series.labels,
+            values: SeriesSamples(&series.samples),
+        }))
+    }
+}
+
+fn bounded_query_success(result_type: &'static str, result: impl serde::Serialize) -> Response {
+    api_success(QueryResult {
+        result_type,
+        result,
+    })
+}
+
+pub(super) fn api_success(data: impl serde::Serialize) -> Response {
+    if wire_bytes_limit().is_none() {
+        return (
+            StatusCode::OK,
+            axum::Json(json!({"status": "success", "data": data})),
+        )
+            .into_response();
+    }
+    json_response(
+        ApiSuccess {
+            status: "success",
+            data,
+        },
+        query_capacity_error,
     )
-        .into_response()
+}
+
+pub(super) fn query_capacity_error() -> Response {
+    query_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limited",
+        "query response exceeds the read allowance",
+    )
+}
+
+pub(super) fn query_worker_error(
+    error: crate::production::ReadExecutionError,
+    operation: &str,
+) -> Response {
+    let (status, message) = worker_failure(error, operation);
+    let error_type = if status == StatusCode::GATEWAY_TIMEOUT {
+        "timeout"
+    } else {
+        "internal"
+    };
+    query_error(status, error_type, &message)
 }
 
 pub(super) fn metric_labels(point: &crate::DurableMetricPoint) -> BTreeMap<String, String> {
