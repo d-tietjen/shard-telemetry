@@ -1301,6 +1301,7 @@ pub struct TelemetryObjectTier<S> {
     current_root_key: Option<String>,
     current_version: Option<String>,
     retired_leases: HashMap<String, Weak<CatalogRoot>>,
+    deferred_selection: Option<Box<CatalogPointer>>,
 }
 
 /// Configuration for one byte-bounded SSD object-range cache.

@@ -8,7 +8,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// every exact transaction key without object listing or tracing GC.
     pub fn publish_group(&mut self, source: TierGroupSource) -> TelemetryResult<TierGroupManifest> {
         self.reclaim_retired_objects()?;
-        self.recover_pending_transaction()?;
+        let _ = self.recover_pending_transaction()?;
         self.verify_current_pointer()?;
         validate_source(&source)?;
         let next_generation =
@@ -256,7 +256,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if let Err(error) = staged {
             return Err(self.abort_transaction(&transaction, error));
         }
-        let current_metadata = self.select_current(&pointer_bytes)?;
+        let current_metadata = self.select_current(&pointer, &pointer_bytes)?;
         let retired_root = Arc::clone(&self.root);
         self.root = Arc::new(next_root);
         self.current_root_key = Some(pointer.root_key);

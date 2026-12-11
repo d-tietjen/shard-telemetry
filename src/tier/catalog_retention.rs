@@ -12,7 +12,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         cutoff_timestamp_unix_nanos: u64,
     ) -> TelemetryResult<TierRetentionReport> {
         self.reclaim_retired_objects()?;
-        self.recover_pending_transaction()?;
+        let _ = self.recover_pending_transaction()?;
         self.verify_current_pointer()?;
         let Some(final_group_sequence) =
             self.root.pages.last().map(|page| page.last_group_sequence)
@@ -214,7 +214,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if let Err(error) = staged {
             return Err(self.abort_transaction(&transaction, error));
         }
-        let current_metadata = self.select_current(&pointer_bytes)?;
+        let current_metadata = self.select_current(&pointer, &pointer_bytes)?;
         let retired_root = Arc::clone(&self.root);
         self.root = Arc::new(next_root);
         self.current_root_key = Some(pointer.root_key);
@@ -244,6 +244,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             return Err(TelemetryError::InvalidConfig(
                 "object-tier payload budget must be nonzero",
             ));
+        }
+        if self.deferred_selection.is_some() {
+            let _ = self.recover_pending_transaction()?;
+            self.verify_current_pointer()?;
         }
         let Some(final_group_sequence) =
             self.root.pages.last().map(|page| page.last_group_sequence)

@@ -255,11 +255,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     current_root_key: None,
                     current_version: None,
                     retired_leases: HashMap::new(),
+                    deferred_selection: None,
                 };
                 if let Some(recovery) = recovery {
                     recovery.retain_root(&tier)?;
                 }
-                tier.recover_pending_from_head(&tier.pending_key(), pending, recovery)?;
+                let _ =
+                    tier.recover_pending_from_head(&tier.pending_key(), pending, recovery, false)?;
                 return Ok(tier);
             }
         };
@@ -285,10 +287,57 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         }
         let pointer: CatalogPointer = decode_json(&pointer_bytes, "catalog CURRENT")?;
         drop(pointer_bytes);
+        let root =
+            Self::read_catalog_root(&store, shard_id, partition, config, &pointer, recovery)?;
+        let current_root_key = pointer.root_key;
+        let mut tier = Self {
+            store,
+            shard_id,
+            partition,
+            namespace,
+            config,
+            max_published_page_bytes: None,
+            root: Arc::new(root),
+            current_root_key: Some(current_root_key),
+            current_version: Some(current_metadata.version_token),
+            retired_leases: HashMap::new(),
+            deferred_selection: None,
+        };
+        if let Some(recovery) = recovery {
+            recovery.retain_root(&tier)?;
+        }
+        let pending_key = tier.pending_key();
+        let pending = tier.store.head(&pending_key)?;
+        let _ = tier.recover_pending_from_head(&pending_key, pending, recovery, false)?;
+        if let Some(recovery) = recovery
+            && !tier.root.retired_objects.is_empty()
+        {
+            recovery.check(
+                tier.root
+                    .retired_objects
+                    .len()
+                    .saturating_mul(2)
+                    .max(4)
+                    .saturating_mul(std::mem::size_of::<RetiredObject>()),
+                "catalog retirement scratch",
+            )?;
+        }
+        tier.reclaim_retired_objects()?;
+        Ok(tier)
+    }
+
+    fn read_catalog_root(
+        store: &S,
+        shard_id: ShardId,
+        partition: TopicPartition,
+        config: ObjectTierConfig,
+        pointer: &CatalogPointer,
+        recovery: Option<&CatalogRecoveryBudget>,
+    ) -> TelemetryResult<CatalogRoot> {
         pointer.validate()?;
         let root_bytes = match recovery {
             Some(recovery) => recovery.read_control(
-                &store,
+                store,
                 &pointer.root_key,
                 pointer.root_bytes,
                 config.max_control_object_bytes,
@@ -318,40 +367,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 "catalog root exceeds the retired-object ownership bound".into(),
             ));
         }
-        let current_root_key = pointer.root_key;
-        let mut tier = Self {
-            store,
-            shard_id,
-            partition,
-            namespace,
-            config,
-            max_published_page_bytes: None,
-            root: Arc::new(root),
-            current_root_key: Some(current_root_key),
-            current_version: Some(current_metadata.version_token),
-            retired_leases: HashMap::new(),
-        };
-        if let Some(recovery) = recovery {
-            recovery.retain_root(&tier)?;
-        }
-        let pending_key = tier.pending_key();
-        let pending = tier.store.head(&pending_key)?;
-        tier.recover_pending_from_head(&pending_key, pending, recovery)?;
-        if let Some(recovery) = recovery
-            && !tier.root.retired_objects.is_empty()
-        {
-            recovery.check(
-                tier.root
-                    .retired_objects
-                    .len()
-                    .saturating_mul(2)
-                    .max(4)
-                    .saturating_mul(std::mem::size_of::<RetiredObject>()),
-                "catalog retirement scratch",
-            )?;
-        }
-        tier.reclaim_retired_objects()?;
-        Ok(tier)
+        Ok(root)
     }
 
     /// Returns the currently selected immutable root.
@@ -381,7 +397,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     }
 
     pub(crate) fn reclaim_retired_objects(&mut self) -> TelemetryResult<()> {
-        if self.root.retired_objects.is_empty() {
+        // Reclaiming uses Arc::make_mut and could detach this generation from
+        // local read leases before they are transferred to a confirmed root.
+        if self.deferred_selection.is_some() || self.root.retired_objects.is_empty() {
             return Ok(());
         }
         let retired = std::mem::take(&mut Arc::make_mut(&mut self.root).retired_objects);
@@ -433,7 +451,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         Ok(())
     }
 
-    pub(super) fn select_current(&self, candidate: &[u8]) -> TelemetryResult<ObjectMetadata> {
+    pub(super) fn select_current(
+        &mut self,
+        pointer: &CatalogPointer,
+        candidate: &[u8],
+    ) -> TelemetryResult<ObjectMetadata> {
         let key = format!("{}/CURRENT", self.namespace);
         match self
             .store
@@ -445,10 +467,46 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 // Preserve PENDING and all candidate objects unless selection is proven.
                 match self.read_selected_candidate(&key, candidate) {
                     Ok(Some(metadata)) => Ok(metadata),
-                    _ => Err(error),
+                    _ => {
+                        self.deferred_selection = Some(Box::new(pointer.clone()));
+                        Err(error)
+                    }
                 }
             }
         }
+    }
+
+    fn reconcile_deferred_selection(&mut self) -> TelemetryResult<()> {
+        let Some(pointer) = self.deferred_selection.as_deref() else {
+            return Ok(());
+        };
+        let key = format!("{}/CURRENT", self.namespace);
+        let candidate = encode_json(pointer, "catalog CURRENT retry")?;
+        let Some(observed) = self.read_selected_candidate(&key, &candidate)? else {
+            return Ok(());
+        };
+        let root = Self::read_catalog_root(
+            &self.store,
+            self.shard_id,
+            self.partition,
+            self.config,
+            pointer,
+            None,
+        )?;
+        if self.store.head(&key)?.as_ref() != Some(&observed) {
+            return Ok(());
+        }
+        let retired_lease = Arc::downgrade(&self.root);
+        for retired in &root.retired_objects {
+            self.retired_leases
+                .entry(retired.object_key.clone())
+                .or_insert_with(|| Weak::clone(&retired_lease));
+        }
+        self.root = Arc::new(root);
+        self.current_root_key = Some(pointer.root_key.clone());
+        self.current_version = Some(observed.version_token);
+        self.deferred_selection = None;
+        Ok(())
     }
 
     fn read_selected_candidate(
@@ -502,10 +560,16 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         checksum_bytes(identity.as_bytes())[..32].to_owned()
     }
 
-    pub(super) fn recover_pending_transaction(&mut self) -> TelemetryResult<()> {
+    pub(super) fn recover_pending_transaction(&mut self) -> TelemetryResult<Option<String>> {
+        self.reconcile_deferred_selection()?;
         let pending_key = self.pending_key();
         let metadata = self.store.head(&pending_key)?;
-        self.recover_pending_from_head(&pending_key, metadata, None)
+        let committed_version =
+            self.recover_pending_from_head(&pending_key, metadata, None, true)?;
+        if committed_version.is_none() {
+            self.deferred_selection = None;
+        }
+        Ok(committed_version)
     }
 
     fn recover_pending_from_head(
@@ -513,9 +577,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         pending_key: &str,
         metadata: Option<ObjectMetadata>,
         recovery: Option<&CatalogRecoveryBudget>,
-    ) -> TelemetryResult<()> {
+        preserve_committed: bool,
+    ) -> TelemetryResult<Option<String>> {
         let Some(metadata) = metadata else {
-            return Ok(());
+            return Ok(None);
         };
         if metadata.bytes > self.config.max_control_object_bytes {
             return Err(TelemetryError::CorruptTier(
@@ -545,6 +610,16 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let committed = self.current_root_key.as_deref()
             == Some(transaction.target_root_key.as_str())
             && self.root.generation == transaction.target_generation;
+        if committed && preserve_committed {
+            // A later writer may already own PENDING. Replace only the version
+            // that was observed for this committed transaction.
+            if metadata.version_token.is_empty() {
+                return Err(TelemetryError::CorruptTier(
+                    "catalog PENDING has no version token".into(),
+                ));
+            }
+            return Ok(Some(metadata.version_token));
+        }
         if !committed {
             if unix_time_millis() < transaction.reclaim_after_unix_millis {
                 return Err(TelemetryError::ObjectStoreUnavailable(format!(
@@ -559,14 +634,15 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 self.store.delete(key)?;
             }
         }
-        self.store.delete(pending_key)
+        self.store.delete(pending_key)?;
+        Ok(None)
     }
 
     pub(super) fn begin_transaction(
         &mut self,
         transaction: &CatalogTransaction,
     ) -> TelemetryResult<()> {
-        self.recover_pending_transaction()?;
+        let committed_version = self.recover_pending_transaction()?;
         self.verify_current_pointer()?;
         transaction.validate(&self.namespace, self.max_transaction_objects())?;
         let bytes = encode_json(transaction, "catalog PENDING transaction")?;
@@ -576,7 +652,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             "catalog PENDING transaction",
         )?;
         self.store
-            .compare_and_swap(&self.pending_key(), None, &bytes)?;
+            .compare_and_swap(&self.pending_key(), committed_version.as_deref(), &bytes)?;
         Ok(())
     }
 

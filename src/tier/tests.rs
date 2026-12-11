@@ -614,6 +614,118 @@ fn unconfirmed_current_preserves_candidate_objects_for_reopen() {
 }
 
 #[test]
+fn unconfirmed_current_can_resume_in_place_with_existing_read_leases() {
+    let directory = TestDirectory::new("tier-current-resume");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory is created");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let shard = ShardId::new(4);
+    let config = ObjectTierConfig {
+        retirement_grace: std::time::Duration::ZERO,
+        ..tier_config(2)
+    };
+    let mut tier =
+        TelemetryObjectTier::open(store.clone(), shard, partition(), config).expect("tier opens");
+    tier.publish_group(group_source(&artifacts, 0, 0, 1_000))
+        .expect("seed group publishes");
+    let old_root = tier.current_root_key.clone().expect("seed root key");
+    let old_page = tier.root().pages[0].page_key.clone();
+    let old_lease = tier.catalog_lease();
+    let second = group_source(&artifacts, 1, 10, 2_000);
+
+    store.faults.lose_current_ack.store(true, Ordering::Relaxed);
+    store.faults.fail_current_get.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        tier.publish_group(second.clone()),
+        Err(TelemetryError::ObjectStoreUnavailable(_))
+    ));
+    assert_eq!(tier.root().generation, 1);
+
+    store
+        .faults
+        .fail_current_get
+        .store(false, Ordering::Relaxed);
+    assert_eq!(
+        tier.publish_group(second)
+            .expect("same writer retries the selected group")
+            .group_sequence,
+        1
+    );
+    assert_eq!(tier.root().generation, 2);
+    assert_eq!(old_lease.root().generation, 1);
+    tier.reclaim_retired_objects()
+        .expect("local lease keeps old objects");
+    assert!(store.head(&old_root).expect("old root head").is_some());
+    assert!(store.head(&old_page).expect("old page head").is_some());
+
+    drop(old_lease);
+    tier.reclaim_retired_objects()
+        .expect("retired objects release with lease");
+    assert!(store.head(&old_root).expect("old root head").is_none());
+    assert!(store.head(&old_page).expect("old page head").is_none());
+    assert!(
+        store
+            .head(&tier.pending_key())
+            .expect("prior PENDING head")
+            .is_some()
+    );
+    tier.publish_group(group_source(&artifacts, 2, 20, 3_000))
+        .expect("same writer publishes the next group");
+    assert_eq!(tier.root().generation, 3);
+    assert!(
+        store
+            .head(&tier.pending_key())
+            .expect("new PENDING head")
+            .is_none()
+    );
+    let groups = tier
+        .candidate_groups(TierQueryRange::default())
+        .expect("read every selected group");
+    assert_eq!(
+        groups
+            .iter()
+            .map(|group| group.group_sequence)
+            .collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+}
+
+#[test]
+fn unconfirmed_writer_does_not_adopt_another_writers_selected_root() {
+    let directory = TestDirectory::new("tier-current-foreign-selection");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory is created");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let shard = ShardId::new(4);
+    let config = tier_config(2);
+    let mut first = TelemetryObjectTier::open(store.clone(), shard, partition(), config)
+        .expect("first writer opens");
+    let source = group_source(&artifacts, 0, 0, 1_000);
+    store.faults.lose_current_ack.store(true, Ordering::Relaxed);
+    store.faults.fail_current_get.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        first.publish_group(source.clone()),
+        Err(TelemetryError::ObjectStoreUnavailable(_))
+    ));
+    store
+        .faults
+        .fail_current_get
+        .store(false, Ordering::Relaxed);
+
+    let mut second = TelemetryObjectTier::open(store, shard, partition(), config)
+        .expect("replacement opens the selected root");
+    second
+        .publish_group(group_source(&artifacts, 1, 10, 2_000))
+        .expect("replacement advances CURRENT");
+    assert!(matches!(
+        first.publish_group(source),
+        Err(TelemetryError::StaleCatalog { .. })
+    ));
+    assert_eq!(first.root().generation, 0);
+    assert_eq!(second.root().generation, 2);
+}
+
+#[test]
 fn pre_current_stage_failure_cleans_up_but_failed_current_compare_keeps_pending() {
     let directory = TestDirectory::new("tier-current-stage-failure");
     let artifacts = directory.path.join("sources");

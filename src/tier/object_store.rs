@@ -16,9 +16,8 @@ pub struct ObjectMetadata {
 
 /// Minimal object-store contract needed by the ShardTelemetry tier.
 ///
-/// Immutable data uses put-if-absent operations. Only the small `CURRENT`
-/// pointer is mutable, and it is replaced with an object-version
-/// compare-and-swap.
+/// Immutable data uses put-if-absent operations. The small `CURRENT` and
+/// `PENDING` control objects use object-version compare-and-swap.
 pub trait TelemetryObjectStore: Send + Sync {
     /// Creates an immutable object from bytes, or verifies an identical retry.
     fn put_bytes_if_absent(&self, key: &str, bytes: &[u8]) -> TelemetryResult<ObjectMetadata>;
