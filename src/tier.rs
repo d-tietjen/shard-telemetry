@@ -27,6 +27,7 @@ mod catalog_query;
 mod catalog_retention;
 mod io;
 mod object_store;
+pub(crate) use catalog_open::CatalogStartup;
 use io::*;
 pub(crate) use io::{hash_file, validate_object_key};
 pub use io::{mark_group_offloaded, write_staged_payload_pack};

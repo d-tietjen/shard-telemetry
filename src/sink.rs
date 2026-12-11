@@ -29,6 +29,7 @@ use crate::metric::decode_metric_chunk_with_work_limits;
 use crate::metric::{metric_exact_series_point_matches, metric_query_matches};
 use crate::sink_journal::{SinkJournal, checkpoint_allows_lane_gap};
 use crate::stripe::LogMessageMatch;
+use crate::tier::CatalogStartup;
 use crate::trace::{TraceProjection, decode_trace_block_with_work_limits};
 use crate::{
     CorrelationConfig, CorrelationIndex, CorrelationQuery, DictionaryCatalog, DurableMetricPoint,
@@ -598,7 +599,7 @@ impl SignalTierState {
     fn open(
         signal: TelemetrySignal,
         shard_id: ShardId,
-        store: SharedTelemetryObjectStore,
+        startup: &CatalogStartup,
         spool_directory: PathBuf,
         caches: &TierCaches,
         partitions: Vec<TopicPartition>,
@@ -611,13 +612,16 @@ impl SignalTierState {
         let mut tiers = HashMap::with_capacity(partitions.len());
         let mut checkpoints = Vec::new();
         let mut recovery_states = Vec::new();
-        for partition in partitions {
-            if partition.topic_id != signal.topic_id() {
-                return Err(TelemetryError::InvalidConfig(
-                    "signal object tier contains a partition from another signal",
-                ));
-            }
-            let tier = TelemetryObjectTier::open(store.clone(), shard_id, partition, config)?;
+        if partitions
+            .iter()
+            .any(|partition| partition.topic_id != signal.topic_id())
+        {
+            return Err(TelemetryError::InvalidConfig(
+                "signal object tier contains a partition from another signal",
+            ));
+        }
+        for opened in startup.open(shard_id, &partitions, config)? {
+            let (partition, tier) = opened?;
             if let Some(checkpoint) = tier.root().latest_checkpoint {
                 checkpoints.push(DurableSinkCheckpoint {
                     topic_partition: partition,

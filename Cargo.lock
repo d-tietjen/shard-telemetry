@@ -3308,7 +3308,7 @@ dependencies = [
 
 [[package]]
 name = "shard-telemetry"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "arrow-array",
  "arrow-ipc",

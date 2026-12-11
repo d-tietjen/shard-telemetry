@@ -1,4 +1,122 @@
+use std::sync::atomic::AtomicUsize;
+
+use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
+
 use super::*;
+
+const MAX_STARTUP_PROBES: usize = 16;
+type OpenedCatalog = (
+    TopicPartition,
+    TelemetryObjectTier<SharedTelemetryObjectStore>,
+);
+
+/// Shares a bounded metadata reader across every stripe of one sink startup.
+pub(crate) struct CatalogStartup {
+    store: SharedTelemetryObjectStore,
+    pool: Option<ThreadPool>,
+    requests: AtomicUsize,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl CatalogStartup {
+    pub(crate) fn new(
+        store: SharedTelemetryObjectStore,
+        partitions: usize,
+    ) -> TelemetryResult<Self> {
+        let threads = partitions.min(MAX_STARTUP_PROBES);
+        let pool = (threads > 1)
+            .then(|| {
+                ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .thread_name(|index| format!("telemetry-catalog-open-{index}"))
+                    .build()
+                    .map_err(|error| {
+                        TelemetryError::StorageIo(format!("start catalog readers: {error}"))
+                    })
+            })
+            .transpose()?;
+        Ok(Self {
+            store,
+            pool,
+            requests: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        })
+    }
+
+    fn head(&self, key: &str) -> TelemetryResult<Option<ObjectMetadata>> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        let active = self.active.fetch_add(1, Ordering::Relaxed) + 1;
+        self.peak.fetch_max(active, Ordering::Relaxed);
+        let result = self.store.head(key);
+        self.active.fetch_sub(1, Ordering::Relaxed);
+        result
+    }
+
+    pub(crate) fn report(&self) {
+        eprintln!(
+            "catalog startup probes: requests={} peak_in_flight={}",
+            self.requests.load(Ordering::Relaxed),
+            self.peak.load(Ordering::Relaxed),
+        );
+    }
+
+    pub(crate) fn open<'a>(
+        &'a self,
+        shard_id: ShardId,
+        partitions: &'a [TopicPartition],
+        config: ObjectTierConfig,
+    ) -> TelemetryResult<impl Iterator<Item = TelemetryResult<OpenedCatalog>> + 'a> {
+        config.validate()?;
+        // Parallelize only metadata. Decode roots and recover pending writes in
+        // input order so startup keeps one recovery allocation in flight.
+        Ok(partitions
+            .chunks(MAX_STARTUP_PROBES)
+            .flat_map(move |chunk| {
+                let probe = |partition| {
+                    let namespace = catalog_namespace(shard_id, partition);
+                    let head = CatalogHead::read(&namespace, |key| self.head(key))?;
+                    Ok::<_, TelemetryError>((partition, namespace, head))
+                };
+                match &self.pool {
+                    Some(pool) => pool.install(|| chunk.par_iter().copied().map(probe).collect()),
+                    None => chunk.iter().copied().map(probe).collect::<Vec<_>>(),
+                }
+            })
+            .map(move |probe| {
+                let (partition, namespace, head) = probe?;
+                let tier = TelemetryObjectTier::open_from_head(
+                    self.store.clone(),
+                    shard_id,
+                    partition,
+                    config,
+                    namespace,
+                    head,
+                )?;
+                Ok((partition, tier))
+            }))
+    }
+}
+
+enum CatalogHead {
+    Published(ObjectMetadata),
+    Unpublished { pending: Option<ObjectMetadata> },
+}
+
+impl CatalogHead {
+    fn read(
+        namespace: &str,
+        head: impl Fn(&str) -> TelemetryResult<Option<ObjectMetadata>>,
+    ) -> TelemetryResult<Self> {
+        match head(&format!("{namespace}/CURRENT"))? {
+            Some(current) => Ok(Self::Published(current)),
+            None => Ok(Self::Unpublished {
+                pending: head(&format!("{namespace}/PENDING"))?,
+            }),
+        }
+    }
+}
 
 impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// Opens the current partition catalog without listing object storage.
@@ -13,22 +131,37 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     ) -> TelemetryResult<Self> {
         config.validate()?;
         let namespace = catalog_namespace(shard_id, partition);
-        let current_key = format!("{namespace}/CURRENT");
-        let Some(current_metadata) = store.head(&current_key)? else {
-            let mut tier = Self {
-                store,
-                shard_id,
-                partition,
-                namespace,
-                config,
-                root: Arc::new(CatalogRoot::empty(shard_id, partition)),
-                current_root_key: None,
-                current_version: None,
-                retired_leases: HashMap::new(),
-            };
-            tier.recover_pending_transaction()?;
-            return Ok(tier);
+        let head = CatalogHead::read(&namespace, |key| store.head(key))?;
+        Self::open_from_head(store, shard_id, partition, config, namespace, head)
+    }
+
+    fn open_from_head(
+        store: S,
+        shard_id: ShardId,
+        partition: TopicPartition,
+        config: ObjectTierConfig,
+        namespace: String,
+        head: CatalogHead,
+    ) -> TelemetryResult<Self> {
+        let current_metadata = match head {
+            CatalogHead::Published(current) => current,
+            CatalogHead::Unpublished { pending } => {
+                let tier = Self {
+                    store,
+                    shard_id,
+                    partition,
+                    namespace,
+                    config,
+                    root: Arc::new(CatalogRoot::empty(shard_id, partition)),
+                    current_root_key: None,
+                    current_version: None,
+                    retired_leases: HashMap::new(),
+                };
+                tier.recover_pending_from_head(&tier.pending_key(), pending)?;
+                return Ok(tier);
+            }
         };
+        let current_key = format!("{namespace}/CURRENT");
         if current_metadata.bytes > POINTER_READ_LIMIT {
             return Err(TelemetryError::CorruptTier(
                 "catalog CURRENT pointer exceeds its read limit".into(),
@@ -182,7 +315,16 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
 
     pub(super) fn recover_pending_transaction(&mut self) -> TelemetryResult<()> {
         let pending_key = self.pending_key();
-        let Some(metadata) = self.store.head(&pending_key)? else {
+        let metadata = self.store.head(&pending_key)?;
+        self.recover_pending_from_head(&pending_key, metadata)
+    }
+
+    fn recover_pending_from_head(
+        &self,
+        pending_key: &str,
+        metadata: Option<ObjectMetadata>,
+    ) -> TelemetryResult<()> {
+        let Some(metadata) = metadata else {
             return Ok(());
         };
         if metadata.bytes > self.config.max_control_object_bytes {
@@ -192,7 +334,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         }
         let bytes = self
             .store
-            .get(&pending_key, self.config.max_control_object_bytes)?;
+            .get(pending_key, self.config.max_control_object_bytes)?;
         verify_bytes_metadata(&bytes, &metadata, "catalog PENDING transaction")?;
         let transaction: CatalogTransaction = decode_json(&bytes, "catalog PENDING transaction")?;
         transaction.validate(&self.namespace, self.max_transaction_objects())?;
@@ -211,7 +353,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 self.store.delete(key)?;
             }
         }
-        self.store.delete(&pending_key)
+        self.store.delete(pending_key)
     }
 
     pub(super) fn begin_transaction(

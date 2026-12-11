@@ -4,6 +4,13 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.3.8] - Unreleased
+
+### Fixed
+
+- Overlap independent S3 catalog metadata reads during startup while preserving
+  validation and recovery order within each catalog. (EDEN-4381)
+
 ## [0.3.7] - Unreleased
 
 ### Added
