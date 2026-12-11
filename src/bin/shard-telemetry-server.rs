@@ -276,6 +276,18 @@ impl StandaloneRamPlan {
         self.publication_limits
             .map_or(0, |limits| limits.max_upload_bytes)
     }
+
+    fn limit_native_transport(self, config: &mut NativeServerConfig) {
+        // Native append input and replies have disjoint reservations. Budgeted
+        // native query frames use the separate read allowance.
+        let wire_reserve = self.ingest_bytes / 4;
+        config.max_inbound_bytes_total = config.max_inbound_bytes_total.min(wire_reserve);
+        config.max_frame_bytes = config.max_frame_bytes.min(config.max_inbound_bytes_total);
+        config.max_outbound_bytes_total = config.max_outbound_bytes_total.min(wire_reserve);
+        config.max_outbound_bytes_per_connection = config
+            .max_outbound_bytes_per_connection
+            .min(config.max_outbound_bytes_total);
+    }
 }
 
 fn runtime_worker_threads(
@@ -512,6 +524,15 @@ async fn run(
         }
         None => (store_config, object_tier_config, storage_limits),
     };
+    let mut native_config = NativeServerConfig {
+        wait_for_index: !arguments.native_durable_ack,
+        production: production.clone(),
+        ..NativeServerConfig::default()
+    };
+    if let Some(memory) = memory {
+        memory.limit_native_transport(&mut native_config);
+    }
+    let native_config = native_config.validate()?;
     let listener = tokio::net::TcpListener::bind(arguments.listen).await?;
     let native_listener = tokio::net::TcpListener::bind(arguments.native_listen).await?;
     let otlp_http_listener = tokio::net::TcpListener::bind(arguments.otlp_http_listen).await?;
@@ -559,6 +580,10 @@ async fn run(
                 ..ShardTelemetryConfig::default()
             },
             wait_for_index: true,
+            max_request_bytes: memory.map_or_else(
+                || OtlpReceiverConfig::default().max_request_bytes,
+                |memory| api_config.max_request_bytes.min(memory.ingest_bytes / 4),
+            ),
             ..OtlpReceiverConfig::default()
         },
     )?
@@ -731,11 +756,7 @@ async fn run(
     let native = serve_native(
         native_listener,
         Arc::clone(&store),
-        NativeServerConfig {
-            wait_for_index: !arguments.native_durable_ack,
-            production,
-            ..NativeServerConfig::default()
-        },
+        native_config,
         async move {
             let _ = native_shutdown.recv().await;
         },

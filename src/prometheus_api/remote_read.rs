@@ -328,12 +328,11 @@ fn append_chunked_series_frames(
         }
         // A frame has a varint length prefix and a four-byte CRC.
         let reserved = frame_bytes.saturating_add(14);
-        if let Some(limit) = response_limit {
-            if stream.len().saturating_add(reserved) > limit / 2
-                || stream.try_reserve_exact(reserved).is_err()
-            {
-                return Err(RemoteReadFailure::Capacity);
-            }
+        if let Some(limit) = response_limit
+            && (stream.len().saturating_add(reserved) > limit / 2
+                || stream.try_reserve_exact(reserved).is_err())
+        {
+            return Err(RemoteReadFailure::Capacity);
         }
         append_stream_frame(stream, &response.encode_to_vec())?;
     }
