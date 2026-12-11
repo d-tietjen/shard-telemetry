@@ -2,7 +2,6 @@ use std::sync::atomic::AtomicUsize;
 
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 
-use super::catalog_startup_budget::CatalogRecoveryBudget;
 use super::*;
 
 const MAX_STARTUP_PROBES: usize = 16;
@@ -16,6 +15,7 @@ pub(crate) struct CatalogStartup {
     store: SharedTelemetryObjectStore,
     pool: Option<ThreadPool>,
     recovery: Option<CatalogRecoveryBudget>,
+    max_published_page_bytes: Option<u64>,
     requests: AtomicUsize,
     active: AtomicUsize,
     peak: AtomicUsize,
@@ -42,10 +42,21 @@ impl CatalogStartup {
             store,
             pool,
             recovery: None,
+            max_published_page_bytes: None,
             requests: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
         })
+    }
+
+    /// Keeps new catalog pages within the owning reader's control-object limit.
+    pub(crate) fn with_query_work_limits(
+        mut self,
+        work: Option<crate::NativeQueryWorkLimits>,
+    ) -> Self {
+        self.max_published_page_bytes =
+            work.map(|limits| u64::try_from(limits.max_control_object_bytes).unwrap_or(u64::MAX));
+        self
     }
 
     pub(crate) fn with_recovery_limit(
@@ -55,6 +66,10 @@ impl CatalogStartup {
     ) -> TelemetryResult<Self> {
         self.recovery = Some(CatalogRecoveryBudget::new(max_bytes, namespaces)?);
         Ok(self)
+    }
+
+    pub(crate) fn recovery_budget(&self) -> Option<&CatalogRecoveryBudget> {
+        self.recovery.as_ref()
     }
 
     fn head(&self, key: &str) -> TelemetryResult<Option<ObjectMetadata>> {
@@ -99,7 +114,7 @@ impl CatalogStartup {
             })
             .map(move |probe| {
                 let (partition, namespace, head) = probe?;
-                let tier = TelemetryObjectTier::open_from_head(
+                let mut tier = TelemetryObjectTier::open_from_head(
                     self.store.clone(),
                     shard_id,
                     partition,
@@ -108,6 +123,7 @@ impl CatalogStartup {
                     head,
                     self.recovery.as_ref(),
                 )?;
+                tier.max_published_page_bytes = self.max_published_page_bytes;
                 Ok((partition, tier))
             }))
     }
@@ -234,6 +250,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     partition,
                     namespace,
                     config,
+                    max_published_page_bytes: None,
                     root: Arc::new(CatalogRoot::empty(shard_id, partition)),
                     current_root_key: None,
                     current_version: None,
@@ -308,6 +325,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             partition,
             namespace,
             config,
+            max_published_page_bytes: None,
             root: Arc::new(root),
             current_root_key: Some(current_root_key),
             current_version: Some(current_metadata.version_token),

@@ -8,13 +8,13 @@ use std::sync::atomic::AtomicUsize;
 
 use super::*;
 
-pub(super) struct CatalogRecoveryBudget {
+pub(crate) struct CatalogRecoveryBudget {
     max_bytes: usize,
     retained: AtomicUsize,
 }
 
 impl CatalogRecoveryBudget {
-    pub(super) fn new(max_bytes: usize, namespaces: usize) -> TelemetryResult<Self> {
+    pub(crate) fn new(max_bytes: usize, namespaces: usize) -> TelemetryResult<Self> {
         if max_bytes == 0 || max_bytes > isize::MAX as usize {
             return Err(TelemetryError::InvalidConfiguration(
                 "catalog startup recovery allowance exceeds the supported byte range".into(),
@@ -34,7 +34,7 @@ impl CatalogRecoveryBudget {
         Ok(budget)
     }
 
-    pub(super) fn retain(&self, bytes: usize, context: &str) -> TelemetryResult<()> {
+    pub(crate) fn retain(&self, bytes: usize, context: &str) -> TelemetryResult<()> {
         self.retained
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |retained| {
                 retained
@@ -45,7 +45,7 @@ impl CatalogRecoveryBudget {
             .map_err(|_| refused(context, self.max_bytes))
     }
 
-    pub(super) fn check(&self, temporary_bytes: usize, context: &str) -> TelemetryResult<()> {
+    pub(crate) fn check(&self, temporary_bytes: usize, context: &str) -> TelemetryResult<()> {
         if temporary_bytes > self.max_bytes - self.retained.load(Ordering::Relaxed) {
             return Err(refused(context, self.max_bytes));
         }

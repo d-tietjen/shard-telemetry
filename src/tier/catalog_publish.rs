@@ -73,8 +73,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         };
         let entry = CatalogGroupEntry::from_manifest(&manifest, manifest_key, &manifest_metadata)?;
 
-        if let Some(last_page_ref) = self.root.pages.last() {
-            let last_page = self.load_page(last_page_ref)?;
+        let last_page = self
+            .root
+            .pages
+            .last()
+            .map(|reference| self.load_page(reference))
+            .transpose()?;
+        if let Some(last_page) = &last_page {
             let last_group = last_page
                 .groups
                 .last()
@@ -100,49 +105,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             }
         }
 
-        let (page, replace_last) = match self.root.pages.last() {
-            Some(last_ref) => {
-                let mut last = self.load_page(last_ref)?;
-                if last.groups.len() < self.config.groups_per_page {
-                    last.groups.push(entry.clone());
-                    (last, true)
-                } else {
-                    (
-                        CatalogPage {
-                            format_version: TIER_FORMAT_VERSION,
-                            page_sequence: last.page_sequence.checked_add(1).ok_or_else(|| {
-                                TelemetryError::ObjectStore(
-                                    "catalog page sequence exhausted".into(),
-                                )
-                            })?,
-                            shard_id: self.shard_id.get(),
-                            topic_id: self.partition.topic_id.get().to_string(),
-                            partition_id: self.partition.partition_id.get(),
-                            groups: vec![entry.clone()],
-                        },
-                        false,
-                    )
-                }
-            }
-            None => (
-                CatalogPage {
-                    format_version: TIER_FORMAT_VERSION,
-                    page_sequence: 0,
-                    shard_id: self.shard_id.get(),
-                    topic_id: self.partition.topic_id.get().to_string(),
-                    partition_id: self.partition.partition_id.get(),
-                    groups: vec![entry.clone()],
-                },
-                false,
-            ),
-        };
-        page.validate(self.shard_id, self.partition, self.config.groups_per_page)?;
-        let page_bytes = encode_json(&page, "catalog page")?;
-        ensure_control_size(
-            page_bytes.len(),
-            self.config.max_control_object_bytes,
-            "catalog page",
-        )?;
+        let (page, page_bytes, replace_last) = self.prepare_catalog_page(last_page, &entry)?;
         let page_checksum = checksum_bytes(&page_bytes);
         let page_key = format!(
             "{}/transactions/{}/pages/page-{:020}-{}.json",
@@ -311,5 +274,59 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.complete_transaction();
         self.reclaim_retired_objects()?;
         Ok(manifest)
+    }
+
+    fn prepare_catalog_page(
+        &self,
+        last: Option<CatalogPage>,
+        entry: &CatalogGroupEntry,
+    ) -> TelemetryResult<(CatalogPage, Vec<u8>, bool)> {
+        let global_limit = self.config.max_control_object_bytes;
+        let byte_limit = self
+            .max_published_page_bytes
+            .map(|limit| limit.min(global_limit));
+        let previous_sequence = last.as_ref().map(|page| page.page_sequence);
+        if let Some(mut page) = last
+            && page.groups.len() < self.config.groups_per_page
+            && byte_limit.is_none_or(|limit| {
+                self.root
+                    .pages
+                    .last()
+                    .is_some_and(|reference| reference.page_bytes < limit)
+            })
+        {
+            page.groups.push(entry.clone());
+            page.validate(self.shard_id, self.partition, self.config.groups_per_page)?;
+            // Serialized keys and group summaries can vary even when entry counts match.
+            let bytes = encode_json(&page, "catalog page")?;
+            if byte_limit
+                .is_none_or(|limit| u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= limit)
+            {
+                ensure_control_size(bytes.len(), global_limit, "catalog page")?;
+                return Ok((page, bytes, true));
+            }
+        }
+        let page_sequence = match previous_sequence {
+            None => 0,
+            Some(sequence) => sequence.checked_add(1).ok_or_else(|| {
+                TelemetryError::ObjectStore("catalog page sequence exhausted".into())
+            })?,
+        };
+        let page = CatalogPage {
+            format_version: TIER_FORMAT_VERSION,
+            page_sequence,
+            shard_id: self.shard_id.get(),
+            topic_id: self.partition.topic_id.get().to_string(),
+            partition_id: self.partition.partition_id.get(),
+            groups: vec![entry.clone()],
+        };
+        page.validate(self.shard_id, self.partition, self.config.groups_per_page)?;
+        let bytes = encode_json(&page, "catalog page")?;
+        ensure_control_size(
+            bytes.len(),
+            byte_limit.unwrap_or(global_limit),
+            "catalog page",
+        )?;
+        Ok((page, bytes, false))
     }
 }

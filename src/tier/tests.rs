@@ -182,6 +182,89 @@ fn local_object_store_is_immutable_conditional_and_key_safe() {
 }
 
 #[test]
+fn bounded_catalog_rolls_by_encoded_page_size_and_reopens_all_groups() {
+    let directory = TestDirectory::new("catalog-page-bytes");
+    let artifacts = directory.path.join("artifacts");
+    fs::create_dir_all(&artifacts).expect("artifact directory");
+    let store = LocalObjectStore::open(directory.path.join("objects")).expect("object store opens");
+    let config = tier_config(1_024);
+    let shard = ShardId::new(4);
+    let partitions = [partition()];
+    let mut legacy = TelemetryObjectTier::open(store.clone(), shard, partition(), config)
+        .expect("unbounded writer opens");
+    for sequence in 0..5 {
+        legacy
+            .publish_group(group_source(
+                &artifacts,
+                sequence,
+                10 * sequence,
+                1_000 * (sequence + 1),
+            ))
+            .expect("unbounded writer appends to its page");
+    }
+    assert_eq!(legacy.root().pages.len(), 1);
+    let first_page = legacy.root().pages[0].clone();
+    assert_eq!(first_page.group_count, 5);
+    drop(legacy);
+
+    let page_limit = first_page.page_bytes + 1;
+    let mut work = crate::NativeQueryWorkLimits::for_ram_budget(1024 * 1024, 1);
+    work.max_control_object_bytes = usize::try_from(page_limit).expect("test page fits usize");
+    let startup = CatalogStartup::new(SharedTelemetryObjectStore::from(store), 1)
+        .expect("catalog startup")
+        .with_query_work_limits(Some(work));
+    let open = || {
+        startup
+            .open(shard, &partitions, config)
+            .expect("validate tier configuration")
+            .next()
+            .expect("one partition")
+            .expect("partition opens")
+            .1
+    };
+    let mut tier = open();
+    let source = group_source(&artifacts, 5, 50, 6_000);
+    let manifest = tier
+        .publish_group(source.clone())
+        .expect("byte limit rolls the page");
+    assert_eq!(tier.root().pages.len(), 2);
+    assert_eq!(tier.root().pages[0], first_page);
+    assert_eq!(tier.root().pages[1].group_count, 1);
+    assert_eq!(
+        tier.publish_group(source).expect("retry stays idempotent"),
+        manifest
+    );
+    tier.publish_group(group_source(&artifacts, 6, 60, 7_000))
+        .expect("next group fits the rolled page");
+    assert_eq!(tier.root().pages.len(), 2);
+    assert_eq!(tier.root().pages[1].group_count, 2);
+    drop(tier);
+
+    let tier = open();
+    assert!(
+        tier.root()
+            .pages
+            .iter()
+            .all(|page| page.page_bytes <= page_limit)
+    );
+    let cache = SsdObjectCache::open(directory.path.join("cache"), SsdCacheConfig::default())
+        .expect("control cache opens");
+    let mut sequences = Vec::new();
+    tier.for_each_query_group_cached(
+        TierQueryRange::default(),
+        &cache,
+        None,
+        Some(work),
+        |entry| {
+            sequences.push(tier.load_group_cached(entry, &cache)?.group_sequence);
+            Ok(())
+        },
+    )
+    .expect("budgeted reader loads all published groups after reopen");
+    assert_eq!(sequences, (0..7).collect::<Vec<_>>());
+}
+
+#[test]
 fn publication_pages_prune_restart_and_reject_stale_writers() {
     let directory = TestDirectory::new("tier-publication");
     let artifact_directory = directory.path.join("sources");

@@ -319,6 +319,7 @@ impl DurableTelemetryStore {
                 engine_config.shard_ids(),
                 sink_config,
                 max_bytes,
+                limits.max_batch_bytes,
             ),
             None => TelemetrySinkFactory::new(engine_config.shard_ids(), sink_config),
         }
