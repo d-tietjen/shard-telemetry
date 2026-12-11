@@ -1,7 +1,10 @@
 //! Status shares authenticated tenant, query admission, physical ownership and response controls.
 
 use super::*;
-use crate::{decode_native_provider_status_request, encode_native_provider_status_response};
+use crate::decode_native_provider_status_request;
+use crate::provider_status::{
+    encode_native_provider_status_response_with_limit, native_provider_status_response_bytes,
+};
 
 pub(super) async fn dispatch_provider_status(
     header: NativeFrameHeader,
@@ -33,6 +36,10 @@ pub(super) async fn dispatch_provider_status(
         Ok(permit) => permit,
         Err(frame) => return frame,
     };
+    let maximum = read.map(BudgetedNativeRead::response_payload_limit);
+    if maximum.is_some_and(|maximum| native_provider_status_response_bytes(&request) > maximum) {
+        return encoding_error_frame(header, NativeResponseEncodingError::Capacity);
+    }
     let query_timeout = read.map_or_else(
         || runtime.query_timeout(),
         |read| {
@@ -42,12 +49,11 @@ pub(super) async fn dispatch_provider_status(
         },
     );
     let work = move || {
-        store
+        let response = store
             .local_provider_status_with_budget(&request, query_timeout)
-            .and_then(|response| {
-                encode_native_provider_status_response(&response)
-                    .map_err(|error| LokiApiError::internal(error.to_string()))
-            })
+            .map_err(|error| store_error_frame(header, error))?;
+        encode_native_provider_status_response_with_limit(&response, maximum)
+            .map_err(|error| encoding_error_frame(header, error))
     };
     let messages = QueryWorkerMessages {
         timeout: "native status deadline exceeded",

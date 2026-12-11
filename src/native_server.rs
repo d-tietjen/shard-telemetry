@@ -22,14 +22,18 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::loki_api::LokiApiError;
-use crate::native_protocol::{NativeEncodedPartitionAppend, encode_native_log_query_matches};
+use crate::native_protocol::{
+    NativeEncodedPartitionAppend, NativeResponseEncodingError, encode_native_log_query_matches,
+    encode_native_log_query_matches_with_limit, encode_native_log_query_result_with_limit,
+    encode_native_metric_query_result_with_limit, encode_native_trace_query_result_with_limit,
+};
 use crate::production::{ReadAdmission, ReadExecutionError};
 use crate::{
     DurableTelemetryStore, MAX_NATIVE_FRAME_BYTES, NATIVE_FRAME_HEADER_BYTES, NativeCapabilities,
     NativeFrame, NativeFrameHeader, NativeOpcode, NativeStatus, NativeTelemetryBatch,
     ProductionRuntime, ServiceState, decode_native_metric_query, decode_native_query,
-    decode_native_trace_query, encode_native_capabilities, encode_native_log_query_result,
-    encode_native_metric_query_result, encode_native_trace_query_result, is_native_telemetry_batch,
+    decode_native_trace_query, encode_native_capabilities, encode_native_metric_query_result,
+    encode_native_trace_query_result, is_native_telemetry_batch,
 };
 
 enum ValidatedNativeAppend {
@@ -221,4 +225,11 @@ struct BudgetedNativeRead {
     admission: Arc<ReadAdmission>,
     _connection_slot: OwnedSemaphorePermit,
     max_response_bytes: usize,
+}
+
+impl BudgetedNativeRead {
+    fn response_payload_limit(&self) -> usize {
+        self.max_response_bytes
+            .saturating_sub(NATIVE_FRAME_HEADER_BYTES)
+    }
 }

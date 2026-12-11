@@ -90,6 +90,19 @@ fn provider_status_codec_bounds_maximum_selection_and_rejects_unproven_claims() 
         .expect("maximum bounded unknown response");
     assert!(encoded.len() <= MAX_PROVIDER_STATUS_RESPONSE_BYTES);
     assert_eq!(
+        native_provider_status_response_bytes(&response.request),
+        encoded.len()
+    );
+    assert_eq!(
+        encode_native_provider_status_response_with_limit(&response, Some(encoded.len()))
+            .expect("fits the exact wire bytes"),
+        encoded,
+    );
+    assert!(matches!(
+        encode_native_provider_status_response_with_limit(&response, Some(encoded.len() - 1)),
+        Err(crate::native_protocol::NativeResponseEncodingError::Capacity)
+    ));
+    assert_eq!(
         decode_native_provider_status_response(&encoded).expect("maximum response decode"),
         response
     );

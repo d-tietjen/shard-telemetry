@@ -1,3 +1,5 @@
+use std::io::{self, Write};
+
 use super::*;
 
 /// Encodes one bounded native metric query.
@@ -19,6 +21,18 @@ pub fn encode_native_metric_query_result(
     points: &[crate::DurableMetricPoint],
 ) -> Result<Vec<u8>, NativeProtocolError> {
     encode_messagepack(METRIC_QUERY_RESULT_MAGIC, points, "metric query result")
+}
+
+pub(crate) fn encode_native_metric_query_result_with_limit(
+    points: &[crate::DurableMetricPoint],
+    maximum: usize,
+) -> Result<Vec<u8>, NativeResponseEncodingError> {
+    encode_bounded_messagepack(
+        METRIC_QUERY_RESULT_MAGIC,
+        points,
+        "metric query result",
+        maximum,
+    )
 }
 
 /// Decodes native metric query results.
@@ -45,6 +59,18 @@ pub fn encode_native_trace_query_result(
     spans: &[crate::DurableSpan],
 ) -> Result<Vec<u8>, NativeProtocolError> {
     encode_messagepack(TRACE_QUERY_RESULT_MAGIC, spans, "trace query result")
+}
+
+pub(crate) fn encode_native_trace_query_result_with_limit(
+    spans: &[crate::DurableSpan],
+    maximum: usize,
+) -> Result<Vec<u8>, NativeResponseEncodingError> {
+    encode_bounded_messagepack(
+        TRACE_QUERY_RESULT_MAGIC,
+        spans,
+        "trace query result",
+        maximum,
+    )
 }
 
 /// Decodes native trace query results.
@@ -87,6 +113,55 @@ pub(super) fn encode_messagepack<T: serde::Serialize + ?Sized>(
         )));
     }
     Ok(payload)
+}
+
+pub(crate) fn encode_bounded_messagepack<T: serde::Serialize + ?Sized>(
+    magic: [u8; 4],
+    value: &T,
+    kind: &str,
+    maximum: usize,
+) -> Result<Vec<u8>, NativeResponseEncodingError> {
+    let maximum = maximum.min(MAX_NATIVE_FRAME_BYTES);
+    if maximum < magic.len() {
+        return Err(NativeResponseEncodingError::Capacity);
+    }
+    // One allocation stays within the existing transport reservation. Keeping
+    // it fixed also avoids temporarily holding an old and a grown buffer.
+    let mut output = BoundedMessagePack {
+        payload: Vec::with_capacity(maximum),
+        maximum,
+        exceeded: false,
+    };
+    output.payload.extend_from_slice(&magic);
+    if let Err(error) = rmp_serde::encode::write(&mut output, value) {
+        return if output.exceeded {
+            Err(NativeResponseEncodingError::Capacity)
+        } else {
+            Err(NativeProtocolError::new(format!("native {kind} encoding failed: {error}")).into())
+        };
+    }
+    Ok(output.payload)
+}
+
+struct BoundedMessagePack {
+    payload: Vec<u8>,
+    maximum: usize,
+    exceeded: bool,
+}
+
+impl Write for BoundedMessagePack {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.maximum - self.payload.len() {
+            self.exceeded = true;
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.payload.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub(super) fn decode_messagepack<T: serde::de::DeserializeOwned>(

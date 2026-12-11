@@ -54,6 +54,15 @@ pub fn encode_native_log_query_result(
     tenant: &str,
     entries: Vec<LokiEntry>,
 ) -> Result<Vec<u8>, NativeProtocolError> {
+    encode_native_log_query_result_with_limit(tenant, entries, None)
+        .map_err(NativeResponseEncodingError::into_protocol)
+}
+
+pub(crate) fn encode_native_log_query_result_with_limit(
+    tenant: &str,
+    entries: Vec<LokiEntry>,
+    maximum: Option<usize>,
+) -> Result<Vec<u8>, NativeResponseEncodingError> {
     validate_tenant(tenant)?;
     let record_count = u32::try_from(entries.len())
         .map_err(|_| NativeProtocolError::new("native batch contains more than u32 records"))?;
@@ -87,7 +96,8 @@ pub fn encode_native_log_query_result(
             if entry.timestamp_unix_nanos < 0 {
                 return Err(NativeProtocolError::new(
                     "negative native log timestamps are unsupported",
-                ));
+                )
+                .into());
             }
             // Move the labels into the grouping key. The old implementation
             // cloned every map before insertion, although only one copy per
@@ -98,9 +108,7 @@ pub fn encode_native_log_query_result(
         streams.into_iter().collect::<Vec<_>>()
     };
     if streams.len() > MAX_STREAMS {
-        return Err(NativeProtocolError::new(
-            "native batch contains too many streams",
-        ));
+        return Err(NativeProtocolError::new("native batch contains too many streams").into());
     }
     let mut streams = streams.into_iter().collect::<Vec<_>>();
     // Keep the wire representation deterministic while using hash lookup for
@@ -128,6 +136,9 @@ pub fn encode_native_log_query_result(
             }
         }
     }
+    if maximum.is_some_and(|maximum| estimated_bytes > maximum.min(MAX_NATIVE_FRAME_BYTES)) {
+        return Err(NativeResponseEncodingError::Capacity);
+    }
     let mut encoded = Vec::with_capacity(estimated_bytes.min(MAX_NATIVE_FRAME_BYTES));
     encoded.extend_from_slice(&LOG_QUERY_RESULT_MAGIC);
     put_u16(&mut encoded, tenant.len(), "tenant")?;
@@ -138,9 +149,7 @@ pub fn encode_native_log_query_result(
 
     for (labels, entries) in streams {
         if labels.len() > MAX_LABELS_PER_STREAM {
-            return Err(NativeProtocolError::new(
-                "native stream contains too many labels",
-            ));
+            return Err(NativeProtocolError::new("native stream contains too many labels").into());
         }
         put_u16(&mut encoded, labels.len(), "label count")?;
         encoded.extend_from_slice(&0_u16.to_le_bytes());
@@ -157,7 +166,8 @@ pub fn encode_native_log_query_result(
             if entry.structured_metadata.len() > MAX_METADATA_PER_ENTRY {
                 return Err(NativeProtocolError::new(
                     "native entry contains too much structured metadata",
-                ));
+                )
+                .into());
             }
             put_u16(
                 &mut encoded,
@@ -176,7 +186,8 @@ pub fn encode_native_log_query_result(
         return Err(NativeProtocolError::new(format!(
             "native batch is {} bytes, exceeding {MAX_NATIVE_FRAME_BYTES}",
             encoded.len()
-        )));
+        ))
+        .into());
     }
     Ok(encoded)
 }
@@ -214,6 +225,15 @@ pub(crate) fn encode_native_log_query_matches(
     tenant: &str,
     matches: Vec<crate::LogMatch>,
 ) -> Result<Vec<u8>, NativeProtocolError> {
+    encode_native_log_query_matches_with_limit(tenant, matches, None)
+        .map_err(NativeResponseEncodingError::into_protocol)
+}
+
+pub(crate) fn encode_native_log_query_matches_with_limit(
+    tenant: &str,
+    matches: Vec<crate::LogMatch>,
+    maximum: Option<usize>,
+) -> Result<Vec<u8>, NativeResponseEncodingError> {
     validate_tenant(tenant)?;
     let record_count = u32::try_from(matches.len())
         .map_err(|_| NativeProtocolError::new("native batch contains more than u32 records"))?;
@@ -241,9 +261,7 @@ pub(crate) fn encode_native_log_query_matches(
             });
     }
     if streams.len() > MAX_STREAMS {
-        return Err(NativeProtocolError::new(
-            "native batch contains too many streams",
-        ));
+        return Err(NativeProtocolError::new("native batch contains too many streams").into());
     }
     let streams = streams.into_iter().collect::<Vec<_>>();
 
@@ -277,6 +295,9 @@ pub(crate) fn encode_native_log_query_matches(
         }
     }
 
+    if maximum.is_some_and(|maximum| estimated_bytes > maximum.min(MAX_NATIVE_FRAME_BYTES)) {
+        return Err(NativeResponseEncodingError::Capacity);
+    }
     let mut encoded = Vec::with_capacity(estimated_bytes.min(MAX_NATIVE_FRAME_BYTES));
     encoded.extend_from_slice(&LOG_QUERY_RESULT_MAGIC);
     put_u16(&mut encoded, tenant.len(), "tenant")?;
@@ -287,9 +308,7 @@ pub(crate) fn encode_native_log_query_matches(
 
     for (NativeStreamKey(labels), entries) in streams {
         if labels.len() > MAX_LABELS_PER_STREAM {
-            return Err(NativeProtocolError::new(
-                "native stream contains too many labels",
-            ));
+            return Err(NativeProtocolError::new("native stream contains too many labels").into());
         }
         put_u16(&mut encoded, labels.len(), "label count")?;
         encoded.extend_from_slice(&0_u16.to_le_bytes());
@@ -310,7 +329,8 @@ pub(crate) fn encode_native_log_query_matches(
             if entry.metadata.len() > MAX_METADATA_PER_ENTRY {
                 return Err(NativeProtocolError::new(
                     "native entry contains too much structured metadata",
-                ));
+                )
+                .into());
             }
             encoded.extend_from_slice(&(entry.metadata.len() as u16).to_le_bytes());
             encoded.extend_from_slice(&0_u16.to_le_bytes());
@@ -329,7 +349,8 @@ pub(crate) fn encode_native_log_query_matches(
         return Err(NativeProtocolError::new(format!(
             "native batch is {} bytes, exceeding {MAX_NATIVE_FRAME_BYTES}",
             encoded.len()
-        )));
+        ))
+        .into());
     }
     Ok(encoded)
 }

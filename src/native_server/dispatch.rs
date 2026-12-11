@@ -374,13 +374,26 @@ pub(super) async fn dispatch(
             }
             drop(payload);
             let tenant = query.tenant.clone();
-            let work = move || match store.query_native_projected(&query)? {
-                Some(matches) => encode_native_log_query_matches(&tenant, matches)
-                    .map_err(|error| LokiApiError::internal(error.to_string())),
-                None => store.query_native(&query).and_then(|entries| {
-                    encode_native_log_query_result(&tenant, entries)
-                        .map_err(|error| LokiApiError::internal(error.to_string()))
-                }),
+            let maximum = read.map(BudgetedNativeRead::response_payload_limit);
+            let work = move || {
+                let projected = store
+                    .query_native_projected(&query)
+                    .map_err(|error| store_error_frame(header, error))?;
+                let encoded = match (projected, maximum) {
+                    (Some(matches), Some(maximum)) => {
+                        encode_native_log_query_matches_with_limit(&tenant, matches, Some(maximum))
+                    }
+                    (Some(matches), None) => {
+                        encode_native_log_query_matches(&tenant, matches).map_err(Into::into)
+                    }
+                    (None, maximum) => {
+                        let entries = store
+                            .query_native(&query)
+                            .map_err(|error| store_error_frame(header, error))?;
+                        encode_native_log_query_result_with_limit(&tenant, entries, maximum)
+                    }
+                };
+                encoded.map_err(|error| encoding_error_frame(header, error))
             };
             let limits = QueryWorkerMessages {
                 timeout: "native query deadline exceeded",
@@ -414,10 +427,8 @@ pub(super) async fn dispatch(
                 );
             }
             drop(payload);
-            if read.is_some_and(|read| {
-                (query.max_bytes as usize).saturating_add(NATIVE_FRAME_HEADER_BYTES)
-                    > read.max_response_bytes
-            }) {
+            let maximum = read.map(BudgetedNativeRead::response_payload_limit);
+            if maximum.is_some_and(|maximum| query.max_bytes as usize > maximum) {
                 return error_frame(
                     header,
                     NativeStatus::TooManyRequests,
@@ -425,10 +436,18 @@ pub(super) async fn dispatch(
                 );
             }
             let work = move || {
-                store.query_native_page(&query).and_then(|page| {
-                    crate::encode_native_log_query_page(page)
-                        .map_err(|error| LokiApiError::internal(error.to_string()))
-                })
+                let page = store
+                    .query_native_page(&query)
+                    .map_err(|error| store_error_frame(header, error))?;
+                let encoded = match maximum {
+                    Some(maximum) => {
+                        crate::native_log_page::encode_native_log_query_page_with_limit(
+                            &page, maximum,
+                        )
+                    }
+                    None => crate::encode_native_log_query_page(page).map_err(Into::into),
+                };
+                encoded.map_err(|error| encoding_error_frame(header, error))
             };
             let limits = QueryWorkerMessages {
                 timeout: "native query deadline exceeded",
@@ -462,16 +481,26 @@ pub(super) async fn dispatch(
                 );
             }
             drop(payload);
-            let work = move || store.query_metrics(&query);
+            let work = move || {
+                store
+                    .query_metrics(&query)
+                    .map_err(|error| store_error_frame(header, error))
+            };
             let limits = QueryWorkerMessages {
                 timeout: "native metric query deadline exceeded",
                 worker: "native metric query",
             };
             match execute_query_worker(header, config, read, query_permit, limits, work).await {
-                Ok(points) => match encode_native_metric_query_result(&points) {
-                    Ok(encoded) => query_ok_frame(header, encoded, config),
-                    Err(error) => error_frame(header, NativeStatus::Internal, &error.to_string()),
-                },
+                Ok(points) => {
+                    let encoded = match read {
+                        Some(read) => encode_native_metric_query_result_with_limit(
+                            &points,
+                            read.response_payload_limit(),
+                        ),
+                        None => encode_native_metric_query_result(&points).map_err(Into::into),
+                    };
+                    encoded_query_frame(header, config, encoded)
+                }
                 Err(frame) => frame,
             }
         }
@@ -498,16 +527,26 @@ pub(super) async fn dispatch(
                 );
             }
             drop(payload);
-            let work = move || store.query_traces(&query);
+            let work = move || {
+                store
+                    .query_traces(&query)
+                    .map_err(|error| store_error_frame(header, error))
+            };
             let limits = QueryWorkerMessages {
                 timeout: "native trace query deadline exceeded",
                 worker: "native trace query",
             };
             match execute_query_worker(header, config, read, query_permit, limits, work).await {
-                Ok(spans) => match encode_native_trace_query_result(&spans) {
-                    Ok(encoded) => query_ok_frame(header, encoded, config),
-                    Err(error) => error_frame(header, NativeStatus::Internal, &error.to_string()),
-                },
+                Ok(spans) => {
+                    let encoded = match read {
+                        Some(read) => encode_native_trace_query_result_with_limit(
+                            &spans,
+                            read.response_payload_limit(),
+                        ),
+                        None => encode_native_trace_query_result(&spans).map_err(Into::into),
+                    };
+                    encoded_query_frame(header, config, encoded)
+                }
                 Err(frame) => frame,
             }
         }
@@ -576,7 +615,7 @@ pub(super) async fn execute_query_worker<T: Send + 'static>(
     read: Option<&BudgetedNativeRead>,
     legacy_permit: Option<OwnedSemaphorePermit>,
     messages: QueryWorkerMessages,
-    work: impl FnOnce() -> Result<T, LokiApiError> + Send + 'static,
+    work: impl FnOnce() -> Result<T, NativeFrame> + Send + 'static,
 ) -> Result<T, NativeFrame> {
     let result = if let Some(read) = read {
         if std::time::Instant::now() >= read.admission.deadline() {
@@ -598,8 +637,7 @@ pub(super) async fn execute_query_worker<T: Send + 'static>(
         }
     };
     match result {
-        Ok(Ok(response)) => Ok(response),
-        Ok(Err(error)) => Err(store_error_frame(header, error)),
+        Ok(response) => response,
         Err(ReadExecutionError::Deadline) => {
             Err(error_frame(header, NativeStatus::Timeout, messages.timeout))
         }
@@ -609,6 +647,28 @@ pub(super) async fn execute_query_worker<T: Send + 'static>(
             &format!("{} worker failed: {error}", messages.worker),
         )),
     }
+}
+
+fn encoded_query_frame(
+    header: NativeFrameHeader,
+    config: &NativeServerConfig,
+    encoded: Result<Vec<u8>, NativeResponseEncodingError>,
+) -> NativeFrame {
+    match encoded {
+        Ok(payload) => query_ok_frame(header, payload, config),
+        Err(error) => encoding_error_frame(header, error),
+    }
+}
+
+pub(super) fn encoding_error_frame(
+    header: NativeFrameHeader,
+    error: NativeResponseEncodingError,
+) -> NativeFrame {
+    let status = match &error {
+        NativeResponseEncodingError::Capacity => NativeStatus::TooManyRequests,
+        NativeResponseEncodingError::Protocol(_) => NativeStatus::Internal,
+    };
+    error_frame(header, status, &error.into_protocol().to_string())
 }
 
 // All callers supply a successfully encoded query-bearing response. Keep the

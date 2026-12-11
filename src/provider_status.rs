@@ -11,6 +11,9 @@ pub use codec::{
     decode_native_provider_status_request, decode_native_provider_status_response,
     encode_native_provider_status_request, encode_native_provider_status_response,
 };
+pub(crate) use codec::{
+    encode_native_provider_status_response_with_limit, native_provider_status_response_bytes,
+};
 #[cfg(test)]
 mod tests;
 
