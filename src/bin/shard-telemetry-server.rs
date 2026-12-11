@@ -584,7 +584,6 @@ async fn run(
                 || OtlpReceiverConfig::default().max_request_bytes,
                 |memory| api_config.max_request_bytes.min(memory.ingest_bytes / 4),
             ),
-            ..OtlpReceiverConfig::default()
         },
     )?
     .with_production(production.clone());
