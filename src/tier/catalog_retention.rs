@@ -200,7 +200,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             owned_objects,
         };
         self.begin_transaction(&transaction)?;
-        let publication = (|| -> TelemetryResult<ObjectMetadata> {
+        let staged = (|| -> TelemetryResult<()> {
             for (key, bytes, expected) in &replacement_objects {
                 let stored = self.store.put_bytes_if_absent(key, bytes)?;
                 verify_object_metadata(&stored, expected, "retained catalog page")?;
@@ -209,16 +209,12 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 .store
                 .put_bytes_if_absent(&pointer.root_key, &root_bytes)?;
             verify_object_metadata(&stored_root, &root_metadata, "retained catalog root")?;
-            self.store.compare_and_swap(
-                &format!("{}/CURRENT", self.namespace),
-                self.current_version.as_deref(),
-                &pointer_bytes,
-            )
+            Ok(())
         })();
-        let current_metadata = match publication {
-            Ok(metadata) => metadata,
-            Err(error) => return Err(self.abort_transaction(&transaction, error)),
-        };
+        if let Err(error) = staged {
+            return Err(self.abort_transaction(&transaction, error));
+        }
+        let current_metadata = self.select_current(&pointer_bytes)?;
         let retired_root = Arc::clone(&self.root);
         self.root = Arc::new(next_root);
         self.current_root_key = Some(pointer.root_key);

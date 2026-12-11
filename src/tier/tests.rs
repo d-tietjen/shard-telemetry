@@ -386,13 +386,36 @@ fn retired_generation_waits_for_its_last_rust_lease() {
 }
 
 #[derive(Debug, Clone)]
-struct FailDeleteOnceStore {
+struct FaultingStore {
     inner: LocalObjectStore,
-    fail_delete: Arc<AtomicBool>,
+    faults: Arc<StoreFaults>,
 }
 
-impl TelemetryObjectStore for FailDeleteOnceStore {
+#[derive(Debug, Default)]
+struct StoreFaults {
+    fail_delete: AtomicBool,
+    fail_page_put: AtomicBool,
+    reject_current_compare: AtomicBool,
+    lose_current_ack: AtomicBool,
+    fail_current_get: AtomicBool,
+}
+
+impl FaultingStore {
+    fn open(path: &Path) -> Self {
+        Self {
+            inner: LocalObjectStore::open(path).expect("object store opens"),
+            faults: Arc::new(StoreFaults::default()),
+        }
+    }
+}
+
+impl TelemetryObjectStore for FaultingStore {
     fn put_bytes_if_absent(&self, key: &str, bytes: &[u8]) -> TelemetryResult<ObjectMetadata> {
+        if key.contains("/pages/") && self.faults.fail_page_put.swap(false, Ordering::Relaxed) {
+            return Err(TelemetryError::ObjectStoreUnavailable(
+                "injected page put failure".into(),
+            ));
+        }
         self.inner.put_bytes_if_absent(key, bytes)
     }
 
@@ -401,6 +424,11 @@ impl TelemetryObjectStore for FailDeleteOnceStore {
     }
 
     fn get(&self, key: &str, max_bytes: u64) -> TelemetryResult<Vec<u8>> {
+        if key.ends_with("/CURRENT") && self.faults.fail_current_get.load(Ordering::Relaxed) {
+            return Err(TelemetryError::ObjectStoreUnavailable(
+                "injected CURRENT readback failure".into(),
+            ));
+        }
         self.inner.get(key, max_bytes)
     }
 
@@ -413,7 +441,7 @@ impl TelemetryObjectStore for FailDeleteOnceStore {
     }
 
     fn delete(&self, key: &str) -> TelemetryResult<()> {
-        if !key.ends_with("/PENDING") && self.fail_delete.swap(false, Ordering::Relaxed) {
+        if !key.ends_with("/PENDING") && self.faults.fail_delete.swap(false, Ordering::Relaxed) {
             return Err(TelemetryError::ObjectStore(
                 "injected exact-key delete failure".into(),
             ));
@@ -427,7 +455,24 @@ impl TelemetryObjectStore for FailDeleteOnceStore {
         expected_version: Option<&str>,
         bytes: &[u8],
     ) -> TelemetryResult<ObjectMetadata> {
-        self.inner.compare_and_swap(key, expected_version, bytes)
+        if key.ends_with("/CURRENT")
+            && self
+                .faults
+                .reject_current_compare
+                .swap(false, Ordering::Relaxed)
+        {
+            return self
+                .inner
+                .compare_and_swap(key, Some("obsolete version"), bytes);
+        }
+        let metadata = self.inner.compare_and_swap(key, expected_version, bytes)?;
+        if key.ends_with("/CURRENT") && self.faults.lose_current_ack.swap(false, Ordering::Relaxed)
+        {
+            return Err(TelemetryError::ObjectStoreUnavailable(
+                "injected lost CURRENT acknowledgement".into(),
+            ));
+        }
+        Ok(metadata)
     }
 }
 
@@ -436,10 +481,7 @@ fn selected_root_replays_exact_retirements_after_delete_failure() {
     let directory = TestDirectory::new("tier-retirement-replay");
     let artifacts = directory.path.join("sources");
     fs::create_dir_all(&artifacts).expect("artifact directory is created");
-    let store = FailDeleteOnceStore {
-        inner: LocalObjectStore::open(directory.path.join("objects")).expect("object store opens"),
-        fail_delete: Arc::new(AtomicBool::new(false)),
-    };
+    let store = FaultingStore::open(&directory.path.join("objects"));
     let config = ObjectTierConfig {
         retirement_grace: std::time::Duration::ZERO,
         ..tier_config(2)
@@ -448,7 +490,7 @@ fn selected_root_replays_exact_retirements_after_delete_failure() {
         .expect("tier opens");
     tier.publish_group(group_source(&artifacts, 0, 0, 1_000))
         .expect("first group publishes");
-    store.fail_delete.store(true, Ordering::Relaxed);
+    store.faults.fail_delete.store(true, Ordering::Relaxed);
     assert!(matches!(
         tier.publish_group(group_source(&artifacts, 1, 10, 2_000)),
         Err(TelemetryError::ObjectStore(_))
@@ -459,6 +501,147 @@ fn selected_root_replays_exact_retirements_after_delete_failure() {
         .expect("selected root replays its exact retirement set");
     assert_eq!(recovered.root().generation, 2);
     assert_eq!(recovered.pending_retired_objects(), 0);
+}
+
+#[test]
+fn publication_and_retention_adopt_current_after_lost_acknowledgement() {
+    let directory = TestDirectory::new("tier-current-lost-ack");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory is created");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let shard = ShardId::new(4);
+    let config = tier_config(2);
+    let mut tier =
+        TelemetryObjectTier::open(store.clone(), shard, partition(), config).expect("tier opens");
+    tier.publish_group(group_source(&artifacts, 0, 0, 1_000))
+        .expect("seed group publishes");
+
+    store.faults.lose_current_ack.store(true, Ordering::Relaxed);
+    tier.publish_group(group_source(&artifacts, 1, 10, 2_000))
+        .expect("publication adopts the selected candidate");
+    assert_eq!(tier.root().generation, 2);
+    assert!(
+        store
+            .head(&tier.pending_key())
+            .expect("PENDING head")
+            .is_none()
+    );
+
+    store.faults.lose_current_ack.store(true, Ordering::Relaxed);
+    let report = tier
+        .retain_since_timestamp(1_500)
+        .expect("retention adopts the selected candidate");
+    assert_eq!(report.retired_groups, 1);
+    assert_eq!(tier.root().generation, 3);
+    assert!(
+        store
+            .head(&tier.pending_key())
+            .expect("PENDING head")
+            .is_none()
+    );
+    drop(tier);
+
+    let recovered = TelemetryObjectTier::open(store, shard, partition(), config)
+        .expect("reopen verifies the selected retention root");
+    let groups = recovered
+        .candidate_groups(TierQueryRange::default())
+        .expect("read selected groups");
+    assert_eq!(groups.len(), 1);
+    let manifest = recovered
+        .load_group(&groups[0])
+        .expect("load retained manifest");
+    assert_eq!(manifest.group_sequence, 1);
+    let index = manifest
+        .artifact(TierArtifactKind::QueryIndex)
+        .expect("retained index");
+    assert_eq!(
+        recovered
+            .read_artifact(index, 1_024)
+            .expect("read retained index"),
+        b"query-index-1"
+    );
+}
+
+#[test]
+fn unconfirmed_current_preserves_candidate_objects_for_reopen() {
+    let directory = TestDirectory::new("tier-current-unconfirmed");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory is created");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let shard = ShardId::new(4);
+    let config = tier_config(2);
+    let mut tier =
+        TelemetryObjectTier::open(store.clone(), shard, partition(), config).expect("tier opens");
+    let pending = tier.pending_key();
+    store.faults.lose_current_ack.store(true, Ordering::Relaxed);
+    store.faults.fail_current_get.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        tier.publish_group(group_source(&artifacts, 0, 0, 1_000)),
+        Err(TelemetryError::ObjectStoreUnavailable(message)) if message == "injected lost CURRENT acknowledgement"
+    ));
+    assert_eq!(tier.root().generation, 0);
+    let transaction: CatalogTransaction = decode_json(
+        &store
+            .get(&pending, config.max_control_object_bytes)
+            .expect("PENDING still exists"),
+        "PENDING",
+    )
+    .expect("decode pending transaction");
+    for key in transaction.owned_objects {
+        assert!(store.head(&key).expect("candidate object head").is_some());
+    }
+    drop(tier);
+
+    store
+        .faults
+        .fail_current_get
+        .store(false, Ordering::Relaxed);
+    let recovered = TelemetryObjectTier::open(store.clone(), shard, partition(), config)
+        .expect("startup recognizes the committed PENDING");
+    assert_eq!(recovered.root().generation, 1);
+    assert!(store.head(&pending).expect("PENDING head").is_none());
+    let groups = recovered
+        .candidate_groups(TierQueryRange::default())
+        .expect("read selected groups");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        recovered
+            .load_group(&groups[0])
+            .expect("read selected manifest")
+            .group_sequence,
+        0
+    );
+}
+
+#[test]
+fn pre_current_stage_failure_cleans_up_but_failed_current_compare_keeps_pending() {
+    let directory = TestDirectory::new("tier-current-stage-failure");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory is created");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let mut tier =
+        TelemetryObjectTier::open(store.clone(), ShardId::new(4), partition(), tier_config(2))
+            .expect("tier opens");
+    let source = group_source(&artifacts, 0, 0, 1_000);
+    let pending = tier.pending_key();
+    store.faults.fail_page_put.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        tier.publish_group(source.clone()),
+        Err(TelemetryError::ObjectStoreUnavailable(_))
+    ));
+    assert!(store.head(&pending).expect("PENDING head").is_none());
+    assert_eq!(tier.root().generation, 0);
+
+    store
+        .faults
+        .reject_current_compare
+        .store(true, Ordering::Relaxed);
+    assert!(matches!(
+        tier.publish_group(source),
+        Err(TelemetryError::StaleCatalog { .. })
+    ));
+    assert!(store.head(&pending).expect("PENDING head").is_some());
+    assert_eq!(tier.root().generation, 0);
 }
 
 #[test]

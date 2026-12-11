@@ -433,6 +433,48 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         Ok(())
     }
 
+    pub(super) fn select_current(&self, candidate: &[u8]) -> TelemetryResult<ObjectMetadata> {
+        let key = format!("{}/CURRENT", self.namespace);
+        match self
+            .store
+            .compare_and_swap(&key, self.current_version.as_deref(), candidate)
+        {
+            Ok(metadata) => Ok(metadata),
+            Err(error) => {
+                // The provider may have installed CURRENT before losing the response.
+                // Preserve PENDING and all candidate objects unless selection is proven.
+                match self.read_selected_candidate(&key, candidate) {
+                    Ok(Some(metadata)) => Ok(metadata),
+                    _ => Err(error),
+                }
+            }
+        }
+    }
+
+    fn read_selected_candidate(
+        &self,
+        key: &str,
+        candidate: &[u8],
+    ) -> TelemetryResult<Option<ObjectMetadata>> {
+        let Some(before) = self.store.head(key)? else {
+            return Ok(None);
+        };
+        if before.version_token.is_empty()
+            || u64::try_from(candidate.len()).ok() != Some(before.bytes)
+        {
+            return Ok(None);
+        }
+        let selected = self.store.get(key, before.bytes)?;
+        if selected.as_slice() != candidate {
+            return Ok(None);
+        }
+        verify_bytes_metadata(&selected, &before, "catalog CURRENT readback")?;
+        // GET supplies bytes only. Bracket it with matching metadata so the
+        // version adopted for future writes belongs to these exact bytes.
+        let after = self.store.head(key)?;
+        Ok(after.filter(|metadata| metadata == &before))
+    }
+
     pub(super) fn pending_key(&self) -> String {
         format!("{}/PENDING", self.namespace)
     }
