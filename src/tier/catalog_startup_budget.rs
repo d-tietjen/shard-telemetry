@@ -200,7 +200,7 @@ fn refused(context: &str, max_bytes: usize) -> TelemetryError {
     ))
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct CountedArray(usize);
 
 impl<'de> Deserialize<'de> for CountedArray {

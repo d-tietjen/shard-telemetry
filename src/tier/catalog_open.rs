@@ -201,7 +201,7 @@ impl CatalogStartup {
             &self.store,
             &artifact.object_key,
             artifact.bytes,
-            tier.config.max_group_payload_bytes,
+            tier.config.max_control_object_bytes,
             "metric recovery index",
         )?;
         verify_expected_object(&bytes, artifact.bytes, &artifact.checksum, "group artifact")?;
@@ -605,7 +605,17 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let committed_version =
             self.recover_pending_from_head(&pending_key, metadata, None, true)?;
         if committed_version.is_none() {
-            self.deferred_selection = None;
+            if self.deferred_selection.is_some() {
+                // Another opener may have removed PENDING after observing a
+                // late commit. Absence of PENDING cannot settle CURRENT.
+                self.reconcile_deferred_selection()?;
+                if self.deferred_selection.is_some() {
+                    self.verify_current_pointer()?;
+                    return Err(TelemetryError::ObjectStoreUnavailable(
+                        "catalog CURRENT selection remains unconfirmed".into(),
+                    ));
+                }
+            }
             if let Some(reservation) = &mut self.recovery_reservation {
                 reservation.settle(false)?;
             }
@@ -704,7 +714,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     }
 
     pub(super) fn abort_transaction(
-        &self,
+        &mut self,
         transaction: &CatalogTransaction,
         primary: TelemetryError,
     ) -> TelemetryError {
@@ -718,6 +728,12 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         }
         if cleanup_error.is_none()
             && let Err(error) = self.store.delete(&self.pending_key())
+        {
+            cleanup_error = Some(error);
+        }
+        if cleanup_error.is_none()
+            && let Some(reservation) = &mut self.recovery_reservation
+            && let Err(error) = reservation.settle(false)
         {
             cleanup_error = Some(error);
         }

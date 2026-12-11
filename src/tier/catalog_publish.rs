@@ -252,6 +252,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                             "metric publication has no recovery index".into(),
                         )
                     })?;
+                if index.bytes > self.config.max_control_object_bytes {
+                    return Err(TelemetryError::ObjectStoreUnavailable(
+                        "metric recovery index exceeds the configured catalog object limit".into(),
+                    ));
+                }
                 Some(RecoveryCharge::metric(
                     &page_bytes,
                     &manifest_bytes,
