@@ -2,6 +2,7 @@ use std::sync::atomic::AtomicUsize;
 
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 
+use super::catalog_startup_budget::CatalogRecoveryBudget;
 use super::*;
 
 const MAX_STARTUP_PROBES: usize = 16;
@@ -14,6 +15,7 @@ type OpenedCatalog = (
 pub(crate) struct CatalogStartup {
     store: SharedTelemetryObjectStore,
     pool: Option<ThreadPool>,
+    recovery: Option<CatalogRecoveryBudget>,
     requests: AtomicUsize,
     active: AtomicUsize,
     peak: AtomicUsize,
@@ -39,10 +41,20 @@ impl CatalogStartup {
         Ok(Self {
             store,
             pool,
+            recovery: None,
             requests: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
         })
+    }
+
+    pub(crate) fn with_recovery_limit(
+        mut self,
+        max_bytes: usize,
+        namespaces: usize,
+    ) -> TelemetryResult<Self> {
+        self.recovery = Some(CatalogRecoveryBudget::new(max_bytes, namespaces)?);
+        Ok(self)
     }
 
     fn head(&self, key: &str) -> TelemetryResult<Option<ObjectMetadata>> {
@@ -94,10 +106,78 @@ impl CatalogStartup {
                     config,
                     namespace,
                     head,
+                    self.recovery.as_ref(),
                 )?;
                 Ok((partition, tier))
             }))
     }
+
+    pub(crate) fn metric_recovery_state(
+        &self,
+        tier: &TelemetryObjectTier<SharedTelemetryObjectStore>,
+        cache: &SsdObjectCache,
+    ) -> TelemetryResult<Option<Vec<u8>>> {
+        let Some(recovery) = &self.recovery else {
+            let Some(entry) = tier.latest_group_cached(cache)? else {
+                return Ok(None);
+            };
+            let manifest = tier.load_group_cached(&entry, cache)?;
+            let artifact = manifest
+                .artifact(TierArtifactKind::QueryIndex)
+                .ok_or_else(missing_metric_recovery_index)?;
+            let bytes =
+                tier.read_artifact_cached(artifact, tier.config.max_group_payload_bytes, cache)?;
+            return decode_signal_recovery_state(&bytes, TelemetrySignal::Metrics).map(Some);
+        };
+        let Some(reference) = tier.root.pages.last() else {
+            return Ok(None);
+        };
+        let entry = {
+            let bytes = recovery.read_control(
+                &self.store,
+                &reference.page_key,
+                reference.page_bytes,
+                tier.config.max_control_object_bytes,
+                "catalog page",
+            )?;
+            recovery.check_json(&bytes, "catalog page")?;
+            tier.decode_page(reference, &bytes)?.groups.pop()
+        };
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let artifact = {
+            let bytes = recovery.read_control(
+                &self.store,
+                &entry.manifest_key,
+                entry.manifest_bytes,
+                tier.config.max_control_object_bytes,
+                "group manifest",
+            )?;
+            recovery.check_json(&bytes, "group manifest")?;
+            tier.decode_group(&entry, &bytes)?
+                .artifacts
+                .into_iter()
+                .find(|artifact| artifact.kind == TierArtifactKind::QueryIndex)
+                .ok_or_else(missing_metric_recovery_index)?
+        };
+        let bytes = recovery.read_control(
+            &self.store,
+            &artifact.object_key,
+            artifact.bytes,
+            tier.config.max_group_payload_bytes,
+            "metric recovery index",
+        )?;
+        verify_expected_object(&bytes, artifact.bytes, &artifact.checksum, "group artifact")?;
+        let state = decode_signal_recovery_state(&bytes, TelemetrySignal::Metrics)?;
+        drop(bytes);
+        recovery.retain_metric_accumulators(&state)?;
+        Ok(Some(state))
+    }
+}
+
+fn missing_metric_recovery_index() -> TelemetryError {
+    TelemetryError::CorruptTier("metric group has no recovery index".into())
 }
 
 enum CatalogHead {
@@ -133,7 +213,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         config.validate()?;
         let namespace = catalog_namespace(shard_id, partition);
         let head = CatalogHead::read(&namespace, |key| store.head(key))?;
-        Self::open_from_head(store, shard_id, partition, config, namespace, head)
+        Self::open_from_head(store, shard_id, partition, config, namespace, head, None)
     }
 
     fn open_from_head(
@@ -143,6 +223,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         config: ObjectTierConfig,
         namespace: String,
         head: CatalogHead,
+        recovery: Option<&CatalogRecoveryBudget>,
     ) -> TelemetryResult<Self> {
         let current_metadata = match head {
             CatalogHead::Published(current) => current,
@@ -158,7 +239,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     current_version: None,
                     retired_leases: HashMap::new(),
                 };
-                tier.recover_pending_from_head(&tier.pending_key(), pending)?;
+                if let Some(recovery) = recovery {
+                    recovery.retain_root(&tier)?;
+                }
+                tier.recover_pending_from_head(&tier.pending_key(), pending, recovery)?;
                 return Ok(tier);
             }
         };
@@ -168,18 +252,44 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 "catalog CURRENT pointer exceeds its read limit".into(),
             ));
         }
-        let pointer_bytes = store.get(&current_key, POINTER_READ_LIMIT)?;
+        let pointer_bytes = match recovery {
+            Some(recovery) => recovery.read_control(
+                &store,
+                &current_key,
+                current_metadata.bytes,
+                POINTER_READ_LIMIT,
+                "catalog CURRENT",
+            )?,
+            None => store.get(&current_key, POINTER_READ_LIMIT)?,
+        };
         verify_bytes_metadata(&pointer_bytes, &current_metadata, "catalog CURRENT")?;
+        if let Some(recovery) = recovery {
+            recovery.check_json(&pointer_bytes, "catalog CURRENT")?;
+        }
         let pointer: CatalogPointer = decode_json(&pointer_bytes, "catalog CURRENT")?;
+        drop(pointer_bytes);
         pointer.validate()?;
-        let root_bytes = store.get(&pointer.root_key, config.max_control_object_bytes)?;
+        let root_bytes = match recovery {
+            Some(recovery) => recovery.read_control(
+                &store,
+                &pointer.root_key,
+                pointer.root_bytes,
+                config.max_control_object_bytes,
+                "catalog root",
+            )?,
+            None => store.get(&pointer.root_key, config.max_control_object_bytes)?,
+        };
         verify_expected_object(
             &root_bytes,
             pointer.root_bytes,
             &pointer.root_checksum,
             "catalog root",
         )?;
+        if let Some(recovery) = recovery {
+            recovery.check_json(&root_bytes, "catalog root")?;
+        }
         let root: CatalogRoot = decode_json(&root_bytes, "catalog root")?;
+        drop(root_bytes);
         root.validate(shard_id, partition)?;
         if root.generation != pointer.generation {
             return Err(TelemetryError::CorruptTier(
@@ -203,7 +313,25 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             current_version: Some(current_metadata.version_token),
             retired_leases: HashMap::new(),
         };
-        tier.recover_pending_transaction()?;
+        if let Some(recovery) = recovery {
+            recovery.retain_root(&tier)?;
+        }
+        let pending_key = tier.pending_key();
+        let pending = tier.store.head(&pending_key)?;
+        tier.recover_pending_from_head(&pending_key, pending, recovery)?;
+        if let Some(recovery) = recovery
+            && !tier.root.retired_objects.is_empty()
+        {
+            recovery.check(
+                tier.root
+                    .retired_objects
+                    .len()
+                    .saturating_mul(2)
+                    .max(4)
+                    .saturating_mul(std::mem::size_of::<RetiredObject>()),
+                "catalog retirement scratch",
+            )?;
+        }
         tier.reclaim_retired_objects()?;
         Ok(tier)
     }
@@ -317,13 +445,14 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     pub(super) fn recover_pending_transaction(&mut self) -> TelemetryResult<()> {
         let pending_key = self.pending_key();
         let metadata = self.store.head(&pending_key)?;
-        self.recover_pending_from_head(&pending_key, metadata)
+        self.recover_pending_from_head(&pending_key, metadata, None)
     }
 
     fn recover_pending_from_head(
         &self,
         pending_key: &str,
         metadata: Option<ObjectMetadata>,
+        recovery: Option<&CatalogRecoveryBudget>,
     ) -> TelemetryResult<()> {
         let Some(metadata) = metadata else {
             return Ok(());
@@ -333,11 +462,24 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 "catalog PENDING transaction exceeds its read limit".into(),
             ));
         }
-        let bytes = self
-            .store
-            .get(pending_key, self.config.max_control_object_bytes)?;
+        let bytes = match recovery {
+            Some(recovery) => recovery.read_control(
+                &self.store,
+                pending_key,
+                metadata.bytes,
+                self.config.max_control_object_bytes,
+                "catalog PENDING transaction",
+            )?,
+            None => self
+                .store
+                .get(pending_key, self.config.max_control_object_bytes)?,
+        };
         verify_bytes_metadata(&bytes, &metadata, "catalog PENDING transaction")?;
+        if let Some(recovery) = recovery {
+            recovery.check_json(&bytes, "catalog PENDING transaction")?;
+        }
         let transaction: CatalogTransaction = decode_json(&bytes, "catalog PENDING transaction")?;
+        drop(bytes);
         transaction.validate(&self.namespace, self.max_transaction_objects())?;
 
         let committed = self.current_root_key.as_deref()

@@ -194,7 +194,7 @@ pub(super) fn build_loki_router(
 
 pub(super) async fn production_gate(
     State(state): State<ApiState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let Some(runtime) = state.production.as_ref() else {
@@ -233,6 +233,18 @@ pub(super) async fn production_gate(
     let Some(_http_permit) = runtime.try_http_class(write_path) else {
         return LokiApiError::too_many_requests("HTTP concurrency limit exceeded").into_response();
     };
+    let ingest_buffer = if write_path && path != "/flush" {
+        match runtime.try_ingest_buffer() {
+            Ok(buffer) => buffer,
+            Err(ServiceState::Ready) => {
+                return LokiApiError::too_many_requests("ingress staging capacity exceeded")
+                    .into_response();
+            }
+            Err(_) => return LokiApiError::unavailable("ingestion is unavailable").into_response(),
+        }
+    } else {
+        None
+    };
     let query_path = analytics
         || path.starts_with("/loki/api/v1/query")
         || path.starts_with("/loki/api/v1/label")
@@ -243,6 +255,9 @@ pub(super) async fn production_gate(
         || path.starts_with("/api/prom/query")
         || path.starts_with("/api/prom/label")
         || path.starts_with("/api/prom/series");
+    if let Some(buffer) = ingest_buffer {
+        request.extensions_mut().insert(buffer);
+    }
     let (_query_permit, admission) = if query_path {
         let (query_permit, admission) = if runtime.has_read_memory_budget() {
             (None, runtime.try_budgeted_read())

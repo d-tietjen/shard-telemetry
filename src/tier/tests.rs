@@ -606,6 +606,94 @@ fn startup_catalog_probes_preserve_transaction_selected_after_probe() {
 }
 
 #[test]
+fn populated_catalogs_share_the_startup_recovery_allowance() {
+    let directory = TestDirectory::new("tier-startup-recovery-allowance");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory");
+    let store = LocalObjectStore::open(directory.path.join("objects")).expect("object store");
+    let shard = ShardId::new(0);
+    let partitions = [
+        TopicPartition::new(TopicId::new(91), LogicalPartitionId::new(2)),
+        partition(),
+    ];
+    let config = tier_config(2);
+    let expected = partitions.map(|partition| {
+        let mut writer = TelemetryObjectTier::open(store.clone(), shard, partition, config)
+            .expect("open an empty catalog");
+        let source = group_source(&artifacts, 0, 0, 1_000);
+        let payload = source
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == TierArtifactKind::PayloadPack)
+            .expect("fixture payload");
+        let expected_payload = vec![partition.partition_id.get() as u8; 32];
+        write_test_file(&payload.path, &expected_payload);
+        writer
+            .publish_group(source)
+            .expect("publish the root and its group");
+        (writer.root().clone(), expected_payload)
+    });
+    let recover = |partitions_to_open: &[TopicPartition], bytes| {
+        let startup = CatalogStartup::new(store.clone().into(), partitions.len())?
+            .with_recovery_limit(bytes, partitions.len())?;
+        let mut catalogs = Vec::new();
+        for partition in partitions_to_open {
+            for opened in startup.open(shard, std::slice::from_ref(partition), config)? {
+                catalogs.push(opened?);
+            }
+        }
+        Ok::<_, TelemetryError>(catalogs)
+    };
+    // Find the single-root boundary using the real catalog reader so the proof
+    // is independent of compiler-specific Rust layouts and allocator rounding.
+    let mut lower = 0;
+    let mut upper = 64 * 1024;
+    for partition in &partitions {
+        assert!(recover(std::slice::from_ref(partition), upper).is_ok());
+    }
+    while upper - lower > 1 {
+        let middle = (upper + lower) / 2;
+        if partitions
+            .iter()
+            .all(|partition| recover(std::slice::from_ref(partition), middle).is_ok())
+        {
+            upper = middle;
+        } else {
+            lower = middle;
+        }
+    }
+    for partition in &partitions {
+        assert!(recover(std::slice::from_ref(partition), upper).is_ok());
+    }
+    let error =
+        recover(&partitions, upper).expect_err("both populated roots exceed this allowance");
+    assert!(
+        matches!(error, TelemetryError::InvalidConfiguration(message)
+        if message.contains("catalog startup recovery allowance"))
+    );
+
+    let catalogs = recover(&partitions, 64 * 1024).expect("both catalogs fit a larger allowance");
+    for ((partition, catalog), (root, payload)) in catalogs.into_iter().zip(expected) {
+        assert_eq!(catalog.root(), &root);
+        assert_eq!(catalog.partition, partition);
+        let selected = catalog
+            .latest_group()
+            .expect("catalog page")
+            .expect("published group");
+        let manifest = catalog.load_group(&selected).expect("published manifest");
+        let artifact = manifest
+            .artifact(TierArtifactKind::PayloadPack)
+            .expect("published payload");
+        assert_eq!(
+            catalog
+                .read_artifact(artifact, 32)
+                .expect("exact payload readback"),
+            payload
+        );
+    }
+}
+
+#[test]
 fn retention_relinquishes_only_catalog_owned_exact_keys() {
     let directory = TestDirectory::new("tier-retention-ownership");
     let artifacts = directory.path.join("sources");

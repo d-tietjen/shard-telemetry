@@ -6,7 +6,23 @@ impl TelemetrySinkFactory {
         shard_ids: impl IntoIterator<Item = ShardId>,
         config: OtlpSinkConfig,
     ) -> TelemetryResult<Self> {
-        Self::new_with_optional_dictionary_catalog(shard_ids, config, None, None)
+        Self::new_with_optional_dictionary_catalog(shard_ids, config, None, None, None)
+    }
+
+    pub(crate) fn new_with_catalog_recovery_limit(
+        shard_ids: impl IntoIterator<Item = ShardId>,
+        config: OtlpSinkConfig,
+        max_bytes: usize,
+    ) -> TelemetryResult<Self> {
+        let shard_ids = shard_ids.into_iter().collect::<Vec<_>>();
+        let shards = shard_ids.len();
+        Self::new_with_optional_dictionary_catalog(
+            shard_ids,
+            config,
+            None,
+            None,
+            Some((shards, max_bytes)),
+        )
     }
 
     /// Creates a sink factory whose stripe workers adopt immutable dictionary
@@ -20,6 +36,7 @@ impl TelemetrySinkFactory {
             shard_ids,
             config,
             Some(dictionary_catalog),
+            None,
             None,
         )
     }
@@ -36,6 +53,7 @@ impl TelemetrySinkFactory {
             config,
             Some(trainer.catalog()),
             Some(trainer.observer()),
+            None,
         )
     }
 
@@ -44,6 +62,7 @@ impl TelemetrySinkFactory {
         config: OtlpSinkConfig,
         dictionary_catalog: Option<Arc<DictionaryCatalog>>,
         realtime_dictionary: Option<RealtimeDictionaryObserver>,
+        catalog_recovery: Option<(usize, usize)>,
     ) -> TelemetryResult<Self> {
         config.validate()?;
         let mut available = HashMap::new();
@@ -54,7 +73,20 @@ impl TelemetrySinkFactory {
         let catalog_startup = config
             .object_tier
             .as_ref()
-            .map(|tier| CatalogStartup::new(tier.store.clone(), tier.partitions.len()))
+            .map(|tier| {
+                let startup = CatalogStartup::new(tier.store.clone(), tier.partitions.len())?;
+                match catalog_recovery {
+                    Some((shards, max_bytes)) => {
+                        let namespaces = shards.checked_mul(tier.partitions.len()).ok_or(
+                            TelemetryError::InvalidConfig(
+                                "catalog recovery topology exceeds the address space",
+                            ),
+                        )?;
+                        startup.with_recovery_limit(max_bytes, namespaces)
+                    }
+                    None => Ok(startup),
+                }
+            })
             .transpose()?;
         let tier_caches = config
             .object_tier

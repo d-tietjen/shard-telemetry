@@ -82,7 +82,52 @@ impl DurableTelemetryStore {
         limits: DurableTelemetryLimits,
         s3_publication_limits: Option<crate::S3ObjectStorePublicationLimits>,
     ) -> Result<Self, LokiApiError> {
+        Self::open_configured(
+            config,
+            object_tier_config,
+            limits,
+            s3_publication_limits,
+            None,
+        )
+    }
+
+    /// Opens an immutable tier with an aggregate catalog startup allowance.
+    ///
+    /// The allowance covers retained catalog allocations and the serialized
+    /// and decoded working set used during catalog and metric recovery.
+    pub fn open_with_catalog_recovery_limit(
+        config: DurableTelemetryConfig,
+        object_tier_config: ObjectTierConfig,
+        limits: DurableTelemetryLimits,
+        s3_publication_limits: Option<crate::S3ObjectStorePublicationLimits>,
+        catalog_recovery_bytes: usize,
+    ) -> Result<Self, LokiApiError> {
+        Self::open_configured(
+            config,
+            object_tier_config,
+            limits,
+            s3_publication_limits,
+            Some(catalog_recovery_bytes),
+        )
+    }
+
+    fn open_configured(
+        config: DurableTelemetryConfig,
+        object_tier_config: ObjectTierConfig,
+        limits: DurableTelemetryLimits,
+        s3_publication_limits: Option<crate::S3ObjectStorePublicationLimits>,
+        catalog_recovery_bytes: Option<usize>,
+    ) -> Result<Self, LokiApiError> {
         config.validate()?;
+        if catalog_recovery_bytes == Some(0)
+            || (catalog_recovery_bytes.is_some()
+                && config.object_store_directory.is_none()
+                && config.s3_object_store.is_none())
+        {
+            return Err(LokiApiError::configuration(
+                "catalog recovery requires a positive allowance and an immutable object tier",
+            ));
+        }
         if s3_publication_limits.is_some() && config.s3_object_store.is_none() {
             return Err(LokiApiError::configuration(
                 "an S3 publication reserve requires an S3 object tier",
@@ -269,10 +314,16 @@ impl DurableTelemetryStore {
         if limits.native_query_work.is_some() {
             sink_config.queue_slots = limits.queue_slots_per_shard;
         }
-        let factory = Arc::new(
-            TelemetrySinkFactory::new(engine_config.shard_ids(), sink_config)
-                .map_err(|error| LokiApiError::internal(error.to_string()))?,
-        );
+        let factory = match catalog_recovery_bytes {
+            Some(max_bytes) => TelemetrySinkFactory::new_with_catalog_recovery_limit(
+                engine_config.shard_ids(),
+                sink_config,
+                max_bytes,
+            ),
+            None => TelemetrySinkFactory::new(engine_config.shard_ids(), sink_config),
+        }
+        .map(Arc::new)
+        .map_err(|error| LokiApiError::internal(error.to_string()))?;
         let service = factory.service();
         let sink_options = DurableSinkOptions {
             worker_count: durable_sink_worker_count(

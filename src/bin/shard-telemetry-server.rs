@@ -167,6 +167,8 @@ struct StandaloneRamPlan {
     ingest_bytes: usize,
     query_bytes: usize,
     bytes_per_read: u32,
+    http_ingest_slots: usize,
+    max_http_request_bytes: usize,
     publication_limits: Option<S3ObjectStorePublicationLimits>,
     recovery_bytes: usize,
     max_control_object_bytes: usize,
@@ -232,11 +234,18 @@ impl StandaloneRamPlan {
         // that complete store-wide working set before admitting a read.
         let bytes_per_read = u32::try_from(engine_bytes / 16 * 3)
             .map_err(|_| "--max-ram-bytes exceeds the supported single-read allowance")?;
+        // Native input and output use half the ingress allowance. Bound the
+        // staged HTTP and gRPC wire sizes with room for decompression and decode.
+        let http_ingest_slots = arguments.max_ingest_in_flight.clamp(1, 4);
+        let max_http_request_bytes =
+            (ingest_bytes / 16 / http_ingest_slots).min(HTTP_REQUEST_BYTES);
         Ok(Some(Self {
             engine_bytes,
             ingest_bytes,
             query_bytes,
             bytes_per_read,
+            http_ingest_slots,
+            max_http_request_bytes,
             publication_limits,
             recovery_bytes,
             max_control_object_bytes,
@@ -416,9 +425,9 @@ async fn run(
                 Arc::clone(&lifecycle),
             )?;
             let runtime = match memory {
-                Some(memory) => {
-                    runtime.with_read_memory_budget(memory.query_bytes, memory.bytes_per_read)?
-                }
+                Some(memory) => runtime
+                    .with_read_memory_budget(memory.query_bytes, memory.bytes_per_read)?
+                    .with_ingest_buffer_slots(memory.http_ingest_slots)?,
                 None => runtime,
             };
             Some(Arc::new(runtime))
@@ -536,18 +545,25 @@ async fn run(
     let listener = tokio::net::TcpListener::bind(arguments.listen).await?;
     let native_listener = tokio::net::TcpListener::bind(arguments.native_listen).await?;
     let otlp_http_listener = tokio::net::TcpListener::bind(arguments.otlp_http_listen).await?;
-    let store = Arc::new(DurableTelemetryStore::open_with_storage_limits(
-        store_config,
-        object_tier_config,
-        storage_limits,
-        memory.and_then(|memory| memory.publication_limits),
-    )?);
+    let store = Arc::new(match memory {
+        Some(memory) => DurableTelemetryStore::open_with_catalog_recovery_limit(
+            store_config,
+            object_tier_config,
+            storage_limits,
+            memory.publication_limits,
+            memory.recovery_bytes,
+        )?,
+        None => DurableTelemetryStore::open_with_object_tier_config_and_local_limits(
+            store_config,
+            object_tier_config,
+            storage_limits,
+        )?,
+    });
     let api_config = LokiApiConfig {
         default_tenant: Arc::from(arguments.default_tenant.as_str()),
         max_query_limit: arguments.max_query_limit,
-        max_request_bytes: memory.map_or(HTTP_REQUEST_BYTES, |memory| {
-            HTTP_REQUEST_BYTES.min(memory.ingest_bytes / 4)
-        }),
+        max_request_bytes: memory
+            .map_or(HTTP_REQUEST_BYTES, |memory| memory.max_http_request_bytes),
     };
     let logical_partitions = u16::try_from(arguments.tenant_partitions)
         .ok()
@@ -582,7 +598,7 @@ async fn run(
             wait_for_index: true,
             max_request_bytes: memory.map_or_else(
                 || OtlpReceiverConfig::default().max_request_bytes,
-                |memory| api_config.max_request_bytes.min(memory.ingest_bytes / 4),
+                |memory| memory.max_http_request_bytes,
             ),
         },
     )?
@@ -593,6 +609,10 @@ async fn run(
         PrometheusApiConfig {
             tenant: Arc::from(arguments.default_tenant.as_str()),
             logical_partitions,
+            max_request_bytes: memory.map_or_else(
+                || PrometheusApiConfig::default().max_request_bytes,
+                |memory| memory.max_http_request_bytes,
+            ),
             ..PrometheusApiConfig::default()
         },
     )?

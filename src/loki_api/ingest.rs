@@ -49,11 +49,12 @@ pub(super) struct ProtoLabelPair {
 
 pub(super) async fn push_logs(
     State(state): State<ApiState>,
+    buffer: Option<axum::Extension<crate::production::IngestBufferAdmission>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, LokiApiError> {
     let source_bytes = body.len();
-    let _ingest_permit = production_ingest_permit(&state, source_bytes)?;
+    let ingest_permit = production_ingest_permit(&state, source_bytes)?;
     let tenant = tenant(&headers, &state.config);
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -62,10 +63,18 @@ pub(super) async fn push_logs(
     let json = content_type.starts_with("application/json");
     let store = Arc::clone(&state.store);
     let durable_tenant = tenant.clone();
+    let request_limit = state.config.max_request_bytes;
     let entries = tokio::task::spawn_blocking(move || {
+        let staging = buffer.is_some();
+        let _admission = (ingest_permit, buffer);
         let entries = if json {
             decode_json_push(&body)?
         } else {
+            if staging && snap::raw::decompress_len(&body).is_ok_and(|len| len > request_limit) {
+                return Err(LokiApiError::bad_request(
+                    "decompressed push exceeds the configured request limit",
+                ));
+            }
             decode_protobuf_push(&body)?
         };
         store.push(&durable_tenant, entries.clone())?;
@@ -170,15 +179,17 @@ pub(super) fn parse_metadata(value: &Value) -> Result<BTreeMap<String, String>, 
 
 pub(super) async fn push_otlp(
     State(state): State<ApiState>,
+    buffer: Option<axum::Extension<crate::production::IngestBufferAdmission>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, LokiApiError> {
     let source_bytes = body.len();
-    let _ingest_permit = production_ingest_permit(&state, source_bytes)?;
+    let ingest_permit = production_ingest_permit(&state, source_bytes)?;
     let tenant = tenant(&headers, &state.config);
     let store = Arc::clone(&state.store);
     let durable_tenant = tenant.clone();
     let entries = tokio::task::spawn_blocking(move || {
+        let _admission = (ingest_permit, buffer);
         let events = crate::OtlpLogDecoder
             .decode(&body)
             .map_err(|error| LokiApiError::bad_request(error.to_string()))?;

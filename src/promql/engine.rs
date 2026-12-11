@@ -662,7 +662,7 @@ impl PromqlEngine {
                 "min_over_time" => values.reduce(f64::min).unwrap_or(f64::NAN),
                 "max_over_time" => values.reduce(f64::max).unwrap_or(f64::NAN),
                 "count_over_time" => values.len() as f64,
-                "last_over_time" => values.last().unwrap_or(f64::NAN),
+                "last_over_time" => series.samples.last().map_or(f64::NAN, |(_, value)| *value),
                 "present_over_time" => f64::from(!series.samples.is_empty()),
                 "changes" => series
                     .samples

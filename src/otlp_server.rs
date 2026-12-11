@@ -5,8 +5,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::body::to_bytes;
+use axum::extract::{Request as HttpRequest, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -31,8 +31,10 @@ use rayon::prelude::*;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tonic::codec::CompressionEncoding;
+use tonic::service::interceptor::InterceptedService;
 use tonic::{Request, Response as GrpcResponse, Status};
 
+use crate::production::IngestBufferAdmission;
 use crate::{
     DurableTelemetryStore, NativePartitionAppend, OtlpLogDecoder, OtlpTelemetryDecoder,
     ProductionRuntime, ServiceState, ShardTelemetryConfig, TelemetryError, TelemetryResult,
@@ -334,10 +336,63 @@ impl OtlpIngestService {
         })
     }
 
+    fn reserve_ingest_buffer(&self) -> Result<Option<IngestBufferAdmission>, StatusCode> {
+        let Some(runtime) = &self.production else {
+            return Ok(None);
+        };
+        runtime.try_ingest_buffer().map_err(|state| {
+            if state == ServiceState::Ready {
+                StatusCode::TOO_MANY_REQUESTS
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        })
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn admit_grpc_body(&self, mut request: Request<()>) -> Result<Request<()>, Status> {
+        self.authorize_grpc(&request)?;
+        if let Some(admission) = self
+            .reserve_ingest_buffer()
+            .map_err(grpc_admission_status)?
+        {
+            request.extensions_mut().insert(admission);
+        }
+        Ok(request)
+    }
+
     fn record_ingest(&self, source_bytes: usize, records: usize) {
         if let Some(runtime) = &self.production {
             runtime.record_ingest(source_bytes, records);
         }
+    }
+
+    async fn grpc_export<T, R>(
+        &self,
+        request: Request<T>,
+        ingest: fn(&Self, T) -> Result<usize, String>,
+    ) -> Result<GrpcResponse<R>, Status>
+    where
+        T: Message + Send + 'static,
+        R: Default,
+    {
+        self.authorize_grpc(&request)?;
+        let source_bytes = self.grpc_request_size(request.get_ref())?;
+        let permit = self
+            .reserve_ingest(source_bytes)
+            .map_err(grpc_admission_status)?;
+        let service = self.clone();
+        let (_, extensions, message) = request.into_parts();
+        tokio::task::spawn_blocking(move || {
+            let _admission = (permit, extensions);
+            let count = ingest(&service, message)?;
+            service.record_ingest(source_bytes, count);
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(|error| Status::internal(format!("OTLP ingest worker failed: {error}")))?
+        .map_err(Status::invalid_argument)?;
+        Ok(GrpcResponse::new(R::default()))
     }
 }
 
@@ -345,53 +400,36 @@ impl OtlpIngestService {
 ///
 /// `/otlp/v1/logs` remains as the Loki-compatible log alias.
 pub fn otlp_http_router(service: OtlpIngestService) -> Router {
-    let max_request_bytes = service.config.max_request_bytes;
     Router::new()
         .route("/v1/logs", post(http_logs))
         .route("/otlp/v1/logs", post(http_logs))
         .route("/v1/traces", post(http_traces))
         .route("/v1/metrics", post(http_metrics))
-        .layer(DefaultBodyLimit::max(max_request_bytes))
         .with_state(service)
 }
 
-async fn http_logs(
-    State(service): State<OtlpIngestService>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn http_logs(State(service): State<OtlpIngestService>, request: HttpRequest) -> Response {
     http_export::<ExportLogsServiceRequest, ExportLogsServiceResponse>(
         &service,
-        &headers,
-        &body,
+        request,
         OtlpIngestService::ingest_logs,
     )
     .await
 }
 
-async fn http_traces(
-    State(service): State<OtlpIngestService>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn http_traces(State(service): State<OtlpIngestService>, request: HttpRequest) -> Response {
     http_export::<ExportTraceServiceRequest, ExportTraceServiceResponse>(
         &service,
-        &headers,
-        &body,
+        request,
         OtlpIngestService::ingest_traces,
     )
     .await
 }
 
-async fn http_metrics(
-    State(service): State<OtlpIngestService>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
+async fn http_metrics(State(service): State<OtlpIngestService>, request: HttpRequest) -> Response {
     http_export::<ExportMetricsServiceRequest, ExportMetricsServiceResponse>(
         &service,
-        &headers,
-        &body,
+        request,
         OtlpIngestService::ingest_metrics,
     )
     .await
@@ -399,52 +437,73 @@ async fn http_metrics(
 
 async fn http_export<RequestMessage, ResponseMessage>(
     service: &OtlpIngestService,
-    headers: &HeaderMap,
-    body: &[u8],
+    request: HttpRequest,
     ingest: fn(&OtlpIngestService, RequestMessage) -> Result<usize, String>,
 ) -> Response
 where
     RequestMessage: Message + Default + DeserializeOwned + Send + 'static,
     ResponseMessage: Message + Default + Serialize,
 {
-    let _http_permit = match service.authorize_http(headers) {
+    let (parts, body) = request.into_parts();
+    let headers = parts.headers;
+    let http_permit = match service.authorize_http(&headers) {
         Ok(permit) => permit,
         Err(response) => return response,
     };
-    let decoded_body = match decode_http_body(headers, body, service.config.max_request_bytes) {
+    let buffer = match service.reserve_ingest_buffer() {
+        Ok(permit) => permit,
+        Err(status) => {
+            return otlp_http_error(status, "OTLP ingestion staging is unavailable or full");
+        }
+    };
+    let max_bytes = service.config.max_request_bytes;
+    let body = match to_bytes(body, max_bytes).await {
         Ok(body) => body,
-        Err(response) => return response,
+        Err(_) => {
+            return otlp_http_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "OTLP body exceeds the configured limit or could not be read",
+            );
+        }
     };
     let json = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("application/json"));
-    let request = if json {
-        serde_json::from_slice(&decoded_body).map_err(|error| error.to_string())
-    } else {
-        RequestMessage::decode(decoded_body.as_ref()).map_err(|error| error.to_string())
-    };
-    let request = match request {
-        Ok(request) => request,
-        Err(error) => return otlp_http_error(StatusCode::BAD_REQUEST, &error),
-    };
-    let _ingest_permit = match service.reserve_ingest(decoded_body.len()) {
-        Ok(permit) => permit,
-        Err(status) => return otlp_http_error(status, "OTLP ingestion is unavailable or limited"),
-    };
     let owned_service = service.clone();
-    let item_count =
-        match tokio::task::spawn_blocking(move || ingest(&owned_service, request)).await {
-            Ok(Ok(item_count)) => item_count,
-            Ok(Err(error)) => return otlp_http_error(StatusCode::BAD_REQUEST, &error),
-            Err(error) => {
-                return otlp_http_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("OTLP ingest worker failed: {error}"),
-                );
-            }
-        };
-    service.record_ingest(decoded_body.len(), item_count);
+    let completed = tokio::task::spawn_blocking(move || {
+        let _admission = (http_permit, buffer);
+        let decoded = decode_http_body(&headers, &body, max_bytes)?;
+        let source_bytes = decoded.len();
+        let request = if json {
+            serde_json::from_slice(&decoded).map_err(|error| error.to_string())
+        } else {
+            RequestMessage::decode(decoded.as_ref()).map_err(|error| error.to_string())
+        }
+        .map_err(|error| otlp_http_error(StatusCode::BAD_REQUEST, &error))?;
+        drop(decoded);
+        drop(body);
+        let _ingest = owned_service
+            .reserve_ingest(source_bytes)
+            .map_err(|status| {
+                otlp_http_error(status, "OTLP ingestion is unavailable or limited")
+            })?;
+        let item_count = ingest(&owned_service, request)
+            .map_err(|error| otlp_http_error(StatusCode::BAD_REQUEST, &error))?;
+        owned_service.record_ingest(source_bytes, item_count);
+        Ok::<(), Response>(())
+    })
+    .await;
+    match completed {
+        Ok(Ok(())) => (),
+        Ok(Err(response)) => return response,
+        Err(error) => {
+            return otlp_http_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("OTLP ingest worker failed: {error}"),
+            );
+        }
+    }
     let response = ResponseMessage::default();
     if json {
         match serde_json::to_vec(&response) {
@@ -551,19 +610,7 @@ impl LogsService for OtlpIngestService {
         &self,
         request: Request<ExportLogsServiceRequest>,
     ) -> Result<GrpcResponse<ExportLogsServiceResponse>, Status> {
-        self.authorize_grpc(&request)?;
-        let source_bytes = self.grpc_request_size(request.get_ref())?;
-        let _permit = self
-            .reserve_ingest(source_bytes)
-            .map_err(grpc_admission_status)?;
-        let service = self.clone();
-        let item_count =
-            tokio::task::spawn_blocking(move || service.ingest_logs(request.into_inner()))
-                .await
-                .map_err(|error| Status::internal(format!("OTLP ingest worker failed: {error}")))?
-                .map_err(Status::invalid_argument)?;
-        self.record_ingest(source_bytes, item_count);
-        Ok(GrpcResponse::new(ExportLogsServiceResponse::default()))
+        self.grpc_export(request, Self::ingest_logs).await
     }
 }
 
@@ -573,19 +620,7 @@ impl TraceService for OtlpIngestService {
         &self,
         request: Request<ExportTraceServiceRequest>,
     ) -> Result<GrpcResponse<ExportTraceServiceResponse>, Status> {
-        self.authorize_grpc(&request)?;
-        let source_bytes = self.grpc_request_size(request.get_ref())?;
-        let _permit = self
-            .reserve_ingest(source_bytes)
-            .map_err(grpc_admission_status)?;
-        let service = self.clone();
-        let item_count =
-            tokio::task::spawn_blocking(move || service.ingest_traces(request.into_inner()))
-                .await
-                .map_err(|error| Status::internal(format!("OTLP ingest worker failed: {error}")))?
-                .map_err(Status::invalid_argument)?;
-        self.record_ingest(source_bytes, item_count);
-        Ok(GrpcResponse::new(ExportTraceServiceResponse::default()))
+        self.grpc_export(request, Self::ingest_traces).await
     }
 }
 
@@ -595,19 +630,7 @@ impl MetricsService for OtlpIngestService {
         &self,
         request: Request<ExportMetricsServiceRequest>,
     ) -> Result<GrpcResponse<ExportMetricsServiceResponse>, Status> {
-        self.authorize_grpc(&request)?;
-        let source_bytes = self.grpc_request_size(request.get_ref())?;
-        let _permit = self
-            .reserve_ingest(source_bytes)
-            .map_err(grpc_admission_status)?;
-        let service = self.clone();
-        let item_count =
-            tokio::task::spawn_blocking(move || service.ingest_metrics(request.into_inner()))
-                .await
-                .map_err(|error| Status::internal(format!("OTLP ingest worker failed: {error}")))?
-                .map_err(Status::invalid_argument)?;
-        self.record_ingest(source_bytes, item_count);
-        Ok(GrpcResponse::new(ExportMetricsServiceResponse::default()))
+        self.grpc_export(request, Self::ingest_metrics).await
     }
 }
 
@@ -632,6 +655,8 @@ where
         .store
         .bounded_ingest_bytes()
         .map(|_| service.config.max_request_bytes);
+    let admission = service.clone();
+    let admit = move |request| admission.admit_grpc_body(request);
     let logs = LogsServiceServer::new(service.clone())
         .accept_compressed(CompressionEncoding::Gzip)
         .send_compressed(CompressionEncoding::Gzip);
@@ -651,9 +676,9 @@ where
         (logs, traces, metrics)
     };
     tonic::transport::Server::builder()
-        .add_service(logs)
-        .add_service(traces)
-        .add_service(metrics)
+        .add_service(InterceptedService::new(logs, admit.clone()))
+        .add_service(InterceptedService::new(traces, admit.clone()))
+        .add_service(InterceptedService::new(metrics, admit))
         .serve_with_shutdown(address, shutdown)
         .await
 }
@@ -791,6 +816,67 @@ mod tests {
         let decoded = decode_http_body(&headers, &body, body.len()).expect("body is within limit");
         assert!(matches!(decoded, std::borrow::Cow::Borrowed(_)));
         assert_eq!(decoded.as_ref(), body);
+    }
+
+    #[tokio::test]
+    async fn saturated_otlp_staging_refuses_http_before_reading_the_body() {
+        let (service, directory) = test_service();
+        let lifecycle = Arc::new(crate::ServiceLifecycle::new());
+        lifecycle.mark_ready();
+        let credential = "fixture-secret-at-least-sixteen-bytes";
+        let runtime = Arc::new(
+            ProductionRuntime::new(
+                crate::SingleTenantConfig {
+                    tenant: Arc::from("tenant-a"),
+                    bearer_token: Arc::from(credential),
+                    max_http_in_flight: 2,
+                    max_ingest_in_flight: 1,
+                    max_query_in_flight: 1,
+                    ingest_bytes_per_second: 0,
+                    ingest_burst_bytes: 0,
+                    max_tail_subscribers: 1,
+                    max_native_connections: 1,
+                    query_timeout: Duration::from_secs(5),
+                    native_auth_timeout: Duration::from_secs(5),
+                },
+                lifecycle,
+            )
+            .expect("bound runtime")
+            .with_ingest_buffer_slots(1)
+            .expect("one staging slot"),
+        );
+        let service = service.with_production(Some(runtime));
+        let mut grpc = Request::new(());
+        grpc.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {credential}")
+                .parse()
+                .expect("credential header"),
+        );
+        let grpc = service.admit_grpc_body(grpc).expect("gRPC body admitted");
+        let app = otlp_http_router(service);
+        let http = || {
+            HttpRequest::post("/v1/metrics")
+                .header(header::AUTHORIZATION, format!("Bearer {credential}"))
+        };
+        let unread = futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<axum::body::Bytes, std::io::Error>>> {
+                panic!("a refused OTLP request must not stage its body")
+            },
+        );
+        let denied = app
+            .clone()
+            .oneshot(http().body(Body::from_stream(unread)).unwrap())
+            .await
+            .expect("overload response");
+        assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(grpc);
+        let accepted = app
+            .oneshot(http().body(Body::empty()).unwrap())
+            .await
+            .expect("retry response");
+        assert_eq!(accepted.status(), StatusCode::OK);
+        fs::remove_dir_all(directory).expect("cleanup");
     }
 
     #[tokio::test]

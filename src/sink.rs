@@ -40,7 +40,7 @@ use crate::{
     TelemetryEnvelope, TelemetryError, TelemetryObjectTier, TelemetryRecordRef, TelemetryResult,
     TelemetryRouter, TelemetrySignal, TierArtifactKind, TierCheckpoint, TierQueryRange,
     TierRetentionReport, TraceApplyOutcome, TraceId, TraceQuery, TraceStripe, decode_metric_chunk,
-    decode_signal_recovery_state, decode_trace_block, stage_signal_group,
+    decode_trace_block, stage_signal_group,
 };
 
 #[cfg(unix)]
@@ -627,22 +627,9 @@ impl SignalTierState {
                 });
             }
             if signal == TelemetrySignal::Metrics
-                && let Some(entry) = tier.latest_group_cached(&caches.control)?
+                && let Some(recovery_state) =
+                    startup.metric_recovery_state(&tier, &caches.control)?
             {
-                let manifest = tier.load_group_cached(&entry, &caches.control)?;
-                let artifact =
-                    manifest
-                        .artifact(TierArtifactKind::QueryIndex)
-                        .ok_or_else(|| {
-                            TelemetryError::CorruptTier("metric group has no recovery index".into())
-                        })?;
-                let encoded = tier.read_artifact_cached(
-                    artifact,
-                    config.max_group_payload_bytes,
-                    &caches.control,
-                )?;
-                let recovery_state =
-                    decode_signal_recovery_state(&encoded, TelemetrySignal::Metrics)?;
                 metrics.restore_accumulator_checkpoints(&recovery_state)?;
             }
             if tiers.insert(partition, tier).is_some() {

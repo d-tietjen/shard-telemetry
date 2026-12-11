@@ -384,6 +384,12 @@ pub(crate) struct HttpAdmission {
     _non_ingest: Option<OwnedSemaphorePermit>,
 }
 
+/// Owns a staging slot until the request buffers and append work settle.
+#[derive(Clone, Debug)]
+pub(crate) struct IngestBufferAdmission {
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
 /// Held until both a read worker and its queued output have settled.
 #[derive(Debug)]
 pub(crate) struct ReadAdmission {
@@ -466,6 +472,7 @@ pub struct ProductionRuntime {
     tail: Arc<Semaphore>,
     native_connections: Arc<Semaphore>,
     read_memory: Option<ReadMemoryBudget>,
+    ingest_buffers: Option<Arc<Semaphore>>,
     rate: IngestRateLimiter,
     metrics: ProductionMetrics,
 }
@@ -484,6 +491,7 @@ impl ProductionRuntime {
             tail: Arc::new(Semaphore::new(config.max_tail_subscribers)),
             native_connections: Arc::new(Semaphore::new(config.max_native_connections)),
             read_memory: None,
+            ingest_buffers: None,
             rate: IngestRateLimiter::new(config.ingest_bytes_per_second, config.ingest_burst_bytes),
             config,
             lifecycle,
@@ -529,6 +537,38 @@ impl ProductionRuntime {
 
     pub(crate) fn has_read_memory_budget(&self) -> bool {
         self.read_memory.is_some()
+    }
+
+    /// Caps concurrent ingress jobs that stage complete requests before appending.
+    /// Pair this with protocol body limits to bound concurrent wire buffers.
+    pub fn with_ingest_buffer_slots(mut self, slots: usize) -> Result<Self, &'static str> {
+        if slots == 0 || slots > self.config.max_ingest_in_flight {
+            return Err("ingress staging slots must fit the ingest concurrency limit");
+        }
+        self.ingest_buffers = Some(Arc::new(Semaphore::new(slots)));
+        Ok(self)
+    }
+
+    pub(crate) fn try_ingest_buffer(&self) -> Result<Option<IngestBufferAdmission>, ServiceState> {
+        let Some(slots) = &self.ingest_buffers else {
+            return Ok(None);
+        };
+        let state = self.lifecycle.state();
+        if state != ServiceState::Ready {
+            self.reject();
+            return Err(state);
+        }
+        Arc::clone(slots)
+            .try_acquire_owned()
+            .map(|permit| {
+                Some(IngestBufferAdmission {
+                    _permit: Arc::new(permit),
+                })
+            })
+            .map_err(|_| {
+                self.reject();
+                state
+            })
     }
 
     pub(crate) fn try_http_class(&self, ingest: bool) -> Option<HttpAdmission> {
