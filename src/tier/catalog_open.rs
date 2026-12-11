@@ -55,6 +55,7 @@ impl CatalogStartup {
     }
 
     pub(crate) fn report(&self) {
+        // Serialized recovery can issue additional requests outside the probe pool.
         eprintln!(
             "catalog startup probes: requests={} peak_in_flight={}",
             self.requests.load(Ordering::Relaxed),
@@ -349,6 +350,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     transaction.transaction_id
                 )));
             }
+            // A prefetched CURRENT can predate the commit of this transaction.
+            // Recheck the selected generation before deleting its objects.
+            self.verify_current_pointer()?;
             for key in &transaction.owned_objects {
                 self.store.delete(key)?;
             }
