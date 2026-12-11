@@ -230,7 +230,7 @@ fn native_snappy_protobuf_push_round_trips_loki_logproto_fields() {
     let compressed = snap::raw::Encoder::new()
         .compress_vec(&protobuf)
         .expect("Snappy encoding");
-    let entries = decode_protobuf_push(&compressed).expect("push decoding");
+    let entries = decode_snappy_push(&compressed).expect("push decoding");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].timestamp_unix_nanos, 1_000_000_023);
     assert_eq!(entries[0].line, "protobuf message");
@@ -367,6 +367,102 @@ async fn configured_request_body_cap_rejects_ingest_before_deserialization() {
             .expect("response");
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE, "{uri}");
     }
+}
+
+#[tokio::test]
+async fn bounded_loki_push_rejects_shared_label_expansion_before_storing_rows() {
+    const REQUEST_BYTES: usize = 8 * 1024;
+    let (runtime, lifecycle) = production_runtime();
+    let runtime = Arc::try_unwrap(runtime)
+        .expect("unshared test runtime")
+        .with_ingest_buffer_slots(1)
+        .expect("one ingest staging slot");
+    let store = Arc::new(LokiApiStore::default());
+    let app = single_tenant_loki_router(
+        store.clone(),
+        LokiApiConfig {
+            default_tenant: Arc::from("tenant-a"),
+            max_request_bytes: REQUEST_BYTES,
+            ..LokiApiConfig::default()
+        },
+        Arc::new(runtime),
+        None,
+        Duration::from_secs(1),
+    )
+    .expect("production router");
+    lifecycle.mark_ready();
+
+    let label = "abc".repeat(180);
+    for (rows, status) in [
+        (64, StatusCode::PAYLOAD_TOO_LARGE),
+        (1, StatusCode::NO_CONTENT),
+    ] {
+        let json = serde_json::to_vec(&json!({"streams": [{
+            "stream": {"fixture": &label},
+            "values": vec![["100", "json"]; rows],
+        }]}))
+        .expect("encode JSON");
+        let protobuf = ProtoPushRequest {
+            streams: vec![ProtoStream {
+                labels: format!(r#"{{fixture="{label}"}}"#),
+                entries: vec![
+                    ProtoEntry {
+                        timestamp: Some(prost_types::Timestamp {
+                            seconds: 0,
+                            nanos: 101
+                        }),
+                        line: "protobuf".to_owned(),
+                        structured_metadata: Vec::new(),
+                        parsed: Vec::new(),
+                    };
+                    rows
+                ],
+                hash: 0,
+            }],
+        }
+        .encode_to_vec();
+        let compressed = snap::raw::Encoder::new()
+            .compress_vec(&protobuf)
+            .expect("encode Snappy");
+        assert!(json.len() <= REQUEST_BYTES && protobuf.len() <= REQUEST_BYTES);
+        assert_eq!(
+            decode_json_push(&json).expect("valid JSON fixture").len(),
+            rows
+        );
+        assert_eq!(
+            decode_snappy_push(&compressed)
+                .expect("valid protobuf fixture")
+                .len(),
+            rows
+        );
+        for (content_type, body) in [
+            ("application/json", json),
+            ("application/x-protobuf", compressed),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/loki/api/v1/push")
+                        .header(header::CONTENT_TYPE, content_type)
+                        .header(header::AUTHORIZATION, "Bearer 0123456789abcdef")
+                        .body(Body::from(body))
+                        .expect("Loki push request"),
+                )
+                .await
+                .expect("Loki push response");
+            assert_eq!(response.status(), status, "{content_type}");
+        }
+        if status == StatusCode::PAYLOAD_TOO_LARGE {
+            assert!(store.entries("tenant-a").expect("readback").is_empty());
+        }
+    }
+    let entries = store.entries("tenant-a").expect("readback");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].line, "json");
+    assert_eq!(entries[1].line, "protobuf");
+    assert!(entries.iter().all(|entry| entry.labels["fixture"] == label));
 }
 
 #[tokio::test]

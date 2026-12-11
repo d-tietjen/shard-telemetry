@@ -36,9 +36,9 @@ use tonic::{Request, Response as GrpcResponse, Status};
 
 use crate::production::IngestBufferAdmission;
 use crate::{
-    DurableTelemetryStore, NativePartitionAppend, OtlpLogDecoder, OtlpTelemetryDecoder,
-    ProductionRuntime, ServiceState, ShardTelemetryConfig, TelemetryError, TelemetryResult,
-    TelemetryRouter, prepare_log_envelope_with_context, prepare_metric_envelope,
+    DurableTelemetryStore, LokiApiError, NativePartitionAppend, OtlpLogDecoder,
+    OtlpTelemetryDecoder, ProductionRuntime, ServiceState, ShardTelemetryConfig, TelemetryError,
+    TelemetryResult, TelemetryRouter, prepare_log_envelope_with_context, prepare_metric_envelope,
     prepare_trace_envelope,
 };
 
@@ -127,10 +127,10 @@ impl OtlpIngestService {
         self
     }
 
-    fn ingest_logs(&self, request: ExportLogsServiceRequest) -> Result<usize, String> {
+    fn ingest_logs(&self, request: ExportLogsServiceRequest) -> Result<usize, LokiApiError> {
         let events = OtlpLogDecoder
             .decode_request(&request)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| LokiApiError::bad_request(error.to_string()))?;
         let item_count = events.len();
         let mut partitions = HashMap::new();
         let mut routing_identities = HashMap::<(usize, usize), Vec<u8>>::new();
@@ -143,7 +143,7 @@ impl OtlpIngestService {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
                     rmp_serde::to_vec(&(event.resource.as_ref(), event.scope.as_ref()))
-                        .map_err(|error| error.to_string())?,
+                        .map_err(|error| LokiApiError::bad_request(error.to_string()))?,
                 ),
             };
             let partition = self
@@ -160,25 +160,25 @@ impl OtlpIngestService {
                 .map(|(topic_partition, events)| {
                     let (envelope, transient_context) =
                         prepare_log_envelope_with_context(&self.config.tenant, &events)
-                            .map_err(|error| error.to_string())?;
+                            .map_err(|error| LokiApiError::bad_request(error.to_string()))?;
                     Ok(NativePartitionAppend {
                         topic_partition,
                         envelope,
                         transient_context: Some(transient_context),
                     })
                 })
-                .collect::<Result<Vec<_>, String>>()
+                .collect::<Result<Vec<_>, LokiApiError>>()
         })?;
         appends.sort_unstable_by_key(|append| append.topic_partition);
         self.append(appends)?;
         Ok(item_count)
     }
 
-    fn ingest_traces(&self, request: ExportTraceServiceRequest) -> Result<usize, String> {
+    fn ingest_traces(&self, request: ExportTraceServiceRequest) -> Result<usize, LokiApiError> {
         let decoder = OtlpTelemetryDecoder;
         let events = decoder
             .decode_trace_request(&self.config.tenant, &request)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| LokiApiError::bad_request(error.to_string()))?;
         let item_count = events.len();
         let partitions = decoder.partition_traces_unordered(&self.router, events);
         let mut appends = self.store.install_append_parallelism(|| {
@@ -188,22 +188,22 @@ impl OtlpIngestService {
                     Ok(NativePartitionAppend {
                         topic_partition,
                         envelope: prepare_trace_envelope(topic_partition, events)
-                            .map_err(|error| error.to_string())?,
+                            .map_err(|error| LokiApiError::bad_request(error.to_string()))?,
                         transient_context: None,
                     })
                 })
-                .collect::<Result<Vec<_>, String>>()
+                .collect::<Result<Vec<_>, LokiApiError>>()
         })?;
         appends.sort_unstable_by_key(|append| append.topic_partition);
         self.append(appends)?;
         Ok(item_count)
     }
 
-    fn ingest_metrics(&self, request: ExportMetricsServiceRequest) -> Result<usize, String> {
+    fn ingest_metrics(&self, request: ExportMetricsServiceRequest) -> Result<usize, LokiApiError> {
         let decoder = OtlpTelemetryDecoder;
         let events = decoder
             .decode_metric_request(&self.config.tenant, &request)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| LokiApiError::bad_request(error.to_string()))?;
         let item_count = events.len();
         let series = decoder.partition_metrics_unordered(&self.router, events);
         let mut appends = self.store.install_append_parallelism(|| {
@@ -216,12 +216,12 @@ impl OtlpIngestService {
                         NativePartitionAppend {
                             topic_partition,
                             envelope: prepare_metric_envelope(topic_partition, events)
-                                .map_err(|error| error.to_string())?,
+                                .map_err(|error| LokiApiError::bad_request(error.to_string()))?,
                             transient_context: None,
                         },
                     ))
                 })
-                .collect::<Result<Vec<_>, String>>()
+                .collect::<Result<Vec<_>, LokiApiError>>()
         })?;
         appends.sort_unstable_by_key(|(partition, fingerprint, _)| (*partition, *fingerprint));
         // Each partition is contiguous after sorting, so its nth series can
@@ -246,14 +246,13 @@ impl OtlpIngestService {
         Ok(item_count)
     }
 
-    fn append(&self, partitions: Vec<NativePartitionAppend>) -> Result<(), String> {
+    fn append(&self, partitions: Vec<NativePartitionAppend>) -> Result<(), LokiApiError> {
         if partitions.is_empty() {
             return Ok(());
         }
         self.store
             .append_prepared_telemetry_partitions(partitions, self.config.wait_for_index)
             .map(|_| ())
-            .map_err(|error| error.to_string())
     }
 
     fn grpc_request_size<T: Message>(&self, request: &T) -> Result<usize, Status> {
@@ -370,7 +369,7 @@ impl OtlpIngestService {
     async fn grpc_export<T, R>(
         &self,
         request: Request<T>,
-        ingest: fn(&Self, T) -> Result<usize, String>,
+        ingest: fn(&Self, T) -> Result<usize, LokiApiError>,
     ) -> Result<GrpcResponse<R>, Status>
     where
         T: Message + Send + 'static,
@@ -387,11 +386,11 @@ impl OtlpIngestService {
             let _admission = (permit, extensions);
             let count = ingest(&service, message)?;
             service.record_ingest(source_bytes, count);
-            Ok::<(), String>(())
+            Ok::<(), LokiApiError>(())
         })
         .await
         .map_err(|error| Status::internal(format!("OTLP ingest worker failed: {error}")))?
-        .map_err(Status::invalid_argument)?;
+        .map_err(grpc_ingest_status)?;
         Ok(GrpcResponse::new(R::default()))
     }
 }
@@ -438,7 +437,7 @@ async fn http_metrics(State(service): State<OtlpIngestService>, request: HttpReq
 async fn http_export<RequestMessage, ResponseMessage>(
     service: &OtlpIngestService,
     request: HttpRequest,
-    ingest: fn(&OtlpIngestService, RequestMessage) -> Result<usize, String>,
+    ingest: fn(&OtlpIngestService, RequestMessage) -> Result<usize, LokiApiError>,
 ) -> Response
 where
     RequestMessage: Message + Default + DeserializeOwned + Send + 'static,
@@ -489,7 +488,7 @@ where
                 otlp_http_error(status, "OTLP ingestion is unavailable or limited")
             })?;
         let item_count = ingest(&owned_service, request)
-            .map_err(|error| otlp_http_error(StatusCode::BAD_REQUEST, &error))?;
+            .map_err(|error| otlp_http_error(error.status(), &error.to_string()))?;
         owned_service.record_ingest(source_bytes, item_count);
         Ok::<(), Response>(())
     })
@@ -639,6 +638,16 @@ fn grpc_admission_status(status: StatusCode) -> Status {
         Status::unavailable("OTLP ingestion is unavailable")
     } else {
         Status::resource_exhausted("OTLP ingestion concurrency or rate limit exceeded")
+    }
+}
+
+fn grpc_ingest_status(error: LokiApiError) -> Status {
+    let message = error.to_string();
+    match error.status() {
+        StatusCode::BAD_REQUEST => Status::invalid_argument(message),
+        StatusCode::TOO_MANY_REQUESTS => Status::resource_exhausted(message),
+        StatusCode::SERVICE_UNAVAILABLE => Status::unavailable(message),
+        _ => Status::internal(message),
     }
 }
 
@@ -876,6 +885,35 @@ mod tests {
             .await
             .expect("retry response");
         assert_eq!(accepted.status(), StatusCode::OK);
+        fs::remove_dir_all(directory).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn otlp_preserves_retryable_append_errors_on_both_transports() {
+        let (service, directory) = test_service();
+        let unavailable = |_: &OtlpIngestService, _: ExportLogsServiceRequest| {
+            Err(LokiApiError::backend_unavailable(
+                "fixture publication unavailable",
+            ))
+        };
+        let response = http_export::<_, ExportLogsServiceResponse>(
+            &service,
+            HttpRequest::post("/v1/logs")
+                .body(Body::empty())
+                .expect("request"),
+            unavailable,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let status = service
+            .grpc_export::<_, ExportLogsServiceResponse>(
+                Request::new(ExportLogsServiceRequest::default()),
+                unavailable,
+            )
+            .await
+            .expect_err("storage unavailable");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        drop(service);
         fs::remove_dir_all(directory).expect("cleanup");
     }
 

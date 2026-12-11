@@ -47,6 +47,51 @@ pub(super) struct ProtoLabelPair {
     pub(super) value: String,
 }
 
+struct PushExpansion {
+    remaining: usize,
+}
+
+impl PushExpansion {
+    fn charge(&mut self, bytes: usize) -> Result<(), LokiApiError> {
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes)
+            .ok_or_else(|| LokiApiError {
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+                message: "expanded Loki push exceeds the configured request limit".into(),
+            })?;
+        Ok(())
+    }
+
+    fn charge_stream(
+        &mut self,
+        labels: &BTreeMap<String, String>,
+        rows: usize,
+    ) -> Result<(), LokiApiError> {
+        let labels = labels
+            .iter()
+            .fold(map_allocation(labels.len()), |bytes, (key, value)| {
+                bytes.saturating_add(key.len()).saturating_add(value.len())
+            });
+        // Account for spare Vec capacity and the line's allocation as well as the row.
+        let row = 2 * std::mem::size_of::<LokiEntry>() + 32;
+        self.charge(rows.saturating_mul(row.saturating_add(labels)))
+    }
+}
+
+fn map_allocation(pairs: usize) -> usize {
+    if pairs == 0 {
+        return 0;
+    }
+    // Allow a whole B-tree node for a small map and spare node slots, pointers,
+    // and allocation overhead as more pairs are added.
+    const ROOT: usize =
+        12 * std::mem::size_of::<(String, String)>() + 16 * std::mem::size_of::<usize>();
+    const PAIR: usize =
+        2 * std::mem::size_of::<(String, String)>() + 4 * std::mem::size_of::<usize>();
+    ROOT.saturating_add(pairs.saturating_mul(PAIR))
+}
+
 pub(super) async fn push_logs(
     State(state): State<ApiState>,
     buffer: Option<axum::Extension<crate::production::IngestBufferAdmission>>,
@@ -65,17 +110,23 @@ pub(super) async fn push_logs(
     let durable_tenant = tenant.clone();
     let request_limit = state.config.max_request_bytes;
     let entries = tokio::task::spawn_blocking(move || {
-        let staging = buffer.is_some();
+        // A reserved ingress slot covers the normalized rows and the copy for
+        // the store as well as the independently limited wire/decoded input.
+        let expansion = buffer.as_ref().map(|_| PushExpansion {
+            remaining: request_limit,
+        });
         let _admission = (ingest_permit, buffer);
         let entries = if json {
-            decode_json_push(&body)?
+            decode_json_push_with_limit(&body, expansion)?
         } else {
-            if staging && snap::raw::decompress_len(&body).is_ok_and(|len| len > request_limit) {
+            if expansion.is_some()
+                && snap::raw::decompress_len(&body).is_ok_and(|len| len > request_limit)
+            {
                 return Err(LokiApiError::bad_request(
                     "decompressed push exceeds the configured request limit",
                 ));
             }
-            decode_protobuf_push(&body)?
+            decode_protobuf_push(&body, expansion)?
         };
         store.push(&durable_tenant, entries.clone())?;
         Ok::<_, LokiApiError>(entries)
@@ -89,13 +140,24 @@ pub(super) async fn push_logs(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[cfg(test)]
 pub(super) fn decode_json_push(body: &[u8]) -> Result<Vec<LokiEntry>, LokiApiError> {
+    decode_json_push_with_limit(body, None)
+}
+
+fn decode_json_push_with_limit(
+    body: &[u8],
+    mut expansion: Option<PushExpansion>,
+) -> Result<Vec<LokiEntry>, LokiApiError> {
     let request: JsonPushRequest = serde_json::from_slice(body)
         .map_err(|error| LokiApiError::bad_request(format!("invalid push JSON: {error}")))?;
     let mut entries = Vec::new();
     for stream in request.streams {
         validate_labels(&stream.stream)?;
         let labels = normalize_stream_labels(stream.stream);
+        if let Some(expansion) = expansion.as_mut() {
+            expansion.charge_stream(&labels, stream.values.len())?;
+        }
         for value in stream.values {
             if !(2..=3).contains(&value.len()) {
                 return Err(LokiApiError::bad_request(
@@ -109,17 +171,19 @@ pub(super) fn decode_json_push(body: &[u8]) -> Result<Vec<LokiEntry>, LokiApiErr
                 .map_err(|_| LokiApiError::bad_request("push timestamp is not an integer"))?;
             let line = value[1]
                 .as_str()
-                .ok_or_else(|| LokiApiError::bad_request("push line must be a string"))?
-                .to_owned();
+                .ok_or_else(|| LokiApiError::bad_request("push line must be a string"))?;
+            if let Some(expansion) = expansion.as_mut() {
+                expansion.charge(line.len())?;
+            }
             let metadata = value
                 .get(2)
-                .map(parse_metadata)
+                .map(|value| parse_metadata(value, expansion.as_mut()))
                 .transpose()?
                 .unwrap_or_default();
             entries.push(LokiEntry {
                 timestamp_unix_nanos: timestamp,
                 labels: labels.clone(),
-                line,
+                line: line.to_owned(),
                 structured_metadata: metadata,
             });
         }
@@ -127,7 +191,15 @@ pub(super) fn decode_json_push(body: &[u8]) -> Result<Vec<LokiEntry>, LokiApiErr
     Ok(entries)
 }
 
-pub(super) fn decode_protobuf_push(body: &[u8]) -> Result<Vec<LokiEntry>, LokiApiError> {
+#[cfg(test)]
+pub(super) fn decode_snappy_push(body: &[u8]) -> Result<Vec<LokiEntry>, LokiApiError> {
+    decode_protobuf_push(body, None)
+}
+
+fn decode_protobuf_push(
+    body: &[u8],
+    mut expansion: Option<PushExpansion>,
+) -> Result<Vec<LokiEntry>, LokiApiError> {
     let decoded = snap::raw::Decoder::new()
         .decompress_vec(body)
         .map_err(|error| LokiApiError::bad_request(format!("invalid Snappy payload: {error}")))?;
@@ -136,6 +208,9 @@ pub(super) fn decode_protobuf_push(body: &[u8]) -> Result<Vec<LokiEntry>, LokiAp
     let mut entries = Vec::new();
     for stream in request.streams {
         let labels = normalize_stream_labels(parse_label_set(&stream.labels)?);
+        if let Some(expansion) = expansion.as_mut() {
+            expansion.charge_stream(&labels, stream.entries.len())?;
+        }
         for entry in stream.entries {
             let timestamp = entry
                 .timestamp
@@ -145,6 +220,18 @@ pub(super) fn decode_protobuf_push(body: &[u8]) -> Result<Vec<LokiEntry>, LokiAp
                 .checked_mul(1_000_000_000)
                 .and_then(|seconds| seconds.checked_add(i64::from(timestamp.nanos)))
                 .ok_or_else(|| LokiApiError::bad_request("push timestamp is out of range"))?;
+            if let Some(expansion) = expansion.as_mut() {
+                let bytes = entry.structured_metadata.iter().fold(
+                    map_allocation(entry.structured_metadata.len())
+                        .saturating_add(entry.line.len()),
+                    |bytes, pair| {
+                        bytes
+                            .saturating_add(pair.name.len())
+                            .saturating_add(pair.value.len())
+                    },
+                );
+                expansion.charge(bytes)?;
+            }
             entries.push(LokiEntry {
                 timestamp_unix_nanos: nanos,
                 labels: labels.clone(),
@@ -160,10 +247,23 @@ pub(super) fn decode_protobuf_push(body: &[u8]) -> Result<Vec<LokiEntry>, LokiAp
     Ok(entries)
 }
 
-pub(super) fn parse_metadata(value: &Value) -> Result<BTreeMap<String, String>, LokiApiError> {
+fn parse_metadata(
+    value: &Value,
+    expansion: Option<&mut PushExpansion>,
+) -> Result<BTreeMap<String, String>, LokiApiError> {
     let object = value
         .as_object()
         .ok_or_else(|| LokiApiError::bad_request("structured metadata must be an object"))?;
+    if let Some(expansion) = expansion {
+        let bytes = object
+            .iter()
+            .fold(map_allocation(object.len()), |bytes, (key, value)| {
+                bytes
+                    .saturating_add(key.len())
+                    .saturating_add(value.as_str().map_or(0, str::len))
+            });
+        expansion.charge(bytes)?;
+    }
     object
         .iter()
         .map(|(key, value)| {

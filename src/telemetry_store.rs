@@ -1198,6 +1198,10 @@ fn native_log_match_bytes(matched: &LogMatch) -> usize {
 fn engine_error(error: EngineError) -> LokiApiError {
     match error {
         EngineError::InvalidConfig(message) => LokiApiError::bad_request(message),
+        error @ (EngineError::OperationBusy(_) | EngineError::AdmissionLimited { .. }) => {
+            LokiApiError::too_many_requests(error.to_string())
+        }
+        EngineError::DurableSinkUnavailable(message) => LokiApiError::unavailable(message),
         error => LokiApiError::internal(error.to_string()),
     }
 }
