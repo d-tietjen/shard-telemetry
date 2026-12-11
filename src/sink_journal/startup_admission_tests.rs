@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::*;
 
 const FILE_LIMIT: u64 = 1024 * 1024;
-const PAYLOAD_BYTES: usize = 4 * 1024;
+const PAYLOAD_BYTES: usize = 24 * 1024;
+const RECOVERY_ALLOWANCE: usize = 16 * 1024;
 const MAX_REPLAY_APPEND_BYTES: usize = 256;
 const SHARD: ShardId = ShardId::new(2);
 
@@ -76,7 +77,7 @@ fn reopen(
 }
 
 #[test]
-fn covered_default_journal_history_keeps_its_checksum_and_only_replays_uncovered_bytes() {
+fn covered_default_journal_history_streams_large_frames_and_only_replays_uncovered_bytes() {
     let directory = JournalDirectory::new();
     let mut journal = MAGIC.to_vec();
     for sequence in 0..16 {
@@ -86,9 +87,8 @@ fn covered_default_journal_history_keeps_its_checksum_and_only_replays_uncovered
     fs::write(directory.path(), &journal).expect("legacy journal fixture");
     let covered = checkpoint(16);
     let checkpoints = HashMap::from([(covered.topic_partition, covered)]);
-    let allowance = 12 * 1024;
-    assert!(journal.len() > allowance);
-    let (opened, replay) = reopen(&directory, allowance, &checkpoints).expect("bounded reopen");
+    let (opened, replay) =
+        reopen(&directory, RECOVERY_ALLOWANCE, &checkpoints).expect("bounded reopen");
     let [transaction] = replay.as_slice() else {
         panic!("expected one uncovered transaction");
     };
@@ -109,16 +109,11 @@ fn covered_default_journal_history_keeps_its_checksum_and_only_replays_uncovered
         journal
     );
 
-    let first_checksum_end = MAGIC.len()
-        + 4
-        + 2 * (16 + 4 + 8 + 8)
-        + 4
-        + APPEND_HEADER_BYTES
-        + PAYLOAD_BYTES
-        + CHECKSUM_BYTES;
-    journal[first_checksum_end - 1] ^= 1;
-    fs::write(directory.path(), &journal).expect("corrupt a covered checksum");
-    let error = reopen(&directory, allowance, &checkpoints)
+    let last_payload_byte =
+        MAGIC.len() + 4 + TRANSACTION_HEADER_BYTES + APPEND_HEADER_BYTES + PAYLOAD_BYTES - 1;
+    journal[last_payload_byte] ^= 1;
+    fs::write(directory.path(), &journal).expect("corrupt the final chunk of a covered frame");
+    let error = reopen(&directory, RECOVERY_ALLOWANCE, &checkpoints)
         .expect_err("cover cannot bypass integrity validation");
     assert!(matches!(error, TelemetryError::CorruptSinkJournal(message)
         if message == "journal frame checksum is invalid"));
@@ -134,15 +129,13 @@ fn bounded_replay_refuses_a_large_frame_or_append_without_truncating_it() {
     let mut journal = MAGIC.to_vec();
     frame(&mut journal, 0, &[5; PAYLOAD_BYTES]);
     fs::write(directory.path(), &journal).expect("legacy journal fixture");
-    let next = checkpoint(1);
-    let checkpoints = HashMap::from([(next.topic_partition, next)]);
-    let frame_error = reopen(&directory, 1024, &checkpoints)
-        .expect_err("even a covered frame requires bounded input scratch");
+    let frame_error = reopen(&directory, RECOVERY_ALLOWANCE, &HashMap::new())
+        .expect_err("an uncovered frame must fit the recovery allowance");
     assert!(
         matches!(frame_error, TelemetryError::InvalidConfiguration(message)
         if message.contains("sink journal frame buffer"))
     );
-    let append_error = reopen(&directory, 12 * 1024, &HashMap::new())
+    let append_error = reopen(&directory, 32 * 1024, &HashMap::new())
         .expect_err("an uncovered append must fit the individual limit");
     assert!(
         matches!(append_error, TelemetryError::InvalidConfiguration(message)
@@ -151,5 +144,53 @@ fn bounded_replay_refuses_a_large_frame_or_append_without_truncating_it() {
     assert_eq!(
         fs::read(directory.path()).expect("unchanged journal"),
         journal
+    );
+}
+
+#[test]
+fn covered_replay_refuses_wrong_shard_even_with_a_valid_checksum() {
+    let directory = JournalDirectory::new();
+    let mut journal = MAGIC.to_vec();
+    frame(&mut journal, 0, &[5; PAYLOAD_BYTES]);
+    let body_start = MAGIC.len() + 4;
+    let shard_start = body_start + TRANSACTION_HEADER_BYTES;
+    let body_end = journal.len() - CHECKSUM_BYTES;
+    journal[shard_start..shard_start + 4].copy_from_slice(&(SHARD.get() + 1).to_le_bytes());
+    let checksum = blake3::hash(&journal[body_start..body_end]);
+    journal[body_end..].copy_from_slice(checksum.as_bytes());
+    fs::write(directory.path(), &journal).expect("write frame from another physical shard");
+    let next = checkpoint(1);
+    let checkpoints = HashMap::from([(next.topic_partition, next)]);
+    let error = reopen(&directory, RECOVERY_ALLOWANCE, &checkpoints)
+        .expect_err("covered append headers must still match the journal shard");
+    assert!(matches!(error, TelemetryError::CorruptSinkJournal(message)
+        if message == "journal frame belongs to another physical shard"));
+    assert_eq!(
+        fs::read(directory.path()).expect("unchanged journal"),
+        journal
+    );
+}
+
+#[test]
+fn covered_replay_repairs_only_the_incomplete_final_frame() {
+    let directory = JournalDirectory::new();
+    let mut journal = MAGIC.to_vec();
+    frame(&mut journal, 0, &[5; PAYLOAD_BYTES]);
+    let last_complete_frame_end = journal.len();
+    frame(&mut journal, 1, &[5; PAYLOAD_BYTES]);
+    journal.pop();
+    fs::write(directory.path(), &journal).expect("write journal with incomplete final checksum");
+    let next = checkpoint(2);
+    let checkpoints = HashMap::from([(next.topic_partition, next)]);
+    let (opened, replay) = reopen(&directory, RECOVERY_ALLOWANCE, &checkpoints)
+        .expect("repair incomplete final frame");
+    assert!(replay.is_empty());
+    assert_eq!(
+        opened.state.lock().expect("recovered journal").checkpoints[&next.topic_partition],
+        checkpoint(1)
+    );
+    assert_eq!(
+        fs::read(directory.path()).expect("read repaired journal"),
+        &journal[..last_complete_frame_end]
     );
 }

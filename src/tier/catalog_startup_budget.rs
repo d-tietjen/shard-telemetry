@@ -6,11 +6,13 @@ use serde::de::{IgnoredAny, SeqAccess, Visitor};
 use std::mem::size_of;
 use std::sync::atomic::AtomicUsize;
 
+use super::catalog_recovery_publication::{CatalogPublicationBudget, RecoveryCharge};
 use super::*;
 
 pub(crate) struct CatalogRecoveryBudget {
     max_bytes: usize,
     retained: AtomicUsize,
+    peak_scratch: AtomicUsize,
 }
 
 impl CatalogRecoveryBudget {
@@ -29,6 +31,7 @@ impl CatalogRecoveryBudget {
         let budget = Self {
             max_bytes,
             retained: AtomicUsize::new(0),
+            peak_scratch: AtomicUsize::new(0),
         };
         budget.retain(fixed_bytes, "fixed catalog topology")?;
         Ok(budget)
@@ -49,7 +52,29 @@ impl CatalogRecoveryBudget {
         if temporary_bytes > self.max_bytes - self.retained.load(Ordering::Relaxed) {
             return Err(refused(context, self.max_bytes));
         }
+        self.peak_scratch
+            .fetch_max(temporary_bytes, Ordering::Relaxed);
         Ok(())
+    }
+
+    pub(super) fn publication_budget(&self) -> Arc<CatalogPublicationBudget> {
+        Arc::new(CatalogPublicationBudget::new(
+            self.max_bytes,
+            self.retained.load(Ordering::Relaxed),
+        ))
+    }
+
+    // Body reads are serialized while catalog metadata probes run in parallel.
+    pub(super) fn begin_catalog(&self) -> usize {
+        self.peak_scratch.store(0, Ordering::Relaxed);
+        self.retained.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn catalog_charge(&self, before: usize) -> RecoveryCharge {
+        RecoveryCharge {
+            retained: self.retained.load(Ordering::Relaxed) - before,
+            scratch: self.peak_scratch.load(Ordering::Relaxed),
+        }
     }
 
     pub(super) fn read_control(
@@ -86,19 +111,12 @@ impl CatalogRecoveryBudget {
         let encoded_and_strings = body.capacity().saturating_add(body.len().saturating_mul(3));
         self.check(encoded_and_strings, context)?;
         let shape: ControlArrays = decode_json(body, context)?;
-        let collections = [
-            allocation::<CatalogPageRef>(shape.pages),
-            allocation::<RetiredObject>(shape.retired_objects),
-            allocation::<String>(shape.owned_objects),
-            allocation::<CatalogGroupEntry>(shape.groups),
-            allocation::<TierBlockEntry>(shape.blocks),
-            allocation::<TierArtifact>(shape.artifacts),
-        ]
-        .into_iter()
-        .fold(encoded_and_strings, usize::saturating_add);
         // Scratch and decoded string storage are covered by the byte charge.
         // Array counts independently cover larger fixed-size Rust elements.
-        self.check(collections, context)
+        self.check(
+            encoded_and_strings.saturating_add(shape.allocation_bytes()),
+            context,
+        )
     }
 
     pub(super) fn retain_root<S>(&self, tier: &TelemetryObjectTier<S>) -> TelemetryResult<()> {
@@ -130,38 +148,50 @@ impl CatalogRecoveryBudget {
     }
 
     pub(super) fn retain_metric_accumulators(&self, state: &[u8]) -> TelemetryResult<()> {
-        // The supported checkpoint is a MessagePack array of fixed-size
-        // records. Admit its extent before rmp-serde can allocate the Vec.
-        let count = match state {
-            [marker @ 0x90..=0x9f, ..] => usize::from(*marker & 0x0f),
-            [0xdc, high, low, ..] => usize::from(u16::from_be_bytes([*high, *low])),
-            [0xdd, a, b, c, d, ..] => {
-                usize::try_from(u32::from_be_bytes([*a, *b, *c, *d])).unwrap_or(usize::MAX)
-            }
-            _ => {
-                return Err(TelemetryError::CorruptTier(
-                    "invalid metric recovery array".into(),
-                ));
-            }
-        };
-        if count >= state.len() {
+        let charge = metric_accumulator_charge(state)?;
+        self.check(charge.scratch, "metric accumulator recovery")?;
+        self.retain(charge.retained, "retained metric accumulators")
+    }
+}
+
+pub(super) fn metric_accumulator_charge(state: &[u8]) -> TelemetryResult<RecoveryCharge> {
+    // The supported checkpoint is a MessagePack array of fixed-size
+    // records. Admit its extent before rmp-serde can allocate the Vec.
+    let count = match state {
+        [marker @ 0x90..=0x9f, ..] => usize::from(*marker & 0x0f),
+        [0xdc, high, low, ..] => usize::from(u16::from_be_bytes([*high, *low])),
+        [0xdd, a, b, c, d, ..] => {
+            usize::try_from(u32::from_be_bytes([*a, *b, *c, *d])).unwrap_or(usize::MAX)
+        }
+        _ => {
             return Err(TelemetryError::CorruptTier(
-                "invalid metric recovery array length".into(),
+                "invalid metric recovery array".into(),
             ));
         }
-        let entry = size_of::<crate::SeriesAccumulatorCheckpoint>();
-        let retained =
-            count.saturating_mul(4 * (entry + size_of::<crate::SeriesFingerprint>() + 1));
-        self.check(
-            retained
-                .saturating_add(state.len())
-                .saturating_add(allocation::<crate::SeriesAccumulatorCheckpoint>(
-                    CountedArray(count),
-                )),
-            "metric accumulator recovery",
-        )?;
-        self.retain(retained, "retained metric accumulators")
+    };
+    if count >= state.len() {
+        return Err(TelemetryError::CorruptTier(
+            "invalid metric recovery array length".into(),
+        ));
     }
+    let entry = size_of::<crate::SeriesAccumulatorCheckpoint>();
+    let retained = count.saturating_mul(4 * (entry + size_of::<crate::SeriesFingerprint>() + 1));
+    Ok(RecoveryCharge {
+        retained,
+        scratch: retained
+            .saturating_add(state.len())
+            .saturating_add(allocation::<crate::SeriesAccumulatorCheckpoint>(
+                CountedArray(count),
+            )),
+    })
+}
+
+pub(super) fn encoded_json_scratch(body: &[u8]) -> TelemetryResult<usize> {
+    let shape: ControlArrays = decode_json(body, "published catalog recovery shape")?;
+    Ok(body
+        .len()
+        .saturating_mul(5)
+        .saturating_add(shape.allocation_bytes()))
 }
 
 fn refused(context: &str, max_bytes: usize) -> TelemetryError {
@@ -205,6 +235,25 @@ struct ControlArrays {
     groups: CountedArray,
     blocks: CountedArray,
     artifacts: CountedArray,
+}
+
+impl ControlArrays {
+    fn allocation_bytes(&self) -> usize {
+        [
+            allocation::<CatalogPageRef>(self.pages),
+            allocation::<RetiredObject>(self.retired_objects),
+            allocation::<String>(self.owned_objects),
+            allocation::<CatalogGroupEntry>(self.groups),
+            allocation::<TierBlockEntry>(self.blocks),
+            allocation::<TierArtifact>(self.artifacts),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+}
+
+pub(super) fn array_allocation<T>(count: usize) -> usize {
+    allocation::<T>(CountedArray(count))
 }
 
 fn allocation<T>(count: CountedArray) -> usize {

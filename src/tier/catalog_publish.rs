@@ -1,3 +1,4 @@
+use super::catalog_recovery_publication::{RecoveryCharge, published_root_charge};
 use super::*;
 
 impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
@@ -7,6 +8,14 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// object is created. A crash or stale writer can therefore relinquish
     /// every exact transaction key without object listing or tracing GC.
     pub fn publish_group(&mut self, source: TierGroupSource) -> TelemetryResult<TierGroupManifest> {
+        self.publish_group_with_recovery(source, None)
+    }
+
+    pub(crate) fn publish_group_with_recovery(
+        &mut self,
+        source: TierGroupSource,
+        metric_state: Option<&[u8]>,
+    ) -> TelemetryResult<TierGroupManifest> {
         self.reclaim_retired_objects()?;
         let _ = self.recover_pending_transaction()?;
         self.verify_current_pointer()?;
@@ -231,7 +240,39 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             ),
             owned_objects,
         };
-        self.begin_transaction(&transaction)?;
+        let recovery = if self.recovery_reservation.is_some() {
+            let metric = if self.partition.topic_id == TelemetrySignal::Metrics.topic_id() {
+                let state = metric_state.ok_or_else(|| {
+                    TelemetryError::CorruptTier("metric publication has no recovery state".into())
+                })?;
+                let index = manifest
+                    .artifact(TierArtifactKind::QueryIndex)
+                    .ok_or_else(|| {
+                        TelemetryError::CorruptTier(
+                            "metric publication has no recovery index".into(),
+                        )
+                    })?;
+                Some(RecoveryCharge::metric(
+                    &page_bytes,
+                    &manifest_bytes,
+                    index.bytes,
+                    state,
+                )?)
+            } else {
+                None
+            };
+            let root = published_root_charge(
+                self.namespace.capacity(),
+                &next_root,
+                &pointer,
+                &pointer_bytes,
+                &root_bytes,
+            )?;
+            Some((root, metric))
+        } else {
+            None
+        };
+        self.begin_transaction(&transaction, recovery)?;
 
         let staged = (|| -> TelemetryResult<()> {
             for (key, path, expected) in &artifact_objects {

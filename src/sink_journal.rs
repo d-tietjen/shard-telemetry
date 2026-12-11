@@ -62,7 +62,10 @@ impl JournalFormat {
 const CHECKSUM_BYTES: usize = 32;
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const BATCH_SYNC_BYTES: u64 = 1024 * 1024;
+const CHECKPOINT_BYTES: usize = 16 + 4 + 8 + 8;
+const TRANSACTION_HEADER_BYTES: usize = 2 * CHECKPOINT_BYTES + 4;
 const APPEND_HEADER_BYTES: usize = 4 + 8 + 4;
+const COVERED_FRAME_CHUNK_BYTES: usize = 8 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct RecoveredAppend {
@@ -303,34 +306,67 @@ fn recover(
             .and_then(|value| value.checked_add(length as u64))
             .and_then(|value| value.checked_add(CHECKSUM_BYTES as u64))
             .ok_or(TelemetryError::RecordTooLarge)?;
-        if let Some(recovery) = recovery {
+        let mut transaction_header = [0; TRANSACTION_HEADER_BYTES];
+        let prefix = if recovery.is_some() {
             if frame_end > file_bytes {
                 file.set_len(frame_start)
                     .map_err(|error| journal_io("repair partial frame", error))?;
                 break;
             }
-            recovery.budget.check(length, "sink journal frame buffer")?;
-        }
-        let mut payload = vec![0_u8; length];
-        let mut checksum = [0_u8; CHECKSUM_BYTES];
-        if let Err(error) = file
-            .read_exact(&mut payload)
-            .and_then(|()| file.read_exact(&mut checksum))
-        {
-            if error.kind() == ErrorKind::UnexpectedEof {
-                file.set_len(frame_start)
-                    .map_err(|error| journal_io("repair partial frame", error))?;
-                break;
+            if length >= transaction_header.len() {
+                file.read_exact(&mut transaction_header)
+                    .map_err(|error| journal_io("read frame header", error))?;
+                &transaction_header[..]
+            } else {
+                &[]
             }
-            return Err(journal_io("read frame", error));
-        }
-        if blake3::hash(&payload).as_bytes() != &checksum {
-            return Err(TelemetryError::CorruptSinkJournal(
-                "journal frame checksum is invalid".into(),
-            ));
-        }
-        let (expected, next, transaction) =
-            decode_transaction(Bytes::from(payload), shard_id, recovery)?;
+        } else {
+            &[]
+        };
+        let coverage = if let Some(recovery) = recovery
+            && !prefix.is_empty()
+        {
+            // The prefix only selects the read path. Its checkpoint and all
+            // remaining bytes still have to pass the full frame verification.
+            let mut cursor = CHECKPOINT_BYTES;
+            let next = decode_checkpoint(prefix, &mut cursor)?;
+            recovery
+                .catalog_checkpoints
+                .get(&next.topic_partition)
+                .filter(|&&checkpoint| checkpoint_covers(checkpoint, next))
+                .map(|_| recovery)
+        } else {
+            None
+        };
+        let (expected, next, transaction) = if let Some(coverage) = coverage {
+            let (expected, next) =
+                verify_covered_transaction(file, prefix, length, shard_id, coverage.budget)?;
+            (expected, next, None)
+        } else {
+            if let Some(recovery) = recovery {
+                recovery.budget.check(
+                    length.saturating_add(prefix.len()),
+                    "sink journal frame buffer",
+                )?;
+            }
+            let mut payload = vec![0_u8; length];
+            payload[..prefix.len()].copy_from_slice(prefix);
+            let mut checksum = [0_u8; CHECKSUM_BYTES];
+            if let Err(error) = file
+                .read_exact(&mut payload[prefix.len()..])
+                .and_then(|()| file.read_exact(&mut checksum))
+            {
+                if error.kind() == ErrorKind::UnexpectedEof {
+                    file.set_len(frame_start)
+                        .map_err(|error| journal_io("repair partial frame", error))?;
+                    break;
+                }
+                return Err(journal_io("read frame", error));
+            }
+            verify_checksum(blake3::hash(&payload), &checksum)?;
+            let transaction = decode_transaction(Bytes::from(payload), shard_id, recovery)?;
+            (transaction.expected, transaction.next, Some(transaction))
+        };
         let previous = recovered
             .checkpoints
             .get(&expected.topic_partition)
@@ -428,29 +464,9 @@ fn decode_transaction(
     bytes: Bytes,
     shard_id: ShardId,
     recovery: Option<JournalRecoveryAdmission<'_>>,
-) -> TelemetryResult<(
-    DurableSinkCheckpoint,
-    DurableSinkCheckpoint,
-    Option<RecoveredTransaction>,
-)> {
-    let mut cursor = 0;
-    let expected = decode_checkpoint(&bytes, &mut cursor)?;
-    let next = decode_checkpoint(&bytes, &mut cursor)?;
-    if expected.topic_partition != next.topic_partition {
-        return Err(TelemetryError::CorruptSinkJournal(
-            "transaction checkpoints refer to different partitions".into(),
-        ));
-    }
-    let count = read_u32(&bytes, &mut cursor)? as usize;
-    if count > (bytes.len() - cursor) / APPEND_HEADER_BYTES {
-        return Err(TelemetryError::CorruptSinkJournal(
-            "journal append headers are truncated".into(),
-        ));
-    }
-    let covered = recovery
-        .and_then(|recovery| recovery.catalog_checkpoints.get(&next.topic_partition))
-        .is_some_and(|checkpoint| checkpoint_covers(*checkpoint, next));
-    if !covered && let Some(recovery) = recovery {
+) -> TelemetryResult<RecoveredTransaction> {
+    let (expected, next, count) = decode_transaction_header(&bytes, bytes.len())?;
+    if let Some(recovery) = recovery {
         // The appends slice this actual frame. Charge it once together with
         // the append descriptors and the global replay ordering entries.
         recovery.budget.retain(
@@ -461,16 +477,10 @@ fn decode_transaction(
             "sink journal retained replay",
         )?;
     }
-    let mut appends = (!covered).then(|| Vec::with_capacity(count));
+    let mut cursor = TRANSACTION_HEADER_BYTES;
+    let mut appends = Vec::with_capacity(count);
     for _ in 0..count {
-        let observed_shard = ShardId::new(read_u32(&bytes, &mut cursor)?);
-        if observed_shard != shard_id {
-            return Err(TelemetryError::CorruptSinkJournal(
-                "journal frame belongs to another physical shard".into(),
-            ));
-        }
-        let first_offset = LogicalOffset::new(read_u64(&bytes, &mut cursor)?);
-        let payload_bytes = read_u32(&bytes, &mut cursor)? as usize;
+        let (first_offset, payload_bytes) = decode_append_header(&bytes, &mut cursor, shard_id)?;
         let end = cursor
             .checked_add(payload_bytes)
             .ok_or(TelemetryError::RecordTooLarge)?;
@@ -479,25 +489,23 @@ fn decode_transaction(
                 "append payload is truncated".into(),
             ));
         }
-        if let Some(appends) = &mut appends {
-            let payload = match recovery {
-                Some(recovery) => {
-                    if payload_bytes > recovery.max_append_bytes {
-                        return Err(TelemetryError::InvalidConfiguration(format!(
-                            "sink journal append of {payload_bytes} bytes exceeds replay limit of {} bytes",
-                            recovery.max_append_bytes,
-                        )));
-                    }
-                    bytes.slice(cursor..end)
+        let payload = match recovery {
+            Some(recovery) => {
+                if payload_bytes > recovery.max_append_bytes {
+                    return Err(TelemetryError::InvalidConfiguration(format!(
+                        "sink journal append of {payload_bytes} bytes exceeds replay limit of {} bytes",
+                        recovery.max_append_bytes,
+                    )));
                 }
-                None => Bytes::copy_from_slice(&bytes[cursor..end]),
-            };
-            appends.push(RecoveredAppend {
-                topic_partition: expected.topic_partition,
-                first_offset,
-                payload,
-            });
-        }
+                bytes.slice(cursor..end)
+            }
+            None => Bytes::copy_from_slice(&bytes[cursor..end]),
+        };
+        appends.push(RecoveredAppend {
+            topic_partition: expected.topic_partition,
+            first_offset,
+            payload,
+        });
         cursor = end;
     }
     if cursor != bytes.len() {
@@ -505,15 +513,117 @@ fn decode_transaction(
             "journal frame has trailing bytes".into(),
         ));
     }
-    Ok((
+    Ok(RecoveredTransaction {
         expected,
         next,
-        appends.map(|appends| RecoveredTransaction {
-            expected,
-            next,
-            appends,
-        }),
-    ))
+        appends,
+    })
+}
+
+fn verify_covered_transaction(
+    file: &mut File,
+    prefix: &[u8],
+    length: usize,
+    shard_id: ShardId,
+    budget: &CatalogRecoveryBudget,
+) -> TelemetryResult<(DurableSinkCheckpoint, DurableSinkCheckpoint)> {
+    budget.check(
+        COVERED_FRAME_CHUNK_BYTES
+            + size_of::<blake3::Hasher>()
+            + prefix.len()
+            + APPEND_HEADER_BYTES
+            + CHECKSUM_BYTES,
+        "sink journal covered frame scratch",
+    )?;
+    let (expected, next, count) = decode_transaction_header(prefix, length)?;
+    let mut remaining = length - prefix.len();
+    let mut hash = blake3::Hasher::new();
+    hash.update(prefix);
+    let mut chunk = [0; COVERED_FRAME_CHUNK_BYTES];
+    for _ in 0..count {
+        if remaining < APPEND_HEADER_BYTES {
+            return Err(TelemetryError::CorruptSinkJournal(
+                "journal frame is truncated".into(),
+            ));
+        }
+        let mut append_header = [0; APPEND_HEADER_BYTES];
+        file.read_exact(&mut append_header)
+            .map_err(|error| journal_io("read covered append header", error))?;
+        hash.update(&append_header);
+        let mut cursor = 0;
+        let (_, payload_bytes) = decode_append_header(&append_header, &mut cursor, shard_id)?;
+        remaining -= APPEND_HEADER_BYTES;
+        if payload_bytes > remaining {
+            return Err(TelemetryError::CorruptSinkJournal(
+                "append payload is truncated".into(),
+            ));
+        }
+        remaining -= payload_bytes;
+        let mut unread = payload_bytes;
+        while unread != 0 {
+            let read_bytes = unread.min(chunk.len());
+            file.read_exact(&mut chunk[..read_bytes])
+                .map_err(|error| journal_io("read covered append payload", error))?;
+            hash.update(&chunk[..read_bytes]);
+            unread -= read_bytes;
+        }
+    }
+    if remaining != 0 {
+        return Err(TelemetryError::CorruptSinkJournal(
+            "journal frame has trailing bytes".into(),
+        ));
+    }
+    let mut checksum = [0; CHECKSUM_BYTES];
+    file.read_exact(&mut checksum)
+        .map_err(|error| journal_io("read covered frame checksum", error))?;
+    verify_checksum(hash.finalize(), &checksum)?;
+    Ok((expected, next))
+}
+
+fn verify_checksum(hash: blake3::Hash, checksum: &[u8; CHECKSUM_BYTES]) -> TelemetryResult<()> {
+    if hash.as_bytes() != checksum {
+        return Err(TelemetryError::CorruptSinkJournal(
+            "journal frame checksum is invalid".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn decode_transaction_header(
+    bytes: &[u8],
+    length: usize,
+) -> TelemetryResult<(DurableSinkCheckpoint, DurableSinkCheckpoint, usize)> {
+    let mut cursor = 0;
+    let expected = decode_checkpoint(bytes, &mut cursor)?;
+    let next = decode_checkpoint(bytes, &mut cursor)?;
+    if expected.topic_partition != next.topic_partition {
+        return Err(TelemetryError::CorruptSinkJournal(
+            "transaction checkpoints refer to different partitions".into(),
+        ));
+    }
+    let count = read_u32(bytes, &mut cursor)? as usize;
+    if count > (length - cursor) / APPEND_HEADER_BYTES {
+        return Err(TelemetryError::CorruptSinkJournal(
+            "journal append headers are truncated".into(),
+        ));
+    }
+    Ok((expected, next, count))
+}
+
+fn decode_append_header(
+    bytes: &[u8],
+    cursor: &mut usize,
+    shard_id: ShardId,
+) -> TelemetryResult<(LogicalOffset, usize)> {
+    let observed_shard = ShardId::new(read_u32(bytes, cursor)?);
+    if observed_shard != shard_id {
+        return Err(TelemetryError::CorruptSinkJournal(
+            "journal frame belongs to another physical shard".into(),
+        ));
+    }
+    let first_offset = LogicalOffset::new(read_u64(bytes, cursor)?);
+    let payload_bytes = read_u32(bytes, cursor)? as usize;
+    Ok((first_offset, payload_bytes))
 }
 
 fn decode_checkpoint(bytes: &[u8], cursor: &mut usize) -> TelemetryResult<DurableSinkCheckpoint> {

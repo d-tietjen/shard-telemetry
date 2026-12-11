@@ -137,7 +137,10 @@ pub(super) fn offload_signal_partition(
         .iter()
         .map(|artifact| artifact.path.clone())
         .collect::<Vec<_>>();
-    let manifest = tier.publish_group(source)?;
+    let manifest = tier.publish_group_with_recovery(
+        source,
+        (signal == TelemetrySignal::Metrics).then_some(recovery_state.as_slice()),
+    )?;
     if state.warm_local_cache_on_publish {
         let entry = tier
             .latest_group_cached(&state.control_cache)?

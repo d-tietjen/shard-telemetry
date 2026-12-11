@@ -1,3 +1,4 @@
+use super::catalog_recovery_publication::published_root_charge;
 use super::*;
 
 impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
@@ -199,7 +200,21 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             ),
             owned_objects,
         };
-        self.begin_transaction(&transaction)?;
+        let recovery = if self.recovery_reservation.is_some() {
+            let root = published_root_charge(
+                self.namespace.capacity(),
+                &next_root,
+                &pointer,
+                &pointer_bytes,
+                &root_bytes,
+            )?;
+            // Retention preserves the newest metric snapshot and can only shrink
+            // its page. Keep the recovery charge of the selected metric anchor.
+            Some((root, None))
+        } else {
+            None
+        };
+        self.begin_transaction(&transaction, recovery)?;
         let staged = (|| -> TelemetryResult<()> {
             for (key, bytes, expected) in &replacement_objects {
                 let stored = self.store.put_bytes_if_absent(key, bytes)?;

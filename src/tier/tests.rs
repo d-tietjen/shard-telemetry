@@ -1072,6 +1072,81 @@ fn populated_catalogs_share_the_startup_recovery_allowance() {
 }
 
 #[test]
+fn catalog_publication_preserves_same_cap_restart_across_partitions() {
+    let shard = ShardId::new(0);
+    let partitions = [
+        partition(),
+        TopicPartition::new(TopicId::new(91), LogicalPartitionId::new(4)),
+    ];
+    let config = tier_config(2);
+    let open = |store: &LocalObjectStore, bytes| {
+        let startup = CatalogStartup::new(store.clone().into(), partitions.len())?
+            .with_recovery_limit(bytes, partitions.len())?;
+        startup
+            .open(shard, &partitions, config)?
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let publish_first = |directory: &Path, bytes| {
+        let store = LocalObjectStore::open(directory.join("objects"))?;
+        let mut catalogs = open(&store, bytes)?;
+        catalogs[0]
+            .1
+            .publish_group(group_source(directory, 0, 0, 1_000))?;
+        Ok::<_, TelemetryError>((store, catalogs))
+    };
+
+    // Find the first real publication boundary for this platform. A second
+    // catalog has an independently valid group and the same shape.
+    let mut lower = 0;
+    let mut allowance = 64 * 1024;
+    while allowance - lower > 1 {
+        let middle = (allowance + lower) / 2;
+        let trial = TestDirectory::new("tier-publication-restart-trial");
+        if publish_first(&trial.path, middle).is_ok() {
+            allowance = middle;
+        } else {
+            lower = middle;
+        }
+    }
+    let directory = TestDirectory::new("tier-publication-restart");
+    let (store, mut catalogs) = publish_first(&directory.path, allowance)
+        .expect("first catalog fits the shared restart allowance");
+    let later = &mut catalogs[1].1;
+    let error = later
+        .publish_group(group_source(&directory.path, 0, 0, 1_000))
+        .expect_err("same-sized second root would exceed the shared allowance");
+    assert!(
+        matches!(error, TelemetryError::ObjectStoreUnavailable(message)
+        if message.contains("restart allowance"))
+    );
+    assert!(
+        store
+            .head(&later.pending_key())
+            .expect("read second PENDING")
+            .is_none()
+    );
+    assert!(later.root().latest_checkpoint.is_none());
+    drop(catalogs);
+
+    let reopened =
+        open(&store, allowance).expect("older selection reopens with the same allowance");
+    assert!(reopened[1].1.root().latest_checkpoint.is_none());
+    let tier = &reopened[0].1;
+    let entry = tier
+        .latest_group()
+        .expect("selected page")
+        .expect("first group");
+    let manifest = tier.load_group(&entry).expect("selected group manifest");
+    let payload = manifest
+        .artifact(TierArtifactKind::PayloadPack)
+        .expect("selected artifact");
+    assert_eq!(
+        tier.read_artifact(payload, 32).expect("exact readback"),
+        vec![0; 32]
+    );
+}
+
+#[test]
 fn retention_relinquishes_only_catalog_owned_exact_keys() {
     let directory = TestDirectory::new("tier-retention-ownership");
     let artifacts = directory.path.join("sources");

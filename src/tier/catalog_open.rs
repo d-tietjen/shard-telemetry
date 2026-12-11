@@ -2,6 +2,9 @@ use std::sync::atomic::AtomicUsize;
 
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 
+use super::catalog_recovery_publication::{
+    CatalogPublicationBudget, CatalogRecoveryReservation, RecoveryCharge,
+};
 use super::*;
 
 const MAX_STARTUP_PROBES: usize = 16;
@@ -15,6 +18,7 @@ pub(crate) struct CatalogStartup {
     store: SharedTelemetryObjectStore,
     pool: Option<ThreadPool>,
     recovery: Option<CatalogRecoveryBudget>,
+    publication_budget: Option<Arc<CatalogPublicationBudget>>,
     max_published_page_bytes: Option<u64>,
     requests: AtomicUsize,
     active: AtomicUsize,
@@ -42,6 +46,7 @@ impl CatalogStartup {
             store,
             pool,
             recovery: None,
+            publication_budget: None,
             max_published_page_bytes: None,
             requests: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
@@ -64,7 +69,9 @@ impl CatalogStartup {
         max_bytes: usize,
         namespaces: usize,
     ) -> TelemetryResult<Self> {
-        self.recovery = Some(CatalogRecoveryBudget::new(max_bytes, namespaces)?);
+        let recovery = CatalogRecoveryBudget::new(max_bytes, namespaces)?;
+        self.publication_budget = Some(recovery.publication_budget());
+        self.recovery = Some(recovery);
         Ok(self)
     }
 
@@ -114,6 +121,10 @@ impl CatalogStartup {
             })
             .map(move |probe| {
                 let (partition, namespace, head) = probe?;
+                let before = self
+                    .recovery
+                    .as_ref()
+                    .map(CatalogRecoveryBudget::begin_catalog);
                 let mut tier = TelemetryObjectTier::open_from_head(
                     self.store.clone(),
                     shard_id,
@@ -123,6 +134,14 @@ impl CatalogStartup {
                     head,
                     self.recovery.as_ref(),
                 )?;
+                if let (Some(recovery), Some(budget), Some(before)) =
+                    (&self.recovery, &self.publication_budget, before)
+                {
+                    tier.recovery_reservation = Some(CatalogRecoveryReservation::new(
+                        Arc::clone(budget),
+                        recovery.catalog_charge(before),
+                    )?);
+                }
                 tier.max_published_page_bytes = self.max_published_page_bytes;
                 Ok((partition, tier))
             }))
@@ -130,7 +149,7 @@ impl CatalogStartup {
 
     pub(crate) fn metric_recovery_state(
         &self,
-        tier: &TelemetryObjectTier<SharedTelemetryObjectStore>,
+        tier: &mut TelemetryObjectTier<SharedTelemetryObjectStore>,
         cache: &SsdObjectCache,
     ) -> TelemetryResult<Option<Vec<u8>>> {
         let Some(recovery) = &self.recovery else {
@@ -148,6 +167,7 @@ impl CatalogStartup {
         let Some(reference) = tier.root.pages.last() else {
             return Ok(None);
         };
+        let before = recovery.begin_catalog();
         let entry = {
             let bytes = recovery.read_control(
                 &self.store,
@@ -188,6 +208,9 @@ impl CatalogStartup {
         let state = decode_signal_recovery_state(&bytes, TelemetrySignal::Metrics)?;
         drop(bytes);
         recovery.retain_metric_accumulators(&state)?;
+        if let Some(reservation) = &mut tier.recovery_reservation {
+            reservation.set_opened_metric(recovery.catalog_charge(before))?;
+        }
         Ok(Some(state))
     }
 }
@@ -256,6 +279,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     current_version: None,
                     retired_leases: HashMap::new(),
                     deferred_selection: None,
+                    recovery_reservation: None,
                 };
                 if let Some(recovery) = recovery {
                     recovery.retain_root(&tier)?;
@@ -302,6 +326,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             current_version: Some(current_metadata.version_token),
             retired_leases: HashMap::new(),
             deferred_selection: None,
+            recovery_reservation: None,
         };
         if let Some(recovery) = recovery {
             recovery.retain_root(&tier)?;
@@ -461,12 +486,22 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             .store
             .compare_and_swap(&key, self.current_version.as_deref(), candidate)
         {
-            Ok(metadata) => Ok(metadata),
+            Ok(metadata) => {
+                if let Some(reservation) = &mut self.recovery_reservation {
+                    reservation.settle(true)?;
+                }
+                Ok(metadata)
+            }
             Err(error) => {
                 // The provider may have installed CURRENT before losing the response.
                 // Preserve PENDING and all candidate objects unless selection is proven.
                 match self.read_selected_candidate(&key, candidate) {
-                    Ok(Some(metadata)) => Ok(metadata),
+                    Ok(Some(metadata)) => {
+                        if let Some(reservation) = &mut self.recovery_reservation {
+                            reservation.settle(true)?;
+                        }
+                        Ok(metadata)
+                    }
                     _ => {
                         self.deferred_selection = Some(Box::new(pointer.clone()));
                         Err(error)
@@ -506,6 +541,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.current_root_key = Some(pointer.root_key.clone());
         self.current_version = Some(observed.version_token);
         self.deferred_selection = None;
+        if let Some(reservation) = &mut self.recovery_reservation {
+            reservation.settle(true)?;
+        }
         Ok(())
     }
 
@@ -568,6 +606,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             self.recover_pending_from_head(&pending_key, metadata, None, true)?;
         if committed_version.is_none() {
             self.deferred_selection = None;
+            if let Some(reservation) = &mut self.recovery_reservation {
+                reservation.settle(false)?;
+            }
         }
         Ok(committed_version)
     }
@@ -641,6 +682,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     pub(super) fn begin_transaction(
         &mut self,
         transaction: &CatalogTransaction,
+        recovery: Option<(RecoveryCharge, Option<RecoveryCharge>)>,
     ) -> TelemetryResult<()> {
         let committed_version = self.recover_pending_transaction()?;
         self.verify_current_pointer()?;
@@ -651,6 +693,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             self.config.max_control_object_bytes,
             "catalog PENDING transaction",
         )?;
+        if let (Some(reservation), Some((root, metric))) =
+            (&mut self.recovery_reservation, recovery)
+        {
+            reservation.reserve(root.with_pending(&bytes)?, metric)?;
+        }
         self.store
             .compare_and_swap(&self.pending_key(), committed_version.as_deref(), &bytes)?;
         Ok(())

@@ -616,7 +616,7 @@ impl SignalTierState {
         let mut tiers = HashMap::with_capacity(partitions.len());
         let mut checkpoints = Vec::new();
         for opened in startup.open(shard_id, &partitions, config)? {
-            let (partition, tier) = opened?;
+            let (partition, mut tier) = opened?;
             if let Some(checkpoint) = tier.root().latest_checkpoint {
                 checkpoints.push(DurableSinkCheckpoint {
                     topic_partition: partition,
@@ -628,7 +628,7 @@ impl SignalTierState {
             }
             if signal == TelemetrySignal::Metrics
                 && let Some(recovery_state) =
-                    startup.metric_recovery_state(&tier, &caches.control)?
+                    startup.metric_recovery_state(&mut tier, &caches.control)?
             {
                 metrics.restore_accumulator_checkpoints(&recovery_state)?;
             }

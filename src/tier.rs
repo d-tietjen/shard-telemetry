@@ -24,6 +24,7 @@ mod cache;
 mod catalog_open;
 mod catalog_publish;
 mod catalog_query;
+mod catalog_recovery_publication;
 mod catalog_retention;
 mod catalog_startup_budget;
 mod io;
@@ -1302,6 +1303,7 @@ pub struct TelemetryObjectTier<S> {
     current_version: Option<String>,
     retired_leases: HashMap<String, Weak<CatalogRoot>>,
     deferred_selection: Option<Box<CatalogPointer>>,
+    recovery_reservation: Option<catalog_recovery_publication::CatalogRecoveryReservation>,
 }
 
 /// Configuration for one byte-bounded SSD object-range cache.
