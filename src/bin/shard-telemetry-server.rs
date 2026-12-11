@@ -613,7 +613,6 @@ async fn run(
                 || PrometheusApiConfig::default().max_request_bytes,
                 |memory| memory.max_http_request_bytes,
             ),
-            ..PrometheusApiConfig::default()
         },
     )?
     .with_production(production.clone());

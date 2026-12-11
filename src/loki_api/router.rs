@@ -246,6 +246,7 @@ pub(super) async fn production_gate(
         None
     };
     let query_path = analytics
+        || (runtime.has_read_memory_budget() && path == "/loki/api/v1/format_query")
         || path.starts_with("/loki/api/v1/query")
         || path.starts_with("/loki/api/v1/label")
         || path.starts_with("/loki/api/v1/series")
