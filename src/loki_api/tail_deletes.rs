@@ -3,6 +3,10 @@ use axum::extract::ws::Message;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use std::pin::Pin;
 use std::task::Poll;
+use std::time::Instant;
+
+mod budget;
+use budget::{bounded_message, entry_heap_bytes};
 
 use crate::production::{ReadAdmission, ReadExecutionError};
 
@@ -40,6 +44,10 @@ pub(super) async fn tail(
             .ok_or_else(|| LokiApiError::bad_request("query parameter is required"))?,
     )?;
     let live = state.live.subscribe();
+    let bounded_runtime = state
+        .production
+        .clone()
+        .filter(|runtime| runtime.has_read_memory_budget());
     let store = Arc::clone(&state.store);
     let service_shutdown = state
         .production
@@ -61,7 +69,8 @@ pub(super) async fn tail(
         live,
         shutdown: service_shutdown,
         _permit: tail_permit,
-        _read_admission: read_admission,
+        read_admission,
+        bounded_runtime,
         gate: query_gate,
     };
     Ok(websocket
@@ -69,9 +78,8 @@ pub(super) async fn tail(
         .into_response())
 }
 
-// The actual production websocket consumes this same session. No new queue,
-// policy, authority or provider is created; an optional existing gate stays
-// owned alongside the original subscription permit for the entire lifetime.
+// The subscriber owns its connection permit, and each queued or rendered
+// bounded notification carries a separate byte reservation.
 struct TailSession {
     initial: Value,
     tenant: String,
@@ -80,35 +88,67 @@ struct TailSession {
     live: broadcast::Receiver<LivePush>,
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    _read_admission: Option<Arc<ReadAdmission>>,
+    read_admission: Option<Arc<ReadAdmission>>,
+    bounded_runtime: Option<Arc<ProductionRuntime>>,
     gate: Option<Arc<dyn crate::NativeRequestGate>>,
 }
+
+enum TailFilterError {
+    Capacity,
+    Backend,
+}
+
+type TailDelivery = (Message, Option<tokio::sync::OwnedSemaphorePermit>);
+
 impl TailSession {
     async fn run<S, E>(mut self, mut socket: S)
     where
         S: Sink<Message> + Stream<Item = Result<Message, E>> + Unpin,
     {
-        let gated = self.gate.is_some();
-        let payload = self
-            .initial
-            .get("data")
-            .and_then(|data| data.get("result"))
-            .cloned()
+        let observe_close = self.gate.is_some() || self.bounded_runtime.is_some();
+        let mut initial = std::mem::take(&mut self.initial);
+        let streams = initial
+            .get_mut("data")
+            .and_then(|data| data.get_mut("result"))
+            .map(std::mem::take)
             .unwrap_or_else(|| json!([]));
-        let initial = Message::Text(
-            json!({"streams": payload, "dropped_entries": []})
-                .to_string()
-                .into(),
-        );
-        let sent =
-            send_tail_message(&mut socket, initial, self.gate.as_ref(), &mut self.shutdown).await;
-        // Preserve the original no-extension initial-send behavior.
-        if gated && !sent {
+        drop(initial);
+        let initial = json!({"streams": streams, "dropped_entries": []});
+        let admission = self.read_admission.take();
+        let (initial_message, initial_deadline) = match admission.as_ref() {
+            Some(admission) => (
+                bounded_message(&initial, admission.reserved_bytes() / 2).unwrap_or_else(|| {
+                    let dropped = initial["streams"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|stream| stream["values"].as_array())
+                        .map(|entries| entries.len() as u64)
+                        .sum();
+                    lagged_message(dropped)
+                }),
+                Some(admission.deadline()),
+            ),
+            None => (Message::Text(initial.to_string().into()), None),
+        };
+        drop(initial);
+        let sent = send_tail_message(
+            &mut socket,
+            initial_message,
+            self.gate.as_ref(),
+            &mut self.shutdown,
+            observe_close,
+            initial_deadline,
+        )
+        .await;
+        drop(admission);
+        if observe_close && !sent {
             return;
         }
+
         loop {
             let incoming = async {
-                if gated {
+                if observe_close {
                     socket.next().await
                 } else {
                     std::future::pending().await
@@ -116,7 +156,7 @@ impl TailSession {
             };
             let received = tokio::select! {
                 biased;
-                () = tail_shutdown(&mut self.shutdown, gated) => break,
+                () = tail_shutdown(&mut self.shutdown, observe_close) => break,
                 incoming = incoming => {
                     match incoming {
                         None | Some(Err(_)) | Some(Ok(Message::Close(_))) => break,
@@ -125,53 +165,119 @@ impl TailSession {
                 }
                 received = self.live.recv() => received,
             };
-            let message = match received {
-                Ok(push) if push.tenant == self.tenant => {
-                    let Ok(delete_filter) = self
-                        .store
-                        .delete_requests(&self.tenant)
-                        .and_then(|requests| LogicalDeleteFilter::compile(&requests))
-                    else {
-                        break;
-                    };
-                    let entries = push
-                        .entries
-                        .into_iter()
-                        .filter_map(|entry| {
-                            if delete_filter.matches(&entry) {
-                                None
-                            } else {
-                                self.selector.process(entry)
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    if entries.is_empty() {
-                        continue;
+            let (message, _live_memory) = match received {
+                Ok(LivePush::Legacy { tenant, entries }) if tenant == self.tenant => {
+                    match self.filter_entries(entries.into_iter(), None) {
+                        Ok(entries) if entries.is_empty() => continue,
+                        Ok(entries) => (
+                            Message::Text(stream_message(entries).to_string().into()),
+                            None,
+                        ),
+                        Err(_) => break,
                     }
-                    Message::Text(
-                        json!({"streams": tail_streams(entries), "dropped_entries": []})
-                            .to_string()
-                            .into(),
-                    )
+                }
+                Ok(LivePush::Bounded(push)) if push.tenant == self.tenant => {
+                    match self.render_bounded(&push) {
+                        Ok(Some(rendered)) => rendered,
+                        Ok(None) => continue,
+                        Err(TailFilterError::Backend) => break,
+                        Err(TailFilterError::Capacity) => {
+                            (lagged_message(push.entries.len() as u64), None)
+                        }
+                    }
+                }
+                Ok(LivePush::Lagged(dropped))
+                | Err(broadcast::error::RecvError::Lagged(dropped)) => {
+                    (lagged_message(dropped), None)
                 }
                 Ok(_) => continue,
-                Err(broadcast::error::RecvError::Lagged(dropped)) => Message::Text(
-                    json!({
-                        "streams": [], "dropped_entries": [{"labels": {},
-                        "timestamp": now_nanos().to_string(), "dropped": dropped}]
-                    })
-                    .to_string()
-                    .into(),
-                ),
                 Err(broadcast::error::RecvError::Closed) => break,
             };
-            if !send_tail_message(&mut socket, message, self.gate.as_ref(), &mut self.shutdown)
-                .await
+            let deadline = self
+                .bounded_runtime
+                .as_ref()
+                .and_then(|runtime| Instant::now().checked_add(runtime.query_timeout()));
+            if !send_tail_message(
+                &mut socket,
+                message,
+                self.gate.as_ref(),
+                &mut self.shutdown,
+                observe_close,
+                deadline,
+            )
+            .await
             {
                 break;
             }
         }
     }
+
+    fn filter_entries(
+        &self,
+        entries: impl Iterator<Item = LokiEntry>,
+        maximum: Option<usize>,
+    ) -> Result<Vec<LokiEntry>, TailFilterError> {
+        let delete_filter = self
+            .store
+            .delete_requests(&self.tenant)
+            .and_then(|requests| LogicalDeleteFilter::compile(&requests))
+            .map_err(|_| TailFilterError::Backend)?;
+        let mut selected = Vec::new();
+        let mut bytes = 0_usize;
+        for entry in entries {
+            if !delete_filter.matches(&entry)
+                && let Some(entry) = self.selector.process(entry)
+            {
+                if let Some(maximum) = maximum {
+                    bytes = bytes
+                        .saturating_add(2 * std::mem::size_of::<LokiEntry>())
+                        .saturating_add(entry_heap_bytes(&entry));
+                    if bytes > maximum {
+                        return Err(TailFilterError::Capacity);
+                    }
+                }
+                selected.push(entry);
+            }
+        }
+        Ok(selected)
+    }
+
+    fn render_bounded(
+        &self,
+        push: &BoundedLivePush,
+    ) -> Result<Option<TailDelivery>, TailFilterError> {
+        let runtime = self
+            .bounded_runtime
+            .as_ref()
+            .ok_or(TailFilterError::Backend)?;
+        // A subscriber charges its own filtering and serialized output while
+        // the broadcast ring and other subscribers share the original batch.
+        let bytes = push.retained_bytes.saturating_mul(8);
+        let memory = runtime
+            .try_tail_bytes(bytes)
+            .ok_or(TailFilterError::Capacity)?;
+        let entries = self.filter_entries(push.entries.iter().cloned(), Some(bytes / 4))?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+        let message = bounded_message(&stream_message(entries), bytes / 2)
+            .ok_or(TailFilterError::Capacity)?;
+        Ok(Some((message, Some(memory))))
+    }
+}
+
+fn stream_message(entries: Vec<LokiEntry>) -> Value {
+    json!({"streams": tail_streams(entries), "dropped_entries": []})
+}
+
+fn lagged_message(dropped: u64) -> Message {
+    Message::Text(
+        json!({"streams": [], "dropped_entries": [{
+            "labels": {}, "timestamp": now_nanos().to_string(), "dropped": dropped
+        }]})
+        .to_string()
+        .into(),
+    )
 }
 
 async fn tail_shutdown(shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>, gated: bool) {
@@ -191,15 +297,17 @@ async fn send_tail_message<S, E>(
     message: Message,
     gate: Option<&Arc<dyn crate::NativeRequestGate>>,
     shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    observe_close: bool,
+    deadline: Option<Instant>,
 ) -> bool
 where
     S: Sink<Message> + Stream<Item = Result<Message, E>> + Unpin,
 {
     #[cfg(test)]
     tests::encoded(&message);
-    let Some(gate) = gate else {
+    if !observe_close {
         return socket.send(message).await.is_ok();
-    };
+    }
     // Keep the real encoded message while readiness is pending. The SAME gate
     // is checked after readiness, immediately before the actual start_send.
     // That check can linearize before later transport writes; it is not a
@@ -223,7 +331,7 @@ where
                 Poll::Ready(Err(_)) => return Poll::Ready(Err(())),
                 Poll::Ready(Ok(())) => {}
             }
-            if gate.check_query().is_err() {
+            if gate.is_some_and(|gate| gate.check_query().is_err()) {
                 return Poll::Ready(Err(()));
             }
             let Some(message) = message.take() else {
@@ -240,6 +348,13 @@ where
     tokio::select! {
         biased;
         () = tail_shutdown(shutdown, true) => false,
+        () = async {
+            if let Some(deadline) = deadline {
+                tokio::time::sleep_until(deadline.into()).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => false,
         actual = send => actual.is_ok(),
     }
 }

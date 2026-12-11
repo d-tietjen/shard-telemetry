@@ -109,13 +109,13 @@ pub(super) async fn push_logs(
     let store = Arc::clone(&state.store);
     let durable_tenant = tenant.clone();
     let request_limit = state.config.max_request_bytes;
-    let entries = tokio::task::spawn_blocking(move || {
+    let (entries, _staging) = tokio::task::spawn_blocking(move || {
         // A reserved ingress slot covers the normalized rows and the copy for
         // the store as well as the independently limited wire/decoded input.
         let expansion = buffer.as_ref().map(|_| PushExpansion {
             remaining: request_limit,
         });
-        let _admission = (ingest_permit, buffer);
+        let _admission = ingest_permit;
         let entries = if json {
             decode_json_push_with_limit(&body, expansion)?
         } else {
@@ -129,14 +129,14 @@ pub(super) async fn push_logs(
             decode_protobuf_push(&body, expansion)?
         };
         store.push(&durable_tenant, entries.clone())?;
-        Ok::<_, LokiApiError>(entries)
+        Ok::<_, LokiApiError>((entries, buffer))
     })
     .await
     .map_err(|error| LokiApiError::internal(format!("ingest worker failed: {error}")))??;
     if let Some(runtime) = &state.production {
         runtime.record_ingest(source_bytes, entries.len());
     }
-    let _ = state.live.send(LivePush { tenant, entries });
+    state.publish_live_push(tenant, entries);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -288,8 +288,8 @@ pub(super) async fn push_otlp(
     let tenant = tenant(&headers, &state.config);
     let store = Arc::clone(&state.store);
     let durable_tenant = tenant.clone();
-    let entries = tokio::task::spawn_blocking(move || {
-        let _admission = (ingest_permit, buffer);
+    let (entries, _staging) = tokio::task::spawn_blocking(move || {
+        let _admission = ingest_permit;
         let events = crate::OtlpLogDecoder
             .decode(&body)
             .map_err(|error| LokiApiError::bad_request(error.to_string()))?;
@@ -316,14 +316,14 @@ pub(super) async fn push_otlp(
             })
             .collect::<Vec<_>>();
         store.push(&durable_tenant, entries.clone())?;
-        Ok::<_, LokiApiError>(entries)
+        Ok::<_, LokiApiError>((entries, buffer))
     })
     .await
     .map_err(|error| LokiApiError::internal(format!("OTLP ingest worker failed: {error}")))??;
     if let Some(runtime) = &state.production {
         runtime.record_ingest(source_bytes, entries.len());
     }
-    let _ = state.live.send(LivePush { tenant, entries });
+    state.publish_live_push(tenant, entries);
     Ok(StatusCode::OK)
 }
 

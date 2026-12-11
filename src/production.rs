@@ -375,6 +375,7 @@ impl IngestRateLimiter {
 #[derive(Debug)]
 struct ReadMemoryBudget {
     available: Arc<Semaphore>,
+    tail_available: Arc<Semaphore>,
     bytes_per_read: u32,
     non_ingest_http: Arc<Semaphore>,
 }
@@ -527,8 +528,14 @@ impl ProductionRuntime {
             .config
             .max_ingest_in_flight
             .min(self.config.max_http_in_flight - 1);
+        // Live notifications use the read memory left after retaining every
+        // full query slot the configured byte and concurrency caps can fund.
+        let query_bytes = (total_bytes / bytes_per_read as usize)
+            .min(self.config.max_query_in_flight)
+            * bytes_per_read as usize;
         self.read_memory = Some(ReadMemoryBudget {
-            available: Arc::new(Semaphore::new(total_bytes)),
+            available: Arc::new(Semaphore::new(query_bytes)),
+            tail_available: Arc::new(Semaphore::new(total_bytes - query_bytes)),
             bytes_per_read,
             non_ingest_http: Arc::new(Semaphore::new(self.config.max_http_in_flight - write_slots)),
         });
@@ -537,6 +544,14 @@ impl ProductionRuntime {
 
     pub(crate) fn has_read_memory_budget(&self) -> bool {
         self.read_memory.is_some()
+    }
+
+    pub(crate) fn try_tail_bytes(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        let budget = self.read_memory.as_ref()?;
+        let bytes = u32::try_from(bytes).ok()?;
+        Arc::clone(&budget.tail_available)
+            .try_acquire_many_owned(bytes)
+            .ok()
     }
 
     /// Caps concurrent ingress jobs that stage complete requests before appending.

@@ -182,27 +182,35 @@ struct Fixture {
 }
 impl Fixture {
     fn new(capacity: usize) -> Self {
+        Self::with_read_budget(capacity, None)
+    }
+
+    fn with_read_budget(capacity: usize, read_budget: Option<(usize, u32)>) -> Self {
         let lifecycle = Arc::new(crate::ServiceLifecycle::new());
         lifecycle.mark_ready();
-        let runtime = Arc::new(
-            ProductionRuntime::new(
-                crate::SingleTenantConfig {
-                    tenant: Arc::from("tenant-a"),
-                    bearer_token: Arc::from("synthetic-tail-token"),
-                    max_http_in_flight: 8,
-                    max_ingest_in_flight: 4,
-                    max_query_in_flight: 4,
-                    ingest_bytes_per_second: 0,
-                    ingest_burst_bytes: 0,
-                    max_tail_subscribers: 1,
-                    max_native_connections: 4,
-                    query_timeout: Duration::from_secs(30),
-                    native_auth_timeout: Duration::from_secs(5),
-                },
-                Arc::clone(&lifecycle),
-            )
-            .expect("unchanged bounded runtime"),
-        );
+        let runtime = ProductionRuntime::new(
+            crate::SingleTenantConfig {
+                tenant: Arc::from("tenant-a"),
+                bearer_token: Arc::from("synthetic-tail-token"),
+                max_http_in_flight: 8,
+                max_ingest_in_flight: 4,
+                max_query_in_flight: 4,
+                ingest_bytes_per_second: 0,
+                ingest_burst_bytes: 0,
+                max_tail_subscribers: 1,
+                max_native_connections: 4,
+                query_timeout: Duration::from_secs(30),
+                native_auth_timeout: Duration::from_secs(5),
+            },
+            Arc::clone(&lifecycle),
+        )
+        .expect("actual runtime");
+        let runtime = Arc::new(match read_budget {
+            Some((total, per_read)) => runtime
+                .with_read_memory_budget(total, per_read)
+                .expect("query and live tail budgets"),
+            None => runtime,
+        });
         Self {
             state: ApiState {
                 store: Arc::new(LokiApiStore::default()),
@@ -250,17 +258,20 @@ impl Fixture {
                 .store
                 .push("tenant-a", entries.clone())
                 .expect("actual SDK store push");
-            self.state
-                .live
-                .send(LivePush {
-                    tenant: "tenant-a".into(),
-                    entries,
-                })
-                .expect("actual subscription");
+            self.state.publish_live_push("tenant-a".into(), entries);
         }
     }
     async fn session(&self, gate: Option<Arc<dyn crate::NativeRequestGate>>) -> TailSession {
         let live = self.state.live.subscribe();
+        let bounded_runtime = self
+            .runtime
+            .has_read_memory_budget()
+            .then(|| Arc::clone(&self.runtime));
+        let read_admission = bounded_runtime.as_ref().map(|runtime| {
+            runtime
+                .try_budgeted_read()
+                .expect("initial read reservation")
+        });
         let initial = execute_stream_query(
             self.state.clone(),
             HeaderMap::new(),
@@ -270,7 +281,7 @@ impl Fixture {
                 end: Some(now_nanos().to_string()),
                 ..QueryParams::default()
             },
-            None,
+            read_admission.clone(),
         )
         .await
         .expect("genuine initial Loki store query")
@@ -283,7 +294,8 @@ impl Fixture {
             live,
             shutdown: Some(self.lifecycle.subscribe_shutdown()),
             _permit: Some(self.runtime.try_tail().expect("original subscriber permit")),
-            _read_admission: None,
+            read_admission,
+            bounded_runtime,
             gate,
         }
     }
@@ -472,6 +484,79 @@ async fn tail_session_releases_owners_on_peer_close_and_pending_shutdown() {
         assert!(weak.upgrade().is_none(), "no session owner cycle");
         fixture.permit_released();
     }
+}
+
+#[tokio::test]
+async fn bounded_tail_reports_drops_under_stall_and_releases_read_and_tail_memory() {
+    const QUERY_BYTES: u32 = 64 * 1024;
+    const TAIL_BYTES: usize = 32 * 1024;
+    let fixture = Fixture::with_read_budget(
+        1_024,
+        Some((QUERY_BYTES as usize + TAIL_BYTES, QUERY_BYTES)),
+    );
+    fixture.push("initial actual entry").await;
+    let session = fixture.session(None).await;
+    assert!(fixture.runtime.try_budgeted_read().is_none());
+    let (peer, socket) = Peer::pair(true);
+    let task = tokio::spawn(session.run(socket));
+    let initial = peer.messages(1).await;
+    assert_eq!(
+        initial[0]["streams"][0]["values"][0][1],
+        "initial actual entry"
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fixture.runtime.admission_in_flight().2 != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("initial send returns the sole query slot");
+
+    peer.state.ready.store(false, Ordering::SeqCst);
+    fixture.push("live entry before pressure").await;
+    peer.wait(|state| state.waiting.load(Ordering::SeqCst))
+        .await;
+    assert!(
+        fixture.runtime.try_budgeted_read().is_some(),
+        "a stalled tail leaves the query slot free"
+    );
+    assert!(
+        fixture.runtime.try_tail_bytes(TAIL_BYTES).is_none(),
+        "pending websocket output owns tail bytes"
+    );
+    const BURST: usize = 10;
+    for index in 0..BURST {
+        fixture
+            .push(&format!("queued live entry {index}: {}", "x".repeat(1024)))
+            .await;
+    }
+    peer.ready();
+    let messages = peer.messages(2 + BURST).await;
+    assert_eq!(
+        messages[1]["streams"][0]["values"][0][1],
+        "live entry before pressure"
+    );
+    let dropped = messages[2..]
+        .iter()
+        .filter_map(|message| message["dropped_entries"][0]["dropped"].as_u64())
+        .sum::<u64>();
+    assert!(
+        dropped > 0 && dropped <= BURST as u64,
+        "the byte cap reports drops below the broadcast count limit"
+    );
+
+    // Peer close is observed even without a fencing extension or a new push.
+    peer.incoming
+        .send(Ok(Message::Close(None)))
+        .await
+        .expect("actual peer close");
+    joined(task).await;
+    fixture.permit_released();
+    assert!(fixture.runtime.try_budgeted_read().is_some());
+    assert!(
+        fixture.runtime.try_tail_bytes(TAIL_BYTES).is_some(),
+        "all tail bytes settled"
+    );
 }
 
 struct PendingPeerState {

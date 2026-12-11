@@ -475,9 +475,21 @@ struct ApiState {
 }
 
 #[derive(Debug, Clone)]
-struct LivePush {
+enum LivePush {
+    Legacy {
+        tenant: String,
+        entries: Vec<LokiEntry>,
+    },
+    Bounded(Arc<BoundedLivePush>),
+    Lagged(u64),
+}
+
+#[derive(Debug)]
+struct BoundedLivePush {
     tenant: String,
     entries: Vec<LokiEntry>,
+    retained_bytes: usize,
+    _memory: tokio::sync::OwnedSemaphorePermit,
 }
 
 /// HTTP-boundary failure with a stable response status and safe message.
