@@ -234,7 +234,7 @@ impl Fixture {
             "application/json".parse().expect("JSON type"),
         );
         assert_eq!(
-            push_logs(State(self.state.clone()), headers, Self::body(line))
+            push_logs(State(self.state.clone()), None, headers, Self::body(line))
                 .await
                 .expect("genuine ingest/store/broadcast path"),
             StatusCode::NO_CONTENT
