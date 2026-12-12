@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.4.1] - Unreleased
+
+### Fixed
+
+- Preserve typed log fields in the SearchBench adapter and report ingestion
+  acceptance, S3 settlement, and local and S3 storage separately.
+  ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+
 ## [0.4.0] - 2026-12-12
 
 ### Added
