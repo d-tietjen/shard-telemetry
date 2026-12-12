@@ -11,8 +11,8 @@ use shard_telemetry::{
     PrometheusService, S3ObjectStoreConfig, S3ObjectStorePublicationLimits, ServiceLifecycle,
     ShardTelemetryConfig, SharedTelemetryObjectStore, SignalConfig, SingleTenantConfig,
     StripeConfig, TelemetryObjectTier, TempoApiConfig, TempoService, loki_router,
-    loki_router_with_clickhouse, otlp_http_router, prometheus_router, serve_native,
-    serve_otlp_grpc, single_tenant_loki_router, tempo_router,
+    loki_router_with_clickhouse, otlp_http_router, prometheus_router, serve_bounded_query_http,
+    serve_native, serve_otlp_grpc, single_tenant_loki_router, tempo_router,
 };
 
 #[derive(Debug, Parser)]
@@ -765,12 +765,21 @@ async fn run(
             }
         });
     }
-    let listener = listener.tap_io(|stream| {
-        let _ = stream.set_nodelay(true);
-    });
-    let http = axum::serve(listener, app).with_graceful_shutdown(async move {
-        let _ = http_shutdown.recv().await;
-    });
+    let http = async move {
+        let shutdown = async move {
+            let _ = http_shutdown.recv().await;
+        };
+        if memory.is_some() {
+            serve_bounded_query_http(listener, app, shutdown).await
+        } else {
+            let listener = listener.tap_io(|stream| {
+                let _ = stream.set_nodelay(true);
+            });
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown)
+                .await
+        }
+    };
     let native = serve_native(
         native_listener,
         Arc::clone(&store),

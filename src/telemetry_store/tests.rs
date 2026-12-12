@@ -2012,6 +2012,12 @@ fn durable_analytics_scan_pushes_indexable_constraints_into_stripes() {
 
 #[test]
 fn durable_analytics_ordered_scan_with_resource_filter_ranks_across_partitions() {
+    use axum::response::IntoResponse;
+
+    use crate::production::{
+        ProductionRuntime, ReadAdmission, ServiceLifecycle, SingleTenantConfig,
+    };
+
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -2034,10 +2040,16 @@ fn durable_analytics_ordered_scan_with_resource_filter_ranks_across_partitions()
     })
     .expect("store opens");
     let resource = Arc::new(crate::ResourceContext {
-        attributes: Arc::new(vec![crate::TelemetryAttribute::new(
-            "service.name",
-            crate::TelemetryValue::String(Arc::from("checkout")),
-        )]),
+        attributes: Arc::new(vec![
+            crate::TelemetryAttribute::new(
+                "service.name",
+                crate::TelemetryValue::String(Arc::from("checkout")),
+            ),
+            crate::TelemetryAttribute::new(
+                "fixture.data",
+                crate::TelemetryValue::String(Arc::from("x".repeat(4 * 1024))),
+            ),
+        ]),
         ..crate::ResourceContext::default()
     });
     let partitions = [
@@ -2110,6 +2122,54 @@ fn durable_analytics_ordered_scan_with_resource_filter_ranks_across_partitions()
             .collect::<Vec<_>>(),
         vec![Some("late"), Some("early")]
     );
+
+    let lifecycle = Arc::new(ServiceLifecycle::new());
+    let runtime = ProductionRuntime::new(
+        SingleTenantConfig {
+            tenant: Arc::from("tenant-a"),
+            bearer_token: Arc::from("0123456789abcdef"),
+            max_http_in_flight: 2,
+            max_ingest_in_flight: 1,
+            max_query_in_flight: 1,
+            ingest_bytes_per_second: 0,
+            ingest_burst_bytes: 0,
+            max_tail_subscribers: 1,
+            max_native_connections: 1,
+            query_timeout: Duration::from_secs(30),
+            native_auth_timeout: Duration::from_secs(5),
+        },
+        Arc::clone(&lifecycle),
+    )
+    .expect("runtime")
+    .with_read_memory_budget(64 * 1024, 64 * 1024)
+    .expect("bounded read allowance");
+    lifecycle.mark_ready();
+    let admission = runtime.try_budgeted_read().expect("query allowance");
+    ReadAdmission::with_current(Some(&admission), || {
+        rows.clear();
+        request.limit = Some(1);
+        store
+            .scan_analytics(&request, &mut |batch| {
+                rows.extend_from_slice(batch);
+                Ok(())
+            })
+            .expect("top winner fits the ordered allowance");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message.as_deref(), Some("late"));
+
+        // Each partition fits independently. The second qualifying winner
+        // crosses the coordinator's allowance before any rows are emitted.
+        request.limit = Some(2);
+        let error = store
+            .scan_analytics(&request, &mut |_| {
+                panic!("an over-budget result emitted rows")
+            })
+            .expect_err("combined winners exceed the allowance");
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::TOO_MANY_REQUESTS
+        );
+    });
     drop(store);
     fs::remove_dir_all(directory).expect("cleanup");
 }

@@ -36,6 +36,9 @@ use crate::{
 };
 use crate::{ProductionRuntime, ServiceState};
 
+mod query_connection;
+pub(crate) use query_connection::QueryConnection;
+pub use query_connection::serve_bounded_query_http;
 mod router;
 pub use router::{
     loki_router, loki_router_with_clickhouse, single_tenant_loki_api_router,

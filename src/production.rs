@@ -1,7 +1,7 @@
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -397,6 +397,15 @@ pub(crate) struct ReadAdmission {
     _query: OwnedSemaphorePermit,
     _bytes: OwnedSemaphorePermit,
     deadline: Instant,
+    response_deadline_task: OnceLock<tokio::task::AbortHandle>,
+}
+
+impl Drop for ReadAdmission {
+    fn drop(&mut self) {
+        if let Some(task) = self.response_deadline_task.get() {
+            task.abort();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -423,6 +432,12 @@ impl AsRef<[u8]> for ReadResponseBytes {
 impl ReadAdmission {
     pub(crate) fn deadline(&self) -> Instant {
         self.deadline
+    }
+
+    pub(crate) fn cancel_task_on_drop(&self, task: tokio::task::AbortHandle) {
+        if let Err(task) = self.response_deadline_task.set(task) {
+            task.abort();
+        }
     }
 
     pub(crate) fn reserved_bytes(&self) -> usize {
@@ -616,6 +631,7 @@ impl ProductionRuntime {
             _query: query,
             _bytes: bytes,
             deadline,
+            response_deadline_task: OnceLock::new(),
         }))
     }
 

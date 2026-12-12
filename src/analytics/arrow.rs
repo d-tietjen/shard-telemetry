@@ -3,12 +3,11 @@ use super::*;
 pub(super) fn write_arrow_stream(
     store: Arc<dyn LokiStore>,
     request: &AnalyticsScanRequest,
-    sender: mpsc::Sender<Result<Bytes, io::Error>>,
+    sink: &mut dyn Write,
 ) -> Result<(), LokiApiError> {
     let schema = projection_schema(&request.columns);
-    let mut sink = ChannelWriter::new(sender, STREAM_CHUNK_BYTES);
     {
-        let mut writer = StreamWriter::try_new(&mut sink, &schema)
+        let mut writer = StreamWriter::try_new(sink, &schema)
             .map_err(|error| LokiApiError::internal(error.to_string()))?;
         if request.cardinality_only {
             store.scan_analytics_cardinality(request, &mut |count| {
@@ -43,8 +42,7 @@ pub(super) fn write_arrow_stream(
             .finish()
             .map_err(|error| LokiApiError::internal(error.to_string()))?;
     }
-    sink.finish()
-        .map_err(|error| LokiApiError::internal(error.to_string()))
+    Ok(())
 }
 
 pub(super) fn projection_schema(columns: &[AnalyticsColumn]) -> SchemaRef {
@@ -623,14 +621,39 @@ pub(super) fn string_map_array<'a>(
 
 pub(super) struct ChannelWriter {
     sender: mpsc::Sender<Result<Bytes, io::Error>>,
+    admission: Option<Arc<crate::production::ReadAdmission>>,
+    response_activity: Option<std::sync::Weak<()>>,
     bytes: Vec<u8>,
     chunk_bytes: usize,
 }
 
+struct AnalyticsFrame {
+    bytes: Bytes,
+    _admission: Arc<crate::production::ReadAdmission>,
+    _response_activity: Arc<()>,
+}
+
+impl AsRef<[u8]> for AnalyticsFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 impl ChannelWriter {
-    pub(super) fn new(sender: mpsc::Sender<Result<Bytes, io::Error>>, chunk_bytes: usize) -> Self {
+    pub(super) fn new(
+        sender: mpsc::Sender<Result<Bytes, io::Error>>,
+        chunk_bytes: usize,
+        response_activity: Option<std::sync::Weak<()>>,
+    ) -> Self {
+        let admission = crate::production::ReadAdmission::current();
+        let chunk_bytes = admission.as_ref().map_or(chunk_bytes, |admission| {
+            // Leave room for the queued frames, encoder, and transport buffer.
+            chunk_bytes.min((admission.reserved_bytes() / 16).max(1))
+        });
         Self {
             sender,
+            admission,
+            response_activity,
             bytes: Vec::with_capacity(chunk_bytes),
             chunk_bytes,
         }
@@ -640,7 +663,27 @@ impl ChannelWriter {
         if self.bytes.is_empty() {
             return Ok(());
         }
-        let bytes = Bytes::from(std::mem::take(&mut self.bytes));
+        let mut bytes = Bytes::from(std::mem::take(&mut self.bytes));
+        if let Some(admission) = &self.admission {
+            if bytes.len() > admission.reserved_bytes() {
+                return Err(io::Error::other(
+                    "query response frame exceeded its memory allowance",
+                ));
+            }
+            let activity = self
+                .response_activity
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "analytics client disconnected")
+                })?;
+            // Both the lease and response activity follow bytes into the transport.
+            bytes = Bytes::from_owner(AnalyticsFrame {
+                bytes,
+                _admission: Arc::clone(admission),
+                _response_activity: activity,
+            });
+        }
         self.bytes = Vec::with_capacity(self.chunk_bytes);
         self.sender
             .blocking_send(Ok(bytes))
@@ -654,11 +697,12 @@ impl ChannelWriter {
 
 impl Write for ChannelWriter {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.bytes.extend_from_slice(buffer);
-        if self.bytes.len() >= self.chunk_bytes {
+        let consumed = buffer.len().min(self.chunk_bytes - self.bytes.len());
+        self.bytes.extend_from_slice(&buffer[..consumed]);
+        if self.bytes.len() == self.chunk_bytes {
             self.emit()?;
         }
-        Ok(buffer.len())
+        Ok(consumed)
     }
 
     fn flush(&mut self) -> io::Result<()> {

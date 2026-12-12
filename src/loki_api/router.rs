@@ -1,5 +1,7 @@
 use super::*;
+use axum::Extension;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use futures_util::StreamExt;
 
 use crate::production::ReadAdmission;
@@ -296,6 +298,8 @@ pub(super) async fn production_gate(
             None => tokio::time::timeout(runtime.query_timeout(), next.run(request)).await,
         };
         match outcome {
+            // The analytics queue attaches the lease before handing bytes to HTTP.
+            Ok(response) if analytics => response,
             Ok(response) => match admission {
                 Some(admission) => response.map(|body| {
                     Body::from_stream(body.into_data_stream().map(move |item| {
@@ -328,6 +332,7 @@ pub(super) async fn clickhouse_scan(
     State(state): State<ApiState>,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
+    connection: Option<Extension<ConnectInfo<QueryConnection>>>,
 ) -> Result<Response, LokiApiError> {
     let expected = state
         .analytics_bearer_token
@@ -346,6 +351,7 @@ pub(super) async fn clickhouse_scan(
         state.store,
         request,
         ReadAdmission::current_http(),
+        connection.map(|Extension(ConnectInfo(connection))| connection),
     ))
 }
 

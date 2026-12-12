@@ -1,16 +1,19 @@
 use std::io::Cursor;
+use std::time::Duration;
 
 use arrow_array::{MapArray, StringArray, TimestampNanosecondArray};
 use arrow_ipc::reader::StreamReader;
+use futures_util::StreamExt;
 use serde_json::Value as JsonValue;
 
 use super::*;
 use crate::LokiEntry;
+use crate::production::{ProductionRuntime, ReadAdmission, ServiceLifecycle, SingleTenantConfig};
 
 #[test]
 fn channel_writer_coalesces_arrow_flushes_until_size_or_finish() {
     let (sender, mut receiver) = mpsc::channel(8);
-    let mut writer = ChannelWriter::new(sender, 64);
+    let mut writer = ChannelWriter::new(sender, 64, None);
     writer.write_all(b"schema").unwrap();
     writer.flush().unwrap();
     assert!(receiver.try_recv().is_err());
@@ -20,6 +23,100 @@ fn channel_writer_coalesces_arrow_flushes_until_size_or_finish() {
         receiver.try_recv().unwrap().unwrap().as_ref(),
         b"schemabatch"
     );
+}
+
+#[test]
+fn channel_writer_splits_large_encoder_writes() {
+    let (sender, mut receiver) = mpsc::channel(4);
+    let mut writer = ChannelWriter::new(sender, 4, None);
+    writer.write_all(b"0123456789").unwrap();
+    writer.finish().unwrap();
+    assert_eq!(receiver.try_recv().unwrap().unwrap(), &b"0123"[..]);
+    assert_eq!(receiver.try_recv().unwrap().unwrap(), &b"4567"[..]);
+    assert_eq!(receiver.try_recv().unwrap().unwrap(), &b"89"[..]);
+}
+
+fn bounded_analytics_runtime(query_timeout: Duration) -> ProductionRuntime {
+    let lifecycle = Arc::new(ServiceLifecycle::new());
+    let runtime = ProductionRuntime::new(
+        SingleTenantConfig {
+            tenant: Arc::from("production"),
+            bearer_token: Arc::from("0123456789abcdef"),
+            max_http_in_flight: 2,
+            max_ingest_in_flight: 1,
+            max_query_in_flight: 1,
+            max_tail_subscribers: 1,
+            max_native_connections: 1,
+            ingest_bytes_per_second: 0,
+            ingest_burst_bytes: 0,
+            query_timeout,
+            native_auth_timeout: Duration::from_secs(1),
+        },
+        Arc::clone(&lifecycle),
+    )
+    .expect("runtime")
+    .with_read_memory_budget(128, 128)
+    .expect("read budget");
+    lifecycle.mark_ready();
+    runtime
+}
+
+#[tokio::test]
+async fn unpolled_analytics_body_releases_worker_and_read_budget_at_deadline() {
+    let runtime = bounded_analytics_runtime(Duration::from_millis(250));
+    let admission = runtime.try_budgeted_read().expect("read admission");
+    let (sender, receiver) = mpsc::channel(1);
+    let (body, activity) = super::response::deadline_body(receiver, &admission, None);
+    let (queued, first_frame) = tokio::sync::oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        ReadAdmission::with_current(Some(&admission), || {
+            let mut writer = ChannelWriter::new(sender, 4, Some(activity));
+            writer.write_all(b"1234").expect("first frame");
+            queued.send(()).expect("test still running");
+            writer
+                .write_all(b"5678")
+                .expect_err("receiver expired")
+                .kind()
+        })
+    });
+    first_frame.await.expect("full body queue");
+    assert!(runtime.try_budgeted_read().is_none());
+    assert!(runtime.try_ingest(1).is_some());
+    let worker_status = tokio::time::timeout(Duration::from_secs(5), worker)
+        .await
+        .expect("producer should settle without a body poll")
+        .expect("producer completed");
+    assert_eq!(worker_status, io::ErrorKind::BrokenPipe);
+    assert!(runtime.try_budgeted_read().is_some());
+    let mut body = body.into_data_stream();
+    let error = body
+        .next()
+        .await
+        .expect("deadline frame")
+        .expect_err("expired body");
+    assert!(error.to_string().contains("query deadline exceeded"));
+    assert!(body.next().await.is_none());
+}
+
+#[tokio::test]
+async fn settled_analytics_response_does_not_expire_its_connection() {
+    let runtime = bounded_analytics_runtime(Duration::from_millis(50));
+    // Simulate a worker that still owns the lease after its response settles.
+    let admission = runtime.try_budgeted_read().expect("read admission");
+    let (sender, receiver) = mpsc::channel(1);
+    let connection = crate::loki_api::QueryConnection::default();
+    let (body, activity) =
+        super::response::deadline_body(receiver, &admission, Some(connection.clone()));
+    drop(sender);
+    let mut body = body.into_data_stream();
+    assert!(body.next().await.is_none());
+    assert!(activity.upgrade().is_none());
+    tokio::time::sleep_until(
+        tokio::time::Instant::from(admission.deadline()) + Duration::from_millis(25),
+    )
+    .await;
+    assert!(!connection.is_expired());
+    assert!(runtime.try_budgeted_read().is_none());
 }
 
 #[test]

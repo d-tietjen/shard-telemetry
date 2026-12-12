@@ -1,5 +1,8 @@
 use super::*;
 
+mod ordered_rows;
+use ordered_rows::OrderedLogRows;
+
 impl DurableTelemetryStore {
     fn query_loki_range(
         &self,
@@ -674,7 +677,9 @@ impl LokiStore for DurableTelemetryStore {
         let post_filter_include_fields =
             include_fields || !request.labels.is_empty() || !request.metadata.is_empty();
         let mut emitted = 0usize;
-        let mut ordered_rows = Vec::new();
+        let mut ordered_rows = request.order.map(|order| {
+            OrderedLogRows::new(order == AnalyticsScanOrder::TimestampDescending, limit)
+        });
         let partitions = if let Some(trace_id) = request.trace_id {
             let router = crate::TelemetryRouter::new(
                 NonZeroU16::new(u16::try_from(self.tenant_partitions).map_err(|_| {
@@ -734,47 +739,28 @@ impl LokiStore for DurableTelemetryStore {
                     .record_ref
                     .offset
                     .get();
-                let rows = if delete_filter.is_empty() {
-                    matches
-                        .into_iter()
-                        .map(|matched| analytics_row_from_match(&request.tenant, matched))
-                        .collect::<Result<Vec<_>, _>>()?
-                        .into_iter()
-                        .filter(|row| crate::analytics::row_matches(row, request))
-                        .collect::<Vec<_>>()
-                } else {
-                    matches
-                        .into_iter()
-                        .map(|matched| analytics_row_and_entry(&request.tenant, matched))
-                        .collect::<Result<Vec<_>, _>>()?
-                        .into_iter()
-                        .filter_map(|(row, entry)| {
-                            (!delete_filter.matches(&entry)
-                                && crate::analytics::row_matches(&row, request))
-                            .then_some(row)
-                        })
-                        .collect::<Vec<_>>()
-                };
-                if let Some(order) = request.order {
-                    ordered_rows.extend(rows);
-                    ordered_rows.sort_unstable_by(|left: &AnalyticsRow, right| {
-                        let order_by_timestamp =
-                            (left.timestamp_unix_nanos, left.partition, left.offset).cmp(&(
-                                right.timestamp_unix_nanos,
-                                right.partition,
-                                right.offset,
-                            ));
-                        if order == AnalyticsScanOrder::TimestampDescending {
-                            order_by_timestamp.reverse()
-                        } else {
-                            order_by_timestamp
+                let mut rows = Vec::new();
+                for matched in matches {
+                    let row = if delete_filter.is_empty() {
+                        analytics_row_from_match(&request.tenant, matched)?
+                    } else {
+                        let (row, entry) = analytics_row_and_entry(&request.tenant, matched)?;
+                        if delete_filter.matches(&entry) {
+                            continue;
                         }
-                    });
-                    ordered_rows.truncate(limit);
-                } else {
-                    if !rows.is_empty() {
-                        emit(&rows)?;
+                        row
+                    };
+                    if !crate::analytics::row_matches(&row, request) {
+                        continue;
                     }
+                    if let Some(ordered_rows) = &mut ordered_rows {
+                        ordered_rows.offer(row)?;
+                    } else {
+                        rows.push(row);
+                    }
+                }
+                if !rows.is_empty() {
+                    emit(&rows)?;
                     emitted = emitted.saturating_add(rows.len());
                 }
                 if (request.order.is_none() && emitted == limit) || returned < page_limit {
@@ -786,8 +772,8 @@ impl LokiStore for DurableTelemetryStore {
                 next_offset = Some(start);
             }
         }
-        if !ordered_rows.is_empty() {
-            emit(&ordered_rows)?;
+        if let Some(ordered_rows) = ordered_rows {
+            ordered_rows.emit(emit)?;
         }
         Ok(())
     }

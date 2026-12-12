@@ -16,6 +16,8 @@ and protocol interfaces when called out in release notes.
 - Bound catalog and journal recovery separately in the standalone memory plan.
   When a journal reaches its recovery allowance, publish already-indexed data
   to free room for subsequent appends. (EDEN-4384)
+- Enforce query deadlines during bounded analytics streaming and limit the
+  retained rows in ordered scans. (EDEN-4384)
 
 ## [0.3.8] - Unreleased
 
