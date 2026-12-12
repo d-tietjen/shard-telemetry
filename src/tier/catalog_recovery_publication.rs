@@ -14,8 +14,8 @@ pub(super) struct RecoveryCharge {
 }
 
 impl RecoveryCharge {
-    pub(super) fn with_pending(mut self, pending: &[u8]) -> TelemetryResult<Self> {
-        self.scratch = self.scratch.max(encoded_json_scratch(pending)?);
+    pub(super) fn with_control_bytes(mut self, bytes: &[u8]) -> TelemetryResult<Self> {
+        self.scratch = self.scratch.max(encoded_json_scratch(bytes)?);
         Ok(self)
     }
 
@@ -162,6 +162,11 @@ impl CatalogRecoveryReservation {
             .replace(Some(self.selectable()), selected_or_next, true)?;
         self.candidate = Some((root, metric));
         Ok(())
+    }
+
+    pub(super) fn reserve_checkpoint(&mut self, pointer: &[u8]) -> TelemetryResult<()> {
+        let selected = self.selected.with_control_bytes(pointer)?;
+        self.reserve(selected, None)
     }
 
     fn selectable(&self) -> RecoveryCharge {

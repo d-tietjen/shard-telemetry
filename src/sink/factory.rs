@@ -270,7 +270,7 @@ impl TelemetrySinkFactory {
                 log_partitions: config.signals.logs.logical_partitions.get(),
                 signal_tiers,
                 indexed_publications: HashMap::new(),
-                incomplete_signal_index: HashSet::new(),
+                incomplete_signal_index: HashSet::default(),
                 router: TelemetryRouter::from_config(&config.signals),
                 native_query_work: config.native_query_work,
                 native_resident: config.native_resident,

@@ -341,21 +341,23 @@ impl DurableTelemetryStore {
             )
             .map_err(engine_error)?,
         );
-        match engine.create_partition_affine_topic(TopicConfig {
-            topic_id: LOKI_TOPIC_ID,
-            partitions: config.tenant_partitions,
-            shards: None,
-        }) {
-            Ok(()) | Err(EngineError::TopicAlreadyExists(_)) => {}
-            Err(error) => return Err(engine_error(error)),
-        }
-        for topic_id in [crate::TRACES_TOPIC_ID, crate::METRICS_TOPIC_ID] {
+        let mut source_affine_topics = BTreeSet::new();
+        for topic_id in [
+            LOKI_TOPIC_ID,
+            crate::TRACES_TOPIC_ID,
+            crate::METRICS_TOPIC_ID,
+        ] {
             match engine.create_partition_affine_topic(TopicConfig {
                 topic_id,
                 partitions: config.tenant_partitions,
                 shards: None,
             }) {
-                Ok(()) | Err(EngineError::TopicAlreadyExists(_)) => {}
+                Ok(()) => {
+                    source_affine_topics.insert(topic_id);
+                }
+                // A legacy or reconfigured topic may span multiple owners.
+                // One owner's selected checkpoint cannot cover its raw prefix.
+                Err(EngineError::TopicAlreadyExists(_)) => {}
                 Err(error) => return Err(engine_error(error)),
             }
         }
@@ -385,6 +387,7 @@ impl DurableTelemetryStore {
             object_tier_enabled,
             archive_object_tier,
             max_object_payload_bytes_per_partition,
+            source_affine_topics,
             source_reclaimed_offsets: AtomicU64::new(0),
             retired_object_groups: AtomicU64::new(0),
             retired_object_payload_bytes: AtomicU64::new(0),
@@ -524,6 +527,7 @@ impl DurableTelemetryStore {
             object_tier_enabled,
             archive_object_tier: false,
             max_object_payload_bytes_per_partition: None,
+            source_affine_topics: BTreeSet::new(),
             source_reclaimed_offsets: AtomicU64::new(0),
             retired_object_groups: AtomicU64::new(0),
             retired_object_payload_bytes: AtomicU64::new(0),

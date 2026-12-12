@@ -54,6 +54,7 @@ fn full_journal_forces_publication_of_previous_trace_frontiers() {
         )
     };
     let mut checkpoint = DurableSinkCheckpoint::initial(partition);
+    let unique_count;
     {
         let factory = open().expect("bounded real sink");
         let service = factory.service();
@@ -92,6 +93,25 @@ fn full_journal_forces_publication_of_previous_trace_frontiers() {
         ));
         checkpoint = next;
         service.flush_object_tier().expect("flush final trace");
+        unique_count = checkpoint.next_offset.get() as usize;
+        let repeated = checkpoint.next_offset.get() - 1;
+        // These requests use distinct source offsets and identical spans.
+        // They take journal space while producing no new block to publish.
+        for _ in 0..32 {
+            let (append, expected, next) = bounded_signal_append(partition, checkpoint, repeated);
+            assert!(matches!(
+                sink.apply(expected, &[append], next)
+                    .expect("duplicate-only journal resumes"),
+                DurableSinkApply::Applied
+            ));
+            checkpoint = next;
+        }
+        assert_eq!(
+            service
+                .flush_object_tier()
+                .expect("flush duplicate frontier"),
+            0
+        );
     }
     let factory = open().expect("same-cap restart");
     let service = factory.service();
@@ -102,16 +122,15 @@ fn full_journal_forces_publication_of_previous_trace_frontiers() {
             .expect("reopened frontier"),
         Some(checkpoint)
     );
-    let count = checkpoint.next_offset.get() as usize;
     let spans = service
         .query_traces(&TraceQuery {
             tenant: Arc::from("tenant-a"),
             partition: Some(partition),
-            limit: count + 1,
+            limit: unique_count + 1,
             ..TraceQuery::default()
         })
         .expect("exact trace readback");
-    assert_eq!(spans.len(), count);
+    assert_eq!(spans.len(), unique_count);
     for (offset, span) in spans.iter().enumerate() {
         assert_eq!(span.record_ref.offset.get(), offset as u64);
         assert_eq!(span.name.as_ref(), format!("bounded-publication-{offset}"));

@@ -80,6 +80,27 @@ pub(super) fn offload_signal_partition(
         TelemetrySignal::Logs => unreachable!("signal was selected above"),
     };
     if payloads.is_empty() {
+        if force {
+            let tier = stripe
+                .signal_tiers
+                .get_mut(&signal)
+                .and_then(|state| state.tiers.get_mut(&partition))
+                .ok_or(TelemetryError::InvalidConfig(
+                    "native signal tier disappeared",
+                ))?;
+            let next = TierCheckpoint {
+                next_placement_sequence: checkpoint.next_placement_sequence.get(),
+                next_offset: checkpoint.next_offset.get(),
+            };
+            if tier
+                .durable_checkpoint()
+                .is_some_and(|previous| previous != next)
+            {
+                // This boundary has already indexed successfully. Sealing an
+                // empty partition leaves only a durable frontier to advance.
+                tier.advance_checkpoint_only(next)?;
+            }
+        }
         return Ok(0);
     }
     payloads.sort_unstable_by_key(|payload| payload.resident_id);
@@ -253,7 +274,7 @@ pub(super) fn release_journal_publications(
     stripe.logs.visit_published_checkpoints(release)?;
     for state in stripe.signal_tiers.values() {
         for (&partition, tier) in &state.tiers {
-            if let Some(checkpoint) = tier.root().latest_checkpoint {
+            if let Some(checkpoint) = tier.durable_checkpoint() {
                 release(partition, checkpoint)?;
             }
         }

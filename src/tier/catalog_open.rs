@@ -273,6 +273,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     root: Arc::new(CatalogRoot::empty(shard_id, partition)),
                     current_root_key: None,
                     current_version: None,
+                    checkpoint_override: None,
                     retired_leases: HashMap::new(),
                     deferred_selection: None,
                     recovery_reservation: None,
@@ -305,11 +306,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if let Some(recovery) = recovery {
             recovery.check_json(&pointer_bytes, "catalog CURRENT")?;
         }
-        let pointer: CatalogPointer = decode_json(&pointer_bytes, "catalog CURRENT")?;
+        let selection: CatalogSelection = decode_json(&pointer_bytes, "catalog CURRENT")?;
         drop(pointer_bytes);
         let root =
-            Self::read_catalog_root(&store, shard_id, partition, config, &pointer, recovery)?;
-        let current_root_key = pointer.root_key;
+            Self::read_catalog_root(&store, shard_id, partition, config, &selection, recovery)?;
+        let current_root_key = selection.pointer.root_key;
         let mut tier = Self {
             store,
             shard_id,
@@ -320,6 +321,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             root: Arc::new(root),
             current_root_key: Some(current_root_key),
             current_version: Some(current_metadata.version_token),
+            checkpoint_override: selection.checkpoint_override,
             retired_leases: HashMap::new(),
             deferred_selection: None,
             recovery_reservation: None,
@@ -352,9 +354,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         shard_id: ShardId,
         partition: TopicPartition,
         config: ObjectTierConfig,
-        pointer: &CatalogPointer,
+        selection: &CatalogSelection,
         recovery: Option<&CatalogRecoveryBudget>,
     ) -> TelemetryResult<CatalogRoot> {
+        let pointer = &selection.pointer;
         pointer.validate()?;
         let root_bytes = match recovery {
             Some(recovery) => recovery.read_control(
@@ -383,6 +386,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 "catalog CURRENT and root generations disagree".into(),
             ));
         }
+        selection.validate_checkpoint(&root)?;
         if root.retired_objects.len() > config.max_retired_objects {
             return Err(TelemetryError::CorruptTier(
                 "catalog root exceeds the retired-object ownership bound".into(),
@@ -395,6 +399,74 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     #[must_use]
     pub fn root(&self) -> &CatalogRoot {
         &self.root
+    }
+
+    /// Returns the durable sink frontier selected by the current catalog.
+    ///
+    /// Payload-free progress may put this frontier ahead of the final
+    /// immutable group's checkpoint.
+    #[must_use]
+    pub fn durable_checkpoint(&self) -> Option<TierCheckpoint> {
+        self.checkpoint_override.or(self.root.latest_checkpoint)
+    }
+
+    /// Advances a fully applied boundary that needs no new immutable payload.
+    ///
+    /// The caller has verified that the selected catalog already represents
+    /// every effect before this boundary. There must be a selected root to
+    /// anchor the watermark.
+    pub(crate) fn advance_checkpoint_only(
+        &mut self,
+        checkpoint: TierCheckpoint,
+    ) -> TelemetryResult<()> {
+        let _ = self.recover_pending_transaction()?;
+        let metadata = self.checked_current_metadata()?.ok_or_else(|| {
+            TelemetryError::InvalidConfig(
+                "checkpoint-only publication requires a selected catalog root",
+            )
+        })?;
+        let previous = self.durable_checkpoint().ok_or_else(|| {
+            TelemetryError::CorruptTier("selected catalog has no durable checkpoint anchor".into())
+        })?;
+        if previous.covers(checkpoint) {
+            return Ok(());
+        }
+        if checkpoint.next_placement_sequence <= previous.next_placement_sequence
+            || checkpoint.next_offset <= previous.next_offset
+        {
+            return Err(TelemetryError::InvalidConfig(
+                "checkpoint-only publication must advance both durable coordinates",
+            ));
+        }
+
+        let key = format!("{}/CURRENT", self.namespace);
+        ensure_control_size(
+            usize::try_from(metadata.bytes).unwrap_or(usize::MAX),
+            POINTER_READ_LIMIT,
+            "catalog CURRENT",
+        )?;
+        let current = self.store.get(&key, metadata.bytes)?;
+        verify_bytes_metadata(&current, &metadata, "catalog CURRENT")?;
+        let mut selection: CatalogSelection = decode_json(&current, "catalog CURRENT")?;
+        selection.pointer.validate()?;
+        selection.validate_checkpoint(&self.root)?;
+        if Some(selection.pointer.root_key.as_str()) != self.current_root_key.as_deref()
+            || selection.pointer.generation != self.root.generation
+            || selection.checkpoint_override != self.checkpoint_override
+        {
+            return Err(TelemetryError::CorruptTier(
+                "catalog CURRENT checkpoint base disagrees with the selected snapshot".into(),
+            ));
+        }
+        selection.checkpoint_override = Some(checkpoint);
+        let candidate = selection.encode()?;
+        if let Some(reservation) = &mut self.recovery_reservation {
+            reservation.reserve_checkpoint(&candidate)?;
+        }
+        let current = self.select_current(&selection, &candidate)?;
+        self.current_version = Some(current.version_token);
+        self.checkpoint_override = selection.checkpoint_override;
+        Ok(())
     }
 
     /// Acquires an immutable generation lease for a query or background read.
@@ -458,6 +530,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     }
 
     pub(super) fn verify_current_pointer(&self) -> TelemetryResult<()> {
+        self.checked_current_metadata().map(|_| ())
+    }
+
+    fn checked_current_metadata(&self) -> TelemetryResult<Option<ObjectMetadata>> {
         let current_key = format!("{}/CURRENT", self.namespace);
         let observed = self.store.head(&current_key)?;
         let observed_version = observed
@@ -469,51 +545,81 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 observed: observed.map(|metadata| metadata.version_token),
             });
         }
-        Ok(())
+        Ok(observed)
     }
 
     pub(super) fn select_current(
         &mut self,
-        pointer: &CatalogPointer,
+        selection: &CatalogSelection,
         candidate: &[u8],
     ) -> TelemetryResult<ObjectMetadata> {
         let key = format!("{}/CURRENT", self.namespace);
-        match self
+        let result = self
             .store
             .compare_and_swap(&key, self.current_version.as_deref(), candidate)
-        {
-            Ok(metadata) => {
-                if let Some(reservation) = &mut self.recovery_reservation {
-                    reservation.settle(true)?;
+            .and_then(|metadata| {
+                if metadata.version_token.is_empty() {
+                    return Err(TelemetryError::CorruptTier(
+                        "catalog CURRENT has no version token".into(),
+                    ));
                 }
+                verify_bytes_metadata(candidate, &metadata, "catalog CURRENT")?;
                 Ok(metadata)
-            }
+            });
+        let metadata = match result {
+            Ok(metadata) => metadata,
             Err(error) => {
                 // The provider may have installed CURRENT before losing the response.
-                // Preserve PENDING and all candidate objects unless selection is proven.
+                // Preserve the candidate and its restart allowance until selection is proven.
                 match self.read_selected_candidate(&key, candidate) {
-                    Ok(Some(metadata)) => {
-                        if let Some(reservation) = &mut self.recovery_reservation {
-                            reservation.settle(true)?;
-                        }
-                        Ok(metadata)
-                    }
+                    Ok(Some(metadata)) => metadata,
                     _ => {
-                        self.deferred_selection = Some(Box::new(pointer.clone()));
-                        Err(error)
+                        self.deferred_selection = Some(Box::new(selection.clone()));
+                        return Err(error);
                     }
                 }
             }
+        };
+        if let Some(reservation) = &mut self.recovery_reservation
+            && let Err(error) = reservation.settle(true)
+        {
+            self.deferred_selection = Some(Box::new(selection.clone()));
+            return Err(error);
         }
+        Ok(metadata)
     }
 
     fn reconcile_deferred_selection(&mut self) -> TelemetryResult<()> {
-        let Some(pointer) = self.deferred_selection.as_deref() else {
+        let Some(selection) = self.deferred_selection.as_deref() else {
             return Ok(());
         };
         let key = format!("{}/CURRENT", self.namespace);
-        let candidate = encode_json(pointer, "catalog CURRENT retry")?;
-        let Some(observed) = self.read_selected_candidate(&key, &candidate)? else {
+        let candidate = selection.encode()?;
+        let observed = self.read_selected_candidate(&key, &candidate)?;
+        let pointer = &selection.pointer;
+        if selection.checkpoint_override.is_some()
+            && self.current_root_key.as_deref() == Some(pointer.root_key.as_str())
+            && self.root.generation == pointer.generation
+        {
+            // A checkpoint-only update has no PENDING transaction or immutable
+            // objects. If the expected version still wins, retry only the exact
+            // candidate from the original CAS. Either attempt can select it.
+            let selection = selection.clone();
+            let metadata = if let Some(observed) = observed {
+                if let Some(reservation) = &mut self.recovery_reservation {
+                    reservation.settle(true)?;
+                }
+                observed
+            } else {
+                self.verify_current_pointer()?;
+                self.select_current(&selection, &candidate)?
+            };
+            self.current_version = Some(metadata.version_token);
+            self.checkpoint_override = selection.checkpoint_override;
+            self.deferred_selection = None;
+            return Ok(());
+        }
+        let Some(observed) = observed else {
             return Ok(());
         };
         let root = Self::read_catalog_root(
@@ -521,11 +627,14 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             self.shard_id,
             self.partition,
             self.config,
-            pointer,
+            selection,
             None,
         )?;
         if self.store.head(&key)?.as_ref() != Some(&observed) {
             return Ok(());
+        }
+        if let Some(reservation) = &mut self.recovery_reservation {
+            reservation.settle(true)?;
         }
         let retired_lease = Arc::downgrade(&self.root);
         for retired in &root.retired_objects {
@@ -536,10 +645,8 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.root = Arc::new(root);
         self.current_root_key = Some(pointer.root_key.clone());
         self.current_version = Some(observed.version_token);
+        self.checkpoint_override = selection.checkpoint_override;
         self.deferred_selection = None;
-        if let Some(reservation) = &mut self.recovery_reservation {
-            reservation.settle(true)?;
-        }
         Ok(())
     }
 
@@ -702,7 +809,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if let (Some(reservation), Some((root, metric))) =
             (&mut self.recovery_reservation, recovery)
         {
-            reservation.reserve(root.with_pending(&bytes)?, metric)?;
+            reservation.reserve(root.with_control_bytes(&bytes)?, metric)?;
         }
         self.store
             .compare_and_swap(&self.pending_key(), committed_version.as_deref(), &bytes)?;

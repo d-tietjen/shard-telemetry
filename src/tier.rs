@@ -1057,6 +1057,42 @@ pub struct CatalogPointer {
     pub root_checksum: String,
 }
 
+// Keep the public root pointer and immutable catalog format independent of
+// the optional durable frontier used by a writer after a payload-free append.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CatalogSelection {
+    #[serde(flatten)]
+    pointer: CatalogPointer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint_override: Option<TierCheckpoint>,
+}
+
+impl CatalogSelection {
+    fn encode(&self) -> TelemetryResult<Vec<u8>> {
+        let bytes = encode_json(self, "catalog CURRENT")?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > POINTER_READ_LIMIT {
+            return Err(TelemetryError::CorruptTier(
+                "catalog CURRENT pointer exceeds its read limit".into(),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn validate_checkpoint(&self, root: &CatalogRoot) -> TelemetryResult<()> {
+        if self.checkpoint_override.is_some_and(|checkpoint| {
+            root.latest_checkpoint.is_none_or(|anchor| {
+                checkpoint.next_placement_sequence <= anchor.next_placement_sequence
+                    || checkpoint.next_offset <= anchor.next_offset
+            })
+        }) {
+            return Err(TelemetryError::CorruptTier(
+                "catalog CURRENT checkpoint does not advance its immutable root".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Crash-replayable ownership of every object prepared before `CURRENT` moves.
 ///
 /// Each catalog namespace has exactly one fixed `PENDING` key. A publisher
@@ -1301,8 +1337,9 @@ pub struct TelemetryObjectTier<S> {
     root: Arc<CatalogRoot>,
     current_root_key: Option<String>,
     current_version: Option<String>,
+    checkpoint_override: Option<TierCheckpoint>,
     retired_leases: HashMap<String, Weak<CatalogRoot>>,
-    deferred_selection: Option<Box<CatalogPointer>>,
+    deferred_selection: Option<Box<CatalogSelection>>,
     recovery_reservation: Option<catalog_recovery_publication::CatalogRecoveryReservation>,
 }
 

@@ -2,7 +2,7 @@
 //! The root keeps shared state and public configuration; child modules own execution paths.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::num::NonZeroU32;
@@ -13,7 +13,7 @@ use std::thread::{self, JoinHandle};
 
 use bytes::Bytes;
 use foldhash::HashSet;
-use shard_stream_core::{ShardId, TopicPartition};
+use shard_stream_core::{LogicalOffset, ShardId, TopicPartition};
 use shard_stream_engine::{
     DurableAppend, DurableAppendSink, DurableAppendSinkFactory, DurableSinkApply,
     DurableSinkCheckpoint, EngineError, EngineResult,
@@ -619,7 +619,7 @@ impl SignalTierState {
         let mut checkpoints = Vec::new();
         for opened in startup.open(shard_id, &partitions, config)? {
             let (partition, mut tier) = opened?;
-            if let Some(checkpoint) = tier.root().latest_checkpoint {
+            if let Some(checkpoint) = tier.durable_checkpoint() {
                 checkpoints.push(DurableSinkCheckpoint {
                     topic_partition: partition,
                     next_placement_sequence: shard_stream_core::PlacementSequence::new(
@@ -759,6 +759,10 @@ enum SinkCommand {
     },
     Flush {
         response: SyncSender<TelemetryResult<usize>>,
+    },
+    SelectedSourceOffsets {
+        shard_count: NonZeroU32,
+        response: SyncSender<TelemetryResult<Vec<(TopicPartition, LogicalOffset)>>>,
     },
     RetainObjectTier {
         signal_cutoffs: [u64; 3],

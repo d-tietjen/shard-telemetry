@@ -919,29 +919,63 @@ fn object_tier_flushes_queries_cold_and_recovers_without_source_replay() {
         indexed_ack_timeout: Duration::from_secs(30),
     };
     let store = DurableTelemetryStore::open(config.clone()).expect("store opens");
+    let log_partition = TopicPartition::new(LOKI_TOPIC_ID, LogicalPartitionId::new(0));
     store
         .push(
             "tenant-a",
-            vec![
-                LokiEntry {
-                    timestamp_unix_nanos: 100,
-                    labels: BTreeMap::from([("app".to_owned(), "api".to_owned())]),
-                    line: "cold request completed".to_owned(),
-                    structured_metadata: BTreeMap::new(),
-                },
-                LokiEntry {
-                    timestamp_unix_nanos: 200,
-                    labels: BTreeMap::from([("app".to_owned(), "api".to_owned())]),
-                    line: "cold request failed".to_owned(),
-                    structured_metadata: BTreeMap::from([("code".to_owned(), "500".to_owned())]),
-                },
-            ],
+            vec![LokiEntry {
+                timestamp_unix_nanos: 100,
+                labels: BTreeMap::from([("app".to_owned(), "api".to_owned())]),
+                line: "cold request completed".to_owned(),
+                structured_metadata: BTreeMap::new(),
+            }],
         )
-        .expect("push");
+        .expect("index the first source batch");
+    assert_eq!(
+        store.reclaim_source_packs().expect("no selected catalog"),
+        0,
+    );
+    assert_eq!(
+        store
+            .service
+            .flush_object_tier()
+            .expect("publish first batch"),
+        1
+    );
+    store
+        .push(
+            "tenant-a",
+            vec![LokiEntry {
+                timestamp_unix_nanos: 200,
+                labels: BTreeMap::from([("app".to_owned(), "api".to_owned())]),
+                line: "cold request failed".to_owned(),
+                structured_metadata: BTreeMap::from([("code".to_owned(), "500".to_owned())]),
+            }],
+        )
+        .expect("index a new source batch after publication");
+    // A newly indexed suffix must remain in the WAL when source reclamation
+    // follows publication of the previous prefix.
+    let prefix = store
+        .reclaim_source_packs()
+        .expect("reclaim only the selected prefix");
+    assert_eq!(prefix, 1);
+    let watermarks = store
+        .engine
+        .watermarks(log_partition)
+        .expect("source offsets");
+    assert_eq!(watermarks.log_start, LogicalOffset::new(1));
+    assert_eq!(watermarks.last_stable_offset, LogicalOffset::new(2));
+    let suffix = store
+        .fetch_telemetry_batches(log_partition, watermarks.log_start, 4 * 1024)
+        .expect("unpublished WAL suffix survives reclamation");
+    assert_eq!(suffix.len(), 1);
+    assert_eq!(suffix[0].first_offset, LogicalOffset::new(1));
+    let rows = decode_ingest_pack(&suffix[0].envelope.payload).expect("retained suffix decodes");
+    assert_eq!(rows[0].message.as_ref(), "cold request failed");
+
     LokiStore::flush(&store, Duration::from_secs(30)).expect("object tier flushes");
     assert_eq!(store.operational_metrics().retained_payload_bytes, Some(0));
-    assert_eq!(store.operational_metrics().source_reclaimed_offsets, 2);
-    let log_partition = TopicPartition::new(LOKI_TOPIC_ID, LogicalPartitionId::new(0));
+    assert_eq!(store.operational_metrics().source_reclaimed_offsets, 1);
     assert_eq!(
         store
             .engine
@@ -1016,6 +1050,91 @@ fn object_tier_flushes_queries_cold_and_recovers_without_source_replay() {
         .expect("recovered cold filtered cardinality scan");
     assert_eq!(recovered_filtered_count, 1);
     drop(recovered);
+    fs::remove_dir_all(directory).expect("remove test store");
+}
+
+#[test]
+fn source_reclamation_keeps_preexisting_rotating_topic_wal() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "shard-telemetry-rotating-source-{}-{nonce}",
+        std::process::id()
+    ));
+    let limits = DurableTelemetryLimits::default();
+    let legacy_engine = StreamEngine::open(EngineConfig {
+        data_dir: directory.join("stream"),
+        object_store_dir: None,
+        shard_count: 2,
+        virtual_lane_count: 2,
+        replication_factor: 1,
+        min_in_sync_replicas: 1,
+        queue_slots_per_shard: limits.queue_slots_per_shard,
+        queue_bytes_per_shard: limits.queue_bytes_per_shard,
+        target_pack_bytes: limits.target_pack_bytes,
+        max_pack_age: Duration::from_secs(1),
+        max_batch_bytes: limits.max_batch_bytes,
+        max_fetch_bytes: limits.max_fetch_bytes,
+        append_linger: Duration::ZERO,
+    })
+    .expect("legacy standalone engine");
+    legacy_engine
+        .create_topic(TopicConfig {
+            topic_id: LOKI_TOPIC_ID,
+            partitions: 1,
+            shards: None,
+        })
+        .expect("persist one topic rotating between both lanes");
+    drop(legacy_engine);
+
+    let store = DurableTelemetryStore::open(DurableTelemetryConfig {
+        data_directory: directory.clone(),
+        object_store_directory: Some(directory.join("objects")),
+        s3_object_store: None,
+        recovery_journal: false,
+        retention: None,
+        shard_count: 2,
+        tenant_partitions: 1,
+        append_linger: Duration::ZERO,
+        stripe: StripeConfig::default(),
+        indexed_ack_timeout: Duration::from_secs(30),
+    })
+    .expect("open with a persisted rotating topic");
+    for timestamp_unix_nanos in [100, 200] {
+        store
+            .push(
+                "tenant-a",
+                vec![LokiEntry {
+                    timestamp_unix_nanos,
+                    labels: BTreeMap::new(),
+                    line: format!("rotating source {timestamp_unix_nanos}"),
+                    structured_metadata: BTreeMap::new(),
+                }],
+            )
+            .expect("legacy placement remains writable and indexable");
+    }
+    LokiStore::flush(&store, Duration::from_secs(30)).expect("publish both owner catalogs");
+    assert_eq!(store.operational_metrics().retained_payload_bytes, Some(0));
+    assert_eq!(store.operational_metrics().source_reclaimed_offsets, 0);
+    let batches = store
+        .engine
+        .fetch(FetchRequest {
+            request_id: 0,
+            topic_id: LOKI_TOPIC_ID,
+            partition_id: LogicalPartitionId::new(0),
+            start_offset: LogicalOffset::new(0),
+            max_bytes: 4 * 1024,
+            mode: FetchMode::Ordered,
+        })
+        .expect("raw source stays readable");
+    assert_eq!(batches.len(), 2);
+    assert_ne!(
+        batches[0].placement.virtual_lane_id,
+        batches[1].placement.virtual_lane_id
+    );
+    drop(store);
     fs::remove_dir_all(directory).expect("remove test store");
 }
 

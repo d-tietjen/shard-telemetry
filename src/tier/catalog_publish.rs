@@ -114,6 +114,18 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             }
         }
 
+        if self.checkpoint_override.is_some_and(|checkpoint| {
+            !source.checkpoint.covers(checkpoint)
+                || manifest
+                    .blocks
+                    .iter()
+                    .any(|block| block.first_offset < checkpoint.next_offset)
+        }) {
+            return Err(TelemetryError::ObjectStore(
+                "new group overlaps the durable checkpoint-only prefix".into(),
+            ));
+        }
+
         let (page, page_bytes, replace_last) = self.prepare_catalog_page(last_page, &entry)?;
         let page_checksum = checksum_bytes(&page_bytes);
         let page_key = format!(
@@ -208,19 +220,18 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             version_token: String::new(),
             content_digest: root_checksum,
         };
-        let pointer = CatalogPointer {
-            format_version: TIER_FORMAT_VERSION,
-            generation: next_root.generation,
-            root_key: root_key.clone(),
-            root_bytes: root_metadata.bytes,
-            root_checksum: root_metadata.content_digest.clone(),
+        let selection = CatalogSelection {
+            pointer: CatalogPointer {
+                format_version: TIER_FORMAT_VERSION,
+                generation: next_root.generation,
+                root_key: root_key.clone(),
+                root_bytes: root_metadata.bytes,
+                root_checksum: root_metadata.content_digest.clone(),
+            },
+            checkpoint_override: None,
         };
-        let pointer_bytes = encode_json(&pointer, "catalog CURRENT")?;
-        if u64::try_from(pointer_bytes.len()).unwrap_or(u64::MAX) > POINTER_READ_LIMIT {
-            return Err(TelemetryError::CorruptTier(
-                "catalog CURRENT pointer exceeds its read limit".into(),
-            ));
-        }
+        let pointer = &selection.pointer;
+        let pointer_bytes = selection.encode()?;
         let mut owned_objects = artifact_objects
             .iter()
             .map(|(key, _, _)| key.clone())
@@ -269,7 +280,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             let root = published_root_charge(
                 self.namespace.capacity(),
                 &next_root,
-                &pointer,
+                pointer,
                 &pointer_bytes,
                 &root_bytes,
             )?;
@@ -302,11 +313,12 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if let Err(error) = staged {
             return Err(self.abort_transaction(&transaction, error));
         }
-        let current_metadata = self.select_current(&pointer, &pointer_bytes)?;
+        let current_metadata = self.select_current(&selection, &pointer_bytes)?;
         let retired_root = Arc::clone(&self.root);
         self.root = Arc::new(next_root);
-        self.current_root_key = Some(pointer.root_key);
+        self.current_root_key = Some(selection.pointer.root_key);
         self.current_version = Some(current_metadata.version_token);
+        self.checkpoint_override = selection.checkpoint_override;
         let retired_lease = Arc::downgrade(&retired_root);
         for retired in newly_retired {
             self.retired_leases

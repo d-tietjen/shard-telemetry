@@ -277,6 +277,12 @@ only when the selected catalog covers their partition, placement sequence, and
 offset. Work waiting on an unavailable object store remains pending in the
 source stream. Recovery verifies covered legacy frames with fixed scratch.
 
+An applied trace or metric batch can contain only duplicate records. When such
+an advance needs no new payload, `CURRENT` can carry its durable checkpoint on
+the existing immutable root. New payload groups absorb the checkpoint when
+they advance the root. Writers must support the selected checkpoint when they
+resume a catalog whose source WAL was reclaimed.
+
 ## Retention and deterministic reclamation
 
 Retention is metadata first:

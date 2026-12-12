@@ -397,6 +397,7 @@ struct StoreFaults {
     fail_page_put: AtomicBool,
     reject_current_compare: AtomicBool,
     lose_current_ack: AtomicBool,
+    fail_current_get_after_compare: AtomicBool,
     fail_current_get: AtomicBool,
 }
 
@@ -468,6 +469,13 @@ impl TelemetryObjectStore for FaultingStore {
         let metadata = self.inner.compare_and_swap(key, expected_version, bytes)?;
         if key.ends_with("/CURRENT") && self.faults.lose_current_ack.swap(false, Ordering::Relaxed)
         {
+            if self
+                .faults
+                .fail_current_get_after_compare
+                .swap(false, Ordering::Relaxed)
+            {
+                self.faults.fail_current_get.store(true, Ordering::Relaxed);
+            }
             return Err(TelemetryError::ObjectStoreUnavailable(
                 "injected lost CURRENT acknowledgement".into(),
             ));
@@ -1144,6 +1152,182 @@ fn catalog_publication_preserves_same_cap_restart_across_partitions() {
         tier.read_artifact(payload, 32).expect("exact readback"),
         vec![0; 32]
     );
+}
+
+#[test]
+fn checkpoint_only_progress_reopens_and_survives_retention_until_next_group() {
+    let directory = TestDirectory::new("tier-checkpoint-only");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory is created");
+    let store = SharedTelemetryObjectStore::from(
+        LocalObjectStore::open(directory.path.join("objects")).expect("object store opens"),
+    );
+    let shard = ShardId::new(4);
+    let config = tier_config(2);
+    let checkpoint = TierCheckpoint {
+        next_placement_sequence: 3,
+        next_offset: 21,
+    };
+    let mut tier =
+        TelemetryObjectTier::open(store.clone(), shard, partition(), config).expect("tier opens");
+    assert!(tier.advance_checkpoint_only(checkpoint).is_err());
+    assert_eq!(tier.durable_checkpoint(), None);
+    tier.publish_group(group_source(&artifacts, 0, 0, 1_000))
+        .expect("first group publishes");
+    tier.publish_group(group_source(&artifacts, 1, 10, 2_000))
+        .expect("second group publishes");
+    let old_frontier = tier.durable_checkpoint();
+    let old_root = tier.catalog_lease();
+    let key = format!("{}/CURRENT", tier.namespace);
+    let pointer: CatalogPointer = decode_json(
+        &store.get(&key, POINTER_READ_LIMIT).expect("old CURRENT"),
+        "CURRENT",
+    )
+    .expect("legacy pointer");
+    let old_stats = store.stats();
+    tier.advance_checkpoint_only(checkpoint)
+        .expect("advance frontier");
+    tier.advance_checkpoint_only(checkpoint)
+        .expect("retry is idempotent");
+    let stats = store.stats();
+    assert_eq!(stats.put_requests, old_stats.put_requests);
+    assert_eq!(stats.delete_requests, old_stats.delete_requests);
+    assert_eq!(stats.compare_and_swaps, old_stats.compare_and_swaps + 1);
+    assert_eq!(tier.root().generation, old_root.root().generation);
+    assert_eq!(tier.root().latest_checkpoint, old_frontier);
+    assert_eq!(tier.durable_checkpoint(), Some(checkpoint));
+    assert!(
+        store
+            .head(&tier.pending_key())
+            .expect("PENDING check")
+            .is_none()
+    );
+    let current = store.get(&key, POINTER_READ_LIMIT).expect("new CURRENT");
+    assert_eq!(
+        decode_json::<CatalogPointer>(&current, "CURRENT").expect("legacy pointer reads"),
+        pointer
+    );
+
+    let mut reopened = TelemetryObjectTier::open(store.clone(), shard, partition(), config)
+        .expect("checkpoint-only catalog reopens");
+    assert_eq!(reopened.durable_checkpoint(), Some(checkpoint));
+    assert_eq!(
+        reopened
+            .retain_since_timestamp(1_500)
+            .expect("retention works")
+            .retired_groups,
+        1
+    );
+    let mut reopened = TelemetryObjectTier::open(store.clone(), shard, partition(), config)
+        .expect("retained catalog reopens");
+    assert_eq!(reopened.durable_checkpoint(), Some(checkpoint));
+    assert_eq!(reopened.root().latest_checkpoint, old_frontier);
+
+    let incompatible = group_source(&artifacts, 2, 20, 3_000);
+    assert!(reopened.publish_group(incompatible).is_err());
+    let mut next = group_source(&artifacts, 2, 21, 3_000);
+    next.checkpoint.next_placement_sequence = 4;
+    let next_checkpoint = next.checkpoint;
+    reopened
+        .publish_group(next)
+        .expect("next immutable group publishes");
+    assert_eq!(reopened.durable_checkpoint(), Some(next_checkpoint));
+    let new_selection: CatalogSelection = decode_json(
+        &store
+            .get(&key, POINTER_READ_LIMIT)
+            .expect("new group CURRENT"),
+        "CURRENT",
+    )
+    .expect("read new selection");
+    assert_eq!(new_selection.checkpoint_override, None);
+}
+
+#[test]
+fn checkpoint_only_recovers_exact_old_and_new_current_without_pending() {
+    let directory = TestDirectory::new("tier-checkpoint-only-retry");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory is created");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let shard = ShardId::new(4);
+    let config = tier_config(2);
+    let mut tier =
+        TelemetryObjectTier::open(store.clone(), shard, partition(), config).expect("tier opens");
+    let seed = tier
+        .publish_group(group_source(&artifacts, 0, 0, 1_000))
+        .expect("root exists")
+        .checkpoint;
+
+    let retry = TierCheckpoint {
+        next_placement_sequence: 2,
+        next_offset: 11,
+    };
+    store
+        .faults
+        .reject_current_compare
+        .store(true, Ordering::Relaxed);
+    assert!(tier.advance_checkpoint_only(retry).is_err());
+    assert_eq!(tier.durable_checkpoint(), Some(seed));
+    assert!(
+        store
+            .head(&tier.pending_key())
+            .expect("PENDING head")
+            .is_none()
+    );
+    tier.advance_checkpoint_only(retry)
+        .expect("old CURRENT allows exact retry");
+    assert_eq!(tier.durable_checkpoint(), Some(retry));
+
+    let late = TierCheckpoint {
+        next_placement_sequence: 3,
+        next_offset: 12,
+    };
+    store.faults.lose_current_ack.store(true, Ordering::Relaxed);
+    store
+        .faults
+        .fail_current_get_after_compare
+        .store(true, Ordering::Relaxed);
+    assert!(tier.advance_checkpoint_only(late).is_err());
+    assert_eq!(tier.durable_checkpoint(), Some(retry));
+    store
+        .faults
+        .fail_current_get
+        .store(false, Ordering::Relaxed);
+
+    let mut successor = TelemetryObjectTier::open(store.clone(), shard, partition(), config)
+        .expect("startup sees the late committed frontier");
+    assert_eq!(successor.durable_checkpoint(), Some(late));
+    tier.advance_checkpoint_only(late)
+        .expect("same writer adopts the exact selected bytes");
+    assert_eq!(tier.durable_checkpoint(), Some(late));
+    assert!(
+        store
+            .head(&tier.pending_key())
+            .expect("PENDING head")
+            .is_none()
+    );
+
+    let rejected = TierCheckpoint {
+        next_placement_sequence: 4,
+        next_offset: 13,
+    };
+    store
+        .faults
+        .reject_current_compare
+        .store(true, Ordering::Relaxed);
+    assert!(tier.advance_checkpoint_only(rejected).is_err());
+    let foreign = TierCheckpoint {
+        next_placement_sequence: 5,
+        next_offset: 14,
+    };
+    successor
+        .advance_checkpoint_only(foreign)
+        .expect("successor wins CURRENT");
+    assert!(matches!(
+        tier.advance_checkpoint_only(rejected),
+        Err(TelemetryError::StaleCatalog { .. })
+    ));
+    assert_eq!(tier.durable_checkpoint(), Some(late));
+    assert_eq!(successor.durable_checkpoint(), Some(foreign));
 }
 
 #[test]

@@ -429,6 +429,7 @@ pub struct DurableTelemetryStore {
     object_tier_enabled: bool,
     archive_object_tier: bool,
     max_object_payload_bytes_per_partition: Option<u64>,
+    source_affine_topics: BTreeSet<TopicId>,
     source_reclaimed_offsets: AtomicU64,
     retired_object_groups: AtomicU64,
     retired_object_payload_bytes: AtomicU64,

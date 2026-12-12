@@ -159,6 +159,7 @@ impl OwnerCommand {
             }
             SinkCommand::Apply(_)
             | SinkCommand::Flush { .. }
+            | SinkCommand::SelectedSourceOffsets { .. }
             | SinkCommand::RetainObjectTier { .. } => {
                 unreachable!("writes never carry read admissions");
             }
@@ -214,11 +215,12 @@ impl ReservedCommands {
         if state.closed {
             return Err(SinkCommandSendError::Closed);
         }
-        // Flush and retention publish catalog changes on the same owner as apply.
+        // Publish and snapshot catalog progress on the same owner as apply.
         if matches!(
             command,
             SinkCommand::Apply(_)
                 | SinkCommand::Flush { .. }
+                | SinkCommand::SelectedSourceOffsets { .. }
                 | SinkCommand::RetainObjectTier { .. }
         ) {
             let mut state = self
@@ -480,6 +482,12 @@ pub(super) fn run_sink_worker(
                 }
                 let _ = response.send(result);
             }
+            SinkCommand::SelectedSourceOffsets {
+                shard_count,
+                response,
+            } => {
+                let _ = response.send(selected_source_offsets(&stripe, shard_count));
+            }
             SinkCommand::RetainObjectTier {
                 signal_cutoffs,
                 max_payload_bytes_per_partition,
@@ -501,6 +509,32 @@ pub(super) fn run_sink_worker(
             }
         }
     }
+}
+
+fn selected_source_offsets(
+    stripe: &TelemetryStripeState,
+    shard_count: NonZeroU32,
+) -> TelemetryResult<Vec<(TopicPartition, LogicalOffset)>> {
+    let mut offsets = Vec::new();
+    let mut record = |partition: TopicPartition, checkpoint: TierCheckpoint| {
+        if partition.partition_id.get() % shard_count.get() == stripe.stream_shard_id.get() {
+            offsets.push((partition, LogicalOffset::new(checkpoint.next_offset)));
+        }
+    };
+    stripe
+        .logs
+        .visit_published_checkpoints(|partition, checkpoint| {
+            record(partition, checkpoint);
+            Ok(())
+        })?;
+    for state in stripe.signal_tiers.values() {
+        for (&partition, tier) in &state.tiers {
+            if let Some(checkpoint) = tier.durable_checkpoint() {
+                record(partition, checkpoint);
+            }
+        }
+    }
+    Ok(offsets)
 }
 
 #[cfg(test)]

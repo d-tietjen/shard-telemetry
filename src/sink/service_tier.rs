@@ -28,6 +28,36 @@ impl TelemetryService {
             })
     }
 
+    /// Snapshots the confirmed immutable source offset on each affine owner.
+    pub(crate) fn selected_source_offsets(
+        &self,
+        shard_count: NonZeroU32,
+    ) -> TelemetryResult<HashMap<TopicPartition, LogicalOffset>> {
+        let mut offsets = HashMap::new();
+        // Collect one owner at a time so replies cannot accumulate across the
+        // worker registry. Each reported partition has only one affine owner.
+        for (shard_id, sender) in self.worker_senders()? {
+            let (response, receiver) = sync_channel(1);
+            sender
+                .send(SinkCommand::SelectedSourceOffsets {
+                    shard_count,
+                    response,
+                })
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting a catalog snapshot")
+                    })
+                })?;
+            let selected = receiver.recv().map_err(|_| {
+                TelemetryError::QueryWorkerUnavailable(format!(
+                    "stripe {shard_id} stopped during catalog snapshot"
+                ))
+            })??;
+            offsets.extend(selected);
+        }
+        Ok(offsets)
+    }
+
     /// Applies bounded physical retention to every signal catalog in parallel.
     pub fn retain_object_tier_since(
         &self,

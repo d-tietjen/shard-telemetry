@@ -7,7 +7,7 @@ impl LogStripe {
     ) -> TelemetryResult<()> {
         if let Some(state) = &self.tier {
             for (&partition, tier) in &state.tiers {
-                if let Some(checkpoint) = tier.root().latest_checkpoint {
+                if let Some(checkpoint) = tier.durable_checkpoint() {
                     visit(partition, checkpoint)?;
                 }
             }
