@@ -23,5 +23,6 @@ export ST_TOKEN=${ST_TOKEN:-shard-telemetry-searchbench-token}
 export ST_ENGINE_DATA_DIR=${ST_ENGINE_DATA_DIR:?set ST_ENGINE_DATA_DIR to an engine data directory}
 export ST_TOKEN_FILE=${ST_TOKEN_FILE:-$ST_ENGINE_DATA_DIR/.clickhouse-token}
 export SEARCHBENCH_QUERY_TIMEOUT=${SEARCHBENCH_QUERY_TIMEOUT:-120}
+export SEARCHBENCH_PYTHON=${SEARCHBENCH_PYTHON:-${ST_PYTHON:-python3}}
 
 exec "$SEARCHBENCH_ROOT/lib/benchmark.sh" "$@"

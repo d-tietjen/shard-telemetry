@@ -468,8 +468,11 @@ def perform(q: int, output: BinaryIO) -> tuple[int, float]:
     params = spec(q)
     path = "/shardtelemetry/api/v1/clickhouse/scan?" + urlencode(params)
     cardinality = dict(params).get("cardinality_only") == "1"
+    warm_deadline = int(os.environ.get("SEARCHBENCH_QUERY_TIMEOUT") or "120")
+    cold_deadline = int(os.environ.get("SEARCHBENCH_COLD_TIMEOUT") or str(warm_deadline))
+    socket_timeout = max(180, 5 + max(warm_deadline, cold_deadline))
     count = 0
-    with closing(http.client.HTTPConnection(HOST, PORT, timeout=180)) as connection:
+    with closing(http.client.HTTPConnection(HOST, PORT, timeout=socket_timeout)) as connection:
         connection.connect()
         started = time.monotonic()
         connection.request("GET", path, headers=request_headers())

@@ -3,6 +3,7 @@
 import io
 import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -94,6 +95,34 @@ class SearchBenchAdapterTest(unittest.TestCase):
         response.read.side_effect = [b"a" * 7, b""]
         with self.assertRaisesRegex(RuntimeError, "incomplete cardinality record"):
             adapter.perform(1, io.BytesIO())
+
+    @patch.dict(os.environ, {"SEARCHBENCH_QUERY_TIMEOUT": "120", "SEARCHBENCH_COLD_TIMEOUT": "600"})
+    @patch("adapter.http.client.HTTPConnection")
+    def test_query_socket_timeout_covers_the_configured_cutoffs(self, connect):
+        response = Mock(status=200)
+        response.read.return_value = b""
+        connect.return_value.getresponse.return_value = response
+        adapter.perform(1, io.BytesIO())
+        connect.assert_called_once_with(adapter.HOST, adapter.PORT, timeout=605)
+
+    def test_benchmark_uses_the_adapter_python_for_the_corpus_fetcher(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            entrypoint = root / "lib" / "benchmark.sh"
+            entrypoint.parent.mkdir()
+            entrypoint.write_text("#!/usr/bin/env bash\nprintf '%s\\n' \"$SEARCHBENCH_PYTHON\"\n")
+            entrypoint.chmod(0o700)
+            interpreter = root / "venv" / "bin" / "python"
+            env = {
+                "PATH": os.environ["PATH"],
+                "SEARCHBENCH_ROOT": str(root),
+                "ST_PRODUCT_ROOT": str(root),
+                "ST_ENGINE_DATA_DIR": str(root / "engine"),
+                "ST_PYTHON": str(interpreter),
+            }
+            wrapper = Path(__file__).with_name("benchmark.sh")
+            output = subprocess.check_output([str(wrapper), "--index"], env=env, text=True)
+            self.assertEqual(output.strip(), str(interpreter))
 
     @patch.dict(os.environ, {"ST_S3_BUCKET": "bench-test", "SEARCHBENCH_DATASET": "otel_logs_100m"})
     @patch("adapter.send_batch")

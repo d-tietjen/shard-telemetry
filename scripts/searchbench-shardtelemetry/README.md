@@ -16,12 +16,13 @@ For an S3 run, set these variables before invoking the harness.
 | `ST_TOKEN` | Per-run token for the loopback server |
 | `ST_CPU_SET`, `ST_SHARDS`, `ST_RUNTIME_WORKERS`, `ST_MAX_RAM_BYTES` | Recorded CPU affinity, server topology and memory budget |
 | `ST_LOAD_WORKERS`, `ST_LOAD_BATCH_ROWS` | Bounded concurrent requests (up to four for S3) and Parquet rows per request |
-| `SEARCHBENCH_QUERY_TIMEOUT`, `ST_FLUSH_TIMEOUT_SECONDS` | Harness query cutoff and final flush deadline in seconds |
+| `SEARCHBENCH_QUERY_TIMEOUT`, `SEARCHBENCH_COLD_TIMEOUT`, `ST_FLUSH_TIMEOUT_SECONDS` | Warm and cold harness cutoffs and final flush deadline in seconds |
 
-Run `./benchmark.sh --index` for ingestion and queries. Use the upstream
-dataset fetcher to stage the matching corpus before timing. Capture file digests and check them before starting the run. The adapter verifies the declared S3 scale against the Parquet row count.
-The small slice and
-the 100M slice contain the first logical rows of the original 1B-row object.
+Run `./benchmark.sh --index` for ingestion and queries. The upstream corpus fetcher
+uses `ST_PYTHON` unless you set `SEARCHBENCH_PYTHON`. Verify the corpus file
+digests and set `SEARCHBENCH_SKIP_DOWNLOAD=yes` when using a pre-staged corpus.
+The adapter verifies the declared S3 scale against the Parquet row count. The
+small and 100M slices contain the first logical rows of the original 1B-row object.
 
 The adapter sends the source attribute maps, resource and scope schema URLs,
 scope name and version, trace fields, severity, and body through OTLP. The
@@ -36,7 +37,9 @@ reports current S3 object bytes and separately prints the local allocated bytes.
 The caller should collect both sets of data before cleaning the benchmark
 prefix. Process-level object store metrics count logical requests.
 
-The server query deadline is five seconds longer than the larger harness cutoff. Set `ST_READER_GRACE_SECONDS` above the resulting deadline for longer cuts.
+The server query deadline is five seconds longer than the larger harness cutoff.
+The query socket timeout covers that deadline and is at least 180 seconds. Set
+`ST_READER_GRACE_SECONDS` above the server deadline for longer cuts.
 
 Keep server restarts, OS cache settings, and independent S3 readback evidence
 with the results. A fresh process can reuse local data. Record an S3 cold result
