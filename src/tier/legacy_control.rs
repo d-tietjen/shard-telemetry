@@ -146,6 +146,10 @@ impl<S: TelemetryObjectStore + ?Sized> LegacyControlReader<'_, '_, S> {
         self.failure.as_ref()
     }
 
+    pub(super) fn take_failure(&mut self) -> Option<TelemetryError> {
+        self.failure.take()
+    }
+
     fn refill(&mut self) -> TelemetryResult<()> {
         // Release the old allocation before asking the provider for another range.
         self.buffer = Vec::new();

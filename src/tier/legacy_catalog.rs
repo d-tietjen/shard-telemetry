@@ -38,13 +38,12 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         check.visit(verified.reader(), plan.value_bytes, visit)
     }
 
-    pub(super) fn for_each_legacy_group_block(
-        &self,
-        entry: &CatalogGroupEntry,
+    pub(super) fn open_legacy_query_manifest<'a>(
+        &'a self,
+        entry: &'a CatalogGroupEntry,
         work: crate::NativeQueryWorkLimits,
         deadline: Instant,
-        mut visit: impl FnMut(&[TierArtifact], &TierBlockEntry) -> TelemetryResult<()>,
-    ) -> TelemetryResult<()> {
+    ) -> TelemetryResult<LegacyQueryManifest<'a, S>> {
         entry.validate()?;
         let plan = LegacyCatalogPlan::new(self.config, work, deadline);
         let mut verified = VerifiedLegacyControl::verify(
@@ -61,13 +60,33 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             plan.artifact_bytes,
         )?;
 
-        // The authenticated pass above validates every descriptor and the
-        // artifacts that follow them in the original V1 field order.
-        let mut input = LegacyJson::new(verified.reader(), plan.value_bytes);
+        Ok(LegacyQueryManifest {
+            verified,
+            artifacts,
+            value_bytes: plan.value_bytes,
+        })
+    }
+}
+
+pub(crate) struct LegacyQueryManifest<'a, S> {
+    verified: VerifiedLegacyControl<'a, S>,
+    pub(super) artifacts: Vec<TierArtifact>,
+    value_bytes: usize,
+}
+
+impl<S: TelemetryObjectStore> LegacyQueryManifest<'_, S> {
+    pub(super) fn visit_blocks(
+        &mut self,
+        mut visit: impl FnMut(&[TierArtifact], &TierBlockEntry) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        // The authenticated pass validated every descriptor and the artifacts
+        // that follow them in the original V1 field order.
+        let artifacts = &self.artifacts;
+        let mut input = LegacyJson::new(self.verified.reader(), self.value_bytes);
         input.object(|field, input| match field {
             "blocks" => input.array(|input| {
                 let block: TierBlockEntry = input.value()?;
-                visit(&artifacts, &block)
+                visit(artifacts, &block)
             }),
             "artifacts" => input.array(|input| input.value::<IgnoredAny>().map(drop)),
             _ => input.value::<IgnoredAny>().map(drop),

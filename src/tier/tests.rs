@@ -253,13 +253,13 @@ fn bounded_catalog_rolls_by_encoded_page_size_and_reopens_all_groups() {
     let cache = SsdObjectCache::open(directory.path.join("cache"), SsdCacheConfig::default())
         .expect("control cache opens");
     let mut sequences = Vec::new();
-    tier.for_each_query_group_cached(
+    tier.for_each_query_group_block_cached(
         TierQueryRange::default(),
         &cache,
         None,
         Some(work),
-        |entry| {
-            sequences.push(tier.load_group_cached(entry, &cache)?.group_sequence);
+        |entry, _, _| {
+            sequences.push(entry.group_sequence);
             Ok(())
         },
     )

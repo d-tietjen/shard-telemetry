@@ -1113,7 +1113,9 @@ impl LogStripe {
         };
         if let Some(work) = self.native_query_work {
             let mut total = 0_u64;
-            tier.for_each_query_group_cached(
+            super::query_bounded::for_each_admitted_tier_log_frame(
+                tier,
+                &state.control_cache,
                 TierQueryRange {
                     first_offset: None,
                     last_offset: None,
@@ -1121,23 +1123,9 @@ impl LogStripe {
                     max_timestamp_unix_nanos: None,
                     signal_identity: None,
                 },
-                &state.control_cache,
-                None,
-                Some(work),
-                |group| {
-                    let manifest = tier.load_group_cached(group, &state.control_cache)?;
-                    let query_artifact = manifest
-                        .artifact(TierArtifactKind::QueryIndex)
-                        .ok_or_else(|| {
-                            TelemetryError::CorruptTier("group has no query index".into())
-                        })?;
-                    let appends = self.read_tier_ingest_group_cached(
-                        tier,
-                        query_artifact,
-                        &manifest.blocks,
-                        &state.control_cache,
-                    )?;
-                    for append in appends.iter().filter(|append| append.tenant == tenant) {
+                work,
+                |append, _, last, _, _| {
+                    if last && append.tenant.as_ref() == tenant {
                         total = total
                             .checked_add(u64::from(append.record_count))
                             .ok_or(TelemetryError::RecordTooLarge)?;

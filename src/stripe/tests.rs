@@ -385,6 +385,151 @@ fn tier_page_head_generates_candidates_only_through_equal_timestamp_boundary() {
 }
 
 #[test]
+fn bounded_reader_queries_legacy_log_manifest_and_index_together() {
+    const ROWS: u64 = 192;
+    const CONTROL_LIMIT: u64 = 64 * 1024;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "shard-telemetry-legacy-log-control-{}-{nonce}",
+        std::process::id()
+    ));
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(directory.clone());
+    let shard = ShardId::new(7);
+    let partition = partition();
+    let store = crate::LocalObjectStore::open(directory.join("objects")).expect("local tier");
+    let open = |config| {
+        let startup =
+            crate::tier::CatalogStartup::new(store.clone().into(), 1).expect("catalog startup");
+        let control = Arc::new(
+            SsdObjectCache::open(directory.join("control"), crate::SsdCacheConfig::default())
+                .expect("control cache"),
+        );
+        let payload = Arc::new(
+            SsdObjectCache::open(directory.join("payload"), crate::SsdCacheConfig::default())
+                .expect("payload cache"),
+        );
+        let mut stripe = LogStripe::new(shard, StripeConfig::default()).expect("log stripe");
+        stripe
+            .attach_object_tier(
+                &startup,
+                directory.join("spool"),
+                (control, payload),
+                &[partition],
+                config,
+                false,
+            )
+            .expect("attached storage");
+        stripe
+    };
+    {
+        let mut writer = open(ObjectTierConfig::default());
+        let mut checkpoint = DurableSinkCheckpoint::initial(partition);
+        for offset in 0..ROWS {
+            let message: Arc<str> = Arc::from(format!("legacy log {offset}"));
+            let prepared = prepare_ingest_pack(&[OtlpLogEvent {
+                timestamp_unix_nanos: offset + 1,
+                body: Some(TelemetryValue::String(Arc::clone(&message))),
+                message,
+                ..OtlpLogEvent::default()
+            }])
+            .expect("typed log frame");
+            let next = DurableSinkCheckpoint {
+                topic_partition: partition,
+                next_placement_sequence: shard_stream_core::PlacementSequence::new(offset + 1),
+                next_offset: LogicalOffset::new(offset + 1),
+            };
+            writer
+                .apply_checkpointed_ingest_pack(
+                    Arc::from("test-tenant"),
+                    partition,
+                    LogicalOffset::new(offset),
+                    1,
+                    Bytes::from(prepared.payload),
+                    None,
+                    false,
+                    (checkpoint, next),
+                )
+                .expect("legacy writer append");
+            checkpoint = next;
+        }
+        assert_eq!(
+            writer
+                .offload_indexed_groups(true)
+                .expect("legacy group published"),
+            1
+        );
+        let group = writer.tier.as_ref().expect("attached tier").tiers[&partition]
+            .latest_group()
+            .expect("legacy page")
+            .expect("legacy group");
+        assert!(group.manifest_bytes > CONTROL_LIMIT);
+    }
+
+    let mut reader = open(ObjectTierConfig {
+        max_control_object_bytes: CONTROL_LIMIT,
+        ..ObjectTierConfig::default()
+    });
+    let work = crate::NativeQueryWorkLimits::for_ram_budget(128 * 1024 * 1024, 1);
+    reader.set_query_work_limits(Some(work));
+    let lifecycle = Arc::new(crate::ServiceLifecycle::new());
+    lifecycle.mark_ready();
+    let runtime = crate::ProductionRuntime::new(
+        crate::SingleTenantConfig {
+            tenant: Arc::from("test-tenant"),
+            bearer_token: Arc::from("0000000000000000"),
+            max_http_in_flight: 2,
+            max_ingest_in_flight: 1,
+            max_query_in_flight: 1,
+            ingest_bytes_per_second: 0,
+            ingest_burst_bytes: 0,
+            max_tail_subscribers: 1,
+            max_native_connections: 1,
+            query_timeout: std::time::Duration::from_secs(30),
+            native_auth_timeout: std::time::Duration::from_secs(5),
+        },
+        lifecycle,
+    )
+    .expect("test query runtime")
+    .with_read_memory_budget(16 * 1024 * 1024, 16 * 1024 * 1024)
+    .expect("bounded read reserve");
+    let admission = runtime.try_budgeted_read().expect("read admission");
+    crate::production::ReadAdmission::with_current(Some(&admission), || {
+        let query = LogQuery::new(partition)
+            .with_limit(ROWS as usize)
+            .with_field("resource.loki.tenant", "test-tenant");
+        let rows = reader
+            .query_bounded(&query, false, true)
+            .expect("bounded legacy readback");
+        let offsets = rows
+            .iter()
+            .map(|row| row.record.record_ref.offset.get())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(offsets, (0..ROWS).collect());
+        for row in &rows {
+            assert_eq!(
+                row.record.message.as_ref(),
+                format!("legacy log {}", row.record.record_ref.offset.get())
+            );
+        }
+        assert_eq!(
+            reader
+                .count_tiered_tenant_records(partition, "test-tenant")
+                .expect("bounded legacy tenant count"),
+            ROWS
+        );
+    });
+}
+
+#[test]
 fn cold_boolean_relevance_cache_excludes_negated_tokens() {
     let events = (0..64)
         .map(|index| {

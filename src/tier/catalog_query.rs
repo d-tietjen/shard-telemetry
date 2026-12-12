@@ -1,30 +1,40 @@
+use std::io::BufRead;
 use std::time::Instant;
 
 use crate::production::ReadAdmission;
 
+use super::legacy_catalog::LegacyQueryManifest;
+use super::legacy_control::{LegacyControlLimits, VerifiedLegacyControl};
 use super::*;
 
-impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
-    /// Visits cached candidates lazily, retaining only one catalog page.
-    pub(crate) fn for_each_query_group_cached(
-        &self,
-        range: TierQueryRange,
-        cache: &SsdObjectCache,
-        correlation: Option<(&CorrelationQuery, TelemetrySignal)>,
-        work: Option<crate::NativeQueryWorkLimits>,
-        mut visit: impl FnMut(&CatalogGroupEntry) -> TelemetryResult<()>,
-    ) -> TelemetryResult<()> {
-        let deadline = ReadAdmission::current()
-            .as_deref()
-            .map(ReadAdmission::deadline);
-        self.for_each_query_group_cached_until(range, cache, correlation, work, deadline, |group| {
-            if let Some(work) = work {
-                work.control(group.manifest_bytes)?;
-            }
-            visit(group)
-        })
+pub(crate) enum QueryGroupLayout<'a, S> {
+    Cached(Arc<TierGroupManifest>),
+    Legacy(LegacyQueryManifest<'a, S>),
+}
+
+impl<S: TelemetryObjectStore> QueryGroupLayout<'_, S> {
+    pub(crate) fn artifacts(&self) -> &[TierArtifact] {
+        match self {
+            Self::Cached(manifest) => &manifest.artifacts,
+            Self::Legacy(manifest) => &manifest.artifacts,
+        }
     }
 
+    pub(crate) fn visit_blocks(
+        &mut self,
+        mut visit: impl FnMut(&[TierArtifact], &TierBlockEntry) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        match self {
+            Self::Cached(manifest) => manifest
+                .blocks
+                .iter()
+                .try_for_each(|block| visit(&manifest.artifacts, block)),
+            Self::Legacy(manifest) => manifest.visit_blocks(visit),
+        }
+    }
+}
+
+impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// Visits one authenticated group descriptor and its artifact bindings at a time.
     pub(crate) fn for_each_query_group_block_cached(
         &self,
@@ -61,30 +71,64 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         ) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         self.for_each_query_group_cached_until(range, cache, correlation, work, deadline, |group| {
-            if let (Some(work), Some(deadline)) = (work, deadline)
-                && (work.control(group.manifest_bytes).is_err()
-                    || group.manifest_bytes > self.config.max_control_object_bytes)
-            {
-                return self.for_each_legacy_group_block(
-                    group,
-                    work,
-                    deadline,
-                    |artifacts, block| visit(group, artifacts, block),
-                );
-            }
-            if let Some(work) = work {
-                work.control(group.manifest_bytes)?;
-            }
-            let manifest = self.load_group_cached(group, cache)?;
-            manifest
-                .blocks
-                .iter()
-                .try_for_each(|block| visit(group, &manifest.artifacts, block))
+            self.query_group_layout(group, cache, work, deadline)?
+                .visit_blocks(|artifacts, block| visit(group, artifacts, block))
         })
     }
 
+    pub(crate) fn query_group_layout<'a>(
+        &'a self,
+        group: &'a CatalogGroupEntry,
+        cache: &SsdObjectCache,
+        work: Option<crate::NativeQueryWorkLimits>,
+        deadline: Option<Instant>,
+    ) -> TelemetryResult<QueryGroupLayout<'a, S>> {
+        if let (Some(work), Some(deadline)) = (work, deadline)
+            && (work.control(group.manifest_bytes).is_err()
+                || group.manifest_bytes > self.config.max_control_object_bytes)
+        {
+            return self
+                .open_legacy_query_manifest(group, work, deadline)
+                .map(QueryGroupLayout::Legacy);
+        }
+        if let Some(work) = work {
+            work.control(group.manifest_bytes)?;
+        }
+        self.load_group_cached(group, cache)
+            .map(QueryGroupLayout::Cached)
+    }
+
+    pub(crate) fn read_verified_artifact<T>(
+        &self,
+        artifact: &TierArtifact,
+        encoded_limit: u64,
+        range_work_bytes: usize,
+        deadline: Instant,
+        read: impl FnOnce(&mut dyn BufRead) -> TelemetryResult<T>,
+    ) -> TelemetryResult<T> {
+        validate_artifact(artifact)?;
+        let mut verified = VerifiedLegacyControl::verify(
+            &self.store,
+            &artifact.object_key,
+            artifact.bytes,
+            &artifact.checksum,
+            LegacyControlLimits {
+                max_object_bytes: encoded_limit,
+                max_chunk_bytes: (range_work_bytes / 8).min(256 * 1024),
+                max_work_bytes: range_work_bytes,
+                deadline,
+            },
+        )?;
+        let mut reader = verified.reader();
+        let result = read(&mut reader);
+        match reader.take_failure() {
+            Some(error) => Err(error),
+            None => result,
+        }
+    }
+
     /// Visits the same candidates with an explicit cutoff for legacy control reads.
-    pub(super) fn for_each_query_group_cached_until(
+    pub(crate) fn for_each_query_group_cached_until(
         &self,
         range: TierQueryRange,
         cache: &SsdObjectCache,
