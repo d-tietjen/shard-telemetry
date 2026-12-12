@@ -1,0 +1,45 @@
+# ShardTelemetry SearchBench adapter
+
+Run the adapter from this directory with a pinned [SearchBench checkout](https://github.com/javisantana/searchbench)
+and the standalone release binary. The Python environment needs `pyarrow`,
+`opentelemetry-proto`, and the corpus fetcher's `requests`.
+
+For an S3 run, set these variables before invoking the harness.
+
+| Variable | Value |
+| --- | --- |
+| `SEARCHBENCH_ROOT`, `ST_PRODUCT_ROOT` | Absolute SearchBench and ShardTelemetry checkout paths |
+| `ST_BINARY`, `ST_PYTHON` | Exact standalone executable and benchmark Python interpreter |
+| `SEARCHBENCH_DATA_DIR`, `SEARCHBENCH_DATASET` | Corpus parent directory and one of `otel_logs_100k`, `otel_logs_100m`, or `otel_logs_1b` |
+| `ST_ENGINE_DATA_DIR` | New directory for this run's server data and log |
+| `ST_S3_BUCKET`, `ST_S3_REGION`, `ST_S3_PREFIX` | Same-region object storage and an empty prefix unique to this run |
+| `ST_TOKEN` | Per-run token for the loopback server |
+| `ST_CPU_SET`, `ST_SHARDS`, `ST_RUNTIME_WORKERS`, `ST_MAX_RAM_BYTES` | Recorded CPU affinity, server topology and memory budget |
+| `ST_LOAD_WORKERS`, `ST_LOAD_BATCH_ROWS` | Bounded concurrent requests (up to four for S3) and Parquet rows per request |
+| `SEARCHBENCH_QUERY_TIMEOUT`, `ST_FLUSH_TIMEOUT_SECONDS` | Harness query cutoff and final flush deadline in seconds |
+
+Run `./benchmark.sh --index` for ingestion and queries. Use the upstream
+dataset fetcher to stage the matching corpus before timing. Capture file digests and check them before starting the run. The adapter verifies the declared S3 scale against the Parquet row count.
+The small slice and
+the 100M slice contain the first logical rows of the original 1B-row object.
+
+The adapter sends the source attribute maps, resource and scope schema URLs,
+scope name and version, trace fields, severity, and body through OTLP. The
+corpus's nanosecond `Timestamp` is the event time. Its separate millisecond
+`TimestampTime` is preserved in the OTLP observed-time field. The other
+published engine configurations may omit that redundant input column.
+`ServiceName` must agree with the resource's original `service.name` value.
+
+A successful OTLP response records acceptance. The S3 run also waits for the
+server's flush and reports elapsed time through that point. The size hook
+reports current S3 object bytes and separately prints the local allocated bytes.
+The caller should collect both sets of data before cleaning the benchmark
+prefix. Process-level object store metrics count logical requests.
+
+The server query deadline is five seconds longer than the larger harness cutoff. Set `ST_READER_GRACE_SECONDS` above the resulting deadline for longer cuts.
+
+Keep server restarts, OS cache settings, and independent S3 readback evidence
+with the results. A fresh process can reuse local data. Record an S3 cold result
+only when the selected reader actually fetched the required objects. Compare
+result values and projections before ranking timings. Relevance scoring and
+unspecified order or ties can differ between engines.

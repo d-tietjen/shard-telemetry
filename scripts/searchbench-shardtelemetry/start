@@ -9,8 +9,37 @@ if [[ -f "$ST_ENGINE_DATA_DIR/pid" ]] && kill -0 "$(cat "$ST_ENGINE_DATA_DIR/pid
     exit 0
 fi
 
-taskset -c "${ST_CPU_SET:-0-31}" "$ST_BINARY" \
-    --insecure-development-mode \
+settings=(--insecure-development-mode)
+if [[ -n "${ST_S3_BUCKET:-}" ]]; then
+    : "${ST_S3_PREFIX:?Set an isolated S3 prefix for this run}"
+    : "${ST_S3_REGION:?Set the S3 bucket region}"
+    : "${ST_MAX_RAM_BYTES:?Set the benchmark server memory budget}"
+    : "${ST_CPU_SET:?Set the benchmark server CPU affinity}"
+    if [[ "${ST_S3_PREFIX}" == /* || "${ST_S3_PREFIX}" == */ ]]; then
+        echo "ST_S3_PREFIX must be a run-specific key prefix without leading or trailing slashes" >&2
+        exit 1
+    fi
+
+    warm_deadline=${SEARCHBENCH_QUERY_TIMEOUT:-120}
+    cold_deadline=${SEARCHBENCH_COLD_TIMEOUT:-$warm_deadline}
+    if [[ ! "$warm_deadline" =~ ^[1-9][0-9]*$ || ! "$cold_deadline" =~ ^[1-9][0-9]*$ ]]; then
+        echo "SearchBench query deadlines must be positive integer seconds" >&2
+        exit 1
+    fi
+    server_deadline=$((5 + (warm_deadline > cold_deadline ? warm_deadline : cold_deadline)))
+    settings=(
+        --auth-token-file "$ST_TOKEN_FILE"
+        --max-ram-bytes "$ST_MAX_RAM_BYTES"
+        --query-timeout-seconds "$server_deadline"
+        --object-store-reader-grace-seconds "${ST_READER_GRACE_SECONDS:-600}"
+        --flush-timeout-seconds "${ST_FLUSH_TIMEOUT_SECONDS:-600}"
+        --object-store-s3-bucket "$ST_S3_BUCKET"
+        --object-store-s3-prefix "$ST_S3_PREFIX"
+        --object-store-s3-region "$ST_S3_REGION"
+    )
+fi
+
+taskset -c "${ST_CPU_SET:-0-31}" "$ST_BINARY" "${settings[@]}" \
     --listen "127.0.0.1:${ST_HTTP_PORT}" \
     --native-listen "127.0.0.1:${ST_NATIVE_PORT:-32101}" \
     --otlp-grpc-listen "127.0.0.1:${ST_GRPC_PORT:-34317}" \

@@ -1,9 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 : "${ST_ENGINE_DATA_DIR:?ST_ENGINE_DATA_DIR must be set}"
 mkdir -p "$ST_ENGINE_DATA_DIR"
-rm -rf -- "$ST_ENGINE_DATA_DIR/data"
+if [[ -n "${ST_S3_BUCKET:-}" ]]; then
+    : "${ST_S3_PREFIX:?Set an isolated S3 prefix for this run}"
+    : "${ST_S3_REGION:?Set the S3 bucket region}"
+    if [[ "${ST_S3_PREFIX}" == /* || "${ST_S3_PREFIX}" == */ || -e "$ST_ENGINE_DATA_DIR/data" ]]; then
+        echo "S3 indexing needs a fresh local data directory and a run-specific prefix" >&2
+        exit 1
+    fi
+    keys=$(aws s3api list-objects-v2 --region "$ST_S3_REGION" --bucket "$ST_S3_BUCKET" \
+        --prefix "${ST_S3_PREFIX}/" --max-keys 1 --no-paginate --query KeyCount --output text)
+    if [[ "$keys" != 0 ]]; then
+        echo "S3 indexing needs a new, empty prefix" >&2
+        exit 1
+    fi
+else
+    rm -rf -- "$ST_ENGINE_DATA_DIR/data"
+fi
 mkdir -p "$ST_ENGINE_DATA_DIR/data"
 printf '%s\n' "$ST_TOKEN" >"$ST_TOKEN_FILE"
 chmod 0600 "$ST_TOKEN_FILE"

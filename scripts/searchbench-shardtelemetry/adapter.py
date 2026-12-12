@@ -10,12 +10,17 @@ import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from pathlib import Path
+from typing import BinaryIO
 from urllib.parse import urlencode
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
+from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
+    ExportLogsServiceRequest,
+    ExportLogsServiceResponse,
+)
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, InstrumentationScope, KeyValue
 from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord, ResourceLogs, ScopeLogs
 from opentelemetry.proto.resource.v1.resource_pb2 import Resource
@@ -27,6 +32,7 @@ OTLP_PORT = int(os.environ.get("ST_OTLP_PORT", "34318"))
 TENANT = os.environ.get("ST_TENANT", "benchmark")
 TOKEN = os.environ.get("ST_TOKEN", "shard-telemetry-searchbench-token")
 QUERY_FILE = Path(os.environ["ST_QUERY_FILE"])
+S3_DATASET_ROWS = {"otel_logs_100k": 100_000, "otel_logs_100m": 100_000_000, "otel_logs_1b": 1_000_000_000}
 
 
 def kv(key: str, value: str) -> KeyValue:
@@ -36,8 +42,6 @@ def kv(key: str, value: str) -> KeyValue:
 def columns(table: pa.Table) -> dict[str, list]:
     result = {}
     for name in table.column_names:
-        if name in ("ResourceAttributes", "ScopeAttributes", "LogAttributes"):
-            continue
         array = table[name].combine_chunks()
         if name in ("Timestamp", "TimestampTime"):
             array = array.cast(pa.int64())
@@ -45,95 +49,127 @@ def columns(table: pa.Table) -> dict[str, list]:
     return result
 
 
+def attribute_pairs(items) -> tuple[tuple[str, str], ...]:
+    if isinstance(items, dict):
+        items = items.items()
+    return tuple(items or ())
+
+
 def string_map(items) -> list[KeyValue]:
-    return [kv(str(key), str(item)) for key, item in (items or [])]
+    return [kv(key, value) for key, value in items]
 
 
 def make_otlp(table: pa.Table) -> bytes:
     data = columns(table)
-    groups: dict[tuple, ScopeLogs] = {}
-    resources: dict[tuple, ResourceLogs] = {}
+    resources: dict[tuple, tuple[ResourceLogs, dict[tuple, ScopeLogs]]] = {}
     for index in range(table.num_rows):
-        service = str(data["ServiceName"][index] or "")
-        scope_name = str(data["ScopeName"][index] or "")
-        # SearchBench never predicates or groups on the high-cardinality map
-        # columns. Keep the benchmark projection identical on every engine for
-        # its searchable fields without spending the load run re-encoding the
-        # same large resource maps on every OTLP record.
-        resource_attrs = (("service.name", service),)
-        scope_attrs = ()
-        resource_key = resource_attrs
-        scope_key = (resource_key, scope_name, scope_attrs)
-        if resource_key not in resources:
-            attrs = dict(resource_attrs)
-            attrs.setdefault("service.name", service)
-            resources[resource_key] = ResourceLogs(
-                resource=Resource(attributes=[kv(str(k), str(v)) for k, v in attrs.items()])
-            )
-        if scope_key not in groups:
-            groups[scope_key] = ScopeLogs(
-                scope=InstrumentationScope(
-                    name=scope_name,
-                    attributes=string_map(scope_attrs),
-                )
-            )
+        service = data["ServiceName"][index] or ""
+        resource_attrs = attribute_pairs(data["ResourceAttributes"][index])
+        service_values = [value for key, value in resource_attrs if key == "service.name"]
+        if (service_values or service) and service_values != [service]:
+            raise ValueError("ServiceName differs from the resource service.name attribute")
 
-        trace_id = str(data["TraceId"][index] or "")
-        span_id = str(data["SpanId"][index] or "")
-        groups[scope_key].log_records.append(
+        resource_url = data["ResourceSchemaUrl"][index] or ""
+        resource_key = (resource_url, resource_attrs)
+        if resource_key not in resources:
+            resources[resource_key] = (
+                ResourceLogs(resource=Resource(attributes=string_map(resource_attrs)), schema_url=resource_url),
+                {},
+            )
+        resource, scopes = resources[resource_key]
+
+        scope_name = data["ScopeName"][index] or ""
+        scope_version = data["ScopeVersion"][index] or ""
+        scope_url = data["ScopeSchemaUrl"][index] or ""
+        scope_attrs = attribute_pairs(data["ScopeAttributes"][index])
+        scope_key = (scope_name, scope_version, scope_url, scope_attrs)
+        if scope_key not in scopes:
+            scopes[scope_key] = resource.scope_logs.add(
+                scope=InstrumentationScope(
+                    name=scope_name, version=scope_version, attributes=string_map(scope_attrs)
+                ),
+                schema_url=scope_url,
+            )
+        trace_id = data["TraceId"][index] or ""
+        span_id = data["SpanId"][index] or ""
+        scopes[scope_key].log_records.append(
             LogRecord(
-                time_unix_nano=int(data["Timestamp"][index] or 0),
-                observed_time_unix_nano=int(data["Timestamp"][index] or 0),
+                time_unix_nano=int(data["Timestamp"][index]),
+                # The corpus has a second, millisecond-resolution timestamp.
+                observed_time_unix_nano=int(data["TimestampTime"][index]) * 1_000_000,
                 severity_number=int(data["SeverityNumber"][index] or 0),
-                severity_text=str(data["SeverityText"][index] or ""),
-                body=AnyValue(string_value=str(data["Body"][index] or "")),
-                attributes=[],
+                severity_text=data["SeverityText"][index] or "",
+                body=AnyValue(string_value=data["Body"][index] or ""),
+                attributes=string_map(attribute_pairs(data["LogAttributes"][index])),
                 trace_id=bytes.fromhex(trace_id) if trace_id else b"",
                 span_id=bytes.fromhex(span_id) if span_id else b"",
                 flags=int(data["TraceFlags"][index] or 0),
             )
         )
-    for resource_key, resource in resources.items():
-        resource.scope_logs.extend(
-            group for key, group in groups.items() if key[0] == resource_key
+    return ExportLogsServiceRequest(
+        resource_logs=[resource for resource, _ in resources.values()]
+    ).SerializeToString()
+
+
+def request_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {TOKEN}", "X-Scope-OrgID": TENANT}
+
+
+def send_batch(batch: pa.RecordBatch) -> int:
+    payload = make_otlp(pa.Table.from_batches([batch]))
+    with closing(http.client.HTTPConnection(HOST, OTLP_PORT, timeout=180)) as connection:
+        connection.request(
+            "POST",
+            "/v1/logs",
+            body=payload,
+            headers={**request_headers(), "Content-Type": "application/x-protobuf"},
         )
-    return ExportLogsServiceRequest(resource_logs=list(resources.values())).SerializeToString()
+        response = connection.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"OTLP load failed: HTTP {response.status}: {response.read(1024)!r}")
+        receipt = ExportLogsServiceResponse.FromString(response.read())
+        partial = receipt.partial_success
+        if partial.rejected_log_records:
+            raise RuntimeError(f"OTLP rejected {partial.rejected_log_records} rows: {partial.error_message}")
+        if partial.error_message:
+            print(f"OTLP warning: {partial.error_message}", file=sys.stderr)
+    return batch.num_rows
+
+
+def flush_s3() -> None:
+    timeout = int(os.environ.get("ST_FLUSH_TIMEOUT_SECONDS", "600")) + 5
+    with closing(http.client.HTTPConnection(HOST, PORT, timeout=timeout)) as connection:
+        connection.request("POST", "/flush", headers=request_headers())
+        response = connection.getresponse()
+        if response.status != 204:
+            raise RuntimeError(f"S3 flush failed: HTTP {response.status}: {response.read(1024)!r}")
 
 
 def load(data_dir: str) -> None:
     inputs = sorted(Path(data_dir).glob("part_*.parquet"))
     if not inputs:
         raise SystemExit(f"no parquet input in {data_dir}")
+    files = [pq.ParquetFile(path) for path in inputs]
+    source_rows = sum(source.metadata.num_rows for source in files)
+    s3 = bool(os.environ.get("ST_S3_BUCKET"))
+    if s3:
+        dataset = os.environ.get("SEARCHBENCH_DATASET", "")
+        expected = S3_DATASET_ROWS.get(dataset)
+        if expected is None or source_rows != expected:
+            raise SystemExit(f"{dataset or 'unnamed dataset'} has {source_rows} rows, expected {expected}")
+    worker_count = int(os.environ.get("ST_LOAD_WORKERS", "4" if s3 else "16"))
+    batch_rows = int(os.environ.get("ST_LOAD_BATCH_ROWS", "4096" if s3 else "8192"))
+    if worker_count < 1 or batch_rows < 1:
+        raise SystemExit("ST_LOAD_WORKERS and ST_LOAD_BATCH_ROWS must be positive")
+    if s3 and worker_count > 4:
+        raise SystemExit("The bounded ShardTelemetry HTTP ingester supports at most four workers")
     total = 0
     started = time.monotonic()
-
-    def send(batch: pa.RecordBatch) -> int:
-        payload = make_otlp(pa.Table.from_batches([batch]))
-        connection = http.client.HTTPConnection(HOST, OTLP_PORT, timeout=180)
-        connection.request(
-            "POST",
-            "/v1/logs",
-            body=payload,
-            headers={
-                "Content-Type": "application/x-protobuf",
-                "Content-Length": str(len(payload)),
-            },
-        )
-        response = connection.getresponse()
-        response.read()
-        connection.close()
-        if response.status != 200:
-            raise RuntimeError(f"OTLP load failed: HTTP {response.status}")
-        return batch.num_rows
-
-    worker_count = int(os.environ.get("ST_LOAD_WORKERS", "16"))
-    if worker_count < 1:
-        raise SystemExit("ST_LOAD_WORKERS must be positive")
     pending = set()
     with ThreadPoolExecutor(max_workers=worker_count) as workers:
-        for path in inputs:
-            for batch in pq.ParquetFile(path).iter_batches(batch_size=8192, use_threads=True):
-                pending.add(workers.submit(send, batch))
+        for source in files:
+            for batch in source.iter_batches(batch_size=batch_rows, use_threads=True):
+                pending.add(workers.submit(send_batch, batch))
                 if len(pending) >= worker_count * 2:
                     completed = next(as_completed(pending))
                     pending.remove(completed)
@@ -141,6 +177,11 @@ def load(data_dir: str) -> None:
         for completed in as_completed(pending):
             total += completed.result()
     elapsed = time.monotonic() - started
+    if total != source_rows:
+        raise RuntimeError(f"OTLP accepted {total} rows, expected {source_rows}")
+    if s3:
+        flush_s3()
+        print(f"S3 settlement elapsed seconds: {time.monotonic() - started:.6f}")
     print(f"loaded rows: {total}")
     print(f"load elapsed seconds: {elapsed:.6f}")
     print(f"rows per second: {total / elapsed:.2f}")
@@ -193,7 +234,7 @@ def spec(q: int) -> list[tuple[str, str]]:
         start = int(dt.datetime(2025, 9, 23, tzinfo=dt.timezone.utc).timestamp() * 1_000_000_000)
         end = start + minutes * 60 * 1_000_000_000
         add(p, "start_ns", str(start))
-        add(p, "end_ns", str(end))
+        add(p, "end_ns", str(end + 1))
 
     if q == 1:
         terms("error")
@@ -352,7 +393,7 @@ def spec(q: int) -> list[tuple[str, str]]:
             add(p, "group_limit", "20")
     elif 68 <= q <= 83:
         add(p, "limit", "100")
-        if q in (68, 69, 70, 71, 72, 74, 75):
+        if 68 <= q <= 75:
             add(p, "order", "timestamp_desc")
         if q in (68, 76):
             service("checkout")
@@ -408,8 +449,10 @@ def spec(q: int) -> list[tuple[str, str]]:
     else:
         raise ValueError(f"unsupported SearchBench query Q{q:02d}")
 
-    if q not in range(1, 33) and q not in range(54, 68) and q not in range(84, 93):
-        add(p, "columns", "timestamp,message")
+    if 33 <= q <= 53:
+        add(p, "columns", "timestamp,message,resource_attributes_json,score")
+    elif 68 <= q <= 83:
+        add(p, "columns", "timestamp,message,resource_attributes_json,severity_text")
     if q in range(1, 33):
         add(p, "cardinality_only", "1")
         add(p, "columns", "offset")
@@ -421,24 +464,31 @@ def spec(q: int) -> list[tuple[str, str]]:
     return p
 
 
-def perform(sql: str, q: int) -> tuple[bytes, float]:
+def perform(q: int, output: BinaryIO) -> tuple[int, float]:
     params = spec(q)
     path = "/shardtelemetry/api/v1/clickhouse/scan?" + urlencode(params)
-    connection = http.client.HTTPConnection(HOST, PORT, timeout=180)
-    connection.connect()
-    started = time.monotonic()
-    connection.request(
-        "GET",
-        path,
-        headers={"Authorization": f"Bearer {TOKEN}", "X-Scope-OrgID": TENANT},
-    )
-    response = connection.getresponse()
-    body = response.read()
-    elapsed = time.monotonic() - started
-    connection.close()
-    if response.status != 200:
-        raise RuntimeError(f"Q{q:02d} HTTP {response.status}: {body[:500]!r}")
-    return body, elapsed
+    cardinality = dict(params).get("cardinality_only") == "1"
+    count = 0
+    with closing(http.client.HTTPConnection(HOST, PORT, timeout=180)) as connection:
+        connection.connect()
+        started = time.monotonic()
+        connection.request("GET", path, headers=request_headers())
+        response = connection.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"Q{q:02d} HTTP {response.status}: {response.read(500)!r}")
+        while chunk := response.read(65_536):
+            if cardinality:
+                count += len(chunk)
+            else:
+                count += chunk.count(b"\n")
+                output.write(chunk)
+    if cardinality:
+        count, remainder = divmod(count, 8)
+        if remainder:
+            raise RuntimeError(f"Q{q:02d} returned an incomplete cardinality record")
+        output.write(f"{count}\n".encode())
+    output.flush()
+    return count, time.monotonic() - started
 
 
 def run_query() -> None:
@@ -446,11 +496,9 @@ def run_query() -> None:
     q = query_map().get(normalize(sql))
     if q is None:
         raise SystemExit(f"query is not present in {QUERY_FILE}: {normalize(sql)[:120]}")
-    body, elapsed = perform(sql, q)
-    rows = len(body) // 8 if dict(spec(q)).get("cardinality_only") == "1" else body.count(b"\n")
+    rows, elapsed = perform(q, sys.stdout.buffer)
     print(f"SEARCHBENCH_ROWS={rows}", file=sys.stderr)
     print(f"{elapsed:.6f}", file=sys.stderr)
-    sys.stdout.buffer.write(body)
 
 
 if __name__ == "__main__":

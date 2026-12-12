@@ -16,6 +16,9 @@ export ST_OTLP_PORT=${ST_OTLP_PORT:-34318}
 export ST_SHARDS=${ST_SHARDS:-16}
 export ST_RUNTIME_WORKERS=${ST_RUNTIME_WORKERS:-16}
 export ST_TENANT=${ST_TENANT:-benchmark}
+if [[ -n "${ST_S3_BUCKET:-}" ]]; then
+    : "${ST_TOKEN:?Set a per-run token for the standalone server}"
+fi
 export ST_TOKEN=${ST_TOKEN:-shard-telemetry-searchbench-token}
 export ST_ENGINE_DATA_DIR=${ST_ENGINE_DATA_DIR:?set ST_ENGINE_DATA_DIR to an engine data directory}
 export ST_TOKEN_FILE=${ST_TOKEN_FILE:-$ST_ENGINE_DATA_DIR/.clickhouse-token}
