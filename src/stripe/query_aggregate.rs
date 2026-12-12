@@ -1,4 +1,6 @@
 use super::*;
+use crate::NativeQueryWorkLimits;
+use crate::query_work::QueryWorkBudget;
 
 impl LogStripe {
     /// Counts matching records without constructing `LogMatch` values.
@@ -24,9 +26,33 @@ impl LogStripe {
         queries: &[LogQuery],
         keys: &[AnalyticsGroupKey],
     ) -> TelemetryResult<BTreeMap<Vec<Option<Arc<str>>>, u64>> {
-        let mut groups = BTreeMap::new();
+        let mut groups = BTreeMap::<Vec<Option<Arc<str>>>, u64>::new();
+        let mut budget = QueryWorkBudget::new(self.native_query_work);
         for query in queries {
             if query.limit == Some(0) || query.has_invalid_range() {
+                continue;
+            }
+            if let Some(work) = self.native_query_work
+                && self.tier.is_some()
+            {
+                let typed = keys.iter().any(|key| *key != AnalyticsGroupKey::Minute);
+                self.visit_bounded_tier_log_records(query, work, typed, |record| {
+                    let key = keys
+                        .iter()
+                        .map(|group| crate::analytics::decoded_group_value(record, *group))
+                        .collect::<Vec<_>>();
+                    if let Some(count) = groups.get_mut(&key) {
+                        *count = count.checked_add(1).ok_or(TelemetryError::RecordTooLarge)?;
+                    } else {
+                        work.winners(groups.len().saturating_add(1))?;
+                        let bytes = size_of::<(Vec<Option<Arc<str>>>, u64)>().saturating_add(
+                            key.capacity().saturating_mul(size_of::<Option<Arc<str>>>()),
+                        );
+                        budget.replace(None, &key, bytes)?;
+                        groups.insert(key, 1);
+                    }
+                    Ok(())
+                })?;
                 continue;
             }
             let message_predicate_key = Self::cached_message_predicate_key(&query.predicate);
@@ -1175,6 +1201,14 @@ impl LogStripe {
         exact_fields: &[(Arc<str>, Arc<str>)],
         message_predicate_key: Option<&Arc<str>>,
     ) -> TelemetryResult<u64> {
+        if let Some(work) = self.native_query_work {
+            let mut total = 0_u64;
+            self.visit_bounded_tier_log_records(query, work, false, |_| {
+                total = total.checked_add(1).ok_or(TelemetryError::RecordTooLarge)?;
+                Ok(())
+            })?;
+            return Ok(total);
+        }
         let Some(state) = &self.tier else {
             return Ok(0);
         };
@@ -1377,5 +1411,126 @@ impl LogStripe {
             }
         }
         Ok(total)
+    }
+
+    /// Visits exact cold matches while retaining one decoded row at a time.
+    fn visit_bounded_tier_log_records(
+        &self,
+        query: &LogQuery,
+        work: NativeQueryWorkLimits,
+        typed: bool,
+        mut visit: impl FnMut(&crate::DecodedStructuralRecord) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        let Some(state) = &self.tier else {
+            return Ok(());
+        };
+        let Some(tier) = state.tiers.get(&query.topic_partition) else {
+            return Ok(());
+        };
+        let mut predicate_query = query.clone();
+        predicate_query
+            .exact_fields
+            .retain(|field| field.key.as_ref() != "resource.loki.tenant");
+        super::query_bounded::for_each_admitted_tier_log_frame(
+            tier,
+            &state.control_cache,
+            TierQueryRange {
+                first_offset: query.start_offset.map(LogicalOffset::get),
+                last_offset: query.end_offset.map(LogicalOffset::get),
+                min_timestamp_unix_nanos: query.start_timestamp_unix_nanos,
+                max_timestamp_unix_nanos: query.end_timestamp_unix_nanos,
+                signal_identity: None,
+            },
+            work,
+            |append, cold, _, payload_key, metadata| {
+                if !append_matches_query_bounds(query, append)
+                    || !timestamp_bounds_overlap(
+                        query,
+                        cold.min_timestamp_unix_nanos,
+                        cold.max_timestamp_unix_nanos,
+                    )
+                {
+                    return Ok(());
+                }
+                work.rows(cold.record_count as usize)?;
+                let candidates = indexed_frame_candidates_for_append(
+                    query,
+                    &cold.index,
+                    cold.record_count,
+                    &append.tenant,
+                );
+                if candidates.is_empty() {
+                    return Ok(());
+                }
+                work.encoded(
+                    usize::try_from(cold.payload_bytes)
+                        .map_err(|_| TelemetryError::RecordTooLarge)?,
+                )?;
+                check_log_decoded_bytes(work, cold.structural_bytes, "decoded log frame bytes")?;
+                let end = cold
+                    .payload_offset
+                    .checked_add(cold.payload_bytes)
+                    .ok_or(TelemetryError::RecordTooLarge)?;
+                let compressed = state.payload_cache.read_range_with_metadata(
+                    tier.object_store(),
+                    payload_key,
+                    metadata,
+                    cold.payload_offset..end,
+                )?;
+                if blake3::hash(&compressed).to_hex().as_str() != cold.payload_checksum {
+                    return Err(TelemetryError::CorruptTier(
+                        "tiered frame payload checksum failed".into(),
+                    ));
+                }
+                let frame = IndexedIngestFrame {
+                    frame_id: cold.frame_id,
+                    cohort: cold.cohort,
+                    record_count: cold.record_count,
+                    structural_bytes: cold.structural_bytes,
+                    min_timestamp_unix_nanos: cold.min_timestamp_unix_nanos,
+                    max_timestamp_unix_nanos: cold.max_timestamp_unix_nanos,
+                    compressed: Bytes::from(compressed),
+                    index: cold.index,
+                };
+                let cached = self.cached_indexed_frame(&frame)?;
+                let metadata = typed
+                    .then(|| self.cached_typed_metadata(&cached, frame.record_count))
+                    .transpose()?;
+                for ordinal in candidates {
+                    for record in decode_structural_records_with_cached_frame_data(
+                        &cached.structural,
+                        std::slice::from_ref(&ordinal),
+                        &cached.embedded_index,
+                        &cached.templates,
+                        &cached.offsets,
+                        &cached.timestamps,
+                        typed,
+                        true,
+                        None,
+                        metadata.as_ref().map(|metadata| metadata.packed.as_ref()),
+                        Some(&cached.attribute_tables),
+                    )? {
+                        if record.offset.get() >= u64::from(append.record_count) {
+                            return Err(TelemetryError::InvalidBlockEncoding(
+                                "compressed ingest record ordinal is out of range",
+                            ));
+                        }
+                        let absolute_offset = append
+                            .first_offset
+                            .get()
+                            .checked_add(record.offset.get())
+                            .map(LogicalOffset::new)
+                            .ok_or(TelemetryError::OffsetExhausted(query.topic_partition))?;
+                        if predicate_query.matches(&AbsoluteDecodedRecordView {
+                            record: &record,
+                            absolute_offset,
+                        }) {
+                            visit(&record)?;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 }

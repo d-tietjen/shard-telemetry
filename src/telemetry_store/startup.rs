@@ -335,9 +335,12 @@ impl DurableTelemetryStore {
             ..DurableSinkOptions::default()
         };
         let engine = Arc::new(
-            StreamEngine::open_with_durable_sink(
+            StreamEngine::open_with_all_components_and_durable_sink(
                 engine_config,
-                DurableSinkConfig::new(factory).with_options(sink_options),
+                None,
+                None,
+                None,
+                Some(DurableSinkConfig::new(factory).with_options(sink_options)),
             )
             .map_err(engine_error)?,
         );
@@ -366,6 +369,11 @@ impl DurableTelemetryStore {
         service
             .certify_checkpoint_affinity(shard_count, source_affine_topics.clone())
             .map_err(|error| LokiApiError::internal(error.to_string()))?;
+        // Recovering a duplicate-only tail can fill the index journal. Its
+        // checkpoint-only publication requires the source ownership proof above.
+        engine
+            .resume_durable_sink(engine.recovered_partition_sources())
+            .map_err(engine_error)?;
         Ok(Self {
             _data_directory_lease: data_directory_lease,
             engine: engine.into(),

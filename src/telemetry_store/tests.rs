@@ -896,6 +896,159 @@ fn durable_store_acknowledges_and_queries_the_same_stripe_owned_record() {
 }
 
 #[test]
+fn same_budget_restart_recovers_duplicate_trace_wal_under_journal_pressure() {
+    const RECOVERY_BYTES: usize = 256 * 1024;
+    const TAIL: u64 = 128;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "shard-telemetry-duplicate-recovery-{}-{nonce}",
+        std::process::id()
+    ));
+    let config = DurableTelemetryConfig {
+        data_directory: directory.clone(),
+        object_store_directory: Some(directory.join("objects")),
+        s3_object_store: None,
+        recovery_journal: true,
+        retention: None,
+        shard_count: 1,
+        tenant_partitions: 1,
+        append_linger: Duration::ZERO,
+        stripe: StripeConfig::default(),
+        indexed_ack_timeout: Duration::from_secs(5),
+    };
+    let limits = DurableTelemetryLimits {
+        queue_bytes_per_shard: 1024 * 1024,
+        max_batch_bytes: 4 * 1024,
+        max_fetch_bytes: 64 * 1024,
+        ..DurableTelemetryLimits::default()
+    };
+    let open = || {
+        DurableTelemetryStore::open_with_catalog_recovery_limit(
+            config.clone(),
+            ObjectTierConfig::default(),
+            limits.clone(),
+            None,
+            RECOVERY_BYTES,
+        )
+    };
+    let partition = TopicPartition::new(crate::TRACES_TOPIC_ID, LogicalPartitionId::new(0));
+    let request = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            scope_spans: vec![ScopeSpans {
+                spans: vec![Span {
+                    trace_id: vec![7; 16],
+                    span_id: vec![9; 8],
+                    name: "duplicate WAL tail".to_owned(),
+                    start_time_unix_nano: 100,
+                    end_time_unix_nano: 101,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let events = crate::OtlpTelemetryDecoder
+        .decode_traces("tenant-a", &request.encode_to_vec())
+        .expect("trace fixture");
+    let envelope =
+        crate::prepare_trace_envelope(partition, events.clone()).expect("trace envelope");
+    let payload = Bytes::from(envelope.encode().expect("STEL bytes"));
+    let frame_charge =
+        crate::sink_journal::SinkJournal::single_append_recovery_bytes(payload.len())
+            .expect("journal entry fits");
+    assert!(2 * (RECOVERY_BYTES / 4) < TAIL as usize * frame_charge);
+    assert!(TAIL as usize * payload.len() < limits.queue_bytes_per_shard);
+
+    {
+        let store = open().expect("open bounded store");
+        store
+            .append_trace_events(events.clone(), true)
+            .expect("index original span");
+        assert_eq!(store.service.flush_object_tier().expect("publish span"), 1);
+        store
+            .append_trace_events(events, true)
+            .expect("leave a duplicate in the index journal");
+    }
+
+    // Persist the source side of a write-ahead tail without running callbacks.
+    // This leaves the same storage boundary as WAL acks arriving before the
+    // stalled publisher can index them.
+    {
+        let source = StreamEngine::open(EngineConfig {
+            data_dir: directory.join("stream"),
+            object_store_dir: None,
+            shard_count: config.shard_count,
+            virtual_lane_count: config.shard_count,
+            replication_factor: 1,
+            min_in_sync_replicas: 1,
+            queue_slots_per_shard: limits.queue_slots_per_shard,
+            queue_bytes_per_shard: limits.queue_bytes_per_shard,
+            target_pack_bytes: limits.target_pack_bytes,
+            max_pack_age: Duration::from_secs(1),
+            max_batch_bytes: limits.max_batch_bytes,
+            max_fetch_bytes: limits.max_fetch_bytes,
+            append_linger: config.append_linger,
+        })
+        .expect("open real source WAL");
+        for offset in 2..TAIL + 2 {
+            let ack = source
+                .append(AppendRequest {
+                    request_id: u128::from(offset),
+                    topic_id: partition.topic_id,
+                    partition_id: partition.partition_id,
+                    record_count: 1,
+                    payload: payload.clone(),
+                    durability: Durability::Leader,
+                    producer: None,
+                    atomic_group: None,
+                    leader_epoch: None,
+                    extension_context: None,
+                })
+                .expect("duplicate append reached source WAL");
+            assert_eq!(ack.first_offset, LogicalOffset::new(offset));
+        }
+    }
+    let recovered = open().expect("blocking recovery drains the duplicate-only suffix");
+    assert!(
+        recovered
+            .reclaim_source_packs()
+            .expect("selected recovery frontier")
+            > 1
+    );
+    assert_eq!(
+        recovered
+            .service
+            .flush_object_tier()
+            .expect("publish final watermark"),
+        0
+    );
+    recovered
+        .reclaim_source_packs()
+        .expect("reclaim selected source WAL");
+    let watermarks = recovered
+        .engine
+        .watermarks(partition)
+        .expect("source offsets");
+    assert_eq!(watermarks.log_start, LogicalOffset::new(TAIL + 2));
+    let spans = recovered
+        .query_traces(&crate::TraceQuery {
+            tenant: Arc::from("tenant-a"),
+            partition: Some(partition),
+            limit: 2,
+            ..crate::TraceQuery::default()
+        })
+        .expect("exact trace readback");
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].name.as_ref(), "duplicate WAL tail");
+    drop(recovered);
+    fs::remove_dir_all(directory).expect("remove test store");
+}
+
+#[test]
 fn object_tier_flushes_queries_cold_and_recovers_without_source_replay() {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)

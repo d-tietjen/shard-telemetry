@@ -25,11 +25,13 @@ pub(super) fn for_each_admitted_tier_log_frame(
         .as_deref()
         .map(ReadAdmission::deadline);
     tier.for_each_query_group_cached_until(range, cache, None, Some(work), deadline, |group| {
-        let mut manifest_work = work;
-        if deadline.is_some() {
-            manifest_work.max_control_object_bytes /= 2;
-        }
-        let mut layout = tier.query_group_layout(group, cache, Some(manifest_work), deadline)?;
+        let mut layout = tier.query_group_layout(
+            group,
+            cache,
+            Some(work),
+            deadline,
+            Some(work.max_control_object_bytes / 2),
+        )?;
         let artifact = |kind| {
             layout
                 .artifacts()
@@ -49,18 +51,15 @@ pub(super) fn for_each_admitted_tier_log_frame(
             visit(bounds, frame, last, &payload.object_key, &metadata)
         };
         if let QueryGroupLayout::Cached(manifest) = &layout
-            && (deadline.is_none() || manifest_work.control(index.bytes).is_ok())
+            && (deadline.is_none() || work.control(index.bytes).is_ok())
         {
-            manifest_work.control(index.bytes)?;
-            let encoded = tier.read_artifact_cached(
-                &index,
-                manifest_work.max_control_object_bytes as u64,
-                cache,
-            )?;
+            work.control(index.bytes)?;
+            let encoded =
+                tier.read_artifact_cached(&index, work.max_control_object_bytes as u64, cache)?;
             let result = crate::tier_ingest::decode_tier_ingest_group_with_work_limits(
                 &encoded,
                 &manifest.blocks,
-                Some(manifest_work),
+                Some(work),
             );
             match result {
                 Ok(appends) => {
@@ -85,9 +84,13 @@ pub(super) fn for_each_admitted_tier_log_frame(
         let deadline = deadline.ok_or(TelemetryError::InvalidQuery(
             "large legacy log indexes require a bounded read deadline".into(),
         ))?;
-        let range_work_bytes = work.max_control_object_bytes / 4;
+        // Allow half the control workspace to the page and a quarter to
+        // an oversized manifest. The index range reader and its decoder
+        // share the final quarter.
+        let index_work_bytes = work.max_control_object_bytes / 4;
+        let range_work_bytes = index_work_bytes / 4;
         let mut decode_work = work;
-        decode_work.max_control_object_bytes = range_work_bytes;
+        decode_work.max_control_object_bytes = index_work_bytes - range_work_bytes;
         tier.read_verified_artifact(
             &index,
             MAX_TIER_QUERY_INDEX_READ_BYTES,

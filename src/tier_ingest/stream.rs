@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, Read, Take};
+use std::io::{self, BufRead, Chain, Cursor, Read, Take};
 use std::mem::size_of;
 
 use super::*;
@@ -16,6 +16,10 @@ const LEGACY_ZSTD_MAX_WINDOW_LOG: u32 = 19;
 const ZSTD_CONTEXT_BYTES: usize = 128 * 1024;
 const ZSTD_MAX_BLOCK_BYTES: usize = 128 * 1024;
 const ZSTD_BUFFER_PADDING: usize = 128;
+const ZSTD_PREFIX_BYTES: usize = 6;
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
+
+type ZstdInput<R> = Chain<Cursor<[u8; ZSTD_PREFIX_BYTES]>, Take<R>>;
 
 /// A reusable pull reader driven by the manifest's ordered block stream.
 ///
@@ -23,7 +27,7 @@ const ZSTD_BUFFER_PADDING: usize = 128;
 /// only reads the declared encoded extent and retains one append header and
 /// one decoded index at a time. Discard the reader after the first error.
 pub(crate) struct TierIngestIndexReader<R: BufRead> {
-    decoder: zstd::stream::read::Decoder<'static, Take<R>>,
+    decoder: zstd::stream::read::Decoder<'static, ZstdInput<R>>,
     decoder_bytes: usize,
     work: NativeQueryWorkLimits,
     decoded_remaining: usize,
@@ -84,11 +88,29 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         }
         let decoded_bytes =
             usize::try_from(decoded_bytes).map_err(|_| TelemetryError::RecordTooLarge)?;
-        let window_log = decoded_bytes
-            .max(1 << ZSTD_MIN_WINDOW_LOG)
-            .next_power_of_two()
-            .ilog2()
-            .min(LEGACY_ZSTD_MAX_WINDOW_LOG);
+        let mut prefix = [0; ZSTD_PREFIX_BYTES];
+        encoded
+            .read_exact(&mut prefix)
+            .map_err(|error| stream_error("read zstd prefix", error))?;
+        if prefix[..4] != ZSTD_MAGIC {
+            return Err(corrupt("zstd frame magic is invalid"));
+        }
+        let window_log = if prefix[4] & 0x20 != 0 {
+            // For a single segment, zstd makes the content size its window.
+            decoded_bytes
+                .max(1 << ZSTD_MIN_WINDOW_LOG)
+                .next_power_of_two()
+                .ilog2()
+        } else {
+            // A streaming encoder can advertise a larger history window than
+            // the decoded size. Charge the frame descriptor before decoding.
+            ZSTD_MIN_WINDOW_LOG + u32::from(prefix[5] >> 3) + u32::from(prefix[5] & 7 != 0)
+        };
+        if window_log > LEGACY_ZSTD_MAX_WINDOW_LOG {
+            return Err(corrupt(
+                "zstd frame requires too much memory for a legacy index",
+            ));
+        }
         let window_bytes = 1usize << window_log;
         // The decoder needs the history window, one input and two output
         // blocks plus context and copy padding. The caller's BufRead allocation
@@ -98,9 +120,10 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             + 3 * window_bytes.min(ZSTD_MAX_BLOCK_BYTES)
             + ZSTD_BUFFER_PADDING;
         work.control(decoder_bytes as u64)?;
-        let mut decoder = zstd::stream::read::Decoder::with_buffer(encoded)
-            .map_err(|error| stream_error("open zstd stream", error))?
-            .single_frame();
+        let mut decoder =
+            zstd::stream::read::Decoder::with_buffer(Cursor::new(prefix).chain(encoded))
+                .map_err(|error| stream_error("open zstd stream", error))?
+                .single_frame();
         decoder
             .window_log_max(window_log)
             .map_err(|error| stream_error("set zstd window", error))?;
@@ -246,7 +269,7 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             .read(&mut extra)
             .map_err(|error| stream_error("finish zstd stream", error))?
             != 0
-            || self.decoder.into_inner().limit() != 0
+            || self.decoder.into_inner().into_inner().1.limit() != 0
         {
             return Err(corrupt(
                 "zstd stream has trailing bytes or a different decoded length",

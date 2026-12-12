@@ -71,7 +71,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         ) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         self.for_each_query_group_cached_until(range, cache, correlation, work, deadline, |group| {
-            self.query_group_layout(group, cache, work, deadline)?
+            self.query_group_layout(group, cache, work, deadline, None)?
                 .visit_blocks(|artifacts, block| visit(group, artifacts, block))
         })
     }
@@ -82,11 +82,15 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         cache: &SsdObjectCache,
         work: Option<crate::NativeQueryWorkLimits>,
         deadline: Option<Instant>,
+        legacy_control_bytes: Option<usize>,
     ) -> TelemetryResult<QueryGroupLayout<'a, S>> {
-        if let (Some(work), Some(deadline)) = (work, deadline)
+        if let (Some(mut work), Some(deadline)) = (work, deadline)
             && (work.control(group.manifest_bytes).is_err()
                 || group.manifest_bytes > self.config.max_control_object_bytes)
         {
+            if let Some(bytes) = legacy_control_bytes {
+                work.max_control_object_bytes = work.max_control_object_bytes.min(bytes);
+            }
             return self
                 .open_legacy_query_manifest(group, work, deadline)
                 .map(QueryGroupLayout::Legacy);

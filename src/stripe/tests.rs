@@ -430,7 +430,7 @@ fn bounded_reader_queries_legacy_log_manifest_and_index_together() {
             .expect("attached storage");
         stripe
     };
-    {
+    let fast_work_limit = {
         let mut writer = open(ObjectTierConfig::default());
         let mut checkpoint = DurableSinkCheckpoint::initial(partition);
         for offset in 0..ROWS {
@@ -439,6 +439,7 @@ fn bounded_reader_queries_legacy_log_manifest_and_index_together() {
                 timestamp_unix_nanos: offset + 1,
                 body: Some(TelemetryValue::String(Arc::clone(&message))),
                 message,
+                severity_text: Arc::from(if offset % 2 == 0 { "info" } else { "error" }),
                 ..OtlpLogEvent::default()
             }])
             .expect("typed log frame");
@@ -467,19 +468,26 @@ fn bounded_reader_queries_legacy_log_manifest_and_index_together() {
                 .expect("legacy group published"),
             1
         );
-        let group = writer.tier.as_ref().expect("attached tier").tiers[&partition]
+        let tier = &writer.tier.as_ref().expect("attached tier").tiers[&partition];
+        let group = tier
             .latest_group()
             .expect("legacy page")
             .expect("legacy group");
         assert!(group.manifest_bytes > CONTROL_LIMIT);
-    }
+        let manifest = tier.load_group(&group).expect("legacy manifest");
+        let index = manifest
+            .artifact(TierArtifactKind::QueryIndex)
+            .expect("legacy index");
+        let bytes = tier
+            .read_artifact(index, 1024 * 1024)
+            .expect("legacy index bytes");
+        assert_eq!(&bytes[..8], b"SLTQIX1\0");
+        let decoded = u64::from_le_bytes(bytes[8..16].try_into().expect("index size"));
+        let limit = group.manifest_bytes.max(index.bytes).max(decoded);
+        assert!(group.manifest_bytes > limit / 2 || decoded > limit / 2);
+        usize::try_from(limit).expect("fixture work allowance")
+    };
 
-    let mut reader = open(ObjectTierConfig {
-        max_control_object_bytes: CONTROL_LIMIT,
-        ..ObjectTierConfig::default()
-    });
-    let work = crate::NativeQueryWorkLimits::for_ram_budget(128 * 1024 * 1024, 1);
-    reader.set_query_work_limits(Some(work));
     let lifecycle = Arc::new(crate::ServiceLifecycle::new());
     lifecycle.mark_ready();
     let runtime = crate::ProductionRuntime::new(
@@ -502,30 +510,76 @@ fn bounded_reader_queries_legacy_log_manifest_and_index_together() {
     .with_read_memory_budget(16 * 1024 * 1024, 16 * 1024 * 1024)
     .expect("bounded read reserve");
     let admission = runtime.try_budgeted_read().expect("read admission");
+    let legacy_work = crate::NativeQueryWorkLimits::for_ram_budget(128 * 1024 * 1024, 1);
+    let mut fast_work = legacy_work;
+    fast_work.max_control_object_bytes = fast_work_limit;
+    let legacy_objects = ObjectTierConfig {
+        max_control_object_bytes: CONTROL_LIMIT,
+        ..ObjectTierConfig::default()
+    };
     crate::production::ReadAdmission::with_current(Some(&admission), || {
-        let query = LogQuery::new(partition)
-            .with_limit(ROWS as usize)
-            .with_field("resource.loki.tenant", "test-tenant");
-        let rows = reader
-            .query_bounded(&query, false, true)
-            .expect("bounded legacy readback");
-        let offsets = rows
-            .iter()
-            .map(|row| row.record.record_ref.offset.get())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(offsets, (0..ROWS).collect());
-        for row in &rows {
+        for (config, work) in [
+            (ObjectTierConfig::default(), fast_work),
+            (legacy_objects, legacy_work),
+        ] {
+            let mut reader = open(config);
+            reader.set_query_work_limits(Some(work));
+            let query = LogQuery::new(partition)
+                .with_limit(ROWS as usize)
+                .with_field("resource.loki.tenant", "test-tenant");
+            let rows = reader
+                .query_bounded(&query, false, true)
+                .expect("bounded legacy readback");
+            let offsets = rows
+                .iter()
+                .map(|row| row.record.record_ref.offset.get())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(offsets, (0..ROWS).collect());
+            for row in &rows {
+                assert_eq!(
+                    row.record.message.as_ref(),
+                    format!("legacy log {}", row.record.record_ref.offset.get())
+                );
+            }
             assert_eq!(
-                row.record.message.as_ref(),
-                format!("legacy log {}", row.record.record_ref.offset.get())
+                reader
+                    .count_tiered_tenant_records(partition, "test-tenant")
+                    .expect("bounded legacy tenant count"),
+                ROWS
             );
+            let filtered = LogQuery::new(partition)
+                .with_field("resource.loki.tenant", "test-tenant")
+                .with_term("legacy")
+                .with_predicate(LogPredicate::Not(Box::new(LogPredicate::message_token(
+                    "19",
+                    CaseSensitivity::Sensitive,
+                ))))
+                .with_timestamp_range(18, 23);
+            assert_eq!(
+                reader
+                    .count_query_partitions_checked(std::slice::from_ref(&filtered))
+                    .expect("bounded legacy filtered count"),
+                4
+            );
+            let groups = &[AnalyticsGroupKey::Minute, AnalyticsGroupKey::SeverityText];
+            assert_eq!(
+                reader
+                    .group_query_partitions_checked(std::slice::from_ref(&filtered), groups)
+                    .expect("bounded legacy groups"),
+                BTreeMap::from([
+                    (vec![Some(Arc::from("0")), Some(Arc::from("error"))], 2),
+                    (vec![Some(Arc::from("0")), Some(Arc::from("info"))], 2),
+                ])
+            );
+            reader.set_query_work_limits(Some(crate::NativeQueryWorkLimits {
+                max_winner_records: 1,
+                ..work
+            }));
+            assert!(matches!(
+                reader.group_query_partitions_checked(&[filtered], groups),
+                Err(TelemetryError::InvalidQuery(_))
+            ));
         }
-        assert_eq!(
-            reader
-                .count_tiered_tenant_records(partition, "test-tenant")
-                .expect("bounded legacy tenant count"),
-            ROWS
-        );
     });
 }
 
