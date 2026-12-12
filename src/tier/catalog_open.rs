@@ -2,6 +2,9 @@ use std::sync::atomic::AtomicUsize;
 
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 
+use super::catalog_recovery_publication::{
+    CatalogPublicationBudget, CatalogRecoveryReservation, RecoveryCharge,
+};
 use super::*;
 
 const MAX_STARTUP_PROBES: usize = 16;
@@ -14,6 +17,9 @@ type OpenedCatalog = (
 pub(crate) struct CatalogStartup {
     store: SharedTelemetryObjectStore,
     pool: Option<ThreadPool>,
+    recovery: Option<CatalogRecoveryBudget>,
+    publication_budget: Option<Arc<CatalogPublicationBudget>>,
+    max_published_page_bytes: Option<u64>,
     requests: AtomicUsize,
     active: AtomicUsize,
     peak: AtomicUsize,
@@ -39,10 +45,34 @@ impl CatalogStartup {
         Ok(Self {
             store,
             pool,
+            recovery: None,
+            publication_budget: None,
+            max_published_page_bytes: None,
             requests: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
         })
+    }
+
+    /// Keeps new catalog pages within the owning reader's control-object limit.
+    pub(crate) fn with_query_work_limits(
+        mut self,
+        work: Option<crate::NativeQueryWorkLimits>,
+    ) -> Self {
+        self.max_published_page_bytes =
+            work.map(|limits| u64::try_from(limits.max_control_object_bytes).unwrap_or(u64::MAX));
+        self
+    }
+
+    pub(crate) fn with_recovery_limit(
+        mut self,
+        max_bytes: usize,
+        namespaces: usize,
+    ) -> TelemetryResult<Self> {
+        let recovery = CatalogRecoveryBudget::new(max_bytes, namespaces)?;
+        self.publication_budget = Some(recovery.publication_budget());
+        self.recovery = Some(recovery);
+        Ok(self)
     }
 
     fn head(&self, key: &str) -> TelemetryResult<Option<ObjectMetadata>> {
@@ -87,17 +117,102 @@ impl CatalogStartup {
             })
             .map(move |probe| {
                 let (partition, namespace, head) = probe?;
-                let tier = TelemetryObjectTier::open_from_head(
+                let before = self
+                    .recovery
+                    .as_ref()
+                    .map(CatalogRecoveryBudget::begin_catalog);
+                let mut tier = TelemetryObjectTier::open_from_head(
                     self.store.clone(),
                     shard_id,
                     partition,
                     config,
                     namespace,
                     head,
+                    self.recovery.as_ref(),
                 )?;
+                if let (Some(recovery), Some(budget), Some(before)) =
+                    (&self.recovery, &self.publication_budget, before)
+                {
+                    tier.recovery_reservation = Some(CatalogRecoveryReservation::new(
+                        Arc::clone(budget),
+                        recovery.catalog_charge(before),
+                    )?);
+                }
+                tier.max_published_page_bytes = self.max_published_page_bytes;
                 Ok((partition, tier))
             }))
     }
+
+    pub(crate) fn metric_recovery_state(
+        &self,
+        tier: &mut TelemetryObjectTier<SharedTelemetryObjectStore>,
+        cache: &SsdObjectCache,
+    ) -> TelemetryResult<Option<Vec<u8>>> {
+        let Some(recovery) = &self.recovery else {
+            let Some(entry) = tier.latest_group_cached(cache)? else {
+                return Ok(None);
+            };
+            let manifest = tier.load_group_cached(&entry, cache)?;
+            let artifact = manifest
+                .artifact(TierArtifactKind::QueryIndex)
+                .ok_or_else(missing_metric_recovery_index)?;
+            let bytes =
+                tier.read_artifact_cached(artifact, tier.config.max_group_payload_bytes, cache)?;
+            return decode_signal_recovery_state(&bytes, TelemetrySignal::Metrics).map(Some);
+        };
+        let Some(reference) = tier.root.pages.last() else {
+            return Ok(None);
+        };
+        let before = recovery.begin_catalog();
+        let entry = {
+            let bytes = recovery.read_control(
+                &self.store,
+                &reference.page_key,
+                reference.page_bytes,
+                tier.config.max_control_object_bytes,
+                "catalog page",
+            )?;
+            recovery.check_json(&bytes, "catalog page")?;
+            tier.decode_page(reference, &bytes)?.groups.pop()
+        };
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let artifact = {
+            let bytes = recovery.read_control(
+                &self.store,
+                &entry.manifest_key,
+                entry.manifest_bytes,
+                tier.config.max_control_object_bytes,
+                "group manifest",
+            )?;
+            recovery.check_json(&bytes, "group manifest")?;
+            tier.decode_group(&entry, &bytes)?
+                .artifacts
+                .into_iter()
+                .find(|artifact| artifact.kind == TierArtifactKind::QueryIndex)
+                .ok_or_else(missing_metric_recovery_index)?
+        };
+        let bytes = recovery.read_control(
+            &self.store,
+            &artifact.object_key,
+            artifact.bytes,
+            tier.config.max_control_object_bytes,
+            "metric recovery index",
+        )?;
+        verify_expected_object(&bytes, artifact.bytes, &artifact.checksum, "group artifact")?;
+        let state = decode_signal_recovery_state(&bytes, TelemetrySignal::Metrics)?;
+        drop(bytes);
+        recovery.retain_metric_accumulators(&state)?;
+        if let Some(reservation) = &mut tier.recovery_reservation {
+            reservation.set_opened_metric(recovery.catalog_charge(before))?;
+        }
+        Ok(Some(state))
+    }
+}
+
+fn missing_metric_recovery_index() -> TelemetryError {
+    TelemetryError::CorruptTier("metric group has no recovery index".into())
 }
 
 enum CatalogHead {
@@ -133,7 +248,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         config.validate()?;
         let namespace = catalog_namespace(shard_id, partition);
         let head = CatalogHead::read(&namespace, |key| store.head(key))?;
-        Self::open_from_head(store, shard_id, partition, config, namespace, head)
+        Self::open_from_head(store, shard_id, partition, config, namespace, head, None)
     }
 
     fn open_from_head(
@@ -143,6 +258,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         config: ObjectTierConfig,
         namespace: String,
         head: CatalogHead,
+        recovery: Option<&CatalogRecoveryBudget>,
     ) -> TelemetryResult<Self> {
         let current_metadata = match head {
             CatalogHead::Published(current) => current,
@@ -153,12 +269,20 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     partition,
                     namespace,
                     config,
+                    max_published_page_bytes: None,
                     root: Arc::new(CatalogRoot::empty(shard_id, partition)),
                     current_root_key: None,
                     current_version: None,
+                    checkpoint_override: None,
                     retired_leases: HashMap::new(),
+                    deferred_selection: None,
+                    recovery_reservation: None,
                 };
-                tier.recover_pending_from_head(&tier.pending_key(), pending)?;
+                if let Some(recovery) = recovery {
+                    recovery.retain_root(&tier)?;
+                }
+                let _ =
+                    tier.recover_pending_from_head(&tier.pending_key(), pending, recovery, false)?;
                 return Ok(tier);
             }
         };
@@ -168,50 +292,181 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 "catalog CURRENT pointer exceeds its read limit".into(),
             ));
         }
-        let pointer_bytes = store.get(&current_key, POINTER_READ_LIMIT)?;
+        let pointer_bytes = match recovery {
+            Some(recovery) => recovery.read_control(
+                &store,
+                &current_key,
+                current_metadata.bytes,
+                POINTER_READ_LIMIT,
+                "catalog CURRENT",
+            )?,
+            None => store.get(&current_key, POINTER_READ_LIMIT)?,
+        };
         verify_bytes_metadata(&pointer_bytes, &current_metadata, "catalog CURRENT")?;
-        let pointer: CatalogPointer = decode_json(&pointer_bytes, "catalog CURRENT")?;
-        pointer.validate()?;
-        let root_bytes = store.get(&pointer.root_key, config.max_control_object_bytes)?;
-        verify_expected_object(
-            &root_bytes,
-            pointer.root_bytes,
-            &pointer.root_checksum,
-            "catalog root",
-        )?;
-        let root: CatalogRoot = decode_json(&root_bytes, "catalog root")?;
-        root.validate(shard_id, partition)?;
-        if root.generation != pointer.generation {
-            return Err(TelemetryError::CorruptTier(
-                "catalog CURRENT and root generations disagree".into(),
-            ));
+        if let Some(recovery) = recovery {
+            recovery.check_json(&pointer_bytes, "catalog CURRENT")?;
         }
-        if root.retired_objects.len() > config.max_retired_objects {
-            return Err(TelemetryError::CorruptTier(
-                "catalog root exceeds the retired-object ownership bound".into(),
-            ));
-        }
-        let current_root_key = pointer.root_key;
+        let selection: CatalogSelection = decode_json(&pointer_bytes, "catalog CURRENT")?;
+        drop(pointer_bytes);
+        let root =
+            Self::read_catalog_root(&store, shard_id, partition, config, &selection, recovery)?;
+        let current_root_key = selection.pointer.root_key;
         let mut tier = Self {
             store,
             shard_id,
             partition,
             namespace,
             config,
+            max_published_page_bytes: None,
             root: Arc::new(root),
             current_root_key: Some(current_root_key),
             current_version: Some(current_metadata.version_token),
+            checkpoint_override: selection.checkpoint_override,
             retired_leases: HashMap::new(),
+            deferred_selection: None,
+            recovery_reservation: None,
         };
-        tier.recover_pending_transaction()?;
+        if let Some(recovery) = recovery {
+            recovery.retain_root(&tier)?;
+        }
+        let pending_key = tier.pending_key();
+        let pending = tier.store.head(&pending_key)?;
+        let _ = tier.recover_pending_from_head(&pending_key, pending, recovery, false)?;
+        if let Some(recovery) = recovery
+            && !tier.root.retired_objects.is_empty()
+        {
+            recovery.check(
+                tier.root
+                    .retired_objects
+                    .len()
+                    .saturating_mul(2)
+                    .max(4)
+                    .saturating_mul(std::mem::size_of::<RetiredObject>()),
+                "catalog retirement scratch",
+            )?;
+        }
         tier.reclaim_retired_objects()?;
         Ok(tier)
+    }
+
+    fn read_catalog_root(
+        store: &S,
+        shard_id: ShardId,
+        partition: TopicPartition,
+        config: ObjectTierConfig,
+        selection: &CatalogSelection,
+        recovery: Option<&CatalogRecoveryBudget>,
+    ) -> TelemetryResult<CatalogRoot> {
+        let pointer = &selection.pointer;
+        pointer.validate()?;
+        let root_bytes = match recovery {
+            Some(recovery) => recovery.read_control(
+                store,
+                &pointer.root_key,
+                pointer.root_bytes,
+                config.max_control_object_bytes,
+                "catalog root",
+            )?,
+            None => store.get(&pointer.root_key, config.max_control_object_bytes)?,
+        };
+        verify_expected_object(
+            &root_bytes,
+            pointer.root_bytes,
+            &pointer.root_checksum,
+            "catalog root",
+        )?;
+        if let Some(recovery) = recovery {
+            recovery.check_json(&root_bytes, "catalog root")?;
+        }
+        let root: CatalogRoot = decode_json(&root_bytes, "catalog root")?;
+        drop(root_bytes);
+        root.validate(shard_id, partition)?;
+        if root.generation != pointer.generation {
+            return Err(TelemetryError::CorruptTier(
+                "catalog CURRENT and root generations disagree".into(),
+            ));
+        }
+        selection.validate_checkpoint(&root)?;
+        if root.retired_objects.len() > config.max_retired_objects {
+            return Err(TelemetryError::CorruptTier(
+                "catalog root exceeds the retired-object ownership bound".into(),
+            ));
+        }
+        Ok(root)
     }
 
     /// Returns the currently selected immutable root.
     #[must_use]
     pub fn root(&self) -> &CatalogRoot {
         &self.root
+    }
+
+    /// Returns the durable sink frontier selected by the current catalog.
+    ///
+    /// Payload-free progress may put this frontier ahead of the final
+    /// immutable group's checkpoint.
+    #[must_use]
+    pub fn durable_checkpoint(&self) -> Option<TierCheckpoint> {
+        self.checkpoint_override.or(self.root.latest_checkpoint)
+    }
+
+    /// Advances a fully applied boundary that needs no new immutable payload.
+    ///
+    /// The caller has verified that the selected catalog already represents
+    /// every effect before this boundary. There must be a selected root to
+    /// anchor the watermark.
+    pub(crate) fn advance_checkpoint_only(
+        &mut self,
+        checkpoint: TierCheckpoint,
+    ) -> TelemetryResult<()> {
+        let _ = self.recover_pending_transaction()?;
+        let metadata = self
+            .checked_current_metadata()?
+            .ok_or(TelemetryError::InvalidConfig(
+                "checkpoint-only publication requires a selected catalog root",
+            ))?;
+        let previous = self.durable_checkpoint().ok_or_else(|| {
+            TelemetryError::CorruptTier("selected catalog has no durable checkpoint anchor".into())
+        })?;
+        if previous.covers(checkpoint) {
+            return Ok(());
+        }
+        if checkpoint.next_placement_sequence <= previous.next_placement_sequence
+            || checkpoint.next_offset <= previous.next_offset
+        {
+            return Err(TelemetryError::InvalidConfig(
+                "checkpoint-only publication must advance both durable coordinates",
+            ));
+        }
+
+        let key = format!("{}/CURRENT", self.namespace);
+        ensure_control_size(
+            usize::try_from(metadata.bytes).unwrap_or(usize::MAX),
+            POINTER_READ_LIMIT,
+            "catalog CURRENT",
+        )?;
+        let current = self.store.get(&key, metadata.bytes)?;
+        verify_bytes_metadata(&current, &metadata, "catalog CURRENT")?;
+        let mut selection: CatalogSelection = decode_json(&current, "catalog CURRENT")?;
+        selection.pointer.validate()?;
+        selection.validate_checkpoint(&self.root)?;
+        if Some(selection.pointer.root_key.as_str()) != self.current_root_key.as_deref()
+            || selection.pointer.generation != self.root.generation
+            || selection.checkpoint_override != self.checkpoint_override
+        {
+            return Err(TelemetryError::CorruptTier(
+                "catalog CURRENT checkpoint base disagrees with the selected snapshot".into(),
+            ));
+        }
+        selection.checkpoint_override = Some(checkpoint);
+        let candidate = selection.encode()?;
+        if let Some(reservation) = &mut self.recovery_reservation {
+            reservation.reserve_checkpoint(&candidate)?;
+        }
+        let current = self.select_current(&selection, &candidate)?;
+        self.current_version = Some(current.version_token);
+        self.checkpoint_override = selection.checkpoint_override;
+        Ok(())
     }
 
     /// Acquires an immutable generation lease for a query or background read.
@@ -235,7 +490,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     }
 
     pub(crate) fn reclaim_retired_objects(&mut self) -> TelemetryResult<()> {
-        if self.root.retired_objects.is_empty() {
+        // Reclaiming uses Arc::make_mut and could detach this generation from
+        // local read leases before they are transferred to a confirmed root.
+        if self.deferred_selection.is_some() || self.root.retired_objects.is_empty() {
             return Ok(());
         }
         let retired = std::mem::take(&mut Arc::make_mut(&mut self.root).retired_objects);
@@ -273,6 +530,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     }
 
     pub(super) fn verify_current_pointer(&self) -> TelemetryResult<()> {
+        self.checked_current_metadata().map(|_| ())
+    }
+
+    fn checked_current_metadata(&self) -> TelemetryResult<Option<ObjectMetadata>> {
         let current_key = format!("{}/CURRENT", self.namespace);
         let observed = self.store.head(&current_key)?;
         let observed_version = observed
@@ -284,7 +545,133 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 observed: observed.map(|metadata| metadata.version_token),
             });
         }
+        Ok(observed)
+    }
+
+    pub(super) fn select_current(
+        &mut self,
+        selection: &CatalogSelection,
+        candidate: &[u8],
+    ) -> TelemetryResult<ObjectMetadata> {
+        let key = format!("{}/CURRENT", self.namespace);
+        let result = self
+            .store
+            .compare_and_swap(&key, self.current_version.as_deref(), candidate)
+            .and_then(|metadata| {
+                if metadata.version_token.is_empty() {
+                    return Err(TelemetryError::CorruptTier(
+                        "catalog CURRENT has no version token".into(),
+                    ));
+                }
+                verify_bytes_metadata(candidate, &metadata, "catalog CURRENT")?;
+                Ok(metadata)
+            });
+        let metadata = match result {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                // The provider may have installed CURRENT before losing the response.
+                // Preserve the candidate and its restart allowance until selection is proven.
+                match self.read_selected_candidate(&key, candidate) {
+                    Ok(Some(metadata)) => metadata,
+                    _ => {
+                        self.deferred_selection = Some(Box::new(selection.clone()));
+                        return Err(error);
+                    }
+                }
+            }
+        };
+        if let Some(reservation) = &mut self.recovery_reservation
+            && let Err(error) = reservation.settle(true)
+        {
+            self.deferred_selection = Some(Box::new(selection.clone()));
+            return Err(error);
+        }
+        Ok(metadata)
+    }
+
+    fn reconcile_deferred_selection(&mut self) -> TelemetryResult<()> {
+        let Some(selection) = self.deferred_selection.as_deref() else {
+            return Ok(());
+        };
+        let key = format!("{}/CURRENT", self.namespace);
+        let candidate = selection.encode()?;
+        let observed = self.read_selected_candidate(&key, &candidate)?;
+        let pointer = &selection.pointer;
+        if selection.checkpoint_override.is_some()
+            && self.current_root_key.as_deref() == Some(pointer.root_key.as_str())
+            && self.root.generation == pointer.generation
+        {
+            // A checkpoint-only update has no PENDING transaction or immutable
+            // objects. If the expected version still wins, retry only the exact
+            // candidate from the original CAS. Either attempt can select it.
+            let selection = selection.clone();
+            let metadata = if let Some(observed) = observed {
+                if let Some(reservation) = &mut self.recovery_reservation {
+                    reservation.settle(true)?;
+                }
+                observed
+            } else {
+                self.verify_current_pointer()?;
+                self.select_current(&selection, &candidate)?
+            };
+            self.current_version = Some(metadata.version_token);
+            self.checkpoint_override = selection.checkpoint_override;
+            self.deferred_selection = None;
+            return Ok(());
+        }
+        let Some(observed) = observed else {
+            return Ok(());
+        };
+        let root = Self::read_catalog_root(
+            &self.store,
+            self.shard_id,
+            self.partition,
+            self.config,
+            selection,
+            None,
+        )?;
+        if self.store.head(&key)?.as_ref() != Some(&observed) {
+            return Ok(());
+        }
+        if let Some(reservation) = &mut self.recovery_reservation {
+            reservation.settle(true)?;
+        }
+        let retired_lease = Arc::downgrade(&self.root);
+        for retired in &root.retired_objects {
+            self.retired_leases
+                .entry(retired.object_key.clone())
+                .or_insert_with(|| Weak::clone(&retired_lease));
+        }
+        self.root = Arc::new(root);
+        self.current_root_key = Some(pointer.root_key.clone());
+        self.current_version = Some(observed.version_token);
+        self.checkpoint_override = selection.checkpoint_override;
+        self.deferred_selection = None;
         Ok(())
+    }
+
+    fn read_selected_candidate(
+        &self,
+        key: &str,
+        candidate: &[u8],
+    ) -> TelemetryResult<Option<ObjectMetadata>> {
+        let Some(before) = self.store.head(key)? else {
+            return Ok(None);
+        };
+        if before.version_token.is_empty()
+            || u64::try_from(candidate.len()).ok() != Some(before.bytes)
+        {
+            return Ok(None);
+        }
+        let selected = self.store.get(key, before.bytes)?;
+        if selected.as_slice() != candidate {
+            return Ok(None);
+        }
+        verify_bytes_metadata(&selected, &before, "catalog CURRENT readback")?;
+        // GET supplies bytes only. Bracket it with matching metadata so the
+        // version adopted for future writes belongs to these exact bytes.
+        let after = self.store.head(key)?;
+        Ok(after.filter(|metadata| metadata == &before))
     }
 
     pub(super) fn pending_key(&self) -> String {
@@ -314,38 +701,82 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         checksum_bytes(identity.as_bytes())[..32].to_owned()
     }
 
-    pub(super) fn recover_pending_transaction(&mut self) -> TelemetryResult<()> {
+    pub(super) fn recover_pending_transaction(&mut self) -> TelemetryResult<Option<String>> {
+        self.reconcile_deferred_selection()?;
         let pending_key = self.pending_key();
         let metadata = self.store.head(&pending_key)?;
-        self.recover_pending_from_head(&pending_key, metadata)
+        let committed_version =
+            self.recover_pending_from_head(&pending_key, metadata, None, true)?;
+        if committed_version.is_none() {
+            if self.deferred_selection.is_some() {
+                // Another opener may have removed PENDING after observing a
+                // late commit. Absence of PENDING cannot settle CURRENT.
+                self.reconcile_deferred_selection()?;
+                if self.deferred_selection.is_some() {
+                    self.verify_current_pointer()?;
+                    return Err(TelemetryError::ObjectStoreUnavailable(
+                        "catalog CURRENT selection remains unconfirmed".into(),
+                    ));
+                }
+            }
+            if let Some(reservation) = &mut self.recovery_reservation {
+                reservation.settle(false)?;
+            }
+        }
+        Ok(committed_version)
     }
 
     fn recover_pending_from_head(
         &self,
         pending_key: &str,
         metadata: Option<ObjectMetadata>,
-    ) -> TelemetryResult<()> {
+        recovery: Option<&CatalogRecoveryBudget>,
+        preserve_committed: bool,
+    ) -> TelemetryResult<Option<String>> {
         let Some(metadata) = metadata else {
-            return Ok(());
+            return Ok(None);
         };
         if metadata.bytes > self.config.max_control_object_bytes {
             return Err(TelemetryError::CorruptTier(
                 "catalog PENDING transaction exceeds its read limit".into(),
             ));
         }
-        let bytes = self
-            .store
-            .get(pending_key, self.config.max_control_object_bytes)?;
+        let bytes = match recovery {
+            Some(recovery) => recovery.read_control(
+                &self.store,
+                pending_key,
+                metadata.bytes,
+                self.config.max_control_object_bytes,
+                "catalog PENDING transaction",
+            )?,
+            None => self
+                .store
+                .get(pending_key, self.config.max_control_object_bytes)?,
+        };
         verify_bytes_metadata(&bytes, &metadata, "catalog PENDING transaction")?;
+        if let Some(recovery) = recovery {
+            recovery.check_json(&bytes, "catalog PENDING transaction")?;
+        }
         let transaction: CatalogTransaction = decode_json(&bytes, "catalog PENDING transaction")?;
+        drop(bytes);
         transaction.validate(&self.namespace, self.max_transaction_objects())?;
 
         let committed = self.current_root_key.as_deref()
             == Some(transaction.target_root_key.as_str())
             && self.root.generation == transaction.target_generation;
+        if committed && preserve_committed {
+            // A later writer may already own PENDING. Replace only the version
+            // that was observed for this committed transaction.
+            if metadata.version_token.is_empty() {
+                return Err(TelemetryError::CorruptTier(
+                    "catalog PENDING has no version token".into(),
+                ));
+            }
+            return Ok(Some(metadata.version_token));
+        }
         if !committed {
             if unix_time_millis() < transaction.reclaim_after_unix_millis {
-                return Err(TelemetryError::ObjectStore(format!(
+                return Err(TelemetryError::ObjectStoreUnavailable(format!(
                     "catalog transaction {} is still owned by an active writer lease",
                     transaction.transaction_id
                 )));
@@ -357,14 +788,16 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 self.store.delete(key)?;
             }
         }
-        self.store.delete(pending_key)
+        self.store.delete(pending_key)?;
+        Ok(None)
     }
 
     pub(super) fn begin_transaction(
         &mut self,
         transaction: &CatalogTransaction,
+        recovery: Option<(RecoveryCharge, Option<RecoveryCharge>)>,
     ) -> TelemetryResult<()> {
-        self.recover_pending_transaction()?;
+        let committed_version = self.recover_pending_transaction()?;
         self.verify_current_pointer()?;
         transaction.validate(&self.namespace, self.max_transaction_objects())?;
         let bytes = encode_json(transaction, "catalog PENDING transaction")?;
@@ -373,13 +806,18 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             self.config.max_control_object_bytes,
             "catalog PENDING transaction",
         )?;
+        if let (Some(reservation), Some((root, metric))) =
+            (&mut self.recovery_reservation, recovery)
+        {
+            reservation.reserve(root.with_control_bytes(&bytes)?, metric)?;
+        }
         self.store
-            .compare_and_swap(&self.pending_key(), None, &bytes)?;
+            .compare_and_swap(&self.pending_key(), committed_version.as_deref(), &bytes)?;
         Ok(())
     }
 
     pub(super) fn abort_transaction(
-        &self,
+        &mut self,
         transaction: &CatalogTransaction,
         primary: TelemetryError,
     ) -> TelemetryError {
@@ -396,10 +834,23 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         {
             cleanup_error = Some(error);
         }
+        if cleanup_error.is_none()
+            && let Some(reservation) = &mut self.recovery_reservation
+            && let Err(error) = reservation.settle(false)
+        {
+            cleanup_error = Some(error);
+        }
         if let Some(cleanup) = cleanup_error {
-            TelemetryError::ObjectStore(format!(
+            let retryable = matches!(&primary, TelemetryError::ObjectStoreUnavailable(_))
+                && matches!(&cleanup, TelemetryError::ObjectStoreUnavailable(_));
+            let message = format!(
                 "{primary}; exact-key transaction cleanup will retry from PENDING: {cleanup}"
-            ))
+            );
+            if retryable {
+                TelemetryError::ObjectStoreUnavailable(message)
+            } else {
+                TelemetryError::ObjectStore(message)
+            }
         } else {
             primary
         }

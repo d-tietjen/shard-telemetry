@@ -17,12 +17,19 @@ pub use batch::is_native_telemetry_batch;
 mod log_query;
 pub(crate) use log_query::encode_native_log_query_matches;
 pub use log_query::{decode_native_log_query_result, encode_native_log_query_result};
+pub(crate) use log_query::{
+    encode_native_log_query_matches_with_limit, encode_native_log_query_result_with_limit,
+};
 mod query_codec;
 pub use query_codec::{
     decode_native_capabilities, decode_native_metric_query, decode_native_metric_query_result,
     decode_native_query, decode_native_trace_query, decode_native_trace_query_result,
     encode_native_capabilities, encode_native_metric_query, encode_native_metric_query_result,
     encode_native_query, encode_native_trace_query, encode_native_trace_query_result,
+};
+pub(crate) use query_codec::{
+    encode_bounded_messagepack, encode_native_metric_query_result_with_limit,
+    encode_native_trace_query_result_with_limit,
 };
 mod wire;
 use wire::*;
@@ -330,3 +337,26 @@ impl fmt::Display for NativeProtocolError {
 }
 
 impl std::error::Error for NativeProtocolError {}
+
+#[derive(Debug)]
+pub(crate) enum NativeResponseEncodingError {
+    Capacity,
+    Protocol(NativeProtocolError),
+}
+
+impl NativeResponseEncodingError {
+    pub(crate) fn into_protocol(self) -> NativeProtocolError {
+        match self {
+            Self::Capacity => {
+                NativeProtocolError::new("native response exceeds the admitted byte limit")
+            }
+            Self::Protocol(error) => error,
+        }
+    }
+}
+
+impl From<NativeProtocolError> for NativeResponseEncodingError {
+    fn from(error: NativeProtocolError) -> Self {
+        Self::Protocol(error)
+    }
+}

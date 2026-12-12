@@ -36,6 +36,9 @@ use crate::{
 };
 use crate::{ProductionRuntime, ServiceState};
 
+mod query_connection;
+pub(crate) use query_connection::QueryConnection;
+pub use query_connection::serve_bounded_query_http;
 mod router;
 pub use router::{
     loki_router, loki_router_with_clickhouse, single_tenant_loki_api_router,
@@ -475,9 +478,21 @@ struct ApiState {
 }
 
 #[derive(Debug, Clone)]
-struct LivePush {
+enum LivePush {
+    Legacy {
+        tenant: String,
+        entries: Vec<LokiEntry>,
+    },
+    Bounded(Arc<BoundedLivePush>),
+    Lagged(u64),
+}
+
+#[derive(Debug)]
+struct BoundedLivePush {
     tenant: String,
     entries: Vec<LokiEntry>,
+    retained_bytes: usize,
+    _memory: tokio::sync::OwnedSemaphorePermit,
 }
 
 /// HTTP-boundary failure with a stable response status and safe message.
@@ -500,6 +515,12 @@ impl LokiApiError {
     #[must_use]
     pub fn is_bad_request(&self) -> bool {
         self.status == StatusCode::BAD_REQUEST
+    }
+
+    /// Returns whether an availability failure permits another publish attempt.
+    #[must_use]
+    pub fn is_backend_unavailable(&self) -> bool {
+        self.status == StatusCode::SERVICE_UNAVAILABLE
     }
 
     /// Creates a retryable storage/control-plane availability error for an
@@ -536,7 +557,7 @@ impl LokiApiError {
         }
     }
 
-    fn too_many_requests(message: impl Into<String>) -> Self {
+    pub(crate) fn too_many_requests(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,
             message: message.into(),

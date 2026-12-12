@@ -109,6 +109,15 @@ async fn native_server_reserves_global_input_before_reading_a_frame_body() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tcp_protocol_pings_appends_and_queries_with_request_ids() {
+    assert_tcp_protocol_pings_appends_and_queries_with_request_ids(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn budgeted_native_read_input_leaves_append_and_ack_capacity() {
+    assert_tcp_protocol_pings_appends_and_queries_with_request_ids(true).await;
+}
+
+async fn assert_tcp_protocol_pings_appends_and_queries_with_request_ids(budgeted: bool) {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -136,25 +145,74 @@ async fn tcp_protocol_pings_appends_and_queries_with_request_ids() {
     let address = listener.local_addr().expect("address");
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let server_store = Arc::clone(&store);
-    let server = tokio::spawn(async move {
-        serve_native(
-            listener,
-            server_store,
-            NativeServerConfig::default(),
-            async {
-                let _ = stopped.await;
-            },
+    let runtime = budgeted.then(|| {
+        let lifecycle = Arc::new(ServiceLifecycle::new());
+        lifecycle.mark_ready();
+        Arc::new(
+            ProductionRuntime::new(
+                SingleTenantConfig {
+                    tenant: Arc::from("tenant-a"),
+                    bearer_token: Arc::from("0123456789abcdef"),
+                    max_http_in_flight: 2,
+                    max_ingest_in_flight: 1,
+                    max_query_in_flight: 1,
+                    ingest_bytes_per_second: 0,
+                    ingest_burst_bytes: 0,
+                    max_tail_subscribers: 1,
+                    max_native_connections: 4,
+                    query_timeout: std::time::Duration::from_secs(5),
+                    native_auth_timeout: std::time::Duration::from_secs(5),
+                },
+                lifecycle,
+            )
+            .expect("runtime")
+            .with_read_memory_budget(16_384, 16_384)
+            .expect("one read"),
         )
+    });
+    let config = NativeServerConfig {
+        production: runtime.clone(),
+        ..NativeServerConfig::default()
+    };
+    let server = tokio::spawn(async move {
+        serve_native(listener, server_store, config, async {
+            let _ = stopped.await;
+        })
         .await
     });
     let mut client = TcpStream::connect(address).await.expect("connect");
+    let stalled = if let Some(runtime) = &runtime {
+        authenticate_budgeted_client(&mut client).await;
+        let mut stalled = TcpStream::connect(address).await.expect("read connection");
+        authenticate_budgeted_client(&mut stalled).await;
+        let header = NativeFrameHeader::request(NativeOpcode::Ping, 6, &[0; 256])
+            .expect("stalled read header");
+        stalled
+            .write_all(&header.encode())
+            .await
+            .expect("header only");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while runtime.admission_in_flight().2 == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("header reserves the read before its body");
+        Some(stalled)
+    } else {
+        None
+    };
 
     let ping = NativeFrame::request(NativeOpcode::Ping, 7, b"hello".to_vec()).expect("ping");
     write_frame(&mut client, &ping).await;
     let response = read_frame(&mut client).await;
     assert_eq!(response.header.request_id, 7);
-    assert_eq!(response.header.status, NativeStatus::Ok);
-    assert_eq!(response.payload, b"hello");
+    if budgeted {
+        assert_eq!(response.header.status, NativeStatus::TooManyRequests);
+    } else {
+        assert_eq!(response.header.status, NativeStatus::Ok);
+        assert_eq!(response.payload, b"hello");
+    }
 
     let entry = LokiEntry {
         timestamp_unix_nanos: 100,
@@ -193,6 +251,17 @@ async fn tcp_protocol_pings_appends_and_queries_with_request_ids() {
     let retry = read_frame(&mut client).await;
     assert_eq!(retry.header.status, NativeStatus::Ok);
     assert_eq!(retry.payload, response.payload);
+
+    drop(stalled);
+    if let Some(runtime) = &runtime {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while runtime.admission_in_flight().2 != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping the input settles its read");
+    }
 
     let query = NativeQuery {
         tenant: "tenant-a".to_owned(),
@@ -266,6 +335,13 @@ async fn tcp_protocol_pings_appends_and_queries_with_request_ids() {
         .expect("server succeeds");
     drop(store);
     fs::remove_dir_all(directory).expect("cleanup");
+}
+
+async fn authenticate_budgeted_client(client: &mut TcpStream) {
+    let frame = NativeFrame::request(NativeOpcode::Authenticate, 2, b"0123456789abcdef".to_vec())
+        .expect("authenticate");
+    write_frame(client, &frame).await;
+    assert_eq!(read_frame(client).await.header.status, NativeStatus::Ok);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

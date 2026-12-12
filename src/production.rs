@@ -1,9 +1,13 @@
 use std::fmt;
+use std::future::Future;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+
+mod read_scope;
 
 /// Runtime lifecycle exposed by the production HTTP and native servers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,6 +372,111 @@ impl IngestRateLimiter {
     }
 }
 
+#[derive(Debug)]
+struct ReadMemoryBudget {
+    available: Arc<Semaphore>,
+    tail_available: Arc<Semaphore>,
+    bytes_per_read: u32,
+    non_ingest_http: Arc<Semaphore>,
+}
+
+pub(crate) struct HttpAdmission {
+    _http: OwnedSemaphorePermit,
+    _non_ingest: Option<OwnedSemaphorePermit>,
+}
+
+/// Owns a staging slot until the request buffers and append work settle.
+#[derive(Clone, Debug)]
+pub(crate) struct IngestBufferAdmission {
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
+/// Held until both a read worker and its queued output have settled.
+#[derive(Debug)]
+pub(crate) struct ReadAdmission {
+    _query: OwnedSemaphorePermit,
+    _bytes: OwnedSemaphorePermit,
+    deadline: Instant,
+    response_deadline_task: OnceLock<tokio::task::AbortHandle>,
+}
+
+impl Drop for ReadAdmission {
+    fn drop(&mut self) {
+        if let Some(task) = self.response_deadline_task.get() {
+            task.abort();
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ReadExecutionError {
+    Deadline,
+    Worker(tokio::task::JoinError),
+}
+
+tokio::task_local! {
+    static HTTP_READ_ADMISSION: Arc<ReadAdmission>;
+}
+
+struct ReadResponseBytes {
+    bytes: Bytes,
+    _admission: Arc<ReadAdmission>,
+}
+
+impl AsRef<[u8]> for ReadResponseBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
+impl ReadAdmission {
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    pub(crate) fn cancel_task_on_drop(&self, task: tokio::task::AbortHandle) {
+        if let Err(task) = self.response_deadline_task.set(task) {
+            task.abort();
+        }
+    }
+
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self._bytes.num_permits()
+    }
+
+    pub(crate) async fn scope_http<F: Future>(self: &Arc<Self>, future: F) -> F::Output {
+        HTTP_READ_ADMISSION.scope(Arc::clone(self), future).await
+    }
+
+    pub(crate) fn current_http() -> Option<Arc<Self>> {
+        HTTP_READ_ADMISSION.try_with(Arc::clone).ok()
+    }
+
+    pub(crate) async fn spawn_blocking<T: Send + 'static>(
+        admission: Option<&Arc<Self>>,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, ReadExecutionError> {
+        let worker_admission = admission.cloned();
+        let worker = tokio::task::spawn_blocking(move || {
+            Self::with_current(worker_admission.as_ref(), work)
+        });
+        let result = match admission {
+            Some(admission) => tokio::time::timeout_at(admission.deadline.into(), worker)
+                .await
+                .map_err(|_| ReadExecutionError::Deadline)?,
+            None => worker.await,
+        };
+        result.map_err(ReadExecutionError::Worker)
+    }
+
+    pub(crate) fn hold_bytes(self: &Arc<Self>, bytes: Bytes) -> Bytes {
+        Bytes::from_owner(ReadResponseBytes {
+            bytes,
+            _admission: Arc::clone(self),
+        })
+    }
+}
+
 /// Shared single-tenant admission and lifecycle state for every protocol.
 #[derive(Debug)]
 pub struct ProductionRuntime {
@@ -378,6 +487,8 @@ pub struct ProductionRuntime {
     query: Arc<Semaphore>,
     tail: Arc<Semaphore>,
     native_connections: Arc<Semaphore>,
+    read_memory: Option<ReadMemoryBudget>,
+    ingest_buffers: Option<Arc<Semaphore>>,
     rate: IngestRateLimiter,
     metrics: ProductionMetrics,
 }
@@ -395,11 +506,133 @@ impl ProductionRuntime {
             query: Arc::new(Semaphore::new(config.max_query_in_flight)),
             tail: Arc::new(Semaphore::new(config.max_tail_subscribers)),
             native_connections: Arc::new(Semaphore::new(config.max_native_connections)),
+            read_memory: None,
+            ingest_buffers: None,
             rate: IngestRateLimiter::new(config.ingest_bytes_per_second, config.ingest_burst_bytes),
             config,
             lifecycle,
             metrics: ProductionMetrics::default(),
         })
+    }
+
+    /// Adds a shared read allowance and protects HTTP capacity for ingestion.
+    /// Callers must fit their query transport work into the per-read allowance.
+    pub fn with_read_memory_budget(
+        mut self,
+        total_bytes: usize,
+        bytes_per_read: u32,
+    ) -> Result<Self, &'static str> {
+        if bytes_per_read == 0
+            || (bytes_per_read as usize) > total_bytes
+            || total_bytes > Semaphore::MAX_PERMITS
+        {
+            return Err("query memory must fit at least one nonzero read allowance");
+        }
+        if self.config.max_http_in_flight < 2 {
+            return Err(
+                "bounded HTTP admission requires capacity for a read and an ingest request",
+            );
+        }
+        if Instant::now()
+            .checked_add(self.config.query_timeout)
+            .is_none()
+        {
+            return Err("query timeout exceeds the supported clock range");
+        }
+        let write_slots = self
+            .config
+            .max_ingest_in_flight
+            .min(self.config.max_http_in_flight - 1);
+        // Live notifications use the read memory left after retaining every
+        // full query slot the configured byte and concurrency caps can fund.
+        let query_bytes = (total_bytes / bytes_per_read as usize)
+            .min(self.config.max_query_in_flight)
+            * bytes_per_read as usize;
+        self.read_memory = Some(ReadMemoryBudget {
+            available: Arc::new(Semaphore::new(query_bytes)),
+            tail_available: Arc::new(Semaphore::new(total_bytes - query_bytes)),
+            bytes_per_read,
+            non_ingest_http: Arc::new(Semaphore::new(self.config.max_http_in_flight - write_slots)),
+        });
+        Ok(self)
+    }
+
+    pub(crate) fn has_read_memory_budget(&self) -> bool {
+        self.read_memory.is_some()
+    }
+
+    pub(crate) fn try_tail_bytes(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        let budget = self.read_memory.as_ref()?;
+        let bytes = u32::try_from(bytes).ok()?;
+        Arc::clone(&budget.tail_available)
+            .try_acquire_many_owned(bytes)
+            .ok()
+    }
+
+    /// Caps concurrent ingress jobs that stage complete requests before appending.
+    /// Pair this with protocol body limits to bound concurrent wire buffers.
+    pub fn with_ingest_buffer_slots(mut self, slots: usize) -> Result<Self, &'static str> {
+        if slots == 0 || slots > self.config.max_ingest_in_flight {
+            return Err("ingress staging slots must fit the ingest concurrency limit");
+        }
+        self.ingest_buffers = Some(Arc::new(Semaphore::new(slots)));
+        Ok(self)
+    }
+
+    pub(crate) fn try_ingest_buffer(&self) -> Result<Option<IngestBufferAdmission>, ServiceState> {
+        let Some(slots) = &self.ingest_buffers else {
+            return Ok(None);
+        };
+        let state = self.lifecycle.state();
+        if state != ServiceState::Ready {
+            self.reject();
+            return Err(state);
+        }
+        Arc::clone(slots)
+            .try_acquire_owned()
+            .map(|permit| {
+                Some(IngestBufferAdmission {
+                    _permit: Arc::new(permit),
+                })
+            })
+            .map_err(|_| {
+                self.reject();
+                state
+            })
+    }
+
+    pub(crate) fn try_http_class(&self, ingest: bool) -> Option<HttpAdmission> {
+        let non_ingest = match &self.read_memory {
+            Some(budget) if !ingest => {
+                let Ok(permit) = Arc::clone(&budget.non_ingest_http).try_acquire_owned() else {
+                    self.reject();
+                    return None;
+                };
+                Some(permit)
+            }
+            _ => None,
+        };
+        Some(HttpAdmission {
+            _http: self.try_http()?,
+            _non_ingest: non_ingest,
+        })
+    }
+
+    pub(crate) fn try_budgeted_read(&self) -> Option<Arc<ReadAdmission>> {
+        let budget = self.read_memory.as_ref()?;
+        let deadline = Instant::now().checked_add(self.config.query_timeout)?;
+        let query = self.try_query()?;
+        let Ok(bytes) = Arc::clone(&budget.available).try_acquire_many_owned(budget.bytes_per_read)
+        else {
+            self.reject();
+            return None;
+        };
+        Some(Arc::new(ReadAdmission {
+            _query: query,
+            _bytes: bytes,
+            deadline,
+            response_deadline_task: OnceLock::new(),
+        }))
     }
 
     /// Returns the configured immutable tenant identity.
@@ -608,6 +841,46 @@ mod tests {
         assert!(limiter.try_acquire(8));
         assert!(!limiter.try_acquire(1));
         assert!(!limiter.try_acquire(9));
+    }
+
+    #[test]
+    fn read_memory_and_http_reservations_protect_writes() {
+        let lifecycle = Arc::new(ServiceLifecycle::new());
+        let runtime = ProductionRuntime::new(
+            SingleTenantConfig {
+                tenant: Arc::from("production"),
+                bearer_token: Arc::from("0123456789abcdef"),
+                max_http_in_flight: 4,
+                max_ingest_in_flight: 2,
+                max_query_in_flight: 2,
+                ingest_bytes_per_second: 0,
+                ingest_burst_bytes: 0,
+                max_tail_subscribers: 1,
+                max_native_connections: 1,
+                query_timeout: Duration::from_secs(30),
+                native_auth_timeout: Duration::from_secs(5),
+            },
+            Arc::clone(&lifecycle),
+        )
+        .expect("runtime")
+        .with_read_memory_budget(64, 64)
+        .expect("bounded read allowance");
+        lifecycle.mark_ready();
+
+        let _read_http = [false; 2].map(|class| runtime.try_http_class(class).expect("read slot"));
+        assert!(runtime.try_http_class(false).is_none());
+        let _ingest_http =
+            [true; 2].map(|class| runtime.try_http_class(class).expect("write reserve"));
+        assert!(runtime.try_http_class(true).is_none());
+
+        let read = runtime.try_budgeted_read().expect("read memory");
+        let queued_bytes = read.hold_bytes(Bytes::from_static(b"frame"));
+        drop(read);
+        assert!(runtime.try_budgeted_read().is_none());
+        assert!(runtime.try_ingest(1).is_some());
+        assert_eq!(queued_bytes.as_ref(), b"frame");
+        drop(queued_bytes);
+        assert!(runtime.try_budgeted_read().is_some());
     }
 
     #[test]

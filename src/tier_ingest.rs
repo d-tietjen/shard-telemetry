@@ -11,6 +11,9 @@ use crate::{
     CompressionCohortId, EmbeddedFrameIndex, TelemetryError, TelemetryResult, TierBlockEntry,
 };
 
+mod stream;
+pub(crate) use stream::TierIngestIndexReader;
+
 const QUERY_INDEX_MAGIC: &[u8; 8] = b"SLTQIX1\0";
 const QUERY_INDEX_HEADER_BYTES: usize = QUERY_INDEX_MAGIC.len() + 8;
 const QUERY_INDEX_LEVEL: i32 = 1;

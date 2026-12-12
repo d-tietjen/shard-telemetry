@@ -121,8 +121,8 @@ pub use locality::{
 };
 pub use loki_api::{
     LokiApiConfig, LokiApiError, LokiApiStore, LokiEntry, LokiStore, StoreHealth, StoreMetrics,
-    loki_router, loki_router_with_clickhouse, single_tenant_loki_api_router,
-    single_tenant_loki_router,
+    loki_router, loki_router_with_clickhouse, serve_bounded_query_http,
+    single_tenant_loki_api_router, single_tenant_loki_router,
 };
 pub use metric::{
     DurableMetricPoint, ExplicitHistogramValue, ExponentialHistogramBuckets,
@@ -192,7 +192,10 @@ pub use remote_write::{
 };
 pub use resident::NativeResidentLimits;
 pub use rollup::LifetimeMetricRollup;
-pub use s3_object_store::{S3ObjectStore, S3ObjectStoreConfig, S3ObjectStoreTransportLimits};
+pub use s3_object_store::{
+    S3ObjectStore, S3ObjectStoreConfig, S3ObjectStorePublicationLimits,
+    S3ObjectStoreTransportLimits,
+};
 pub use signal_ingest::{
     DockerLogRecord, DockerLogStream, decode_log_envelope, prepare_docker_log_envelope,
     prepare_docker_log_envelope_with_context, prepare_log_envelope,

@@ -2,8 +2,24 @@ use super::*;
 
 impl DurableTelemetryStore {
     pub(super) fn reclaim_source_packs(&self) -> Result<u64, LokiApiError> {
+        let Some(shard_count) = self
+            .physical_shard_count
+            .and_then(std::num::NonZeroU32::new)
+        else {
+            return Ok(0);
+        };
+        if self.source_affine_topics.is_empty() {
+            return Ok(0);
+        }
+        let selected = self
+            .service
+            .selected_source_offsets(shard_count)
+            .map_err(|error| LokiApiError::internal(error.to_string()))?;
         let mut reclaimed = 0u64;
-        for partition in self.engine.all_partitions() {
+        for (partition, selected_offset) in selected {
+            if !self.source_affine_topics.contains(&partition.topic_id) {
+                continue;
+            }
             let Some(checkpoint) = self
                 .engine
                 .durable_sink_checkpoint(partition)
@@ -12,7 +28,9 @@ impl DurableTelemetryStore {
                 continue;
             };
             let watermarks = self.engine.watermarks(partition).map_err(engine_error)?;
-            let retained_start = checkpoint.next_offset.min(watermarks.last_stable_offset);
+            let retained_start = selected_offset
+                .min(checkpoint.next_offset)
+                .min(watermarks.last_stable_offset);
             let retained_start =
                 self.metric_rollup_retained_start(partition, watermarks.log_start, retained_start)?;
             if retained_start <= watermarks.log_start {

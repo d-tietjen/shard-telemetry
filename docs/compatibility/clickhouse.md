@@ -52,6 +52,9 @@ Two lossless Rust encoders are available:
 Responses are emitted in bounded batches. The Rust service never materializes
 an entire tenant. Durable scans query owner stripes in parallel, page by stable
 offset, and resolve span or metric conflicts before applying the cursor.
+When the server has a RAM budget, timestamp-ordered log scans that apply
+residual filters or logical deletes fail if their retained result exceeds the
+query's memory allowance.
 
 ## Stock ClickHouse tables
 

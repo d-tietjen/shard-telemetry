@@ -896,6 +896,159 @@ fn durable_store_acknowledges_and_queries_the_same_stripe_owned_record() {
 }
 
 #[test]
+fn same_budget_restart_recovers_duplicate_trace_wal_under_journal_pressure() {
+    const RECOVERY_BYTES: usize = 256 * 1024;
+    const TAIL: u64 = 128;
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "shard-telemetry-duplicate-recovery-{}-{nonce}",
+        std::process::id()
+    ));
+    let config = DurableTelemetryConfig {
+        data_directory: directory.clone(),
+        object_store_directory: Some(directory.join("objects")),
+        s3_object_store: None,
+        recovery_journal: true,
+        retention: None,
+        shard_count: 1,
+        tenant_partitions: 1,
+        append_linger: Duration::ZERO,
+        stripe: StripeConfig::default(),
+        indexed_ack_timeout: Duration::from_secs(5),
+    };
+    let limits = DurableTelemetryLimits {
+        queue_bytes_per_shard: 1024 * 1024,
+        max_batch_bytes: 4 * 1024,
+        max_fetch_bytes: 64 * 1024,
+        ..DurableTelemetryLimits::default()
+    };
+    let open = || {
+        DurableTelemetryStore::open_with_catalog_recovery_limit(
+            config.clone(),
+            ObjectTierConfig::default(),
+            limits.clone(),
+            None,
+            RECOVERY_BYTES,
+        )
+    };
+    let partition = TopicPartition::new(crate::TRACES_TOPIC_ID, LogicalPartitionId::new(0));
+    let request = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            scope_spans: vec![ScopeSpans {
+                spans: vec![Span {
+                    trace_id: vec![7; 16],
+                    span_id: vec![9; 8],
+                    name: "duplicate WAL tail".to_owned(),
+                    start_time_unix_nano: 100,
+                    end_time_unix_nano: 101,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let events = crate::OtlpTelemetryDecoder
+        .decode_traces("tenant-a", &request.encode_to_vec())
+        .expect("trace fixture");
+    let envelope =
+        crate::prepare_trace_envelope(partition, events.clone()).expect("trace envelope");
+    let payload = Bytes::from(envelope.encode().expect("STEL bytes"));
+    let frame_charge =
+        crate::sink_journal::SinkJournal::single_append_recovery_bytes(payload.len())
+            .expect("journal entry fits");
+    assert!(2 * (RECOVERY_BYTES / 4) < TAIL as usize * frame_charge);
+    assert!(TAIL as usize * payload.len() < limits.queue_bytes_per_shard);
+
+    {
+        let store = open().expect("open bounded store");
+        store
+            .append_trace_events(events.clone(), true)
+            .expect("index original span");
+        assert_eq!(store.service.flush_object_tier().expect("publish span"), 1);
+        store
+            .append_trace_events(events, true)
+            .expect("leave a duplicate in the index journal");
+    }
+
+    // Persist the source side of a write-ahead tail without running callbacks.
+    // This leaves the same storage boundary as WAL acks arriving before the
+    // stalled publisher can index them.
+    {
+        let source = StreamEngine::open(EngineConfig {
+            data_dir: directory.join("stream"),
+            object_store_dir: None,
+            shard_count: config.shard_count,
+            virtual_lane_count: config.shard_count,
+            replication_factor: 1,
+            min_in_sync_replicas: 1,
+            queue_slots_per_shard: limits.queue_slots_per_shard,
+            queue_bytes_per_shard: limits.queue_bytes_per_shard,
+            target_pack_bytes: limits.target_pack_bytes,
+            max_pack_age: Duration::from_secs(1),
+            max_batch_bytes: limits.max_batch_bytes,
+            max_fetch_bytes: limits.max_fetch_bytes,
+            append_linger: config.append_linger,
+        })
+        .expect("open real source WAL");
+        for offset in 2..TAIL + 2 {
+            let ack = source
+                .append(AppendRequest {
+                    request_id: u128::from(offset),
+                    topic_id: partition.topic_id,
+                    partition_id: partition.partition_id,
+                    record_count: 1,
+                    payload: payload.clone(),
+                    durability: Durability::Leader,
+                    producer: None,
+                    atomic_group: None,
+                    leader_epoch: None,
+                    extension_context: None,
+                })
+                .expect("duplicate append reached source WAL");
+            assert_eq!(ack.first_offset, LogicalOffset::new(offset));
+        }
+    }
+    let recovered = open().expect("blocking recovery drains the duplicate-only suffix");
+    assert!(
+        recovered
+            .reclaim_source_packs()
+            .expect("selected recovery frontier")
+            > 1
+    );
+    assert_eq!(
+        recovered
+            .service
+            .flush_object_tier()
+            .expect("publish final watermark"),
+        0
+    );
+    recovered
+        .reclaim_source_packs()
+        .expect("reclaim selected source WAL");
+    let watermarks = recovered
+        .engine
+        .watermarks(partition)
+        .expect("source offsets");
+    assert_eq!(watermarks.log_start, LogicalOffset::new(TAIL + 2));
+    let spans = recovered
+        .query_traces(&crate::TraceQuery {
+            tenant: Arc::from("tenant-a"),
+            partition: Some(partition),
+            limit: 2,
+            ..crate::TraceQuery::default()
+        })
+        .expect("exact trace readback");
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].name.as_ref(), "duplicate WAL tail");
+    drop(recovered);
+    fs::remove_dir_all(directory).expect("remove test store");
+}
+
+#[test]
 fn object_tier_flushes_queries_cold_and_recovers_without_source_replay() {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -919,29 +1072,63 @@ fn object_tier_flushes_queries_cold_and_recovers_without_source_replay() {
         indexed_ack_timeout: Duration::from_secs(30),
     };
     let store = DurableTelemetryStore::open(config.clone()).expect("store opens");
+    let log_partition = TopicPartition::new(LOKI_TOPIC_ID, LogicalPartitionId::new(0));
     store
         .push(
             "tenant-a",
-            vec![
-                LokiEntry {
-                    timestamp_unix_nanos: 100,
-                    labels: BTreeMap::from([("app".to_owned(), "api".to_owned())]),
-                    line: "cold request completed".to_owned(),
-                    structured_metadata: BTreeMap::new(),
-                },
-                LokiEntry {
-                    timestamp_unix_nanos: 200,
-                    labels: BTreeMap::from([("app".to_owned(), "api".to_owned())]),
-                    line: "cold request failed".to_owned(),
-                    structured_metadata: BTreeMap::from([("code".to_owned(), "500".to_owned())]),
-                },
-            ],
+            vec![LokiEntry {
+                timestamp_unix_nanos: 100,
+                labels: BTreeMap::from([("app".to_owned(), "api".to_owned())]),
+                line: "cold request completed".to_owned(),
+                structured_metadata: BTreeMap::new(),
+            }],
         )
-        .expect("push");
+        .expect("index the first source batch");
+    assert_eq!(
+        store.reclaim_source_packs().expect("no selected catalog"),
+        0,
+    );
+    assert_eq!(
+        store
+            .service
+            .flush_object_tier()
+            .expect("publish first batch"),
+        1
+    );
+    store
+        .push(
+            "tenant-a",
+            vec![LokiEntry {
+                timestamp_unix_nanos: 200,
+                labels: BTreeMap::from([("app".to_owned(), "api".to_owned())]),
+                line: "cold request failed".to_owned(),
+                structured_metadata: BTreeMap::from([("code".to_owned(), "500".to_owned())]),
+            }],
+        )
+        .expect("index a new source batch after publication");
+    // A newly indexed suffix must remain in the WAL when source reclamation
+    // follows publication of the previous prefix.
+    let prefix = store
+        .reclaim_source_packs()
+        .expect("reclaim only the selected prefix");
+    assert_eq!(prefix, 1);
+    let watermarks = store
+        .engine
+        .watermarks(log_partition)
+        .expect("source offsets");
+    assert_eq!(watermarks.log_start, LogicalOffset::new(1));
+    assert_eq!(watermarks.last_stable_offset, LogicalOffset::new(2));
+    let suffix = store
+        .fetch_telemetry_batches(log_partition, watermarks.log_start, 4 * 1024)
+        .expect("unpublished WAL suffix survives reclamation");
+    assert_eq!(suffix.len(), 1);
+    assert_eq!(suffix[0].first_offset, LogicalOffset::new(1));
+    let rows = decode_ingest_pack(&suffix[0].envelope.payload).expect("retained suffix decodes");
+    assert_eq!(rows[0].message.as_ref(), "cold request failed");
+
     LokiStore::flush(&store, Duration::from_secs(30)).expect("object tier flushes");
     assert_eq!(store.operational_metrics().retained_payload_bytes, Some(0));
-    assert_eq!(store.operational_metrics().source_reclaimed_offsets, 2);
-    let log_partition = TopicPartition::new(LOKI_TOPIC_ID, LogicalPartitionId::new(0));
+    assert_eq!(store.operational_metrics().source_reclaimed_offsets, 1);
     assert_eq!(
         store
             .engine
@@ -1016,6 +1203,91 @@ fn object_tier_flushes_queries_cold_and_recovers_without_source_replay() {
         .expect("recovered cold filtered cardinality scan");
     assert_eq!(recovered_filtered_count, 1);
     drop(recovered);
+    fs::remove_dir_all(directory).expect("remove test store");
+}
+
+#[test]
+fn source_reclamation_keeps_preexisting_rotating_topic_wal() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "shard-telemetry-rotating-source-{}-{nonce}",
+        std::process::id()
+    ));
+    let limits = DurableTelemetryLimits::default();
+    let legacy_engine = StreamEngine::open(EngineConfig {
+        data_dir: directory.join("stream"),
+        object_store_dir: None,
+        shard_count: 2,
+        virtual_lane_count: 2,
+        replication_factor: 1,
+        min_in_sync_replicas: 1,
+        queue_slots_per_shard: limits.queue_slots_per_shard,
+        queue_bytes_per_shard: limits.queue_bytes_per_shard,
+        target_pack_bytes: limits.target_pack_bytes,
+        max_pack_age: Duration::from_secs(1),
+        max_batch_bytes: limits.max_batch_bytes,
+        max_fetch_bytes: limits.max_fetch_bytes,
+        append_linger: Duration::ZERO,
+    })
+    .expect("legacy standalone engine");
+    legacy_engine
+        .create_topic(TopicConfig {
+            topic_id: LOKI_TOPIC_ID,
+            partitions: 1,
+            shards: None,
+        })
+        .expect("persist one topic rotating between both lanes");
+    drop(legacy_engine);
+
+    let store = DurableTelemetryStore::open(DurableTelemetryConfig {
+        data_directory: directory.clone(),
+        object_store_directory: Some(directory.join("objects")),
+        s3_object_store: None,
+        recovery_journal: false,
+        retention: None,
+        shard_count: 2,
+        tenant_partitions: 1,
+        append_linger: Duration::ZERO,
+        stripe: StripeConfig::default(),
+        indexed_ack_timeout: Duration::from_secs(30),
+    })
+    .expect("open with a persisted rotating topic");
+    for timestamp_unix_nanos in [100, 200] {
+        store
+            .push(
+                "tenant-a",
+                vec![LokiEntry {
+                    timestamp_unix_nanos,
+                    labels: BTreeMap::new(),
+                    line: format!("rotating source {timestamp_unix_nanos}"),
+                    structured_metadata: BTreeMap::new(),
+                }],
+            )
+            .expect("legacy placement remains writable and indexable");
+    }
+    LokiStore::flush(&store, Duration::from_secs(30)).expect("publish both owner catalogs");
+    assert_eq!(store.operational_metrics().retained_payload_bytes, Some(0));
+    assert_eq!(store.operational_metrics().source_reclaimed_offsets, 0);
+    let batches = store
+        .engine
+        .fetch(FetchRequest {
+            request_id: 0,
+            topic_id: LOKI_TOPIC_ID,
+            partition_id: LogicalPartitionId::new(0),
+            start_offset: LogicalOffset::new(0),
+            max_bytes: 4 * 1024,
+            mode: FetchMode::Ordered,
+        })
+        .expect("raw source stays readable");
+    assert_eq!(batches.len(), 2);
+    assert_ne!(
+        batches[0].placement.virtual_lane_id,
+        batches[1].placement.virtual_lane_id
+    );
+    drop(store);
     fs::remove_dir_all(directory).expect("remove test store");
 }
 
@@ -1740,6 +2012,12 @@ fn durable_analytics_scan_pushes_indexable_constraints_into_stripes() {
 
 #[test]
 fn durable_analytics_ordered_scan_with_resource_filter_ranks_across_partitions() {
+    use axum::response::IntoResponse;
+
+    use crate::production::{
+        ProductionRuntime, ReadAdmission, ServiceLifecycle, SingleTenantConfig,
+    };
+
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -1762,10 +2040,16 @@ fn durable_analytics_ordered_scan_with_resource_filter_ranks_across_partitions()
     })
     .expect("store opens");
     let resource = Arc::new(crate::ResourceContext {
-        attributes: Arc::new(vec![crate::TelemetryAttribute::new(
-            "service.name",
-            crate::TelemetryValue::String(Arc::from("checkout")),
-        )]),
+        attributes: Arc::new(vec![
+            crate::TelemetryAttribute::new(
+                "service.name",
+                crate::TelemetryValue::String(Arc::from("checkout")),
+            ),
+            crate::TelemetryAttribute::new(
+                "fixture.data",
+                crate::TelemetryValue::String(Arc::from("x".repeat(4 * 1024))),
+            ),
+        ]),
         ..crate::ResourceContext::default()
     });
     let partitions = [
@@ -1838,6 +2122,54 @@ fn durable_analytics_ordered_scan_with_resource_filter_ranks_across_partitions()
             .collect::<Vec<_>>(),
         vec![Some("late"), Some("early")]
     );
+
+    let lifecycle = Arc::new(ServiceLifecycle::new());
+    let runtime = ProductionRuntime::new(
+        SingleTenantConfig {
+            tenant: Arc::from("tenant-a"),
+            bearer_token: Arc::from("0123456789abcdef"),
+            max_http_in_flight: 2,
+            max_ingest_in_flight: 1,
+            max_query_in_flight: 1,
+            ingest_bytes_per_second: 0,
+            ingest_burst_bytes: 0,
+            max_tail_subscribers: 1,
+            max_native_connections: 1,
+            query_timeout: Duration::from_secs(30),
+            native_auth_timeout: Duration::from_secs(5),
+        },
+        Arc::clone(&lifecycle),
+    )
+    .expect("runtime")
+    .with_read_memory_budget(64 * 1024, 64 * 1024)
+    .expect("bounded read allowance");
+    lifecycle.mark_ready();
+    let admission = runtime.try_budgeted_read().expect("query allowance");
+    ReadAdmission::with_current(Some(&admission), || {
+        rows.clear();
+        request.limit = Some(1);
+        store
+            .scan_analytics(&request, &mut |batch| {
+                rows.extend_from_slice(batch);
+                Ok(())
+            })
+            .expect("top winner fits the ordered allowance");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message.as_deref(), Some("late"));
+
+        // Each partition fits independently. The second qualifying winner
+        // crosses the coordinator's allowance before any rows are emitted.
+        request.limit = Some(2);
+        let error = store
+            .scan_analytics(&request, &mut |_| {
+                panic!("an over-budget result emitted rows")
+            })
+            .expect_err("combined winners exceed the allowance");
+        assert_eq!(
+            error.into_response().status(),
+            axum::http::StatusCode::TOO_MANY_REQUESTS
+        );
+    });
     drop(store);
     fs::remove_dir_all(directory).expect("cleanup");
 }

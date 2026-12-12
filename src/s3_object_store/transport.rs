@@ -80,6 +80,7 @@ impl S3ObjectStore {
         config: S3ObjectStoreConfig,
         configured_threads: Option<usize>,
         limits: Option<S3ObjectStoreTransportLimits>,
+        publication: Option<S3ObjectStorePublicationLimits>,
     ) -> TelemetryResult<Self> {
         config.validate()?;
         let worker_threads = configured_threads.unwrap_or(DEFAULT_RUNTIME_WORKER_THREADS);
@@ -88,7 +89,11 @@ impl S3ObjectStore {
                 "S3 runtime worker threads must be in 1..=64".into(),
             ));
         }
+        let request_timeout = limits.unwrap_or_default().request_timeout_ms;
         let limits = limits.map(ValidatedTransportLimits::new).transpose()?;
+        let publication = publication
+            .map(|limits| PublicationBudget::new(limits, Duration::from_millis(request_timeout)))
+            .transpose()?;
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(&config.bucket)
             .with_allow_http(config.allow_http)
@@ -100,7 +105,7 @@ impl S3ObjectStore {
             builder = builder.with_endpoint(endpoint);
         }
         let builder = apply_transport_limits(builder, limits);
-        Self::start_with_builder(config, worker_threads, builder)
+        Self::start_with_builder(config, worker_threads, builder, publication)
     }
 
     // An ordinary private composition boundary also lets tests exercise the real
@@ -109,6 +114,7 @@ impl S3ObjectStore {
         config: S3ObjectStoreConfig,
         worker_threads: usize,
         builder: AmazonS3Builder,
+        publication: Option<PublicationBudget>,
     ) -> TelemetryResult<Self> {
         let store = builder
             .build()
@@ -140,6 +146,7 @@ impl S3ObjectStore {
         Ok(Self {
             sender,
             prefix: Arc::from(config.prefix),
+            publication: publication.map(Arc::new),
         })
     }
 }

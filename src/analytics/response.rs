@@ -1,68 +1,49 @@
 use super::*;
+use crate::production::ReadAdmission;
 
 pub(crate) fn analytics_stream_response(
     store: Arc<dyn LokiStore>,
     request: AnalyticsScanRequest,
-) -> Response {
-    match request.wire_format {
-        AnalyticsWireFormat::ArrowStream => arrow_stream_response(store, request),
-        AnalyticsWireFormat::RowBinary => rowbinary_stream_response(store, request),
-        AnalyticsWireFormat::JsonLines => jsonlines_stream_response(store, request),
-    }
-}
-
-pub(super) fn arrow_stream_response(
-    store: Arc<dyn LokiStore>,
-    request: AnalyticsScanRequest,
+    admission: Option<Arc<ReadAdmission>>,
+    connection: Option<crate::loki_api::QueryConnection>,
 ) -> Response {
     let relation = request.relation.name();
-    let (sender, receiver) = mpsc::channel::<Result<Bytes, io::Error>>(8);
-    tokio::task::spawn_blocking(move || {
-        if let Err(error) = write_arrow_stream(store, &request, sender.clone()) {
-            let _ = sender.blocking_send(Err(io::Error::other(error.to_string())));
+    let content_type = match request.wire_format {
+        AnalyticsWireFormat::ArrowStream => "application/vnd.apache.arrow.stream",
+        AnalyticsWireFormat::RowBinary => "application/octet-stream",
+        AnalyticsWireFormat::JsonLines => "application/x-ndjson",
+    };
+    let (sender, receiver) = mpsc::channel(8);
+    let (body, response_activity) = match &admission {
+        Some(admission) => {
+            let (body, activity) = deadline_body(receiver, admission, connection);
+            (body, Some(activity))
         }
-    });
-    let mut response = Response::new(Body::from_stream(ReceiverStream::new(receiver)));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/vnd.apache.arrow.stream"),
-    );
-    response.headers_mut().insert(
-        HeaderName::from_static("x-shardtelemetry-schema-version"),
-        HeaderValue::from_static("1"),
-    );
-    response.headers_mut().insert(
-        HeaderName::from_static("x-shardtelemetry-relation"),
-        HeaderValue::from_static(relation),
-    );
-    response.headers_mut().insert(
-        HeaderName::from_static("x-shardtelemetry-clickhouse-target"),
-        HeaderValue::from_static(CLICKHOUSE_COMPATIBILITY_TARGET),
-    );
-    response
-}
-
-pub(super) fn rowbinary_stream_response(
-    store: Arc<dyn LokiStore>,
-    request: AnalyticsScanRequest,
-) -> Response {
-    let relation = request.relation.name();
-    let (sender, receiver) = mpsc::channel::<Result<Bytes, io::Error>>(8);
+        None => (Body::from_stream(ReceiverStream::new(receiver)), None),
+    };
     tokio::task::spawn_blocking(move || {
-        let mut sink = ChannelWriter::new(sender.clone(), STREAM_CHUNK_BYTES);
-        let result = write_rowbinary_stream(store, &request, &mut sink).and_then(|()| {
-            sink.finish()
-                .map_err(|error| LokiApiError::internal(error.to_string()))
+        ReadAdmission::with_current(admission.as_ref(), || {
+            let mut sink =
+                ChannelWriter::new(sender.clone(), STREAM_CHUNK_BYTES, response_activity);
+            let result = match request.wire_format {
+                AnalyticsWireFormat::ArrowStream => write_arrow_stream(store, &request, &mut sink),
+                AnalyticsWireFormat::RowBinary => {
+                    write_rowbinary_stream(store, &request, &mut sink)
+                }
+                AnalyticsWireFormat::JsonLines => {
+                    write_jsonlines_stream(store, &request, &mut sink)
+                }
+            };
+            let result = result.and_then(|()| sink.finish().map_err(rowbinary_error));
+            if let Err(error) = result {
+                let _ = sender.blocking_send(Err(io::Error::other(error.to_string())));
+            }
         });
-        if let Err(error) = result {
-            let _ = sender.blocking_send(Err(io::Error::other(error.to_string())));
-        }
     });
-    let mut response = Response::new(Body::from_stream(ReceiverStream::new(receiver)));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/octet-stream"),
-    );
+    let mut response = Response::new(body);
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     response.headers_mut().insert(
         HeaderName::from_static("x-shardtelemetry-schema-version"),
         HeaderValue::from_static("1"),
@@ -78,40 +59,77 @@ pub(super) fn rowbinary_stream_response(
     response
 }
 
-pub(super) fn jsonlines_stream_response(
-    store: Arc<dyn LokiStore>,
-    request: AnalyticsScanRequest,
-) -> Response {
-    let relation = request.relation.name();
-    let (sender, receiver) = mpsc::channel::<Result<Bytes, io::Error>>(8);
-    tokio::task::spawn_blocking(move || {
-        let mut sink = ChannelWriter::new(sender.clone(), STREAM_CHUNK_BYTES);
-        let result = write_jsonlines_stream(store, &request, &mut sink).and_then(|()| {
-            sink.finish()
-                .map_err(|error| LokiApiError::internal(error.to_string()))
-        });
-        if let Err(error) = result {
-            let _ = sender.blocking_send(Err(io::Error::other(error.to_string())));
+pub(super) type StreamItem = Result<Bytes, io::Error>;
+
+struct DeadlineReceiver {
+    receiver: std::sync::Mutex<Option<mpsc::Receiver<StreamItem>>>,
+    waker: futures_util::task::AtomicWaker,
+}
+
+pub(super) fn deadline_body(
+    receiver: mpsc::Receiver<StreamItem>,
+    admission: &Arc<ReadAdmission>,
+    connection: Option<crate::loki_api::QueryConnection>,
+) -> (Body, std::sync::Weak<()>) {
+    use std::task::Poll;
+
+    let receiver = Arc::new(DeadlineReceiver {
+        receiver: std::sync::Mutex::new(Some(receiver)),
+        waker: futures_util::task::AtomicWaker::new(),
+    });
+    let deadline = tokio::time::Instant::from(admission.deadline());
+    let pending_receiver = Arc::downgrade(&receiver);
+    let activity = Arc::new(());
+    let response_activity = Arc::downgrade(&activity);
+    let pending_response = response_activity.clone();
+    let task = tokio::spawn(async move {
+        tokio::time::sleep_until(deadline).await;
+        // A socket blocked flushing a frame might never poll the body again.
+        // An old worker's lease alone does not keep the response active.
+        if let Some(connection) = connection
+            && pending_response.upgrade().is_some()
+        {
+            connection.expire();
+        }
+        if let Some(receiver) = pending_receiver.upgrade() {
+            receiver
+                .receiver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            receiver.waker.wake();
         }
     });
-    let mut response = Response::new(Body::from_stream(ReceiverStream::new(receiver)));
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/x-ndjson"),
-    );
-    response.headers_mut().insert(
-        HeaderName::from_static("x-shardtelemetry-schema-version"),
-        HeaderValue::from_static("1"),
-    );
-    response.headers_mut().insert(
-        HeaderName::from_static("x-shardtelemetry-relation"),
-        HeaderValue::from_static(relation),
-    );
-    response.headers_mut().insert(
-        HeaderName::from_static("x-shardtelemetry-clickhouse-target"),
-        HeaderValue::from_static(CLICKHOUSE_COMPATIBILITY_TARGET),
-    );
-    response
+    admission.cancel_task_on_drop(task.abort_handle());
+
+    let mut activity = Some(activity);
+    let body = Body::from_stream(futures_util::stream::poll_fn(move |cx| {
+        if activity.is_none() {
+            return Poll::Ready(None);
+        }
+        receiver.waker.register(cx.waker());
+        let mut guard = receiver
+            .receiver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match guard.as_mut() {
+            Some(receiver) => {
+                let result = receiver.poll_recv(cx);
+                if matches!(result, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
+                    activity.take();
+                }
+                result
+            }
+            None => {
+                activity.take();
+                Poll::Ready(Some(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "query deadline exceeded",
+                ))))
+            }
+        }
+    }));
+    (body, response_activity)
 }
 
 pub(super) fn write_rowbinary_stream(

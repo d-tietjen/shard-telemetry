@@ -17,17 +17,17 @@ impl EmbeddedTelemetryRuntime {
     /// exclusively owned until this runtime and all store clones are dropped.
     pub fn open(config: EmbeddedTelemetryConfig) -> Result<Self, LokiApiError> {
         config.validate()?;
+        let s3_publication_limits = config.s3_publication_limits()?;
         let data_directory = config.store.data_directory.clone();
         let max_ssd_bytes = config.max_ssd_bytes;
         let max_lifetime_rollup_bytes = config.local_limits.max_lifetime_rollup_bytes;
         let runtime = Self {
-            store: Arc::new(
-                DurableTelemetryStore::open_with_object_tier_config_and_local_limits(
-                    config.store,
-                    config.object_tier,
-                    config.local_limits,
-                )?,
-            ),
+            store: Arc::new(DurableTelemetryStore::open_with_storage_limits(
+                config.store,
+                config.object_tier,
+                config.local_limits,
+                s3_publication_limits,
+            )?),
             data_directory,
             max_ssd_bytes,
             max_lifetime_rollup_bytes,

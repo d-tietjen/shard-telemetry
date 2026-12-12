@@ -1,9 +1,7 @@
 use super::*;
 
 impl TelemetryService {
-    pub(super) fn worker_senders(
-        &self,
-    ) -> TelemetryResult<Vec<(ShardId, SyncSender<SinkCommand>)>> {
+    pub(super) fn worker_senders(&self) -> TelemetryResult<Vec<(ShardId, SinkCommandSender)>> {
         let workers = self
             .workers
             .read()
@@ -20,10 +18,7 @@ impl TelemetryService {
         Ok(workers)
     }
 
-    pub(super) fn worker_sender(
-        &self,
-        shard_id: ShardId,
-    ) -> TelemetryResult<SyncSender<SinkCommand>> {
+    pub(super) fn worker_sender(&self, shard_id: ShardId) -> TelemetryResult<SinkCommandSender> {
         self.workers
             .read()
             .map_err(|_| {

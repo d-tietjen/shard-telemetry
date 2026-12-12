@@ -1,4 +1,10 @@
 use super::*;
+use axum::Extension;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use futures_util::StreamExt;
+
+use crate::production::ReadAdmission;
 
 /// Builds the stable Loki 3.7-compatible HTTP route surface.
 pub fn loki_router(store: Arc<dyn LokiStore>, api_config: LokiApiConfig) -> Router {
@@ -190,7 +196,7 @@ pub(super) fn build_loki_router(
 
 pub(super) async fn production_gate(
     State(state): State<ApiState>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let Some(runtime) = state.production.as_ref() else {
@@ -221,10 +227,28 @@ pub(super) async fn production_gate(
         return LokiApiError::forbidden("tenant header does not match the configured tenant")
             .into_response();
     }
-    let Some(_http_permit) = runtime.try_http() else {
+    let write_path = request.method() == axum::http::Method::POST
+        && matches!(
+            path,
+            "/loki/api/v1/push" | "/otlp/v1/logs" | "/api/prom/push" | "/flush"
+        );
+    let Some(_http_permit) = runtime.try_http_class(write_path) else {
         return LokiApiError::too_many_requests("HTTP concurrency limit exceeded").into_response();
     };
+    let ingest_buffer = if write_path && path != "/flush" {
+        match runtime.try_ingest_buffer() {
+            Ok(buffer) => buffer,
+            Err(ServiceState::Ready) => {
+                return LokiApiError::too_many_requests("ingress staging capacity exceeded")
+                    .into_response();
+            }
+            Err(_) => return LokiApiError::unavailable("ingestion is unavailable").into_response(),
+        }
+    } else {
+        None
+    };
     let query_path = analytics
+        || (runtime.has_read_memory_budget() && path == "/loki/api/v1/format_query")
         || path.starts_with("/loki/api/v1/query")
         || path.starts_with("/loki/api/v1/label")
         || path.starts_with("/loki/api/v1/series")
@@ -234,25 +258,62 @@ pub(super) async fn production_gate(
         || path.starts_with("/api/prom/query")
         || path.starts_with("/api/prom/label")
         || path.starts_with("/api/prom/series");
-    let _query_permit = if query_path {
-        let Some(permit) = runtime.try_query() else {
+    if let Some(buffer) = ingest_buffer {
+        request.extensions_mut().insert(buffer);
+    }
+    let (_query_permit, admission) = if query_path {
+        let (query_permit, admission) = if runtime.has_read_memory_budget() {
+            (None, runtime.try_budgeted_read())
+        } else {
+            (runtime.try_query(), None)
+        };
+        if query_permit.is_none() && admission.is_none() {
             if matches!(
                 runtime.lifecycle().state(),
                 ServiceState::Starting | ServiceState::Stopping | ServiceState::Failed
             ) {
                 return LokiApiError::unavailable("query service is unavailable").into_response();
             }
-            return LokiApiError::too_many_requests("query concurrency limit exceeded")
-                .into_response();
-        };
+            let message = if runtime.has_read_memory_budget() {
+                "query memory or concurrency limit exceeded"
+            } else {
+                "query concurrency limit exceeded"
+            };
+            return LokiApiError::too_many_requests(message).into_response();
+        }
         runtime.record_query();
-        Some(permit)
+        (query_permit, admission)
     } else {
-        None
+        (None, None)
     };
     if query_path {
-        match tokio::time::timeout(runtime.query_timeout(), next.run(request)).await {
-            Ok(response) => response,
+        let outcome = match &admission {
+            Some(admission) => {
+                tokio::time::timeout_at(
+                    admission.deadline().into(),
+                    admission.scope_http(next.run(request)),
+                )
+                .await
+            }
+            None => tokio::time::timeout(runtime.query_timeout(), next.run(request)).await,
+        };
+        match outcome {
+            // The analytics queue attaches the lease before handing bytes to HTTP.
+            Ok(response) if analytics => response,
+            Ok(response) => match admission {
+                Some(admission) => response.map(|body| {
+                    Body::from_stream(body.into_data_stream().map(move |item| {
+                        let bytes = item?;
+                        if bytes.len() > admission.reserved_bytes() {
+                            return Err(axum::Error::new(std::io::Error::other(
+                                "query response frame exceeded its memory allowance",
+                            )));
+                        }
+                        Ok(admission.hold_bytes(bytes))
+                    }))
+                }),
+                None => response,
+            },
             Err(_) => LokiApiError::timeout("query deadline exceeded").into_response(),
         }
     } else {
@@ -271,6 +332,7 @@ pub(super) async fn clickhouse_scan(
     State(state): State<ApiState>,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
+    connection: Option<Extension<ConnectInfo<QueryConnection>>>,
 ) -> Result<Response, LokiApiError> {
     let expected = state
         .analytics_bearer_token
@@ -288,6 +350,8 @@ pub(super) async fn clickhouse_scan(
     Ok(crate::analytics::analytics_stream_response(
         state.store,
         request,
+        ReadAdmission::current_http(),
+        connection.map(|Extension(ConnectInfo(connection))| connection),
     ))
 }
 

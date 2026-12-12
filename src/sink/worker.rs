@@ -1,4 +1,271 @@
+use std::sync::Condvar;
+use std::time::Instant;
+
 use super::*;
+use crate::production::ReadAdmission;
+
+#[derive(Clone)]
+pub(super) struct SinkCommandSender(CommandSender);
+
+#[derive(Clone)]
+enum CommandSender {
+    Fifo(SyncSender<SinkCommand>),
+    Reserved(Arc<ReservedSender>),
+}
+
+impl fmt::Debug for SinkCommandSender {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("SinkCommandSender(..)")
+    }
+}
+
+pub(super) struct SinkCommandReceiver(CommandReceiver);
+
+enum CommandReceiver {
+    Fifo(Receiver<SinkCommand>),
+    Reserved(ReservedReceiver),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SinkCommandSendError {
+    Closed,
+    ReadBusy,
+}
+
+impl SinkCommandSendError {
+    pub(super) fn query_error(self, unavailable: impl FnOnce() -> String) -> TelemetryError {
+        let message = match self {
+            Self::Closed => unavailable(),
+            Self::ReadBusy => "stripe read queue is full".into(),
+        };
+        TelemetryError::QueryWorkerUnavailable(message)
+    }
+}
+
+pub(super) fn sink_command_channel(
+    write_slots: usize,
+    reserve_writes: bool,
+) -> (SinkCommandSender, SinkCommandReceiver) {
+    let (sender, receiver) = if reserve_writes {
+        let queue = Arc::new(ReservedCommands {
+            state: Mutex::new(ReservedState::default()),
+            ready: Condvar::new(),
+            write_slot_available: Condvar::new(),
+            write_slots,
+        });
+        (
+            CommandSender::Reserved(Arc::new(ReservedSender(Arc::clone(&queue)))),
+            CommandReceiver::Reserved(ReservedReceiver(queue)),
+        )
+    } else {
+        let (sender, receiver) = sync_channel(write_slots);
+        (CommandSender::Fifo(sender), CommandReceiver::Fifo(receiver))
+    };
+    (SinkCommandSender(sender), SinkCommandReceiver(receiver))
+}
+
+impl SinkCommandSender {
+    pub(super) fn reserves_writes(&self) -> bool {
+        matches!(&self.0, CommandSender::Reserved(_))
+    }
+
+    pub(super) fn send(&self, command: SinkCommand) -> Result<(), SinkCommandSendError> {
+        match &self.0 {
+            CommandSender::Fifo(sender) => sender
+                .send(command)
+                .map_err(|_| SinkCommandSendError::Closed),
+            CommandSender::Reserved(sender) => sender.0.send(command),
+        }
+    }
+}
+
+impl SinkCommandReceiver {
+    fn recv(&self) -> Option<OwnerCommand> {
+        match &self.0 {
+            CommandReceiver::Fifo(receiver) => receiver.recv().ok().map(OwnerCommand::unbudgeted),
+            CommandReceiver::Reserved(receiver) => receiver.0.recv(),
+        }
+    }
+}
+
+struct OwnerCommand {
+    command: SinkCommand,
+    // A caller that already dispatched to other owners can return an admission error
+    // while this command still owns queued or executing work.
+    read_admission: Option<Arc<ReadAdmission>>,
+}
+
+impl OwnerCommand {
+    fn unbudgeted(command: SinkCommand) -> Self {
+        Self {
+            command,
+            read_admission: None,
+        }
+    }
+
+    fn read_expired(&self) -> bool {
+        self.read_admission
+            .as_ref()
+            .is_some_and(|admission| Instant::now() >= admission.deadline())
+    }
+
+    fn reject_expired_read(self, shard_id: ShardId) {
+        fn expired<T>() -> TelemetryResult<T> {
+            Err(TelemetryError::QueryWorkerUnavailable(
+                "stripe read deadline exceeded".into(),
+            ))
+        }
+        match self.command {
+            SinkCommand::Query { response, .. }
+            | SinkCommand::QueryProjected { response, .. }
+            | SinkCommand::QueryProjectedSingle { response, .. } => {
+                let _ = response.send((shard_id, expired()));
+            }
+            SinkCommand::QueryProjectedEach { response, .. } => {
+                let _ = response.send((shard_id, expired()));
+            }
+            SinkCommand::QueryMessagesTopK { response, .. } => {
+                let _ = response.send((shard_id, expired()));
+            }
+            SinkCommand::QueryTraceIds { response, .. }
+            | SinkCommand::QueryTraceIdIntersection { response, .. } => {
+                let _ = response.send((shard_id, expired()));
+            }
+            SinkCommand::CountQueries { response, .. }
+            | SinkCommand::CountLogs { response, .. } => {
+                let _ = response.send((shard_id, expired()));
+            }
+            SinkCommand::GroupQueries { response, .. } => {
+                let _ = response.send((shard_id, expired()));
+            }
+            SinkCommand::ActiveLogPartitions { response, .. } => {
+                let _ = response.send((shard_id, expired()));
+            }
+            SinkCommand::QueryTraces { response, .. } => {
+                let _ = response.send(expired());
+            }
+            SinkCommand::QueryTraceProjected { response, .. } => {
+                let _ = response.send(expired());
+            }
+            SinkCommand::QueryMetrics { response, .. }
+            | SinkCommand::QueryMetricTimestamps { response, .. } => {
+                let _ = response.send(expired());
+            }
+            SinkCommand::Correlate { response, .. } => {
+                let _ = response.send(expired());
+            }
+            SinkCommand::RetainedPayloadBytes { response } => {
+                let _ = response.send(expired());
+            }
+            SinkCommand::Apply(_)
+            | SinkCommand::Flush { .. }
+            | SinkCommand::SelectedSourceOffsets { .. }
+            | SinkCommand::RetainObjectTier { .. } => {
+                unreachable!("writes never carry read admissions");
+            }
+        }
+    }
+}
+
+struct ReservedSender(Arc<ReservedCommands>);
+
+impl Drop for ReservedSender {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.closed = true;
+        }
+        self.0.ready.notify_one();
+    }
+}
+
+struct ReservedReceiver(Arc<ReservedCommands>);
+
+impl Drop for ReservedReceiver {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.closed = true;
+            // Drop response senders so callers waiting for execution also wake.
+            state.writes.clear();
+            state.read = None;
+        }
+        self.0.write_slot_available.notify_all();
+    }
+}
+
+#[derive(Default)]
+struct ReservedState {
+    writes: VecDeque<SinkCommand>,
+    read: Option<OwnerCommand>,
+    closed: bool,
+}
+
+struct ReservedCommands {
+    state: Mutex<ReservedState>,
+    ready: Condvar,
+    write_slot_available: Condvar,
+    write_slots: usize,
+}
+
+impl ReservedCommands {
+    fn send(&self, command: SinkCommand) -> Result<(), SinkCommandSendError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| SinkCommandSendError::Closed)?;
+        if state.closed {
+            return Err(SinkCommandSendError::Closed);
+        }
+        // Publish and snapshot catalog progress on the same owner as apply.
+        if matches!(
+            command,
+            SinkCommand::Apply(_)
+                | SinkCommand::Flush { .. }
+                | SinkCommand::SelectedSourceOffsets { .. }
+                | SinkCommand::RetainObjectTier { .. }
+        ) {
+            let mut state = self
+                .write_slot_available
+                .wait_while(state, |state| {
+                    !state.closed && state.writes.len() == self.write_slots
+                })
+                .map_err(|_| SinkCommandSendError::Closed)?;
+            if state.closed {
+                return Err(SinkCommandSendError::Closed);
+            }
+            state.writes.push_back(command);
+        } else {
+            if state.read.is_some() {
+                return Err(SinkCommandSendError::ReadBusy);
+            }
+            state.read = Some(OwnerCommand {
+                command,
+                read_admission: ReadAdmission::current(),
+            });
+        }
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn recv(&self) -> Option<OwnerCommand> {
+        let state = self.state.lock().ok()?;
+        let mut state = self
+            .ready
+            .wait_while(state, |state| {
+                !state.closed && state.writes.is_empty() && state.read.is_none()
+            })
+            .ok()?;
+        // The owner finishes its active command before selecting another one.
+        // Settle expired reads even if the write queue remains busy.
+        if state.read.as_ref().is_some_and(OwnerCommand::read_expired) {
+            return state.read.take();
+        }
+        if let Some(command) = state.writes.pop_front() {
+            self.write_slot_available.notify_one();
+            return Some(OwnerCommand::unbudgeted(command));
+        }
+        state.read.take()
+    }
+}
 
 #[cfg(unix)]
 pub(super) fn run_owned_sink_worker(shared: Arc<owned_log::Shared>) {
@@ -11,11 +278,19 @@ pub(super) fn run_sink_worker(
     journal: Option<Arc<SinkJournal>>,
     active_log_partition_cache: Arc<Mutex<HashMap<Arc<str>, Vec<TopicPartition>>>>,
     validated_signal_cache: Arc<ValidatedSignalCache>,
-    receiver: Receiver<SinkCommand>,
+    receiver: SinkCommandReceiver,
 ) {
     let mut apply_failure_reported = false;
-    while let Ok(command) = receiver.recv() {
-        match command {
+    while let Some(pending) = receiver.recv() {
+        if pending.read_expired() {
+            pending.reject_expired_read(stripe.stream_shard_id);
+            continue;
+        }
+        let _read_scope = pending
+            .read_admission
+            .as_ref()
+            .map(|admission| ReadAdmission::enter(Some(admission)));
+        match pending.command {
             SinkCommand::Apply(command) => {
                 let result = apply_durable_appends(
                     &mut stripe,
@@ -122,24 +397,9 @@ pub(super) fn run_sink_worker(
                 inner_queries,
                 response,
             } => {
-                let result = (|| {
-                    let outer = stripe
-                        .logs
-                        .query_partitions_checked_trace_ids(&outer_queries)?
-                        .into_iter()
-                        .collect::<HashSet<_>>();
-                    let inner = stripe
-                        .logs
-                        .query_partitions_checked_trace_ids(&inner_queries)?
-                        .into_iter()
-                        .collect::<HashSet<_>>();
-                    Ok::<Vec<_>, TelemetryError>(
-                        outer
-                            .into_iter()
-                            .filter(|trace_id| inner.contains(trace_id))
-                            .collect(),
-                    )
-                })();
+                let result = stripe
+                    .logs
+                    .query_partitions_checked_trace_id_intersection(&outer_queries, &inner_queries);
                 let _ = response.send((stripe.stream_shard_id, result));
             }
             SinkCommand::CountQueries { queries, response } => {
@@ -196,8 +456,22 @@ pub(super) fn run_sink_worker(
                 ));
             }
             SinkCommand::Flush { response } => {
-                let result = flush_object_tiers(&mut stripe, &checkpoints);
+                let mut result = flush_object_tiers(&mut stripe, &checkpoints);
+                if let Some(journal) = &journal {
+                    let released = release_journal_publications(&stripe, journal);
+                    if result.is_ok()
+                        && let Err(error) = released
+                    {
+                        result = Err(error);
+                    }
+                }
                 let _ = response.send(result);
+            }
+            SinkCommand::SelectedSourceOffsets {
+                shard_count,
+                response,
+            } => {
+                let _ = response.send(selected_source_offsets(&stripe, shard_count));
             }
             SinkCommand::RetainObjectTier {
                 signal_cutoffs,
@@ -216,8 +490,186 @@ pub(super) fn run_sink_worker(
                     .retained_payload_bytes()
                     .saturating_add(stripe.traces.retained_payload_bytes())
                     .saturating_add(stripe.metrics.retained_payload_bytes());
-                let _ = response.send(bytes);
+                let _ = response.send(Ok(bytes));
             }
         }
+    }
+}
+
+fn selected_source_offsets(
+    stripe: &TelemetryStripeState,
+    shard_count: NonZeroU32,
+) -> TelemetryResult<Vec<(TopicPartition, LogicalOffset)>> {
+    let mut offsets = Vec::new();
+    let mut record = |partition: TopicPartition, checkpoint: TierCheckpoint| {
+        if partition.partition_id.get() % shard_count.get() == stripe.stream_shard_id.get() {
+            offsets.push((partition, LogicalOffset::new(checkpoint.next_offset)));
+        }
+    };
+    stripe
+        .logs
+        .visit_published_checkpoints(|partition, checkpoint| {
+            record(partition, checkpoint);
+            Ok(())
+        })?;
+    for state in stripe.signal_tiers.values() {
+        for (&partition, tier) in &state.tiers {
+            if let Some(checkpoint) = tier.durable_checkpoint() {
+                record(partition, checkpoint);
+            }
+        }
+    }
+    Ok(offsets)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::production::{ProductionRuntime, ServiceLifecycle, SingleTenantConfig};
+
+    fn retained_payload_bytes() -> SinkCommand {
+        let (response, _) = sync_channel(1);
+        SinkCommand::RetainedPayloadBytes { response }
+    }
+
+    fn flush() -> SinkCommand {
+        let (response, _) = sync_channel(1);
+        SinkCommand::Flush { response }
+    }
+
+    fn next_command(receiver: &SinkCommandReceiver) -> Option<SinkCommand> {
+        receiver.recv().map(|pending| pending.command)
+    }
+
+    #[test]
+    fn bounded_owner_reserves_write_capacity_and_dispatches_writes_first() {
+        let (sender, receiver) = sink_command_channel(1, true);
+        sender
+            .send(retained_payload_bytes())
+            .expect("queue one read");
+        assert_eq!(
+            sender.send(retained_payload_bytes()),
+            Err(SinkCommandSendError::ReadBusy)
+        );
+        sender
+            .send(flush())
+            .expect("read leaves the write slot free");
+        drop(sender);
+
+        assert!(matches!(
+            next_command(&receiver),
+            Some(SinkCommand::Flush { .. })
+        ));
+        assert!(matches!(
+            next_command(&receiver),
+            Some(SinkCommand::RetainedPayloadBytes { .. })
+        ));
+        assert!(receiver.recv().is_none());
+    }
+
+    #[test]
+    fn legacy_owner_keeps_fifo_dispatch() {
+        let (sender, receiver) = sink_command_channel(2, false);
+        sender.send(retained_payload_bytes()).expect("queue a read");
+        sender.send(flush()).expect("queue a flush");
+        assert!(matches!(
+            next_command(&receiver),
+            Some(SinkCommand::RetainedPayloadBytes { .. })
+        ));
+        assert!(matches!(
+            next_command(&receiver),
+            Some(SinkCommand::Flush { .. })
+        ));
+    }
+
+    #[test]
+    fn bounded_owner_receiver_drop_releases_pending_callers() {
+        let (sender, receiver) = sink_command_channel(1, true);
+        let (response, waiting) = sync_channel(1);
+        sender
+            .send(SinkCommand::Flush { response })
+            .expect("queue a flush");
+
+        drop(receiver);
+
+        assert!(waiting.recv().is_err());
+        assert_eq!(sender.send(flush()), Err(SinkCommandSendError::Closed));
+    }
+
+    fn bounded_read_runtime(query_timeout: Duration) -> ProductionRuntime {
+        let lifecycle = Arc::new(ServiceLifecycle::new());
+        let runtime = ProductionRuntime::new(
+            SingleTenantConfig {
+                tenant: Arc::from("production"),
+                bearer_token: Arc::from("0123456789abcdef"),
+                max_http_in_flight: 2,
+                max_ingest_in_flight: 1,
+                max_query_in_flight: 1,
+                ingest_bytes_per_second: 0,
+                ingest_burst_bytes: 0,
+                max_tail_subscribers: 1,
+                max_native_connections: 1,
+                query_timeout,
+                native_auth_timeout: Duration::from_secs(5),
+            },
+            Arc::clone(&lifecycle),
+        )
+        .expect("runtime")
+        .with_read_memory_budget(64, 64)
+        .expect("bounded read allowance");
+        lifecycle.mark_ready();
+        runtime
+    }
+
+    #[test]
+    fn queued_and_active_owner_reads_keep_the_physical_admission() {
+        let runtime = bounded_read_runtime(Duration::from_secs(30));
+        let (sender, receiver) = sink_command_channel(1, true);
+        let admission = runtime.try_budgeted_read().expect("read memory");
+        ReadAdmission::with_current(Some(&admission), || {
+            sender.send(retained_payload_bytes()).expect("queue a read");
+        });
+        drop(admission);
+        assert!(runtime.try_budgeted_read().is_none());
+
+        let active_read = receiver.recv().expect("owner selects the read");
+        assert!(runtime.try_budgeted_read().is_none());
+        drop(active_read);
+        assert!(runtime.try_budgeted_read().is_some());
+    }
+
+    #[test]
+    fn bounded_owner_settles_expired_reads_with_writes_pending() {
+        let runtime = bounded_read_runtime(Duration::from_nanos(1));
+        let admission = runtime.try_budgeted_read().expect("read memory");
+        let (sender, receiver) = sink_command_channel(1, true);
+        let (response, reply) = sync_channel(1);
+        ReadAdmission::with_current(Some(&admission), || {
+            sender
+                .send(SinkCommand::RetainedPayloadBytes { response })
+                .expect("queue a read");
+        });
+        sender.send(flush()).expect("queue a write");
+        thread::sleep(
+            admission
+                .deadline()
+                .saturating_duration_since(Instant::now()),
+        );
+        drop(admission);
+
+        let expired = receiver.recv().expect("settle the expired read");
+        assert!(expired.read_expired());
+        expired.reject_expired_read(ShardId::new(0));
+        assert!(matches!(
+            reply.recv().expect("read response"),
+            Err(TelemetryError::QueryWorkerUnavailable(message)) if message == "stripe read deadline exceeded"
+        ));
+        assert!(runtime.try_budgeted_read().is_some());
+        assert!(matches!(
+            next_command(&receiver),
+            Some(SinkCommand::Flush { .. })
+        ));
     }
 }

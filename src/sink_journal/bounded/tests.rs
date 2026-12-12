@@ -98,10 +98,7 @@ fn body(
     next: DurableSinkCheckpoint,
     appends: &[(u32, u64, &[u8])],
 ) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    encode_checkpoint(&mut bytes, expected);
-    encode_checkpoint(&mut bytes, next);
-    bytes.extend_from_slice(&(appends.len() as u32).to_le_bytes());
+    let mut bytes = encode_transaction_header(expected, next, appends.len()).to_vec();
     for (shard, offset, payload) in appends {
         bytes.extend_from_slice(&shard.to_le_bytes());
         bytes.extend_from_slice(&offset.to_le_bytes());

@@ -70,10 +70,10 @@ impl TelemetryService {
                     query: query.clone(),
                     response,
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before accepting a trace query"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting a trace query")
+                    })
                 })?;
             responses.push((shard_id, receiver));
         }
@@ -133,10 +133,12 @@ impl TelemetryService {
                 query: first_query,
                 response: first_response,
             })
-            .map_err(|_| {
-                TelemetryError::QueryWorkerUnavailable(format!(
-                    "stripe {first_shard_id} stopped before accepting an unordered trace query"
-                ))
+            .map_err(|error| {
+                error.query_error(|| {
+                    format!(
+                        "stripe {first_shard_id} stopped before accepting an unordered trace query"
+                    )
+                })
             })?;
         self.append_query_results(
             &mut spans,
@@ -163,10 +165,12 @@ impl TelemetryService {
                     query: stripe_query,
                     response,
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before accepting an unordered trace query"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!(
+                            "stripe {shard_id} stopped before accepting an unordered trace query"
+                        )
+                    })
                 })?;
             responses.push((shard_id, receiver));
         }
@@ -207,8 +211,8 @@ impl TelemetryService {
                 query: first_query,
                 response: first_response,
             })
-            .map_err(|_| {
-                TelemetryError::QueryWorkerUnavailable(format!(
+            .map_err(|error| {
+                error.query_error(|| format!(
                     "stripe {first_shard_id} stopped before accepting an unordered projected trace query"
                 ))
             })?;
@@ -237,8 +241,8 @@ impl TelemetryService {
                     query: stripe_query,
                     response,
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
+                .map_err(|error| {
+                    error.query_error(|| format!(
                         "stripe {shard_id} stopped before accepting an unordered projected trace query"
                     ))
                 })?;
@@ -272,10 +276,10 @@ impl TelemetryService {
                 query: query.clone(),
                 response,
             })
-            .map_err(|_| {
-                TelemetryError::QueryWorkerUnavailable(format!(
-                    "stripe {shard_id} stopped before accepting a targeted trace query"
-                ))
+            .map_err(|error| {
+                error.query_error(|| {
+                    format!("stripe {shard_id} stopped before accepting a targeted trace query")
+                })
             })?;
         receiver.recv().map_err(|_| {
             TelemetryError::QueryWorkerUnavailable(format!(
@@ -296,8 +300,8 @@ impl TelemetryService {
                 query: query.clone(),
                 response,
             })
-            .map_err(|_| {
-                TelemetryError::QueryWorkerUnavailable(format!(
+            .map_err(|error| {
+                error.query_error(|| format!(
                     "stripe {shard_id} stopped before accepting a targeted projected trace query"
                 ))
             })?;
@@ -320,10 +324,10 @@ impl TelemetryService {
                     query: query.clone(),
                     response,
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before accepting a metric query"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting a metric query")
+                    })
                 })?;
             responses.push((shard_id, receiver));
         }
@@ -363,10 +367,10 @@ impl TelemetryService {
                 query: query.clone(),
                 response,
             })
-            .map_err(|_| {
-                TelemetryError::QueryWorkerUnavailable(format!(
-                    "stripe {shard_id} stopped before accepting a targeted metric query"
-                ))
+            .map_err(|error| {
+                error.query_error(|| {
+                    format!("stripe {shard_id} stopped before accepting a targeted metric query")
+                })
             })?;
         receiver.recv().map_err(|_| {
             TelemetryError::QueryWorkerUnavailable(format!(
@@ -390,10 +394,10 @@ impl TelemetryService {
                     query: query.clone(),
                     response,
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before accepting an exact metric probe"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting an exact metric probe")
+                    })
                 })?;
             responses.push((shard_id, receiver));
         }
@@ -426,10 +430,10 @@ impl TelemetryService {
                 query: query.clone(),
                 response,
             })
-            .map_err(|_| {
-                TelemetryError::QueryWorkerUnavailable(format!(
-                    "stripe {shard_id} stopped before accepting an exact metric probe"
-                ))
+            .map_err(|error| {
+                error.query_error(|| {
+                    format!("stripe {shard_id} stopped before accepting an exact metric probe")
+                })
             })?;
         receiver.recv().map_err(|_| {
             TelemetryError::QueryWorkerUnavailable(format!(
@@ -473,10 +477,10 @@ impl TelemetryService {
                     buffer,
                     response,
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before accepting a correlation query"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting a correlation query")
+                    })
                 })?;
             responses.push((shard_id, receiver));
         }

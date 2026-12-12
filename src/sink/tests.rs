@@ -215,9 +215,9 @@ fn bounded_correlation_top_k_handles_late_earlier_offsets_in_real_groups() {
 
 #[test]
 fn query_worker_registry_keeps_a_sorted_snapshot() {
-    let (sender_three, _receiver_three) = sync_channel::<SinkCommand>(1);
-    let (sender_one, _receiver_one) = sync_channel::<SinkCommand>(1);
-    let (sender_two, _receiver_two) = sync_channel::<SinkCommand>(1);
+    let (sender_three, _receiver_three) = super::worker::sink_command_channel(1, false);
+    let (sender_one, _receiver_one) = super::worker::sink_command_channel(1, false);
+    let (sender_two, _receiver_two) = super::worker::sink_command_channel(1, false);
     let mut registry = QueryWorkerRegistry::default();
 
     registry.insert(ShardId::new(3), sender_three);

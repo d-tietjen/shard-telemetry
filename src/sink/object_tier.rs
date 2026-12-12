@@ -1,5 +1,21 @@
 use super::*;
 
+pub(super) fn seal_native_signal_boundary(
+    stripe: &mut TelemetryStripeState,
+    partition: TopicPartition,
+) -> TelemetryResult<()> {
+    if stripe.native_resident.is_some() {
+        // Replay uses the same partition sealing cadence as live indexing.
+        if partition.topic_id == crate::TRACES_TOPIC_ID {
+            let append_time = stripe.traces.partition_append_time(partition);
+            stripe.traces.seal_partition(partition, append_time)?;
+        } else if partition.topic_id == crate::METRICS_TOPIC_ID {
+            stripe.metrics.seal_partition(partition)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn offload_signal_partition(
     stripe: &mut TelemetryStripeState,
     partition: TopicPartition,
@@ -19,18 +35,7 @@ pub(super) fn offload_signal_partition(
     if !state.tiers.contains_key(&partition) {
         return Ok(0);
     }
-    if stripe.native_resident.is_some() {
-        // A bounded native boundary never leaves an older mutable head to
-        // spill into a later admitted append's sealed payload allowance.
-        match signal {
-            TelemetrySignal::Traces => {
-                let append_time = stripe.traces.partition_append_time(partition);
-                stripe.traces.seal_partition(partition, append_time)?;
-            }
-            TelemetrySignal::Metrics => stripe.metrics.seal_partition(partition)?,
-            TelemetrySignal::Logs => unreachable!("signal was selected above"),
-        }
-    }
+    seal_native_signal_boundary(stripe, partition)?;
     let state = stripe
         .signal_tiers
         .get(&signal)
@@ -75,6 +80,32 @@ pub(super) fn offload_signal_partition(
         TelemetrySignal::Logs => unreachable!("signal was selected above"),
     };
     if payloads.is_empty() {
+        if force
+            && stripe
+                .checkpoint_affinity
+                .get()
+                .is_some_and(|affinity| affinity.owns(partition, stripe.stream_shard_id))
+        {
+            let tier = stripe
+                .signal_tiers
+                .get_mut(&signal)
+                .and_then(|state| state.tiers.get_mut(&partition))
+                .ok_or(TelemetryError::InvalidConfig(
+                    "native signal tier disappeared",
+                ))?;
+            let next = TierCheckpoint {
+                next_placement_sequence: checkpoint.next_placement_sequence.get(),
+                next_offset: checkpoint.next_offset.get(),
+            };
+            if tier
+                .durable_checkpoint()
+                .is_some_and(|previous| previous != next)
+            {
+                // This boundary has already indexed successfully. Sealing an
+                // empty partition leaves only a durable frontier to advance.
+                tier.advance_checkpoint_only(next)?;
+            }
+        }
         return Ok(0);
     }
     payloads.sort_unstable_by_key(|payload| payload.resident_id);
@@ -137,27 +168,35 @@ pub(super) fn offload_signal_partition(
         .iter()
         .map(|artifact| artifact.path.clone())
         .collect::<Vec<_>>();
-    let manifest = tier.publish_group(source)?;
-    if state.warm_local_cache_on_publish {
-        let entry = tier
-            .latest_group_cached(&state.control_cache)?
-            .ok_or_else(|| {
-                TelemetryError::CorruptTier(
-                    "published signal group is missing from its catalog".into(),
-                )
-            })?;
-        let _ = tier.load_group_cached(&entry, &state.control_cache)?;
-        for (artifact, source_path) in manifest.artifacts.iter().zip(&staged_paths) {
-            match artifact.kind {
-                TierArtifactKind::PayloadPack => {
-                    state.payload_cache.admit_file(artifact, source_path)?;
+    let manifest = tier.publish_group_with_recovery(
+        source,
+        (signal == TelemetrySignal::Metrics).then_some(recovery_state.as_slice()),
+    )?;
+    if state.warm_local_cache_on_publish
+        && let Err(error) = (|| -> TelemetryResult<()> {
+            let entry = tier
+                .latest_group_cached(&state.control_cache)?
+                .ok_or_else(|| {
+                    TelemetryError::CorruptTier(
+                        "published signal group is missing from its catalog".into(),
+                    )
+                })?;
+            let _ = tier.load_group_cached(&entry, &state.control_cache)?;
+            for (artifact, source_path) in manifest.artifacts.iter().zip(&staged_paths) {
+                match artifact.kind {
+                    TierArtifactKind::PayloadPack => {
+                        state.payload_cache.admit_file(artifact, source_path)?;
+                    }
+                    TierArtifactKind::QueryIndex => {
+                        state.control_cache.admit_file(artifact, source_path)?;
+                    }
+                    TierArtifactKind::Dictionary | TierArtifactKind::DictionaryCatalog => {}
                 }
-                TierArtifactKind::QueryIndex => {
-                    state.control_cache.admit_file(artifact, source_path)?;
-                }
-                TierArtifactKind::Dictionary | TierArtifactKind::DictionaryCatalog => {}
             }
-        }
+            Ok(())
+        })()
+    {
+        eprintln!("optional cache warming failed for a published signal group: {error}");
     }
     for path in staged_paths {
         if let Err(error) = fs::remove_file(&path)
@@ -198,7 +237,17 @@ pub(super) fn flush_object_tiers(
         .collect::<Vec<_>>();
     partitions.sort_unstable();
     for partition in partitions {
-        let Some(checkpoint) = checkpoints.get(&partition).copied() else {
+        if stripe.incomplete_signal_index.contains(&partition) {
+            // Another lane's journal pressure cannot select a partially
+            // applied signal batch using an earlier completed watermark.
+            continue;
+        }
+        let Some(checkpoint) = stripe
+            .indexed_publications
+            .get(&partition)
+            .map(|publication| publication.next)
+            .or_else(|| checkpoints.get(&partition).copied())
+        else {
             continue;
         };
         published = published.saturating_add(offload_signal_partition(
@@ -212,6 +261,30 @@ pub(super) fn flush_object_tiers(
         }
     }
     Ok(published)
+}
+
+pub(super) fn release_journal_publications(
+    stripe: &TelemetryStripeState,
+    journal: &SinkJournal,
+) -> TelemetryResult<()> {
+    let release = |topic_partition, checkpoint: TierCheckpoint| {
+        journal.release_published(DurableSinkCheckpoint {
+            topic_partition,
+            next_placement_sequence: shard_stream_core::PlacementSequence::new(
+                checkpoint.next_placement_sequence,
+            ),
+            next_offset: shard_stream_core::LogicalOffset::new(checkpoint.next_offset),
+        })
+    };
+    stripe.logs.visit_published_checkpoints(release)?;
+    for state in stripe.signal_tiers.values() {
+        for (&partition, tier) in &state.tiers {
+            if let Some(checkpoint) = tier.durable_checkpoint() {
+                release(partition, checkpoint)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn retain_object_tiers(
@@ -274,79 +347,88 @@ pub(super) fn for_each_signal_tier_payload(
         let Some(tier) = state.tiers.get(partition) else {
             continue;
         };
-        tier.for_each_query_group_cached(
+        let mut payload = None;
+        tier.for_each_query_group_block_cached(
             range,
             &state.control_cache,
             correlation.map(|query| (query, state.signal)),
             work,
-            |group| {
-                let manifest = tier.load_group_cached(group, &state.control_cache)?;
-                let artifact = manifest
-                    .artifact(TierArtifactKind::PayloadPack)
-                    .ok_or_else(|| {
-                        TelemetryError::CorruptTier("group has no payload pack".into())
-                    })?;
-                let metadata = ObjectMetadata {
-                    bytes: artifact.bytes,
-                    version_token: artifact.checksum.clone(),
-                    content_digest: artifact.checksum.clone(),
-                };
-                for block in manifest.blocks.iter().filter(|block| {
-                    block.compression_codec == expected_codec
-                        && range.signal_identity.is_none_or(|identity| {
-                            block
-                                .min_signal_identity
-                                .zip(block.max_signal_identity)
-                                .is_some_and(|(minimum, maximum)| {
-                                    identity >= minimum && identity <= maximum
-                                })
-                        })
-                        && range
-                            .min_timestamp_unix_nanos
-                            .is_none_or(|minimum| block.max_timestamp_unix_nanos >= minimum)
-                        && range
-                            .max_timestamp_unix_nanos
-                            .is_none_or(|maximum| block.min_timestamp_unix_nanos <= maximum)
-                        && correlation.is_none_or(|query| {
-                            block.correlation_filter.as_ref().is_some_and(|filter| {
-                                if state.signal == TelemetrySignal::Traces {
-                                    block
-                                        .min_signal_identity
-                                        .zip(block.max_signal_identity)
-                                        .is_some_and(|(minimum, maximum)| {
-                                            filter.may_match_trace_block(query, minimum, maximum)
-                                        })
-                                } else {
-                                    filter.may_match(query)
-                                }
+            |group, artifacts, block| {
+                let matches_block = block.compression_codec == expected_codec
+                    && range.signal_identity.is_none_or(|identity| {
+                        block
+                            .min_signal_identity
+                            .zip(block.max_signal_identity)
+                            .is_some_and(|(minimum, maximum)| {
+                                identity >= minimum && identity <= maximum
                             })
+                    })
+                    && range
+                        .min_timestamp_unix_nanos
+                        .is_none_or(|minimum| block.max_timestamp_unix_nanos >= minimum)
+                    && range
+                        .max_timestamp_unix_nanos
+                        .is_none_or(|maximum| block.min_timestamp_unix_nanos <= maximum)
+                    && correlation.is_none_or(|query| {
+                        block.correlation_filter.as_ref().is_some_and(|filter| {
+                            if state.signal == TelemetrySignal::Traces {
+                                block
+                                    .min_signal_identity
+                                    .zip(block.max_signal_identity)
+                                    .is_some_and(|(minimum, maximum)| {
+                                        filter.may_match_trace_block(query, minimum, maximum)
+                                    })
+                            } else {
+                                filter.may_match(query)
+                            }
                         })
-                }) {
-                    if let Some(work) = work {
-                        work.encoded(usize::try_from(block.payload_bytes).unwrap_or(usize::MAX))?;
-                        work.rows(usize::try_from(block.record_count).unwrap_or(usize::MAX))?;
+                    });
+                if !matches_block {
+                    return Ok(());
+                }
+                if payload
+                    .as_ref()
+                    .is_none_or(|(sequence, _, _)| *sequence != group.group_sequence)
+                {
+                    let artifact = artifacts
+                        .iter()
+                        .find(|artifact| artifact.kind == TierArtifactKind::PayloadPack)
+                        .ok_or_else(|| {
+                            TelemetryError::CorruptTier("group has no payload pack".into())
+                        })?;
+                    payload = Some((
+                        group.group_sequence,
+                        artifact.object_key.clone(),
+                        ObjectMetadata {
+                            bytes: artifact.bytes,
+                            version_token: artifact.checksum.clone(),
+                            content_digest: artifact.checksum.clone(),
+                        },
+                    ));
+                }
+                let (_, object_key, metadata) = payload.as_ref().expect("group payload descriptor");
+                if let Some(work) = work {
+                    work.encoded(usize::try_from(block.payload_bytes).unwrap_or(usize::MAX))?;
+                    work.rows(usize::try_from(block.record_count).unwrap_or(usize::MAX))?;
+                }
+                let end = block
+                    .payload_offset
+                    .checked_add(block.payload_bytes)
+                    .ok_or(TelemetryError::RecordTooLarge)?;
+                let encoded = state.payload_cache.read_shared_ranges_with_metadata(
+                    tier.object_store(),
+                    object_key,
+                    metadata,
+                    std::slice::from_ref(&(block.payload_offset..end)),
+                )?;
+                for payload in encoded {
+                    if blake3::hash(payload.as_ref()).to_hex().as_str() != block.payload_checksum {
+                        return Err(TelemetryError::CorruptTier(format!(
+                            "signal block {} payload checksum failed",
+                            block.block_id
+                        )));
                     }
-                    let end = block
-                        .payload_offset
-                        .checked_add(block.payload_bytes)
-                        .ok_or(TelemetryError::RecordTooLarge)?;
-                    let encoded = state.payload_cache.read_shared_ranges_with_metadata(
-                        tier.object_store(),
-                        &artifact.object_key,
-                        &metadata,
-                        std::slice::from_ref(&(block.payload_offset..end)),
-                    )?;
-                    for payload in encoded {
-                        if blake3::hash(payload.as_ref()).to_hex().as_str()
-                            != block.payload_checksum
-                        {
-                            return Err(TelemetryError::CorruptTier(format!(
-                                "signal block {} payload checksum failed",
-                                block.block_id
-                            )));
-                        }
-                        visit(payload.as_ref())?;
-                    }
+                    visit(payload.as_ref())?;
                 }
                 Ok(())
             },

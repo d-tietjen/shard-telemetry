@@ -6,22 +6,18 @@ pub(super) async fn dispatch(
     payload_hash: blake3::Hash,
     store: Arc<DurableTelemetryStore>,
     config: &NativeServerConfig,
+    read: Option<&BudgetedNativeRead>,
 ) -> NativeFrame {
-    if matches!(
-        header.opcode,
-        NativeOpcode::Query
-            | NativeOpcode::QueryLogsPage
-            | NativeOpcode::QueryMetrics
-            | NativeOpcode::QueryTraces
-            | NativeOpcode::ProviderStatus
-    ) && let Some(gate) = &config.request_gate
+    if is_native_query(header.opcode)
+        && let Some(gate) = &config.request_gate
         && let Err(error) = gate.check_query()
     {
         return error_frame(header, NativeStatus::Unavailable, &error);
     }
     match header.opcode {
         NativeOpcode::ProviderStatus => {
-            super::provider_status::dispatch_provider_status(header, payload, store, config).await
+            super::provider_status::dispatch_provider_status(header, payload, store, config, read)
+                .await
         }
         NativeOpcode::Ping => ok_frame(header, payload),
         NativeOpcode::Describe => {
@@ -355,32 +351,9 @@ pub(super) async fn dispatch(
             }
         }
         NativeOpcode::Query => {
-            let query_permit = match config.production.as_ref() {
-                Some(runtime) => match runtime.try_query() {
-                    Some(permit) => {
-                        runtime.record_query();
-                        Some(permit)
-                    }
-                    None if matches!(
-                        runtime.lifecycle().state(),
-                        ServiceState::Starting | ServiceState::Stopping | ServiceState::Failed
-                    ) =>
-                    {
-                        return error_frame(
-                            header,
-                            NativeStatus::Unavailable,
-                            "native query service is unavailable",
-                        );
-                    }
-                    None => {
-                        return error_frame(
-                            header,
-                            NativeStatus::TooManyRequests,
-                            "native query concurrency limit exceeded",
-                        );
-                    }
-                },
-                None => None,
+            let query_permit = match query_permit(header, config, read) {
+                Ok(permit) => permit,
+                Err(frame) => return frame,
             };
             let query = match decode_native_query(&payload) {
                 Ok(query) => query,
@@ -399,73 +372,42 @@ pub(super) async fn dispatch(
                     "native query tenant does not match the authenticated tenant",
                 );
             }
+            drop(payload);
             let tenant = query.tenant.clone();
-            let query_timeout = config
-                .production
-                .as_ref()
-                .map(|runtime| runtime.query_timeout());
-            let worker = tokio::task::spawn_blocking(move || {
-                let result = (|| match store.query_native_projected(&query)? {
-                    Some(matches) => encode_native_log_query_matches(&tenant, matches)
-                        .map_err(|error| LokiApiError::internal(error.to_string())),
-                    None => store.query_native(&query).and_then(|entries| {
-                        encode_native_log_query_result(&tenant, entries)
-                            .map_err(|error| LokiApiError::internal(error.to_string()))
-                    }),
-                })();
-                drop(query_permit);
-                result
-            });
-            let result = match query_timeout {
-                Some(timeout) => match tokio::time::timeout(timeout, worker).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        return error_frame(
-                            header,
-                            NativeStatus::Timeout,
-                            "native query deadline exceeded",
-                        );
+            let maximum = read.map(BudgetedNativeRead::response_payload_limit);
+            let work = move || {
+                let projected = store
+                    .query_native_projected(&query)
+                    .map_err(|error| store_error_frame(header, error))?;
+                let encoded = match (projected, maximum) {
+                    (Some(matches), Some(maximum)) => {
+                        encode_native_log_query_matches_with_limit(&tenant, matches, Some(maximum))
                     }
-                },
-                None => worker.await,
+                    (Some(matches), None) => {
+                        encode_native_log_query_matches(&tenant, matches).map_err(Into::into)
+                    }
+                    (None, maximum) => {
+                        let entries = store
+                            .query_native(&query)
+                            .map_err(|error| store_error_frame(header, error))?;
+                        encode_native_log_query_result_with_limit(&tenant, entries, maximum)
+                    }
+                };
+                encoded.map_err(|error| encoding_error_frame(header, error))
             };
-            match result {
-                Ok(Ok(encoded)) => query_ok_frame(header, encoded, config),
-                Ok(Err(error)) => store_error_frame(header, error),
-                Err(error) => error_frame(
-                    header,
-                    NativeStatus::Internal,
-                    &format!("native query worker failed: {error}"),
-                ),
+            let limits = QueryWorkerMessages {
+                timeout: "native query deadline exceeded",
+                worker: "native query",
+            };
+            match execute_query_worker(header, config, read, query_permit, limits, work).await {
+                Ok(encoded) => query_ok_frame(header, encoded, config),
+                Err(frame) => frame,
             }
         }
         NativeOpcode::QueryLogsPage => {
-            let query_permit = match config.production.as_ref() {
-                Some(runtime) => match runtime.try_query() {
-                    Some(permit) => {
-                        runtime.record_query();
-                        Some(permit)
-                    }
-                    None if matches!(
-                        runtime.lifecycle().state(),
-                        ServiceState::Starting | ServiceState::Stopping | ServiceState::Failed
-                    ) =>
-                    {
-                        return error_frame(
-                            header,
-                            NativeStatus::Unavailable,
-                            "native query service is unavailable",
-                        );
-                    }
-                    None => {
-                        return error_frame(
-                            header,
-                            NativeStatus::TooManyRequests,
-                            "native query concurrency limit exceeded",
-                        );
-                    }
-                },
-                None => None,
+            let query_permit = match query_permit(header, config, read) {
+                Ok(permit) => permit,
+                Err(frame) => return frame,
             };
             let query = match crate::decode_native_log_page_query(&payload) {
                 Ok(query) => query,
@@ -484,68 +426,42 @@ pub(super) async fn dispatch(
                     "native query tenant does not match the authenticated tenant",
                 );
             }
-            let timeout = config
-                .production
-                .as_ref()
-                .map(|runtime| runtime.query_timeout());
-            let worker = tokio::task::spawn_blocking(move || {
-                let result = store.query_native_page(&query).and_then(|page| {
-                    crate::encode_native_log_query_page(page)
-                        .map_err(|error| LokiApiError::internal(error.to_string()))
-                });
-                drop(query_permit);
-                result
-            });
-            let result = match timeout {
-                Some(timeout) => match tokio::time::timeout(timeout, worker).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        return error_frame(
-                            header,
-                            NativeStatus::Timeout,
-                            "native query deadline exceeded",
-                        );
-                    }
-                },
-                None => worker.await,
-            };
-            match result {
-                Ok(Ok(encoded)) => query_ok_frame(header, encoded, config),
-                Ok(Err(error)) => store_error_frame(header, error),
-                Err(error) => error_frame(
+            drop(payload);
+            let maximum = read.map(BudgetedNativeRead::response_payload_limit);
+            if maximum.is_some_and(|maximum| query.max_bytes as usize > maximum) {
+                return error_frame(
                     header,
-                    NativeStatus::Internal,
-                    &format!("native query worker failed: {error}"),
-                ),
+                    NativeStatus::TooManyRequests,
+                    "native page exceeds the admitted response byte limit",
+                );
+            }
+            let work = move || {
+                let page = store
+                    .query_native_page(&query)
+                    .map_err(|error| store_error_frame(header, error))?;
+                let encoded = match maximum {
+                    Some(maximum) => {
+                        crate::native_log_page::encode_native_log_query_page_with_limit(
+                            &page, maximum,
+                        )
+                    }
+                    None => crate::encode_native_log_query_page(page).map_err(Into::into),
+                };
+                encoded.map_err(|error| encoding_error_frame(header, error))
+            };
+            let limits = QueryWorkerMessages {
+                timeout: "native query deadline exceeded",
+                worker: "native query",
+            };
+            match execute_query_worker(header, config, read, query_permit, limits, work).await {
+                Ok(encoded) => query_ok_frame(header, encoded, config),
+                Err(frame) => frame,
             }
         }
         NativeOpcode::QueryMetrics => {
-            let query_permit = match config.production.as_ref() {
-                Some(runtime) => match runtime.try_query() {
-                    Some(permit) => {
-                        runtime.record_query();
-                        Some(permit)
-                    }
-                    None if matches!(
-                        runtime.lifecycle().state(),
-                        ServiceState::Starting | ServiceState::Stopping | ServiceState::Failed
-                    ) =>
-                    {
-                        return error_frame(
-                            header,
-                            NativeStatus::Unavailable,
-                            "native query service is unavailable",
-                        );
-                    }
-                    None => {
-                        return error_frame(
-                            header,
-                            NativeStatus::TooManyRequests,
-                            "native query concurrency limit exceeded",
-                        );
-                    }
-                },
-                None => None,
+            let query_permit = match query_permit(header, config, read) {
+                Ok(permit) => permit,
+                Err(frame) => return frame,
             };
             let query = match decode_native_metric_query(&payload) {
                 Ok(query) => query,
@@ -564,68 +480,34 @@ pub(super) async fn dispatch(
                     "native metric query tenant does not match the authenticated tenant",
                 );
             }
-            let query_timeout = config
-                .production
-                .as_ref()
-                .map(|runtime| runtime.query_timeout());
-            let worker = tokio::task::spawn_blocking(move || {
-                let result = store.query_metrics(&query);
-                drop(query_permit);
-                result
-            });
-            let result = match query_timeout {
-                Some(timeout) => match tokio::time::timeout(timeout, worker).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        return error_frame(
-                            header,
-                            NativeStatus::Timeout,
-                            "native metric query deadline exceeded",
-                        );
-                    }
-                },
-                None => worker.await,
+            drop(payload);
+            let work = move || {
+                store
+                    .query_metrics(&query)
+                    .map_err(|error| store_error_frame(header, error))
             };
-            match result {
-                Ok(Ok(points)) => match encode_native_metric_query_result(&points) {
-                    Ok(encoded) => query_ok_frame(header, encoded, config),
-                    Err(error) => error_frame(header, NativeStatus::Internal, &error.to_string()),
-                },
-                Ok(Err(error)) => store_error_frame(header, error),
-                Err(error) => error_frame(
-                    header,
-                    NativeStatus::Internal,
-                    &format!("native metric query worker failed: {error}"),
-                ),
+            let limits = QueryWorkerMessages {
+                timeout: "native metric query deadline exceeded",
+                worker: "native metric query",
+            };
+            match execute_query_worker(header, config, read, query_permit, limits, work).await {
+                Ok(points) => {
+                    let encoded = match read {
+                        Some(read) => encode_native_metric_query_result_with_limit(
+                            &points,
+                            read.response_payload_limit(),
+                        ),
+                        None => encode_native_metric_query_result(&points).map_err(Into::into),
+                    };
+                    encoded_query_frame(header, config, encoded)
+                }
+                Err(frame) => frame,
             }
         }
         NativeOpcode::QueryTraces => {
-            let query_permit = match config.production.as_ref() {
-                Some(runtime) => match runtime.try_query() {
-                    Some(permit) => {
-                        runtime.record_query();
-                        Some(permit)
-                    }
-                    None if matches!(
-                        runtime.lifecycle().state(),
-                        ServiceState::Starting | ServiceState::Stopping | ServiceState::Failed
-                    ) =>
-                    {
-                        return error_frame(
-                            header,
-                            NativeStatus::Unavailable,
-                            "native query service is unavailable",
-                        );
-                    }
-                    None => {
-                        return error_frame(
-                            header,
-                            NativeStatus::TooManyRequests,
-                            "native query concurrency limit exceeded",
-                        );
-                    }
-                },
-                None => None,
+            let query_permit = match query_permit(header, config, read) {
+                Ok(permit) => permit,
+                Err(frame) => return frame,
             };
             let query = match decode_native_trace_query(&payload) {
                 Ok(query) => query,
@@ -644,42 +526,149 @@ pub(super) async fn dispatch(
                     "native trace query tenant does not match the authenticated tenant",
                 );
             }
-            let query_timeout = config
-                .production
-                .as_ref()
-                .map(|runtime| runtime.query_timeout());
-            let worker = tokio::task::spawn_blocking(move || {
-                let result = store.query_traces(&query);
-                drop(query_permit);
-                result
-            });
-            let result = match query_timeout {
-                Some(timeout) => match tokio::time::timeout(timeout, worker).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        return error_frame(
-                            header,
-                            NativeStatus::Timeout,
-                            "native trace query deadline exceeded",
-                        );
-                    }
-                },
-                None => worker.await,
+            drop(payload);
+            let work = move || {
+                store
+                    .query_traces(&query)
+                    .map_err(|error| store_error_frame(header, error))
             };
-            match result {
-                Ok(Ok(spans)) => match encode_native_trace_query_result(&spans) {
-                    Ok(encoded) => query_ok_frame(header, encoded, config),
-                    Err(error) => error_frame(header, NativeStatus::Internal, &error.to_string()),
-                },
-                Ok(Err(error)) => store_error_frame(header, error),
-                Err(error) => error_frame(
-                    header,
-                    NativeStatus::Internal,
-                    &format!("native trace query worker failed: {error}"),
-                ),
+            let limits = QueryWorkerMessages {
+                timeout: "native trace query deadline exceeded",
+                worker: "native trace query",
+            };
+            match execute_query_worker(header, config, read, query_permit, limits, work).await {
+                Ok(spans) => {
+                    let encoded = match read {
+                        Some(read) => encode_native_trace_query_result_with_limit(
+                            &spans,
+                            read.response_payload_limit(),
+                        ),
+                        None => encode_native_trace_query_result(&spans).map_err(Into::into),
+                    };
+                    encoded_query_frame(header, config, encoded)
+                }
+                Err(frame) => frame,
             }
         }
     }
+}
+
+pub(super) fn is_native_query(opcode: NativeOpcode) -> bool {
+    matches!(
+        opcode,
+        NativeOpcode::Query
+            | NativeOpcode::QueryLogsPage
+            | NativeOpcode::QueryMetrics
+            | NativeOpcode::QueryTraces
+            | NativeOpcode::ProviderStatus
+    )
+}
+
+pub(super) fn query_refusal_status(runtime: &ProductionRuntime) -> NativeStatus {
+    if matches!(
+        runtime.lifecycle().state(),
+        ServiceState::Starting | ServiceState::Stopping | ServiceState::Failed
+    ) {
+        NativeStatus::Unavailable
+    } else {
+        NativeStatus::TooManyRequests
+    }
+}
+
+pub(super) fn query_permit(
+    header: NativeFrameHeader,
+    config: &NativeServerConfig,
+    read: Option<&BudgetedNativeRead>,
+) -> Result<Option<OwnedSemaphorePermit>, NativeFrame> {
+    let Some(runtime) = &config.production else {
+        return Ok(None);
+    };
+    if read.is_some() {
+        runtime.record_query();
+        return Ok(None);
+    }
+    if let Some(permit) = runtime.try_query() {
+        runtime.record_query();
+        return Ok(Some(permit));
+    }
+    let status = query_refusal_status(runtime);
+    let message = if status == NativeStatus::Unavailable {
+        if header.opcode == NativeOpcode::ProviderStatus {
+            "native status service is unavailable"
+        } else {
+            "native query service is unavailable"
+        }
+    } else {
+        "native query concurrency limit exceeded"
+    };
+    Err(error_frame(header, status, message))
+}
+
+pub(super) struct QueryWorkerMessages {
+    pub(super) timeout: &'static str,
+    pub(super) worker: &'static str,
+}
+
+pub(super) async fn execute_query_worker<T: Send + 'static>(
+    header: NativeFrameHeader,
+    config: &NativeServerConfig,
+    read: Option<&BudgetedNativeRead>,
+    legacy_permit: Option<OwnedSemaphorePermit>,
+    messages: QueryWorkerMessages,
+    work: impl FnOnce() -> Result<T, NativeFrame> + Send + 'static,
+) -> Result<T, NativeFrame> {
+    let result = if let Some(read) = read {
+        if std::time::Instant::now() >= read.admission.deadline() {
+            Err(ReadExecutionError::Deadline)
+        } else {
+            ReadAdmission::spawn_blocking(Some(&read.admission), work).await
+        }
+    } else {
+        let worker = tokio::task::spawn_blocking(move || {
+            let _permit = legacy_permit;
+            work()
+        });
+        match &config.production {
+            Some(runtime) => match tokio::time::timeout(runtime.query_timeout(), worker).await {
+                Ok(result) => result.map_err(ReadExecutionError::Worker),
+                Err(_) => Err(ReadExecutionError::Deadline),
+            },
+            None => worker.await.map_err(ReadExecutionError::Worker),
+        }
+    };
+    match result {
+        Ok(response) => response,
+        Err(ReadExecutionError::Deadline) => {
+            Err(error_frame(header, NativeStatus::Timeout, messages.timeout))
+        }
+        Err(ReadExecutionError::Worker(error)) => Err(error_frame(
+            header,
+            NativeStatus::Internal,
+            &format!("{} worker failed: {error}", messages.worker),
+        )),
+    }
+}
+
+fn encoded_query_frame(
+    header: NativeFrameHeader,
+    config: &NativeServerConfig,
+    encoded: Result<Vec<u8>, NativeResponseEncodingError>,
+) -> NativeFrame {
+    match encoded {
+        Ok(payload) => query_ok_frame(header, payload, config),
+        Err(error) => encoding_error_frame(header, error),
+    }
+}
+
+pub(super) fn encoding_error_frame(
+    header: NativeFrameHeader,
+    error: NativeResponseEncodingError,
+) -> NativeFrame {
+    let status = match &error {
+        NativeResponseEncodingError::Capacity => NativeStatus::TooManyRequests,
+        NativeResponseEncodingError::Protocol(_) => NativeStatus::Internal,
+    };
+    error_frame(header, status, &error.into_protocol().to_string())
 }
 
 // All callers supply a successfully encoded query-bearing response. Keep the
@@ -712,6 +701,9 @@ pub(super) fn store_error_frame(header: NativeFrameHeader, error: LokiApiError) 
         }
         axum::http::StatusCode::SERVICE_UNAVAILABLE => NativeStatus::Unavailable,
         axum::http::StatusCode::TOO_MANY_REQUESTS => NativeStatus::TooManyRequests,
+        axum::http::StatusCode::REQUEST_TIMEOUT | axum::http::StatusCode::GATEWAY_TIMEOUT => {
+            NativeStatus::Timeout
+        }
         _ => NativeStatus::Internal,
     };
     error_frame(header, status, &error.to_string())

@@ -47,10 +47,10 @@ pub struct EmbeddedTelemetryConfig {
     pub local_limits: DurableTelemetryLimits,
     /// Immutable group sizing used for local deletion or S3 publication.
     pub object_tier: ObjectTierConfig,
-    /// Optional bound for engine-controlled resident telemetry state.
+    /// Optional allowance for managed telemetry state and S3 publication.
     ///
-    /// Transient request decoding and query result allocations are outside this
-    /// storage-state budget.
+    /// An S3 configuration reserves publication buffers before sizing the
+    /// store. Caller-owned results and host process memory have separate owners.
     pub max_ram_bytes: Option<u64>,
     /// Optional bound for local immutable payload and SSD-cache bytes.
     ///

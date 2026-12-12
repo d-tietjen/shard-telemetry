@@ -1,4 +1,20 @@
 use super::*;
+use crate::S3ObjectStorePublicationLimits;
+
+impl S3ObjectStorePublicationLimits {
+    /// Reserves S3 publication capacity from a total runtime memory allowance.
+    ///
+    /// The publication reserve is at least one multipart window. The host
+    /// subtracts this amount before allocating store and query budgets.
+    #[must_use]
+    pub fn for_ram_budget(total_bytes: usize) -> Option<Self> {
+        let max_upload_bytes = (total_bytes / 8).max(Self::MIN_UPLOAD_BYTES);
+        (max_upload_bytes < total_bytes).then_some(Self {
+            max_upload_bytes,
+            max_concurrent_uploads: max_upload_bytes / Self::MIN_UPLOAD_BYTES,
+        })
+    }
+}
 
 impl EmbeddedTelemetryConfig {
     /// Creates an embedded runtime configuration around one durable store.
@@ -31,6 +47,34 @@ impl EmbeddedTelemetryConfig {
             max_ssd_bytes: None,
             shutdown_flush_timeout: Duration::from_secs(30),
         }
+    }
+
+    /// Derives and validates durable storage limits without opening the store.
+    ///
+    /// Hosts that own their own listener or lifecycle can reuse the embedded
+    /// memory policy here after reserving their transport and admission budgets.
+    pub fn into_ram_bounded_store_config(
+        self,
+        store_bytes: u64,
+    ) -> Result<
+        (
+            DurableTelemetryConfig,
+            ObjectTierConfig,
+            DurableTelemetryLimits,
+        ),
+        LokiApiError,
+    > {
+        let configured = self.apply_store_ram_limits(store_bytes);
+        configured.validate_store_ram_limits(store_bytes)?;
+        configured
+            .object_tier
+            .validate()
+            .map_err(|error| LokiApiError::configuration(error.to_string()))?;
+        Ok((
+            configured.store,
+            configured.object_tier,
+            configured.local_limits,
+        ))
     }
 
     /// Creates a one-shard, SSD-backed embedded configuration with time-based
@@ -84,12 +128,18 @@ impl EmbeddedTelemetryConfig {
     /// One quarter reserves sealed native payloads across logical partitions;
     /// append and query work have separate per-owner reserves. The remaining
     /// allowance is divided across queues, heads, dictionaries and caches.
+    /// S3 publication is reserved separately before deriving those limits.
     /// A local or S3 immutable tier is required. These declared state charges
     /// do not measure allocator overhead, startup metadata or process RSS.
     /// Configurations without a RAM allowance retain their existing policy.
     #[must_use]
     pub fn with_max_ram_bytes(mut self, max_bytes: u64) -> Self {
         self.max_ram_bytes = Some(max_bytes);
+        let store_bytes = self.store_ram_bytes(max_bytes).unwrap_or_default();
+        self.apply_store_ram_limits(store_bytes)
+    }
+
+    fn apply_store_ram_limits(mut self, max_bytes: u64) -> Self {
         self.local_limits.correlations = crate::CorrelationConfig::disabled();
         let stripes = u64::from(
             self.store
@@ -212,6 +262,35 @@ impl EmbeddedTelemetryConfig {
         self
     }
 
+    pub(super) fn s3_publication_limits(
+        &self,
+    ) -> Result<Option<S3ObjectStorePublicationLimits>, LokiApiError> {
+        let Some(total_bytes) = self
+            .max_ram_bytes
+            .filter(|_| self.store.s3_object_store.is_some())
+        else {
+            return Ok(None);
+        };
+        usize::try_from(total_bytes)
+            .ok()
+            .and_then(S3ObjectStorePublicationLimits::for_ram_budget)
+            .map(Some)
+            .ok_or_else(|| {
+                LokiApiError::configuration(
+                    "embedded max_ram_bytes cannot reserve S3 publication and local storage",
+                )
+            })
+    }
+
+    fn store_ram_bytes(&self, max_bytes: u64) -> Result<u64, LokiApiError> {
+        Ok(self
+            .s3_publication_limits()?
+            .map_or(max_bytes, |publication| {
+                max_bytes
+                    .saturating_sub(u64::try_from(publication.max_upload_bytes).unwrap_or(u64::MAX))
+            }))
+    }
+
     /// Sets the steady-state local data budget and derives cache/group limits.
     ///
     /// Local-delete mode reserves three quarters for immutable payloads, one
@@ -324,133 +403,7 @@ impl EmbeddedTelemetryConfig {
             ));
         }
         if let Some(max_bytes) = self.max_ram_bytes {
-            if self.store.object_store_directory.is_none() && self.store.s3_object_store.is_none() {
-                return Err(LokiApiError::configuration(
-                    "bounded embedded RAM requires a local or S3 immutable object tier",
-                ));
-            }
-            if self.local_limits.correlations != crate::CorrelationConfig::disabled() {
-                return Err(LokiApiError::configuration(
-                    "bounded embedded RAM requires disabled retained correlation navigation",
-                ));
-            }
-            let stripes = u64::from(
-                self.store
-                    .shard_count
-                    .min(self.store.tenant_partitions)
-                    .max(1),
-            );
-            let work = self.local_limits.native_query_work.ok_or_else(|| {
-                LokiApiError::configuration(
-                    "bounded embedded RAM requires native query work ceilings",
-                )
-            })?;
-            let resident = self.local_limits.native_resident.ok_or_else(|| {
-                LokiApiError::configuration(
-                    "bounded embedded RAM requires native resident ceilings",
-                )
-            })?;
-            resident
-                .validate()
-                .map_err(|error| LokiApiError::configuration(error.to_string()))?;
-            let trace_parts = u16::try_from(self.store.tenant_partitions).unwrap_or(u16::MAX);
-            let owners = u64::from(self.store.shard_count.max(1));
-            let resident_ceiling = crate::NativeResidentLimits::for_ram_budget(
-                max_bytes,
-                owners,
-                trace_parts,
-                trace_parts,
-            );
-            let actual = resident.append_work;
-            let maximum = resident_ceiling.append_work;
-            if resident.max_payload_bytes_per_partition
-                > resident_ceiling.max_payload_bytes_per_partition
-                || self.object_tier.max_group_payload_bytes
-                    < resident.max_payload_bytes_per_partition
-                || actual.max_encoded_block_bytes > maximum.max_encoded_block_bytes
-                || actual.max_decoded_sidecar_bytes > maximum.max_decoded_sidecar_bytes
-                || actual.max_decoded_records > maximum.max_decoded_records
-                || actual.max_winner_records > maximum.max_winner_records
-                || actual.max_winner_bytes > maximum.max_winner_bytes
-                || actual.max_winner_bytes
-                    > self
-                        .local_limits
-                        .signals
-                        .traces
-                        .head_memory_bytes_per_stripe
-                        .min(
-                            self.local_limits
-                                .signals
-                                .metrics
-                                .head_memory_bytes_per_stripe,
-                        )
-            {
-                return Err(LokiApiError::configuration(
-                    "native resident ceilings exceed the RAM policy",
-                ));
-            }
-            work.validate()
-                .map_err(|error| LokiApiError::configuration(error.to_string()))?;
-            let ceiling = crate::NativeQueryWorkLimits::for_ram_budget(
-                max_bytes,
-                u64::from(self.store.shard_count.max(1)),
-            );
-            if work.max_encoded_block_bytes > ceiling.max_encoded_block_bytes
-                || work.max_decoded_sidecar_bytes > ceiling.max_decoded_sidecar_bytes
-                || work.max_decoded_records > ceiling.max_decoded_records
-                || work.max_winner_records > ceiling.max_winner_records
-                || work.max_winner_bytes > ceiling.max_winner_bytes
-                || work.max_control_object_bytes > ceiling.max_control_object_bytes
-                || self.local_limits.payload_cache.chunk_bytes
-                    > u64::try_from(work.max_encoded_block_bytes).unwrap_or(u64::MAX)
-                || self.local_limits.control_cache.chunk_bytes
-                    > u64::try_from(work.max_control_object_bytes).unwrap_or(u64::MAX)
-            {
-                return Err(LokiApiError::configuration(
-                    "native query work ceilings exceed the per-stripe RAM policy",
-                ));
-            }
-            let heads = [
-                self.local_limits.signals.logs.head_memory_bytes_per_stripe,
-                self.local_limits
-                    .signals
-                    .traces
-                    .head_memory_bytes_per_stripe,
-                self.local_limits
-                    .signals
-                    .metrics
-                    .head_memory_bytes_per_stripe,
-            ]
-            .into_iter()
-            .map(|bytes| u64::try_from(bytes).unwrap_or(u64::MAX))
-            .fold(0_u64, u64::saturating_add)
-            .saturating_mul(stripes);
-            let caches = self
-                .local_limits
-                .control_cache
-                .memory_bytes
-                .saturating_add(self.local_limits.control_cache.parsed_memory_bytes)
-                .saturating_add(self.local_limits.payload_cache.memory_bytes)
-                .saturating_add(self.local_limits.payload_cache.parsed_memory_bytes);
-            let dictionaries = u64::try_from(self.store.stripe.dictionary_cache_bytes)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(stripes);
-            let queues = u64::try_from(self.local_limits.queue_bytes_per_shard)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(u64::from(self.store.shard_count.max(1)));
-            if heads
-                .saturating_add(dictionaries)
-                .saturating_add(caches)
-                .saturating_add(queues)
-                .saturating_add(resident.reserved_bytes(trace_parts, trace_parts))
-                .saturating_add(resident.materialization_reserve_bytes(owners))
-                .saturating_add(max_bytes / 16 * 3)
-                > max_bytes
-            {
-                return Err(LokiApiError::configuration(
-                    "embedded component RAM limits exceed max_ram_bytes",
-                ));
-            }
+            self.validate_store_ram_limits(self.store_ram_bytes(max_bytes)?)?;
         }
         if let Some(max_bytes) = self.max_ssd_bytes {
             let caches = self
@@ -472,6 +425,132 @@ impl EmbeddedTelemetryConfig {
                     "embedded component SSD limits exceed max_ssd_bytes",
                 ));
             }
+        }
+        Ok(())
+    }
+
+    fn validate_store_ram_limits(&self, max_bytes: u64) -> Result<(), LokiApiError> {
+        if self.store.object_store_directory.is_none() && self.store.s3_object_store.is_none() {
+            return Err(LokiApiError::configuration(
+                "bounded embedded RAM requires a local or S3 immutable object tier",
+            ));
+        }
+        if self.local_limits.correlations != crate::CorrelationConfig::disabled() {
+            return Err(LokiApiError::configuration(
+                "bounded embedded RAM requires disabled retained correlation navigation",
+            ));
+        }
+        let stripes = u64::from(
+            self.store
+                .shard_count
+                .min(self.store.tenant_partitions)
+                .max(1),
+        );
+        let work = self.local_limits.native_query_work.ok_or_else(|| {
+            LokiApiError::configuration("bounded embedded RAM requires native query work ceilings")
+        })?;
+        let resident = self.local_limits.native_resident.ok_or_else(|| {
+            LokiApiError::configuration("bounded embedded RAM requires native resident ceilings")
+        })?;
+        resident
+            .validate()
+            .map_err(|error| LokiApiError::configuration(error.to_string()))?;
+        let trace_parts = u16::try_from(self.store.tenant_partitions).unwrap_or(u16::MAX);
+        let owners = u64::from(self.store.shard_count.max(1));
+        let resident_ceiling = crate::NativeResidentLimits::for_ram_budget(
+            max_bytes,
+            owners,
+            trace_parts,
+            trace_parts,
+        );
+        let actual = resident.append_work;
+        let maximum = resident_ceiling.append_work;
+        if resident.max_payload_bytes_per_partition
+            > resident_ceiling.max_payload_bytes_per_partition
+            || self.object_tier.max_group_payload_bytes < resident.max_payload_bytes_per_partition
+            || actual.max_encoded_block_bytes > maximum.max_encoded_block_bytes
+            || actual.max_decoded_sidecar_bytes > maximum.max_decoded_sidecar_bytes
+            || actual.max_decoded_records > maximum.max_decoded_records
+            || actual.max_winner_records > maximum.max_winner_records
+            || actual.max_winner_bytes > maximum.max_winner_bytes
+            || actual.max_winner_bytes
+                > self
+                    .local_limits
+                    .signals
+                    .traces
+                    .head_memory_bytes_per_stripe
+                    .min(
+                        self.local_limits
+                            .signals
+                            .metrics
+                            .head_memory_bytes_per_stripe,
+                    )
+        {
+            return Err(LokiApiError::configuration(
+                "native resident ceilings exceed the RAM policy",
+            ));
+        }
+        work.validate()
+            .map_err(|error| LokiApiError::configuration(error.to_string()))?;
+        let ceiling = crate::NativeQueryWorkLimits::for_ram_budget(
+            max_bytes,
+            u64::from(self.store.shard_count.max(1)),
+        );
+        if work.max_encoded_block_bytes > ceiling.max_encoded_block_bytes
+            || work.max_decoded_sidecar_bytes > ceiling.max_decoded_sidecar_bytes
+            || work.max_decoded_records > ceiling.max_decoded_records
+            || work.max_winner_records > ceiling.max_winner_records
+            || work.max_winner_bytes > ceiling.max_winner_bytes
+            || work.max_control_object_bytes > ceiling.max_control_object_bytes
+            || self.local_limits.payload_cache.chunk_bytes
+                > u64::try_from(work.max_encoded_block_bytes).unwrap_or(u64::MAX)
+            || self.local_limits.control_cache.chunk_bytes
+                > u64::try_from(work.max_control_object_bytes).unwrap_or(u64::MAX)
+        {
+            return Err(LokiApiError::configuration(
+                "native query work ceilings exceed the per-stripe RAM policy",
+            ));
+        }
+        let heads = [
+            self.local_limits.signals.logs.head_memory_bytes_per_stripe,
+            self.local_limits
+                .signals
+                .traces
+                .head_memory_bytes_per_stripe,
+            self.local_limits
+                .signals
+                .metrics
+                .head_memory_bytes_per_stripe,
+        ]
+        .into_iter()
+        .map(|bytes| u64::try_from(bytes).unwrap_or(u64::MAX))
+        .fold(0_u64, u64::saturating_add)
+        .saturating_mul(stripes);
+        let caches = self
+            .local_limits
+            .control_cache
+            .memory_bytes
+            .saturating_add(self.local_limits.control_cache.parsed_memory_bytes)
+            .saturating_add(self.local_limits.payload_cache.memory_bytes)
+            .saturating_add(self.local_limits.payload_cache.parsed_memory_bytes);
+        let dictionaries = u64::try_from(self.store.stripe.dictionary_cache_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(stripes);
+        let queues = u64::try_from(self.local_limits.queue_bytes_per_shard)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::from(self.store.shard_count.max(1)));
+        if heads
+            .saturating_add(dictionaries)
+            .saturating_add(caches)
+            .saturating_add(queues)
+            .saturating_add(resident.reserved_bytes(trace_parts, trace_parts))
+            .saturating_add(resident.materialization_reserve_bytes(owners))
+            .saturating_add(max_bytes / 16 * 3)
+            > max_bytes
+        {
+            return Err(LokiApiError::configuration(
+                "embedded component RAM limits exceed max_ram_bytes",
+            ));
         }
         Ok(())
     }

@@ -1,23 +1,32 @@
 use super::*;
+use crate::native_protocol::NativeResponseEncodingError;
 
 const REQUEST_MAGIC: &[u8; 4] = b"STP1";
 const RESPONSE_MAGIC: &[u8; 4] = b"STP2";
 const REQUEST_HEADER_BYTES: usize = 44;
 const PARTITION_BYTES: usize = 5;
 const STATUS_BYTES: usize = 63;
+const RESPONSE_HEADER_BYTES: usize = 15;
 
 /// Encodes a bounded status selection without changing existing Describe messages.
 pub fn encode_native_provider_status_request(
     request: &ProviderStatusRequest,
 ) -> Result<Vec<u8>, NativeProtocolError> {
     request.validate()?;
+    let mut output = Vec::with_capacity(request_bytes(request));
+    write_request(request, &mut output);
+    Ok(output)
+}
+
+fn request_bytes(request: &ProviderStatusRequest) -> usize {
+    REQUEST_HEADER_BYTES
+        + request.tenant.len()
+        + request.telemetry_plane.as_ref().map_or(0, String::len)
+        + request.partitions.len() * PARTITION_BYTES
+}
+
+fn write_request(request: &ProviderStatusRequest, output: &mut Vec<u8>) {
     let plane = request.telemetry_plane.as_deref().unwrap_or("");
-    let mut output = Vec::with_capacity(
-        REQUEST_HEADER_BYTES
-            + request.tenant.len()
-            + plane.len()
-            + request.partitions.len() * PARTITION_BYTES,
-    );
     output.extend_from_slice(REQUEST_MAGIC);
     output.push(
         u8::from(request.organization_uuid.is_some())
@@ -43,7 +52,6 @@ pub fn encode_native_provider_status_request(
         output.push(partition.signal as u8);
         output.extend_from_slice(&partition.partition_id.to_le_bytes());
     }
-    Ok(output)
 }
 
 /// Decodes status selections with fixed count/length checks before any allocation.
@@ -117,18 +125,32 @@ pub fn decode_native_provider_status_request(
 pub fn encode_native_provider_status_response(
     response: &ProviderStatusResponse,
 ) -> Result<Vec<u8>, NativeProtocolError> {
+    encode_native_provider_status_response_with_limit(response, None)
+        .map_err(NativeResponseEncodingError::into_protocol)
+}
+
+pub(crate) fn native_provider_status_response_bytes(request: &ProviderStatusRequest) -> usize {
+    RESPONSE_HEADER_BYTES + request_bytes(request) + request.partitions.len() * STATUS_BYTES
+}
+
+pub(crate) fn encode_native_provider_status_response_with_limit(
+    response: &ProviderStatusResponse,
+    maximum: Option<usize>,
+) -> Result<Vec<u8>, NativeResponseEncodingError> {
     response.validate()?;
-    let request = encode_native_provider_status_request(&response.request)?;
-    let size = 15 + request.len() + response.partitions.len() * STATUS_BYTES;
+    let size = native_provider_status_response_bytes(&response.request);
     if size > MAX_PROVIDER_STATUS_RESPONSE_BYTES {
-        return Err(NativeProtocolError::new(
-            "provider status response byte bound exceeded",
-        ));
+        return Err(
+            NativeProtocolError::new("provider status response byte bound exceeded").into(),
+        );
+    }
+    if maximum.is_some_and(|maximum| size > maximum) {
+        return Err(NativeResponseEncodingError::Capacity);
     }
     let mut output = Vec::with_capacity(size);
     output.extend_from_slice(RESPONSE_MAGIC);
-    output.extend_from_slice(&(request.len() as u32).to_le_bytes());
-    output.extend_from_slice(&request);
+    output.extend_from_slice(&(request_bytes(&response.request) as u32).to_le_bytes());
+    write_request(&response.request, &mut output);
     // Query retention, source interval, scoped loss, HA epoch, indexed quorum:
     // version one provides no proof for any of these dimensions.
     output.extend_from_slice(&[0; 5]);
@@ -173,7 +195,7 @@ pub fn encode_native_provider_status_response(
 pub fn decode_native_provider_status_response(
     bytes: &[u8],
 ) -> Result<ProviderStatusResponse, NativeProtocolError> {
-    if bytes.len() < 15 || bytes.len() > MAX_PROVIDER_STATUS_RESPONSE_BYTES {
+    if bytes.len() < RESPONSE_HEADER_BYTES || bytes.len() > MAX_PROVIDER_STATUS_RESPONSE_BYTES {
         return Err(NativeProtocolError::new(
             "provider status response byte bound exceeded or header truncated",
         ));

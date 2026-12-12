@@ -1,3 +1,4 @@
+use super::catalog_recovery_publication::{RecoveryCharge, published_root_charge};
 use super::*;
 
 impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
@@ -7,8 +8,16 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// object is created. A crash or stale writer can therefore relinquish
     /// every exact transaction key without object listing or tracing GC.
     pub fn publish_group(&mut self, source: TierGroupSource) -> TelemetryResult<TierGroupManifest> {
+        self.publish_group_with_recovery(source, None)
+    }
+
+    pub(crate) fn publish_group_with_recovery(
+        &mut self,
+        source: TierGroupSource,
+        metric_state: Option<&[u8]>,
+    ) -> TelemetryResult<TierGroupManifest> {
         self.reclaim_retired_objects()?;
-        self.recover_pending_transaction()?;
+        let _ = self.recover_pending_transaction()?;
         self.verify_current_pointer()?;
         validate_source(&source)?;
         let next_generation =
@@ -73,8 +82,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         };
         let entry = CatalogGroupEntry::from_manifest(&manifest, manifest_key, &manifest_metadata)?;
 
-        if let Some(last_page_ref) = self.root.pages.last() {
-            let last_page = self.load_page(last_page_ref)?;
+        let last_page = self
+            .root
+            .pages
+            .last()
+            .map(|reference| self.load_page(reference))
+            .transpose()?;
+        if let Some(last_page) = &last_page {
             let last_group = last_page
                 .groups
                 .last()
@@ -100,49 +114,19 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             }
         }
 
-        let (page, replace_last) = match self.root.pages.last() {
-            Some(last_ref) => {
-                let mut last = self.load_page(last_ref)?;
-                if last.groups.len() < self.config.groups_per_page {
-                    last.groups.push(entry.clone());
-                    (last, true)
-                } else {
-                    (
-                        CatalogPage {
-                            format_version: TIER_FORMAT_VERSION,
-                            page_sequence: last.page_sequence.checked_add(1).ok_or_else(|| {
-                                TelemetryError::ObjectStore(
-                                    "catalog page sequence exhausted".into(),
-                                )
-                            })?,
-                            shard_id: self.shard_id.get(),
-                            topic_id: self.partition.topic_id.get().to_string(),
-                            partition_id: self.partition.partition_id.get(),
-                            groups: vec![entry.clone()],
-                        },
-                        false,
-                    )
-                }
-            }
-            None => (
-                CatalogPage {
-                    format_version: TIER_FORMAT_VERSION,
-                    page_sequence: 0,
-                    shard_id: self.shard_id.get(),
-                    topic_id: self.partition.topic_id.get().to_string(),
-                    partition_id: self.partition.partition_id.get(),
-                    groups: vec![entry.clone()],
-                },
-                false,
-            ),
-        };
-        page.validate(self.shard_id, self.partition, self.config.groups_per_page)?;
-        let page_bytes = encode_json(&page, "catalog page")?;
-        ensure_control_size(
-            page_bytes.len(),
-            self.config.max_control_object_bytes,
-            "catalog page",
-        )?;
+        if self.checkpoint_override.is_some_and(|checkpoint| {
+            !source.checkpoint.covers(checkpoint)
+                || manifest
+                    .blocks
+                    .iter()
+                    .any(|block| block.first_offset < checkpoint.next_offset)
+        }) {
+            return Err(TelemetryError::ObjectStore(
+                "new group overlaps the durable checkpoint-only prefix".into(),
+            ));
+        }
+
+        let (page, page_bytes, replace_last) = self.prepare_catalog_page(last_page, &entry)?;
         let page_checksum = checksum_bytes(&page_bytes);
         let page_key = format!(
             "{}/transactions/{}/pages/page-{:020}-{}.json",
@@ -236,19 +220,18 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             version_token: String::new(),
             content_digest: root_checksum,
         };
-        let pointer = CatalogPointer {
-            format_version: TIER_FORMAT_VERSION,
-            generation: next_root.generation,
-            root_key: root_key.clone(),
-            root_bytes: root_metadata.bytes,
-            root_checksum: root_metadata.content_digest.clone(),
+        let selection = CatalogSelection {
+            pointer: CatalogPointer {
+                format_version: TIER_FORMAT_VERSION,
+                generation: next_root.generation,
+                root_key: root_key.clone(),
+                root_bytes: root_metadata.bytes,
+                root_checksum: root_metadata.content_digest.clone(),
+            },
+            checkpoint_override: None,
         };
-        let pointer_bytes = encode_json(&pointer, "catalog CURRENT")?;
-        if u64::try_from(pointer_bytes.len()).unwrap_or(u64::MAX) > POINTER_READ_LIMIT {
-            return Err(TelemetryError::CorruptTier(
-                "catalog CURRENT pointer exceeds its read limit".into(),
-            ));
-        }
+        let pointer = &selection.pointer;
+        let pointer_bytes = selection.encode()?;
         let mut owned_objects = artifact_objects
             .iter()
             .map(|(key, _, _)| key.clone())
@@ -268,9 +251,46 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             ),
             owned_objects,
         };
-        self.begin_transaction(&transaction)?;
+        let recovery = if self.recovery_reservation.is_some() {
+            let metric = if self.partition.topic_id == TelemetrySignal::Metrics.topic_id() {
+                let state = metric_state.ok_or_else(|| {
+                    TelemetryError::CorruptTier("metric publication has no recovery state".into())
+                })?;
+                let index = manifest
+                    .artifact(TierArtifactKind::QueryIndex)
+                    .ok_or_else(|| {
+                        TelemetryError::CorruptTier(
+                            "metric publication has no recovery index".into(),
+                        )
+                    })?;
+                if index.bytes > self.config.max_control_object_bytes {
+                    return Err(TelemetryError::ObjectStoreUnavailable(
+                        "metric recovery index exceeds the configured catalog object limit".into(),
+                    ));
+                }
+                Some(RecoveryCharge::metric(
+                    &page_bytes,
+                    &manifest_bytes,
+                    index.bytes,
+                    state,
+                )?)
+            } else {
+                None
+            };
+            let root = published_root_charge(
+                self.namespace.capacity(),
+                &next_root,
+                pointer,
+                &pointer_bytes,
+                &root_bytes,
+            )?;
+            Some((root, metric))
+        } else {
+            None
+        };
+        self.begin_transaction(&transaction, recovery)?;
 
-        let publication = (|| -> TelemetryResult<ObjectMetadata> {
+        let staged = (|| -> TelemetryResult<()> {
             for (key, path, expected) in &artifact_objects {
                 let stored = self.store.put_file_if_absent(key, path)?;
                 verify_object_metadata(&stored, expected, "group artifact")?;
@@ -288,20 +308,17 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 .put_bytes_if_absent(&pointer.root_key, &root_bytes)?;
             verify_object_metadata(&stored_root, &root_metadata, "catalog root")?;
 
-            self.store.compare_and_swap(
-                &format!("{}/CURRENT", self.namespace),
-                self.current_version.as_deref(),
-                &pointer_bytes,
-            )
+            Ok(())
         })();
-        let current_metadata = match publication {
-            Ok(metadata) => metadata,
-            Err(error) => return Err(self.abort_transaction(&transaction, error)),
-        };
+        if let Err(error) = staged {
+            return Err(self.abort_transaction(&transaction, error));
+        }
+        let current_metadata = self.select_current(&selection, &pointer_bytes)?;
         let retired_root = Arc::clone(&self.root);
         self.root = Arc::new(next_root);
-        self.current_root_key = Some(pointer.root_key);
+        self.current_root_key = Some(selection.pointer.root_key);
         self.current_version = Some(current_metadata.version_token);
+        self.checkpoint_override = selection.checkpoint_override;
         let retired_lease = Arc::downgrade(&retired_root);
         for retired in newly_retired {
             self.retired_leases
@@ -311,5 +328,59 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.complete_transaction();
         self.reclaim_retired_objects()?;
         Ok(manifest)
+    }
+
+    fn prepare_catalog_page(
+        &self,
+        last: Option<CatalogPage>,
+        entry: &CatalogGroupEntry,
+    ) -> TelemetryResult<(CatalogPage, Vec<u8>, bool)> {
+        let global_limit = self.config.max_control_object_bytes;
+        let byte_limit = self
+            .max_published_page_bytes
+            .map(|limit| limit.min(global_limit));
+        let previous_sequence = last.as_ref().map(|page| page.page_sequence);
+        if let Some(mut page) = last
+            && page.groups.len() < self.config.groups_per_page
+            && byte_limit.is_none_or(|limit| {
+                self.root
+                    .pages
+                    .last()
+                    .is_some_and(|reference| reference.page_bytes < limit)
+            })
+        {
+            page.groups.push(entry.clone());
+            page.validate(self.shard_id, self.partition, self.config.groups_per_page)?;
+            // Serialized keys and group summaries can vary even when entry counts match.
+            let bytes = encode_json(&page, "catalog page")?;
+            if byte_limit
+                .is_none_or(|limit| u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= limit)
+            {
+                ensure_control_size(bytes.len(), global_limit, "catalog page")?;
+                return Ok((page, bytes, true));
+            }
+        }
+        let page_sequence = match previous_sequence {
+            None => 0,
+            Some(sequence) => sequence.checked_add(1).ok_or_else(|| {
+                TelemetryError::ObjectStore("catalog page sequence exhausted".into())
+            })?,
+        };
+        let page = CatalogPage {
+            format_version: TIER_FORMAT_VERSION,
+            page_sequence,
+            shard_id: self.shard_id.get(),
+            topic_id: self.partition.topic_id.get().to_string(),
+            partition_id: self.partition.partition_id.get(),
+            groups: vec![entry.clone()],
+        };
+        page.validate(self.shard_id, self.partition, self.config.groups_per_page)?;
+        let bytes = encode_json(&page, "catalog page")?;
+        ensure_control_size(
+            bytes.len(),
+            byte_limit.unwrap_or(global_limit),
+            "catalog page",
+        )?;
+        Ok((page, bytes, false))
     }
 }

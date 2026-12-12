@@ -429,6 +429,7 @@ pub struct DurableTelemetryStore {
     object_tier_enabled: bool,
     archive_object_tier: bool,
     max_object_payload_bytes_per_partition: Option<u64>,
+    source_affine_topics: BTreeSet<TopicId>,
     source_reclaimed_offsets: AtomicU64,
     retired_object_groups: AtomicU64,
     retired_object_payload_bytes: AtomicU64,
@@ -1198,6 +1199,10 @@ fn native_log_match_bytes(matched: &LogMatch) -> usize {
 fn engine_error(error: EngineError) -> LokiApiError {
     match error {
         EngineError::InvalidConfig(message) => LokiApiError::bad_request(message),
+        error @ (EngineError::OperationBusy(_) | EngineError::AdmissionLimited { .. }) => {
+            LokiApiError::too_many_requests(error.to_string())
+        }
+        EngineError::DurableSinkUnavailable(message) => LokiApiError::unavailable(message),
         error => LokiApiError::internal(error.to_string()),
     }
 }

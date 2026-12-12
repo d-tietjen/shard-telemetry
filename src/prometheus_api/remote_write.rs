@@ -2,19 +2,32 @@ use super::*;
 
 pub(super) async fn remote_write(
     State(service): State<PrometheusService>,
-    headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Response {
-    let _http_permit = match service.authorize(&headers) {
+    let (parts, body) = request.into_parts();
+    let headers = parts.headers;
+    let _http_permit = match service.authorize(&headers, true) {
         Ok(permit) => permit,
         Err(response) => return response,
     };
-    if body.len() > service.config.max_request_bytes {
-        return write_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Remote Write body is too large",
-        );
-    }
+    let staging = match &service.production {
+        Some(runtime) => match runtime.try_ingest_buffer() {
+            Ok(buffer) => buffer,
+            Err(ServiceState::Ready) => {
+                return write_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Remote Write staging capacity exceeded",
+                );
+            }
+            Err(_) => {
+                return write_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Remote Write ingestion is unavailable",
+                );
+            }
+        },
+        None => None,
+    };
     if !headers
         .get(header::CONTENT_ENCODING)
         .and_then(|value| value.to_str().ok())
@@ -44,12 +57,21 @@ pub(super) async fn remote_write(
     if let Err(response) = validate_version_header(&headers, version) {
         return response;
     }
+    let body = match axum::body::to_bytes(body, service.config.max_request_bytes).await {
+        Ok(body) => body,
+        Err(_) => {
+            return write_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Remote Write body exceeded the configured limit or could not be read",
+            );
+        }
+    };
     let decompressed_len = match snap::raw::decompress_len(&body) {
         Ok(length) if length <= service.config.max_request_bytes => length,
         Ok(_) => {
             return write_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "Remote Write Snappy payload expands beyond 64 MiB",
+                "Remote Write Snappy payload exceeds the configured request limit",
             );
         }
         Err(error) => return write_error(StatusCode::BAD_REQUEST, &error.to_string()),
@@ -68,7 +90,7 @@ pub(super) async fn remote_write(
         let batch = decoded
             .into_native_batch(&router)
             .map_err(|error| error.to_string())?;
-        Ok::<_, String>((batch, stats))
+        Ok::<_, String>((batch, stats, staging))
     })
     .await
     {
@@ -81,11 +103,11 @@ pub(super) async fn remote_write(
             );
         }
     };
-    let (batch, stats) = decoded;
+    let (batch, stats, staging) = decoded;
     if batch.partitions.is_empty() {
         return write_success(stats);
     }
-    let _ingest_permit = match &service.production {
+    let ingest_permit = match &service.production {
         Some(runtime) => match runtime.try_ingest(decompressed_len) {
             Some(permit) => Some(permit),
             None if runtime.lifecycle().state() == ServiceState::Ready => {
@@ -104,7 +126,11 @@ pub(super) async fn remote_write(
         None => None,
     };
     let store = Arc::clone(&service.store);
-    let result = tokio::task::spawn_blocking(move || store.append_remote_write_batch(&batch)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let _admission = (ingest_permit, staging);
+        store.append_remote_write_batch(&batch)
+    })
+    .await;
     match result {
         Ok(Ok(_)) => {
             if let Some(runtime) = &service.production {

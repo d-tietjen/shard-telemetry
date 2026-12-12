@@ -203,6 +203,10 @@ fn log_batch() -> crate::NativeTelemetryBatch {
     }
 }
 fn server_config(gate: &Arc<Gate>) -> NativeServerConfig {
+    server_config_with_read_budget(gate, false)
+}
+
+fn server_config_with_read_budget(gate: &Arc<Gate>, budgeted: bool) -> NativeServerConfig {
     let lifecycle = Arc::new(crate::ServiceLifecycle::new());
     lifecycle.mark_ready();
     let runtime = ProductionRuntime::new(
@@ -222,6 +226,13 @@ fn server_config(gate: &Arc<Gate>) -> NativeServerConfig {
         lifecycle,
     )
     .expect("actual production controls");
+    let runtime = if budgeted {
+        runtime
+            .with_read_memory_budget(16_384, 16_384)
+            .expect("one read allowance")
+    } else {
+        runtime
+    };
     NativeServerConfig {
         production: Some(Arc::new(runtime)),
         request_gate: Some(gate.clone()),
@@ -287,12 +298,22 @@ async fn dispatch(
 ) -> NativeFrame {
     let frame = NativeFrame::request(opcode, 73, payload).expect("actual request frame");
     let hash = blake3::hash(&frame.payload);
+    let read = config
+        .production
+        .as_ref()
+        .filter(|runtime| runtime.has_read_memory_budget())
+        .map(|runtime| {
+            let slot = Arc::new(Semaphore::new(1));
+            super::server::admit_budgeted_read(runtime, &slot, frame.header, config)
+                .expect("reserve the real native read")
+        });
     super::dispatch::dispatch(
         frame.header,
         frame.payload,
         hash,
         Arc::clone(&fixture.store),
         config,
+        read.as_ref(),
     )
     .await
 }
@@ -355,6 +376,54 @@ const QUERIES: [NativeOpcode; 5] = [
     NativeOpcode::QueryTraces,
     NativeOpcode::ProviderStatus,
 ];
+
+#[tokio::test]
+async fn native_query_encoders_use_the_exact_admitted_payload_limit() {
+    let fixture = Fixture::new();
+    let gate = Arc::new(Gate::new(true, false));
+    let legacy = server_config(&gate);
+    let mut budgeted = server_config_with_read_budget(&gate, true);
+    for opcode in QUERIES {
+        let mut payload = request(opcode);
+        if opcode == NativeOpcode::QueryLogsPage {
+            let mut page = crate::decode_native_log_page_query(&payload).expect("page request");
+            // The caller's raw content limit still allows the real record while
+            // leaving the serialized framing and cursor to the wire encoder.
+            let response = dispatch(opcode, payload, &fixture, &legacy).await;
+            let result =
+                crate::decode_native_log_query_page(&response.payload).expect("page result");
+            page.max_bytes = u32::try_from(
+                result
+                    .entries
+                    .iter()
+                    .map(crate::native_log_entry_bytes)
+                    .sum::<usize>(),
+            )
+            .expect("requested raw page bytes");
+            payload = crate::encode_native_log_page_query(&page).expect("bounded page request");
+        }
+        let reference = dispatch(opcode, payload.clone(), &fixture, &legacy).await;
+        assert_eq!(reference.header.status, NativeStatus::Ok, "{opcode:?}");
+        assert_actual_result(opcode, &reference.payload);
+        budgeted.max_outbound_bytes_per_connection =
+            reference.payload.len() + NATIVE_FRAME_HEADER_BYTES;
+        let exact = dispatch(opcode, payload.clone(), &fixture, &budgeted).await;
+        assert_eq!(exact.header.status, NativeStatus::Ok, "{opcode:?}");
+        assert_eq!(exact.payload, reference.payload, "{opcode:?}");
+
+        budgeted.max_outbound_bytes_per_connection -= 1;
+        let refused = dispatch(opcode, payload, &fixture, &budgeted).await;
+        assert_eq!(
+            refused.header.status,
+            NativeStatus::TooManyRequests,
+            "{opcode:?}"
+        );
+        assert_eq!(
+            refused.payload, b"native response exceeds the admitted byte limit",
+            "{opcode:?}"
+        );
+    }
+}
 
 #[tokio::test]
 async fn query_completion_rechecks_after_real_store_results_are_encoded() {

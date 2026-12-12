@@ -512,6 +512,7 @@ impl Attempt {
                     bytes: self.file_bytes,
                     unsynced_bytes: 0,
                     checkpoints: take(&mut self.checkpoints),
+                    pending: None,
                     terminal_write_refused: false,
                 }),
             },

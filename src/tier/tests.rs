@@ -8,6 +8,9 @@ use crate::{
     CompressionCohortId, CompressionPlacementId, CompressionTemperature, DictionaryId, TraceId,
 };
 
+#[path = "tests/legacy_catalog.rs"]
+mod legacy_catalog;
+
 static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct TestDirectory {
@@ -182,6 +185,89 @@ fn local_object_store_is_immutable_conditional_and_key_safe() {
 }
 
 #[test]
+fn bounded_catalog_rolls_by_encoded_page_size_and_reopens_all_groups() {
+    let directory = TestDirectory::new("catalog-page-bytes");
+    let artifacts = directory.path.join("artifacts");
+    fs::create_dir_all(&artifacts).expect("artifact directory");
+    let store = LocalObjectStore::open(directory.path.join("objects")).expect("object store opens");
+    let config = tier_config(1_024);
+    let shard = ShardId::new(4);
+    let partitions = [partition()];
+    let mut legacy = TelemetryObjectTier::open(store.clone(), shard, partition(), config)
+        .expect("unbounded writer opens");
+    for sequence in 0..5 {
+        legacy
+            .publish_group(group_source(
+                &artifacts,
+                sequence,
+                10 * sequence,
+                1_000 * (sequence + 1),
+            ))
+            .expect("unbounded writer appends to its page");
+    }
+    assert_eq!(legacy.root().pages.len(), 1);
+    let first_page = legacy.root().pages[0].clone();
+    assert_eq!(first_page.group_count, 5);
+    drop(legacy);
+
+    let page_limit = first_page.page_bytes + 1;
+    let mut work = crate::NativeQueryWorkLimits::for_ram_budget(1024 * 1024, 1);
+    work.max_control_object_bytes = usize::try_from(page_limit).expect("test page fits usize");
+    let startup = CatalogStartup::new(SharedTelemetryObjectStore::from(store), 1)
+        .expect("catalog startup")
+        .with_query_work_limits(Some(work));
+    let open = || {
+        startup
+            .open(shard, &partitions, config)
+            .expect("validate tier configuration")
+            .next()
+            .expect("one partition")
+            .expect("partition opens")
+            .1
+    };
+    let mut tier = open();
+    let source = group_source(&artifacts, 5, 50, 6_000);
+    let manifest = tier
+        .publish_group(source.clone())
+        .expect("byte limit rolls the page");
+    assert_eq!(tier.root().pages.len(), 2);
+    assert_eq!(tier.root().pages[0], first_page);
+    assert_eq!(tier.root().pages[1].group_count, 1);
+    assert_eq!(
+        tier.publish_group(source).expect("retry stays idempotent"),
+        manifest
+    );
+    tier.publish_group(group_source(&artifacts, 6, 60, 7_000))
+        .expect("next group fits the rolled page");
+    assert_eq!(tier.root().pages.len(), 2);
+    assert_eq!(tier.root().pages[1].group_count, 2);
+    drop(tier);
+
+    let tier = open();
+    assert!(
+        tier.root()
+            .pages
+            .iter()
+            .all(|page| page.page_bytes <= page_limit)
+    );
+    let cache = SsdObjectCache::open(directory.path.join("cache"), SsdCacheConfig::default())
+        .expect("control cache opens");
+    let mut sequences = Vec::new();
+    tier.for_each_query_group_block_cached(
+        TierQueryRange::default(),
+        &cache,
+        None,
+        Some(work),
+        |entry, _, _| {
+            sequences.push(entry.group_sequence);
+            Ok(())
+        },
+    )
+    .expect("budgeted reader loads all published groups after reopen");
+    assert_eq!(sequences, (0..7).collect::<Vec<_>>());
+}
+
+#[test]
 fn publication_pages_prune_restart_and_reject_stale_writers() {
     let directory = TestDirectory::new("tier-publication");
     let artifact_directory = directory.path.join("sources");
@@ -303,13 +389,37 @@ fn retired_generation_waits_for_its_last_rust_lease() {
 }
 
 #[derive(Debug, Clone)]
-struct FailDeleteOnceStore {
+struct FaultingStore {
     inner: LocalObjectStore,
-    fail_delete: Arc<AtomicBool>,
+    faults: Arc<StoreFaults>,
 }
 
-impl TelemetryObjectStore for FailDeleteOnceStore {
+#[derive(Debug, Default)]
+struct StoreFaults {
+    fail_delete: AtomicBool,
+    fail_page_put: AtomicBool,
+    reject_current_compare: AtomicBool,
+    lose_current_ack: AtomicBool,
+    fail_current_get_after_compare: AtomicBool,
+    fail_current_get: AtomicBool,
+}
+
+impl FaultingStore {
+    fn open(path: &Path) -> Self {
+        Self {
+            inner: LocalObjectStore::open(path).expect("object store opens"),
+            faults: Arc::new(StoreFaults::default()),
+        }
+    }
+}
+
+impl TelemetryObjectStore for FaultingStore {
     fn put_bytes_if_absent(&self, key: &str, bytes: &[u8]) -> TelemetryResult<ObjectMetadata> {
+        if key.contains("/pages/") && self.faults.fail_page_put.swap(false, Ordering::Relaxed) {
+            return Err(TelemetryError::ObjectStoreUnavailable(
+                "injected page put failure".into(),
+            ));
+        }
         self.inner.put_bytes_if_absent(key, bytes)
     }
 
@@ -318,6 +428,11 @@ impl TelemetryObjectStore for FailDeleteOnceStore {
     }
 
     fn get(&self, key: &str, max_bytes: u64) -> TelemetryResult<Vec<u8>> {
+        if key.ends_with("/CURRENT") && self.faults.fail_current_get.load(Ordering::Relaxed) {
+            return Err(TelemetryError::ObjectStoreUnavailable(
+                "injected CURRENT readback failure".into(),
+            ));
+        }
         self.inner.get(key, max_bytes)
     }
 
@@ -330,7 +445,7 @@ impl TelemetryObjectStore for FailDeleteOnceStore {
     }
 
     fn delete(&self, key: &str) -> TelemetryResult<()> {
-        if !key.ends_with("/PENDING") && self.fail_delete.swap(false, Ordering::Relaxed) {
+        if !key.ends_with("/PENDING") && self.faults.fail_delete.swap(false, Ordering::Relaxed) {
             return Err(TelemetryError::ObjectStore(
                 "injected exact-key delete failure".into(),
             ));
@@ -344,7 +459,31 @@ impl TelemetryObjectStore for FailDeleteOnceStore {
         expected_version: Option<&str>,
         bytes: &[u8],
     ) -> TelemetryResult<ObjectMetadata> {
-        self.inner.compare_and_swap(key, expected_version, bytes)
+        if key.ends_with("/CURRENT")
+            && self
+                .faults
+                .reject_current_compare
+                .swap(false, Ordering::Relaxed)
+        {
+            return self
+                .inner
+                .compare_and_swap(key, Some("obsolete version"), bytes);
+        }
+        let metadata = self.inner.compare_and_swap(key, expected_version, bytes)?;
+        if key.ends_with("/CURRENT") && self.faults.lose_current_ack.swap(false, Ordering::Relaxed)
+        {
+            if self
+                .faults
+                .fail_current_get_after_compare
+                .swap(false, Ordering::Relaxed)
+            {
+                self.faults.fail_current_get.store(true, Ordering::Relaxed);
+            }
+            return Err(TelemetryError::ObjectStoreUnavailable(
+                "injected lost CURRENT acknowledgement".into(),
+            ));
+        }
+        Ok(metadata)
     }
 }
 
@@ -353,10 +492,7 @@ fn selected_root_replays_exact_retirements_after_delete_failure() {
     let directory = TestDirectory::new("tier-retirement-replay");
     let artifacts = directory.path.join("sources");
     fs::create_dir_all(&artifacts).expect("artifact directory is created");
-    let store = FailDeleteOnceStore {
-        inner: LocalObjectStore::open(directory.path.join("objects")).expect("object store opens"),
-        fail_delete: Arc::new(AtomicBool::new(false)),
-    };
+    let store = FaultingStore::open(&directory.path.join("objects"));
     let config = ObjectTierConfig {
         retirement_grace: std::time::Duration::ZERO,
         ..tier_config(2)
@@ -365,7 +501,7 @@ fn selected_root_replays_exact_retirements_after_delete_failure() {
         .expect("tier opens");
     tier.publish_group(group_source(&artifacts, 0, 0, 1_000))
         .expect("first group publishes");
-    store.fail_delete.store(true, Ordering::Relaxed);
+    store.faults.fail_delete.store(true, Ordering::Relaxed);
     assert!(matches!(
         tier.publish_group(group_source(&artifacts, 1, 10, 2_000)),
         Err(TelemetryError::ObjectStore(_))
@@ -376,6 +512,259 @@ fn selected_root_replays_exact_retirements_after_delete_failure() {
         .expect("selected root replays its exact retirement set");
     assert_eq!(recovered.root().generation, 2);
     assert_eq!(recovered.pending_retired_objects(), 0);
+}
+
+#[test]
+fn publication_and_retention_adopt_current_after_lost_acknowledgement() {
+    let directory = TestDirectory::new("tier-current-lost-ack");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory is created");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let shard = ShardId::new(4);
+    let config = tier_config(2);
+    let mut tier =
+        TelemetryObjectTier::open(store.clone(), shard, partition(), config).expect("tier opens");
+    tier.publish_group(group_source(&artifacts, 0, 0, 1_000))
+        .expect("seed group publishes");
+
+    store.faults.lose_current_ack.store(true, Ordering::Relaxed);
+    tier.publish_group(group_source(&artifacts, 1, 10, 2_000))
+        .expect("publication adopts the selected candidate");
+    assert_eq!(tier.root().generation, 2);
+    assert!(
+        store
+            .head(&tier.pending_key())
+            .expect("PENDING head")
+            .is_none()
+    );
+
+    store.faults.lose_current_ack.store(true, Ordering::Relaxed);
+    let report = tier
+        .retain_since_timestamp(1_500)
+        .expect("retention adopts the selected candidate");
+    assert_eq!(report.retired_groups, 1);
+    assert_eq!(tier.root().generation, 3);
+    assert!(
+        store
+            .head(&tier.pending_key())
+            .expect("PENDING head")
+            .is_none()
+    );
+    drop(tier);
+
+    let recovered = TelemetryObjectTier::open(store, shard, partition(), config)
+        .expect("reopen verifies the selected retention root");
+    let groups = recovered
+        .candidate_groups(TierQueryRange::default())
+        .expect("read selected groups");
+    assert_eq!(groups.len(), 1);
+    let manifest = recovered
+        .load_group(&groups[0])
+        .expect("load retained manifest");
+    assert_eq!(manifest.group_sequence, 1);
+    let index = manifest
+        .artifact(TierArtifactKind::QueryIndex)
+        .expect("retained index");
+    assert_eq!(
+        recovered
+            .read_artifact(index, 1_024)
+            .expect("read retained index"),
+        b"query-index-1"
+    );
+}
+
+#[test]
+fn unconfirmed_current_preserves_candidate_objects_for_reopen() {
+    let directory = TestDirectory::new("tier-current-unconfirmed");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory is created");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let shard = ShardId::new(4);
+    let config = tier_config(2);
+    let mut tier =
+        TelemetryObjectTier::open(store.clone(), shard, partition(), config).expect("tier opens");
+    let pending = tier.pending_key();
+    store.faults.lose_current_ack.store(true, Ordering::Relaxed);
+    store.faults.fail_current_get.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        tier.publish_group(group_source(&artifacts, 0, 0, 1_000)),
+        Err(TelemetryError::ObjectStoreUnavailable(message)) if message == "injected lost CURRENT acknowledgement"
+    ));
+    assert_eq!(tier.root().generation, 0);
+    let transaction: CatalogTransaction = decode_json(
+        &store
+            .get(&pending, config.max_control_object_bytes)
+            .expect("PENDING still exists"),
+        "PENDING",
+    )
+    .expect("decode pending transaction");
+    for key in transaction.owned_objects {
+        assert!(store.head(&key).expect("candidate object head").is_some());
+    }
+    drop(tier);
+
+    store
+        .faults
+        .fail_current_get
+        .store(false, Ordering::Relaxed);
+    let recovered = TelemetryObjectTier::open(store.clone(), shard, partition(), config)
+        .expect("startup recognizes the committed PENDING");
+    assert_eq!(recovered.root().generation, 1);
+    assert!(store.head(&pending).expect("PENDING head").is_none());
+    let groups = recovered
+        .candidate_groups(TierQueryRange::default())
+        .expect("read selected groups");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        recovered
+            .load_group(&groups[0])
+            .expect("read selected manifest")
+            .group_sequence,
+        0
+    );
+}
+
+#[test]
+fn unconfirmed_current_can_resume_in_place_with_existing_read_leases() {
+    let directory = TestDirectory::new("tier-current-resume");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory is created");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let shard = ShardId::new(4);
+    let config = ObjectTierConfig {
+        retirement_grace: std::time::Duration::ZERO,
+        ..tier_config(2)
+    };
+    let mut tier =
+        TelemetryObjectTier::open(store.clone(), shard, partition(), config).expect("tier opens");
+    tier.publish_group(group_source(&artifacts, 0, 0, 1_000))
+        .expect("seed group publishes");
+    let old_root = tier.current_root_key.clone().expect("seed root key");
+    let old_page = tier.root().pages[0].page_key.clone();
+    let old_lease = tier.catalog_lease();
+    let second = group_source(&artifacts, 1, 10, 2_000);
+
+    store.faults.lose_current_ack.store(true, Ordering::Relaxed);
+    store.faults.fail_current_get.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        tier.publish_group(second.clone()),
+        Err(TelemetryError::ObjectStoreUnavailable(_))
+    ));
+    assert_eq!(tier.root().generation, 1);
+
+    store
+        .faults
+        .fail_current_get
+        .store(false, Ordering::Relaxed);
+    assert_eq!(
+        tier.publish_group(second)
+            .expect("same writer retries the selected group")
+            .group_sequence,
+        1
+    );
+    assert_eq!(tier.root().generation, 2);
+    assert_eq!(old_lease.root().generation, 1);
+    tier.reclaim_retired_objects()
+        .expect("local lease keeps old objects");
+    assert!(store.head(&old_root).expect("old root head").is_some());
+    assert!(store.head(&old_page).expect("old page head").is_some());
+
+    drop(old_lease);
+    tier.reclaim_retired_objects()
+        .expect("retired objects release with lease");
+    assert!(store.head(&old_root).expect("old root head").is_none());
+    assert!(store.head(&old_page).expect("old page head").is_none());
+    assert!(
+        store
+            .head(&tier.pending_key())
+            .expect("prior PENDING head")
+            .is_some()
+    );
+    tier.publish_group(group_source(&artifacts, 2, 20, 3_000))
+        .expect("same writer publishes the next group");
+    assert_eq!(tier.root().generation, 3);
+    assert!(
+        store
+            .head(&tier.pending_key())
+            .expect("new PENDING head")
+            .is_none()
+    );
+    let groups = tier
+        .candidate_groups(TierQueryRange::default())
+        .expect("read every selected group");
+    assert_eq!(
+        groups
+            .iter()
+            .map(|group| group.group_sequence)
+            .collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+}
+
+#[test]
+fn unconfirmed_writer_does_not_adopt_another_writers_selected_root() {
+    let directory = TestDirectory::new("tier-current-foreign-selection");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory is created");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let shard = ShardId::new(4);
+    let config = tier_config(2);
+    let mut first = TelemetryObjectTier::open(store.clone(), shard, partition(), config)
+        .expect("first writer opens");
+    let source = group_source(&artifacts, 0, 0, 1_000);
+    store.faults.lose_current_ack.store(true, Ordering::Relaxed);
+    store.faults.fail_current_get.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        first.publish_group(source.clone()),
+        Err(TelemetryError::ObjectStoreUnavailable(_))
+    ));
+    store
+        .faults
+        .fail_current_get
+        .store(false, Ordering::Relaxed);
+
+    let mut second = TelemetryObjectTier::open(store, shard, partition(), config)
+        .expect("replacement opens the selected root");
+    second
+        .publish_group(group_source(&artifacts, 1, 10, 2_000))
+        .expect("replacement advances CURRENT");
+    assert!(matches!(
+        first.publish_group(source),
+        Err(TelemetryError::StaleCatalog { .. })
+    ));
+    assert_eq!(first.root().generation, 0);
+    assert_eq!(second.root().generation, 2);
+}
+
+#[test]
+fn pre_current_stage_failure_cleans_up_but_failed_current_compare_keeps_pending() {
+    let directory = TestDirectory::new("tier-current-stage-failure");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory is created");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let mut tier =
+        TelemetryObjectTier::open(store.clone(), ShardId::new(4), partition(), tier_config(2))
+            .expect("tier opens");
+    let source = group_source(&artifacts, 0, 0, 1_000);
+    let pending = tier.pending_key();
+    store.faults.fail_page_put.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        tier.publish_group(source.clone()),
+        Err(TelemetryError::ObjectStoreUnavailable(_))
+    ));
+    assert!(store.head(&pending).expect("PENDING head").is_none());
+    assert_eq!(tier.root().generation, 0);
+
+    store
+        .faults
+        .reject_current_compare
+        .store(true, Ordering::Relaxed);
+    assert!(matches!(
+        tier.publish_group(source),
+        Err(TelemetryError::StaleCatalog { .. })
+    ));
+    assert!(store.head(&pending).expect("PENDING head").is_some());
+    assert_eq!(tier.root().generation, 0);
 }
 
 #[test]
@@ -472,7 +861,7 @@ fn startup_preserves_every_key_owned_by_an_active_writer_lease() {
             partition(),
             tier_config(2)
         ),
-        Err(TelemetryError::ObjectStore(message))
+        Err(TelemetryError::ObjectStoreUnavailable(message))
             if message.contains("active writer lease")
     ));
     assert!(store.head(&payload).expect("payload head").is_some());
@@ -603,6 +992,345 @@ fn startup_catalog_probes_preserve_transaction_selected_after_probe() {
             .expect("PENDING is cleared")
             .is_none()
     );
+}
+
+#[test]
+fn populated_catalogs_share_the_startup_recovery_allowance() {
+    let directory = TestDirectory::new("tier-startup-recovery-allowance");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory");
+    let store = LocalObjectStore::open(directory.path.join("objects")).expect("object store");
+    let shard = ShardId::new(0);
+    let partitions = [
+        TopicPartition::new(TopicId::new(91), LogicalPartitionId::new(2)),
+        partition(),
+    ];
+    let config = tier_config(2);
+    let expected = partitions.map(|partition| {
+        let mut writer = TelemetryObjectTier::open(store.clone(), shard, partition, config)
+            .expect("open an empty catalog");
+        let source = group_source(&artifacts, 0, 0, 1_000);
+        let payload = source
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == TierArtifactKind::PayloadPack)
+            .expect("fixture payload");
+        let expected_payload = vec![partition.partition_id.get() as u8; 32];
+        write_test_file(&payload.path, &expected_payload);
+        writer
+            .publish_group(source)
+            .expect("publish the root and its group");
+        (writer.root().clone(), expected_payload)
+    });
+    let recover = |partitions_to_open: &[TopicPartition], bytes| {
+        let startup = CatalogStartup::new(store.clone().into(), partitions.len())?
+            .with_recovery_limit(bytes, partitions.len())?;
+        let mut catalogs = Vec::new();
+        for partition in partitions_to_open {
+            for opened in startup.open(shard, std::slice::from_ref(partition), config)? {
+                catalogs.push(opened?);
+            }
+        }
+        Ok::<_, TelemetryError>(catalogs)
+    };
+    // Find the single-root boundary using the real catalog reader so the proof
+    // is independent of compiler-specific Rust layouts and allocator rounding.
+    let mut lower = 0;
+    let mut upper = 64 * 1024;
+    for partition in &partitions {
+        assert!(recover(std::slice::from_ref(partition), upper).is_ok());
+    }
+    while upper - lower > 1 {
+        let middle = (upper + lower) / 2;
+        if partitions
+            .iter()
+            .all(|partition| recover(std::slice::from_ref(partition), middle).is_ok())
+        {
+            upper = middle;
+        } else {
+            lower = middle;
+        }
+    }
+    for partition in &partitions {
+        assert!(recover(std::slice::from_ref(partition), upper).is_ok());
+    }
+    let error =
+        recover(&partitions, upper).expect_err("both populated roots exceed this allowance");
+    assert!(
+        matches!(error, TelemetryError::InvalidConfiguration(message)
+        if message.contains("catalog startup recovery allowance"))
+    );
+
+    let catalogs = recover(&partitions, 64 * 1024).expect("both catalogs fit a larger allowance");
+    for ((partition, catalog), (root, payload)) in catalogs.into_iter().zip(expected) {
+        assert_eq!(catalog.root(), &root);
+        assert_eq!(catalog.partition, partition);
+        let selected = catalog
+            .latest_group()
+            .expect("catalog page")
+            .expect("published group");
+        let manifest = catalog.load_group(&selected).expect("published manifest");
+        let artifact = manifest
+            .artifact(TierArtifactKind::PayloadPack)
+            .expect("published payload");
+        assert_eq!(
+            catalog
+                .read_artifact(artifact, 32)
+                .expect("exact payload readback"),
+            payload
+        );
+    }
+}
+
+#[test]
+fn catalog_publication_preserves_same_cap_restart_across_partitions() {
+    let shard = ShardId::new(0);
+    let partitions = [
+        partition(),
+        TopicPartition::new(TopicId::new(91), LogicalPartitionId::new(4)),
+    ];
+    let config = tier_config(2);
+    let open = |store: &LocalObjectStore, bytes| {
+        let startup = CatalogStartup::new(store.clone().into(), partitions.len())?
+            .with_recovery_limit(bytes, partitions.len())?;
+        startup
+            .open(shard, &partitions, config)?
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let publish_first = |directory: &Path, bytes| {
+        let store = LocalObjectStore::open(directory.join("objects"))?;
+        let mut catalogs = open(&store, bytes)?;
+        catalogs[0]
+            .1
+            .publish_group(group_source(directory, 0, 0, 1_000))?;
+        Ok::<_, TelemetryError>((store, catalogs))
+    };
+
+    // Find the first real publication boundary for this platform. A second
+    // catalog has an independently valid group and the same shape.
+    let mut lower = 0;
+    let mut allowance = 64 * 1024;
+    while allowance - lower > 1 {
+        let middle = (allowance + lower) / 2;
+        let trial = TestDirectory::new("tier-publication-restart-trial");
+        if publish_first(&trial.path, middle).is_ok() {
+            allowance = middle;
+        } else {
+            lower = middle;
+        }
+    }
+    let directory = TestDirectory::new("tier-publication-restart");
+    let (store, mut catalogs) = publish_first(&directory.path, allowance)
+        .expect("first catalog fits the shared restart allowance");
+    let later = &mut catalogs[1].1;
+    let error = later
+        .publish_group(group_source(&directory.path, 0, 0, 1_000))
+        .expect_err("same-sized second root would exceed the shared allowance");
+    assert!(
+        matches!(error, TelemetryError::ObjectStoreUnavailable(message)
+        if message.contains("restart allowance"))
+    );
+    assert!(
+        store
+            .head(&later.pending_key())
+            .expect("read second PENDING")
+            .is_none()
+    );
+    assert!(later.root().latest_checkpoint.is_none());
+    drop(catalogs);
+
+    let reopened =
+        open(&store, allowance).expect("older selection reopens with the same allowance");
+    assert!(reopened[1].1.root().latest_checkpoint.is_none());
+    let tier = &reopened[0].1;
+    let entry = tier
+        .latest_group()
+        .expect("selected page")
+        .expect("first group");
+    let manifest = tier.load_group(&entry).expect("selected group manifest");
+    let payload = manifest
+        .artifact(TierArtifactKind::PayloadPack)
+        .expect("selected artifact");
+    assert_eq!(
+        tier.read_artifact(payload, 32).expect("exact readback"),
+        vec![0; 32]
+    );
+}
+
+#[test]
+fn checkpoint_only_progress_reopens_and_survives_retention_until_next_group() {
+    let directory = TestDirectory::new("tier-checkpoint-only");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory is created");
+    let store = SharedTelemetryObjectStore::from(
+        LocalObjectStore::open(directory.path.join("objects")).expect("object store opens"),
+    );
+    let shard = ShardId::new(4);
+    let config = tier_config(2);
+    let checkpoint = TierCheckpoint {
+        next_placement_sequence: 3,
+        next_offset: 21,
+    };
+    let mut tier =
+        TelemetryObjectTier::open(store.clone(), shard, partition(), config).expect("tier opens");
+    assert!(tier.advance_checkpoint_only(checkpoint).is_err());
+    assert_eq!(tier.durable_checkpoint(), None);
+    tier.publish_group(group_source(&artifacts, 0, 0, 1_000))
+        .expect("first group publishes");
+    tier.publish_group(group_source(&artifacts, 1, 10, 2_000))
+        .expect("second group publishes");
+    let old_frontier = tier.durable_checkpoint();
+    let old_root = tier.catalog_lease();
+    let key = format!("{}/CURRENT", tier.namespace);
+    let pointer: CatalogPointer = decode_json(
+        &store.get(&key, POINTER_READ_LIMIT).expect("old CURRENT"),
+        "CURRENT",
+    )
+    .expect("legacy pointer");
+    let old_stats = store.stats();
+    tier.advance_checkpoint_only(checkpoint)
+        .expect("advance frontier");
+    tier.advance_checkpoint_only(checkpoint)
+        .expect("retry is idempotent");
+    let stats = store.stats();
+    assert_eq!(stats.put_requests, old_stats.put_requests);
+    assert_eq!(stats.delete_requests, old_stats.delete_requests);
+    assert_eq!(stats.compare_and_swaps, old_stats.compare_and_swaps + 1);
+    assert_eq!(tier.root().generation, old_root.root().generation);
+    assert_eq!(tier.root().latest_checkpoint, old_frontier);
+    assert_eq!(tier.durable_checkpoint(), Some(checkpoint));
+    assert!(
+        store
+            .head(&tier.pending_key())
+            .expect("PENDING check")
+            .is_none()
+    );
+    let current = store.get(&key, POINTER_READ_LIMIT).expect("new CURRENT");
+    assert_eq!(
+        decode_json::<CatalogPointer>(&current, "CURRENT").expect("legacy pointer reads"),
+        pointer
+    );
+
+    let mut reopened = TelemetryObjectTier::open(store.clone(), shard, partition(), config)
+        .expect("checkpoint-only catalog reopens");
+    assert_eq!(reopened.durable_checkpoint(), Some(checkpoint));
+    assert_eq!(
+        reopened
+            .retain_since_timestamp(1_500)
+            .expect("retention works")
+            .retired_groups,
+        1
+    );
+    let mut reopened = TelemetryObjectTier::open(store.clone(), shard, partition(), config)
+        .expect("retained catalog reopens");
+    assert_eq!(reopened.durable_checkpoint(), Some(checkpoint));
+    assert_eq!(reopened.root().latest_checkpoint, old_frontier);
+
+    let incompatible = group_source(&artifacts, 2, 20, 3_000);
+    assert!(reopened.publish_group(incompatible).is_err());
+    let mut next = group_source(&artifacts, 2, 21, 3_000);
+    next.checkpoint.next_placement_sequence = 4;
+    let next_checkpoint = next.checkpoint;
+    reopened
+        .publish_group(next)
+        .expect("next immutable group publishes");
+    assert_eq!(reopened.durable_checkpoint(), Some(next_checkpoint));
+    let new_selection: CatalogSelection = decode_json(
+        &store
+            .get(&key, POINTER_READ_LIMIT)
+            .expect("new group CURRENT"),
+        "CURRENT",
+    )
+    .expect("read new selection");
+    assert_eq!(new_selection.checkpoint_override, None);
+}
+
+#[test]
+fn checkpoint_only_recovers_exact_old_and_new_current_without_pending() {
+    let directory = TestDirectory::new("tier-checkpoint-only-retry");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory is created");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let shard = ShardId::new(4);
+    let config = tier_config(2);
+    let mut tier =
+        TelemetryObjectTier::open(store.clone(), shard, partition(), config).expect("tier opens");
+    let seed = tier
+        .publish_group(group_source(&artifacts, 0, 0, 1_000))
+        .expect("root exists")
+        .checkpoint;
+
+    let retry = TierCheckpoint {
+        next_placement_sequence: 2,
+        next_offset: 11,
+    };
+    store
+        .faults
+        .reject_current_compare
+        .store(true, Ordering::Relaxed);
+    assert!(tier.advance_checkpoint_only(retry).is_err());
+    assert_eq!(tier.durable_checkpoint(), Some(seed));
+    assert!(
+        store
+            .head(&tier.pending_key())
+            .expect("PENDING head")
+            .is_none()
+    );
+    tier.advance_checkpoint_only(retry)
+        .expect("old CURRENT allows exact retry");
+    assert_eq!(tier.durable_checkpoint(), Some(retry));
+
+    let late = TierCheckpoint {
+        next_placement_sequence: 3,
+        next_offset: 12,
+    };
+    store.faults.lose_current_ack.store(true, Ordering::Relaxed);
+    store
+        .faults
+        .fail_current_get_after_compare
+        .store(true, Ordering::Relaxed);
+    assert!(tier.advance_checkpoint_only(late).is_err());
+    assert_eq!(tier.durable_checkpoint(), Some(retry));
+    store
+        .faults
+        .fail_current_get
+        .store(false, Ordering::Relaxed);
+
+    let mut successor = TelemetryObjectTier::open(store.clone(), shard, partition(), config)
+        .expect("startup sees the late committed frontier");
+    assert_eq!(successor.durable_checkpoint(), Some(late));
+    tier.advance_checkpoint_only(late)
+        .expect("same writer adopts the exact selected bytes");
+    assert_eq!(tier.durable_checkpoint(), Some(late));
+    assert!(
+        store
+            .head(&tier.pending_key())
+            .expect("PENDING head")
+            .is_none()
+    );
+
+    let rejected = TierCheckpoint {
+        next_placement_sequence: 4,
+        next_offset: 13,
+    };
+    store
+        .faults
+        .reject_current_compare
+        .store(true, Ordering::Relaxed);
+    assert!(tier.advance_checkpoint_only(rejected).is_err());
+    let foreign = TierCheckpoint {
+        next_placement_sequence: 5,
+        next_offset: 14,
+    };
+    successor
+        .advance_checkpoint_only(foreign)
+        .expect("successor wins CURRENT");
+    assert!(matches!(
+        tier.advance_checkpoint_only(rejected),
+        Err(TelemetryError::StaleCatalog { .. })
+    ));
+    assert_eq!(tier.durable_checkpoint(), Some(late));
+    assert_eq!(successor.durable_checkpoint(), Some(foreign));
 }
 
 #[test]

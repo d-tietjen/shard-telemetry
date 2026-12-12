@@ -22,13 +22,18 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::loki_api::LokiApiError;
-use crate::native_protocol::{NativeEncodedPartitionAppend, encode_native_log_query_matches};
+use crate::native_protocol::{
+    NativeEncodedPartitionAppend, NativeResponseEncodingError, encode_native_log_query_matches,
+    encode_native_log_query_matches_with_limit, encode_native_log_query_result_with_limit,
+    encode_native_metric_query_result_with_limit, encode_native_trace_query_result_with_limit,
+};
+use crate::production::{ReadAdmission, ReadExecutionError};
 use crate::{
     DurableTelemetryStore, MAX_NATIVE_FRAME_BYTES, NATIVE_FRAME_HEADER_BYTES, NativeCapabilities,
     NativeFrame, NativeFrameHeader, NativeOpcode, NativeStatus, NativeTelemetryBatch,
     ProductionRuntime, ServiceState, decode_native_metric_query, decode_native_query,
-    decode_native_trace_query, encode_native_capabilities, encode_native_log_query_result,
-    encode_native_metric_query_result, encode_native_trace_query_result, is_native_telemetry_batch,
+    decode_native_trace_query, encode_native_capabilities, encode_native_metric_query_result,
+    encode_native_trace_query_result, is_native_telemetry_batch,
 };
 
 enum ValidatedNativeAppend {
@@ -91,16 +96,22 @@ pub struct NativeServerConfig {
     /// Largest accepted payload, bounded by [`MAX_NATIVE_FRAME_BYTES`].
     pub max_frame_bytes: usize,
     /// Maximum requests executing concurrently on one connection.
+    /// With a production read budget, a separate slot admits one read.
     pub max_in_flight_per_connection: usize,
     /// Maximum response bytes queued or being written for one connection.
+    /// With a production read budget, the write pool and the separate read
+    /// response each use this as their ceiling.
     pub max_outbound_bytes_per_connection: usize,
     /// Maximum response bytes reserved across every native connection.
+    /// With a production read budget, this pool serves writes and control
+    /// traffic. Read responses remain charged to their read admission.
     pub max_outbound_bytes_total: usize,
     /// Maximum request payload bytes buffered across every native connection.
     ///
     /// A reservation is acquired before allocating a frame body and retained
     /// until request dispatch completes. This prevents many valid, large
     /// frames from turning into unbounded process memory use.
+    /// With a production read budget, reads use their own admission.
     pub max_inbound_bytes_total: usize,
     /// Deadline for one complete native response write.
     pub write_timeout: std::time::Duration,
@@ -197,6 +208,28 @@ impl NativeServerConfig {
 /// count against the same limits.
 struct QueuedNativeResponse {
     frame: NativeFrame,
-    _connection_bytes: OwnedSemaphorePermit,
-    _global_bytes: OwnedSemaphorePermit,
+    _reservation: NativeResponseReservation,
+}
+
+enum NativeResponseReservation {
+    Transport {
+        _connection_bytes: OwnedSemaphorePermit,
+        _global_bytes: OwnedSemaphorePermit,
+    },
+    Read {
+        _lease: Option<BudgetedNativeRead>,
+    },
+}
+
+struct BudgetedNativeRead {
+    admission: Arc<ReadAdmission>,
+    _connection_slot: OwnedSemaphorePermit,
+    max_response_bytes: usize,
+}
+
+impl BudgetedNativeRead {
+    fn response_payload_limit(&self) -> usize {
+        self.max_response_bytes
+            .saturating_sub(NATIVE_FRAME_HEADER_BYTES)
+    }
 }

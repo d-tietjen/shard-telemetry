@@ -115,6 +115,8 @@ pub enum TelemetryError {
     },
     /// An object-store operation failed.
     ObjectStore(String),
+    /// A provider request or write reservation could not complete and can be retried.
+    ObjectStoreUnavailable(String),
     /// Tier metadata or immutable object contents failed validation.
     CorruptTier(String),
     /// A conditional catalog publication observed a different current root.
@@ -242,7 +244,7 @@ impl fmt::Display for TelemetryError {
                 formatter,
                 "sink journal requires {bytes} bytes, exceeding capacity {capacity}"
             ),
-            Self::ObjectStore(message) => {
+            Self::ObjectStore(message) | Self::ObjectStoreUnavailable(message) => {
                 write!(formatter, "object-store operation failed: {message}")
             }
             Self::CorruptTier(message) => {

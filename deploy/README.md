@@ -26,6 +26,14 @@ requires `Authorization: Bearer <token>`. Stop the unit normally so SIGTERM can
 drain admission, publish compressed catalogs, reclaim covered source packs,
 and synchronize the final checkpoint.
 
+Set `--max-ram-bytes` to opt into standalone memory admission. The server
+reserves storage-engine and catalog-recovery allowances before binding, with
+separate allowances for ingest, queries, and S3 publication. Select a value
+that funds the configured topology and at least one publication when using
+S3. The startup diagnostic reports how the configured bytes are assigned.
+This is a budget for managed telemetry work. The service environment also
+owns the process limit and any memory used outside those allowances.
+
 ## S3
 
 Replace `--object-store-directory` with, for example:

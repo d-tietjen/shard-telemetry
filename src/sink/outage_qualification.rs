@@ -19,6 +19,346 @@ use shard_stream_core::{LogicalOffset, LogicalPartitionId};
 use crate::{LocalObjectStore, ObjectMetadata, OtlpTelemetryDecoder, TelemetryObjectStore};
 
 #[test]
+fn full_journal_forces_publication_of_previous_trace_frontiers() {
+    const RECOVERY_BYTES: usize = 128 * 1024;
+    const MAX_APPEND_BYTES: usize = 4 * 1024;
+    let directory = TempDir::new("bounded-journal-publication");
+    let shard = ShardId::new(0);
+    let partition = TopicPartition::new(crate::TRACES_TOPIC_ID, LogicalPartitionId::new(0));
+    let object_store = Arc::new(UnavailableImmutableStore {
+        local: LocalObjectStore::open(directory.0.join("objects")).expect("real local tier"),
+        unavailable: AtomicBool::new(true),
+        failed_puts: AtomicUsize::new(0),
+    });
+    let config = OtlpSinkConfig {
+        state_directory: Some(directory.0.join("journal")),
+        object_tier: Some(SinkObjectTierConfig {
+            store: SharedTelemetryObjectStore::new(object_store.clone()),
+            spool_directory: directory.0.join("spool"),
+            control_cache_directory: directory.0.join("control"),
+            payload_cache_directory: directory.0.join("payload"),
+            partitions: vec![partition],
+            tier: ObjectTierConfig::default(),
+            control_cache: SsdCacheConfig::default(),
+            payload_cache: SsdCacheConfig::default(),
+            warm_local_cache_on_publish: false,
+        }),
+        ..OtlpSinkConfig::default()
+    };
+    let open = || {
+        TelemetrySinkFactory::new_with_catalog_recovery_limit(
+            [shard],
+            config.clone(),
+            RECOVERY_BYTES,
+            MAX_APPEND_BYTES,
+        )
+    };
+    let mut checkpoint = DurableSinkCheckpoint::initial(partition);
+    let unique_count;
+    {
+        let factory = open().expect("bounded real sink");
+        let service = factory.service();
+        service
+            .certify_checkpoint_affinity(NonZeroU32::MIN, BTreeSet::from([partition.topic_id]))
+            .expect("single-owner trace partition is certified");
+        let sink = factory.open_shard(shard).expect("real owner");
+        let mut blocked = None;
+        for ordinal in 0..64 {
+            let (append, expected, next) = bounded_signal_append(partition, checkpoint, ordinal);
+            factory
+                .validate_append(&append.payload, append.reservation.record_count)
+                .expect("trace fits restart policy");
+            match sink.apply(expected, std::slice::from_ref(&append), next) {
+                Ok(DurableSinkApply::Applied) => checkpoint = next,
+                Err(shard_stream_engine::EngineError::DurableSinkUnavailable(_)) => {
+                    blocked = Some((append, expected, next));
+                    break;
+                }
+                other => panic!("unexpected journal outcome {other:?}"),
+            }
+        }
+        let (append, expected, next) = blocked.expect("journal pressure triggers immutable PUT");
+        assert!(checkpoint.next_offset.get() > 1);
+        assert!(object_store.failed_puts.load(Ordering::Relaxed) > 0);
+        assert_eq!(
+            factory.load_checkpoint(partition).expect("index frontier"),
+            Some(expected)
+        );
+        assert!(
+            sink.apply(expected, std::slice::from_ref(&append), next)
+                .is_err()
+        );
+        object_store.unavailable.store(false, Ordering::Release);
+        assert!(matches!(
+            sink.apply(expected, &[append], next)
+                .expect("writer resumes"),
+            DurableSinkApply::Applied
+        ));
+        checkpoint = next;
+        service.flush_object_tier().expect("flush final trace");
+        unique_count = checkpoint.next_offset.get() as usize;
+        let repeated = checkpoint.next_offset.get() - 1;
+        // These requests use distinct source offsets and identical spans.
+        // They take journal space while producing no new block to publish.
+        for _ in 0..32 {
+            let (append, expected, next) = bounded_signal_append(partition, checkpoint, repeated);
+            assert!(matches!(
+                sink.apply(expected, &[append], next)
+                    .expect("duplicate-only journal resumes"),
+                DurableSinkApply::Applied
+            ));
+            checkpoint = next;
+        }
+        assert_eq!(
+            service
+                .flush_object_tier()
+                .expect("flush duplicate frontier"),
+            0
+        );
+    }
+    let factory = open().expect("same-cap restart");
+    let service = factory.service();
+    let _sink = factory.open_shard(shard).expect("reopened owner");
+    assert_eq!(
+        factory
+            .load_checkpoint(partition)
+            .expect("reopened frontier"),
+        Some(checkpoint)
+    );
+    let spans = service
+        .query_traces(&TraceQuery {
+            tenant: Arc::from("tenant-a"),
+            partition: Some(partition),
+            limit: unique_count + 1,
+            ..TraceQuery::default()
+        })
+        .expect("exact trace readback");
+    assert_eq!(spans.len(), unique_count);
+    for (offset, span) in spans.iter().enumerate() {
+        assert_eq!(span.record_ref.offset.get(), offset as u64);
+        assert_eq!(span.name.as_ref(), format!("bounded-publication-{offset}"));
+    }
+}
+
+#[test]
+fn rotating_signal_cannot_select_another_owners_unpublished_frontier() {
+    let directory = TempDir::new("rotating-trace-checkpoint");
+    let first_owner = ShardId::new(0);
+    let second_owner = ShardId::new(1);
+    let shard_count = NonZeroU32::new(2).expect("two owners");
+    let partition = TopicPartition::new(crate::TRACES_TOPIC_ID, LogicalPartitionId::new(0));
+    let object_store =
+        LocalObjectStore::open(directory.0.join("objects")).expect("local object tier");
+    let tier_config = ObjectTierConfig::default();
+    let config = OtlpSinkConfig {
+        object_tier: Some(SinkObjectTierConfig {
+            store: SharedTelemetryObjectStore::from(object_store.clone()),
+            spool_directory: directory.0.join("spool"),
+            control_cache_directory: directory.0.join("control"),
+            payload_cache_directory: directory.0.join("payload"),
+            partitions: vec![partition],
+            tier: tier_config,
+            control_cache: SsdCacheConfig::default(),
+            payload_cache: SsdCacheConfig::default(),
+            warm_local_cache_on_publish: false,
+        }),
+        ..OtlpSinkConfig::default()
+    };
+    let (first, initial, selected) =
+        bounded_signal_append(partition, DurableSinkCheckpoint::initial(partition), 0);
+    let (mut second, previous, applied) = bounded_signal_append(partition, selected, 1);
+    second.physical_shard_id = second_owner;
+    second.reservation.placement.virtual_lane_id =
+        shard_stream_core::VirtualLaneId::new(second_owner.get());
+    {
+        let factory = TelemetrySinkFactory::new([first_owner, second_owner], config.clone())
+            .expect("rotating trace fixture opens");
+        let service = factory.service();
+        service
+            .certify_checkpoint_affinity(shard_count, BTreeSet::new())
+            .expect("the rotating topic has no verified owner");
+        let first_sink = factory.open_shard(first_owner).expect("first owner opens");
+        let second_sink = factory
+            .open_shard(second_owner)
+            .expect("second owner opens");
+        assert_eq!(
+            first_sink
+                .apply(initial, &[first], selected)
+                .expect("first trace indexes"),
+            DurableSinkApply::Applied
+        );
+        assert_eq!(
+            service.flush_object_tier().expect("first owner publishes"),
+            1
+        );
+        assert_eq!(
+            second_sink
+                .apply(previous, std::slice::from_ref(&second), applied)
+                .expect("second trace indexes without publishing"),
+            DurableSinkApply::Applied
+        );
+
+        // Only the first owner finishes this flush. The newer global applied
+        // checkpoint belongs to the second owner's still-unpublished payload.
+        let sender = service
+            .worker_sender(first_owner)
+            .expect("first owner is registered");
+        let (response, receiver) = sync_channel(1);
+        assert!(sender.send(SinkCommand::Flush { response }).is_ok());
+        assert_eq!(
+            receiver
+                .recv()
+                .expect("owner replied")
+                .expect("owner flushes"),
+            0
+        );
+
+        let first_tier =
+            TelemetryObjectTier::open(object_store.clone(), first_owner, partition, tier_config)
+                .expect("read selected first owner");
+        let second_tier =
+            TelemetryObjectTier::open(object_store.clone(), second_owner, partition, tier_config)
+                .expect("read second owner");
+        assert_eq!(
+            first_tier
+                .durable_checkpoint()
+                .expect("first root remains selected")
+                .next_offset,
+            selected.next_offset.get()
+        );
+        assert_eq!(second_tier.durable_checkpoint(), None);
+    }
+
+    let factory = TelemetrySinkFactory::new([first_owner, second_owner], config)
+        .expect("reopen rotating trace catalogs");
+    assert_eq!(
+        factory
+            .load_checkpoint(partition)
+            .expect("read recovered checkpoint"),
+        Some(selected)
+    );
+    let _first_sink = factory
+        .open_shard(first_owner)
+        .expect("first owner reopens");
+    let second_sink = factory
+        .open_shard(second_owner)
+        .expect("second owner reopens");
+    assert_eq!(
+        second_sink
+            .apply(previous, &[second], applied)
+            .expect("source tail can replay"),
+        DurableSinkApply::Applied
+    );
+    let service = factory.service();
+    assert_eq!(
+        service
+            .flush_object_tier()
+            .expect("actual payload still publishes"),
+        1
+    );
+    let mut spans = service
+        .query_traces(&TraceQuery {
+            tenant: Arc::from("tenant-a"),
+            limit: 3,
+            ..TraceQuery::default()
+        })
+        .expect("read both rotating owners");
+    spans.sort_unstable_by_key(|span| span.record_ref.offset);
+    assert_eq!(spans.len(), 2);
+    for (offset, span) in spans.iter().enumerate() {
+        assert_eq!(span.record_ref.offset.get(), offset as u64);
+        assert_eq!(span.name.as_ref(), format!("bounded-publication-{offset}"));
+    }
+}
+
+#[test]
+fn uncovered_same_time_traces_replay_with_the_live_sealing_cadence() {
+    const ROWS: u64 = 36;
+    let directory = TempDir::new("journal-same-time-traces");
+    let shard = ShardId::new(0);
+    let trace = TopicPartition::new(crate::TRACES_TOPIC_ID, LogicalPartitionId::new(0));
+    let metrics = TopicPartition::new(crate::METRICS_TOPIC_ID, LogicalPartitionId::new(0));
+    let object_store = Arc::new(UnavailableImmutableStore {
+        local: LocalObjectStore::open(directory.0.join("objects")).expect("local tier"),
+        unavailable: AtomicBool::new(true),
+        failed_puts: AtomicUsize::new(0),
+    });
+    let resident = crate::NativeResidentLimits::for_ram_budget(1024 * 1024, 1, 1, 1);
+    let mut signals = ShardTelemetryConfig::default();
+    for signal in [&mut signals.traces, &mut signals.metrics] {
+        signal.logical_partitions = NonZeroU16::MIN;
+        signal.physical_stripes = NonZeroU16::MIN;
+        signal.head_memory_bytes_per_stripe = resident.append_work.max_winner_bytes;
+    }
+    let mut partitions = vec![trace, metrics];
+    partitions.sort_unstable();
+    let config = OtlpSinkConfig {
+        signals,
+        native_resident: Some(resident),
+        state_directory: Some(directory.0.join("journal")),
+        object_tier: Some(SinkObjectTierConfig {
+            store: SharedTelemetryObjectStore::new(object_store.clone()),
+            spool_directory: directory.0.join("spool"),
+            control_cache_directory: directory.0.join("control"),
+            payload_cache_directory: directory.0.join("payload"),
+            partitions,
+            tier: ObjectTierConfig::default(),
+            control_cache: SsdCacheConfig::default(),
+            payload_cache: SsdCacheConfig::default(),
+            warm_local_cache_on_publish: false,
+        }),
+        ..OtlpSinkConfig::default()
+    };
+    let reopen = || {
+        TelemetrySinkFactory::new_with_catalog_recovery_limit(
+            [shard],
+            config.clone(),
+            1024 * 1024,
+            4 * 1024,
+        )
+    };
+    let mut checkpoint = DurableSinkCheckpoint::initial(trace);
+    {
+        let factory = reopen().expect("new bounded sink");
+        let sink = factory.open_shard(shard).expect("worker");
+        for ordinal in 0..ROWS {
+            let (append, expected, next) =
+                bounded_trace_append(trace, checkpoint, ordinal, 1, "x".repeat(2048));
+            factory
+                .validate_append(&append.payload, append.reservation.record_count)
+                .expect("one trace fits the head allowance");
+            assert!(matches!(
+                sink.apply(expected, &[append], next).expect("index trace"),
+                DurableSinkApply::Applied
+            ));
+            checkpoint = next;
+        }
+    }
+    assert_eq!(object_store.failed_puts.load(Ordering::Relaxed), 0);
+    assert!(ROWS as usize * 2048 > resident.append_work.max_winner_bytes);
+    let factory = reopen().expect("recover the uncovered tail within the same head cap");
+    let _sink = factory.open_shard(shard).expect("reopened worker");
+    assert_eq!(
+        factory.load_checkpoint(trace).expect("replayed frontier"),
+        Some(checkpoint)
+    );
+    let spans = factory
+        .service()
+        .query_traces(&TraceQuery {
+            tenant: Arc::from("tenant-a"),
+            partition: Some(trace),
+            limit: ROWS as usize + 1,
+            ..TraceQuery::default()
+        })
+        .expect("read recovered traces");
+    assert_eq!(spans.len(), ROWS as usize);
+    for (offset, span) in spans.iter().enumerate() {
+        assert_eq!(span.record_ref.offset.get(), offset as u64);
+        assert_eq!(span.name.as_ref(), format!("bounded-publication-{offset}"));
+    }
+}
+
+#[test]
 fn bounded_native_partitions_plateau_during_outage_and_recover_exactly() {
     let directory = TempDir::new("bounded-native-publication");
     let object_store = Arc::new(UnavailableImmutableStore {
@@ -182,40 +522,13 @@ fn bounded_signal_append(
     ordinal: u64,
 ) -> (DurableAppend, DurableSinkCheckpoint, DurableSinkCheckpoint) {
     if partition.topic_id == crate::TRACES_TOPIC_ID {
-        let mut trace_id = [0_u8; 16];
-        trace_id[..8].copy_from_slice(&u64::from(partition.partition_id.get()).to_be_bytes());
-        trace_id[8..].copy_from_slice(&(ordinal + 1).to_be_bytes());
-        let request = ExportTraceServiceRequest {
-            resource_spans: vec![ResourceSpans {
-                scope_spans: vec![ScopeSpans {
-                    spans: vec![Span {
-                        trace_id: trace_id.to_vec(),
-                        span_id: (ordinal + 1).to_be_bytes().to_vec(),
-                        name: format!("bounded-publication-{ordinal}"),
-                        start_time_unix_nano: ordinal * 60_000_000_000 + 1,
-                        end_time_unix_nano: ordinal * 60_000_000_000 + 2,
-                        attributes: vec![KeyValue {
-                            key: "fixture.payload".into(),
-                            value: Some(AnyValue {
-                                value: Some(Value::StringValue(noise(ordinal as u32 + 1))),
-                            }),
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-        };
-        let events = OtlpTelemetryDecoder
-            .decode_traces("tenant-a", &request.encode_to_vec())
-            .expect("real bounded trace decoding");
-        let payload = crate::prepare_trace_envelope(partition, events)
-            .expect("trace envelope")
-            .encode()
-            .expect("trace STEL");
-        return bounded_append_boundary(partition, expected, ordinal, payload);
+        return bounded_trace_append(
+            partition,
+            expected,
+            ordinal,
+            ordinal * 60_000_000_000 + 1,
+            noise(ordinal as u32 + 1),
+        );
     }
     let point = crate::DurableMetricPoint {
         stream_shard_id: ShardId::new(0),
@@ -252,6 +565,49 @@ fn bounded_signal_append(
         .expect("native envelope")
         .encode()
         .expect("STEL bytes");
+    bounded_append_boundary(partition, expected, ordinal, payload)
+}
+
+fn bounded_trace_append(
+    partition: TopicPartition,
+    expected: DurableSinkCheckpoint,
+    ordinal: u64,
+    timestamp: u64,
+    value: String,
+) -> (DurableAppend, DurableSinkCheckpoint, DurableSinkCheckpoint) {
+    let mut trace_id = [0_u8; 16];
+    trace_id[..8].copy_from_slice(&u64::from(partition.partition_id.get()).to_be_bytes());
+    trace_id[8..].copy_from_slice(&(ordinal + 1).to_be_bytes());
+    let request = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            scope_spans: vec![ScopeSpans {
+                spans: vec![Span {
+                    trace_id: trace_id.to_vec(),
+                    span_id: (ordinal + 1).to_be_bytes().to_vec(),
+                    name: format!("bounded-publication-{ordinal}"),
+                    start_time_unix_nano: timestamp,
+                    end_time_unix_nano: timestamp + 1,
+                    attributes: vec![KeyValue {
+                        key: "fixture.payload".into(),
+                        value: Some(AnyValue {
+                            value: Some(Value::StringValue(value)),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let events = OtlpTelemetryDecoder
+        .decode_traces("tenant-a", &request.encode_to_vec())
+        .expect("real bounded trace decoding");
+    let payload = crate::prepare_trace_envelope(partition, events)
+        .expect("trace envelope")
+        .encode()
+        .expect("trace STEL");
     bounded_append_boundary(partition, expected, ordinal, payload)
 }
 

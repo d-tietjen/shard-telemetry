@@ -41,10 +41,10 @@ impl TelemetryService {
                     queries: Arc::clone(&shared_queries),
                     response: response.clone(),
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before accepting a query"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting a query")
+                    })
                 })?;
         }
 
@@ -112,10 +112,10 @@ impl TelemetryService {
                     include_fields,
                     response: response.clone(),
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before accepting a projected query"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting a projected query")
+                    })
                 })?;
         }
 
@@ -204,8 +204,8 @@ impl TelemetryService {
                     include_fields,
                     response: response.clone(),
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
+                .map_err(|error| {
+                    error.query_error(|| format!(
                         "stripe {shard_id} stopped before accepting an independent projected query"
                     ))
                 })?;
@@ -276,10 +276,10 @@ impl TelemetryService {
                     limit,
                     response: response.clone(),
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before accepting a top-k message query"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting a top-k message query")
+                    })
                 })?;
         }
         let capacity = fanout_result_capacity(Some(limit), dispatched_workers);
@@ -326,10 +326,10 @@ impl TelemetryService {
                     queries: Arc::from(worker_queries),
                     response: response.clone(),
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before accepting a trace ID query"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting a trace ID query")
+                    })
                 })?;
         }
         let capacity = fanout_result_capacity(None, dispatched_workers);
@@ -371,8 +371,8 @@ impl TelemetryService {
                         inner_queries: Arc::clone(&shared_inner_queries),
                         response: response.clone(),
                     })
-                    .map_err(|_| {
-                        TelemetryError::QueryWorkerUnavailable(format!(
+                    .map_err(|error| {
+                        error.query_error(|| format!(
                             "stripe {shard_id} stopped before accepting a trace ID intersection query"
                         ))
                     })?;
@@ -419,8 +419,8 @@ impl TelemetryService {
                     inner_queries: Arc::from(inner_queries),
                     response: response.clone(),
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
+                .map_err(|error| {
+                    error.query_error(|| format!(
                         "stripe {shard_id} stopped before accepting a trace ID intersection query"
                     ))
                 })?;
@@ -461,25 +461,20 @@ impl TelemetryService {
         include_fields: bool,
     ) -> TelemetryResult<Vec<LogMatch>> {
         let sender = self.worker_sender(shard_id)?;
-        TARGETED_PROJECTED_QUERY_RESPONSE.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if slot.is_none() {
-                *slot = Some(sync_channel(1));
-            }
-            let (response_sender, receiver) = slot
-                .as_ref()
-                .expect("targeted projected query response channel was initialized");
+        let execute = |response, receiver: &Receiver<ProjectedQueryResponse>| {
             sender
                 .send(SinkCommand::QueryProjectedSingle {
                     query: query.clone(),
                     include_typed_metadata,
                     include_fields,
-                    response: response_sender.clone(),
+                    response,
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before accepting a targeted projected query"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!(
+                            "stripe {shard_id} stopped before accepting a targeted projected query"
+                        )
+                    })
                 })?;
             let (_response_shard_id, result) = receiver.recv().map_err(|_| {
                 TelemetryError::QueryWorkerUnavailable(format!(
@@ -487,6 +482,16 @@ impl TelemetryService {
                 ))
             })?;
             result
+        };
+        if sender.reserves_writes() {
+            // A bounded query must observe the owner dropping a pending response.
+            let (response, receiver) = sync_channel(1);
+            return execute(response, &receiver);
+        }
+        TARGETED_PROJECTED_QUERY_RESPONSE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let (response, receiver) = slot.get_or_insert_with(|| sync_channel(1));
+            execute(response.clone(), receiver)
         })
     }
 
@@ -507,10 +512,10 @@ impl TelemetryService {
                     partitions: partitions.clone(),
                     response: response.clone(),
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before accepting a log count"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting a log count")
+                    })
                 })?;
         }
         let mut total = 0_u64;
@@ -557,10 +562,10 @@ impl TelemetryService {
                     queries: worker_queries,
                     response: response.clone(),
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before accepting a count query"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting a count query")
+                    })
                 })?;
         }
         let mut total = 0_u64;
@@ -612,10 +617,10 @@ impl TelemetryService {
                     keys: keys.to_vec(),
                     response: response.clone(),
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before accepting a grouped query"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting a grouped query")
+                    })
                 })?;
         }
         let mut total = BTreeMap::<Vec<Option<Arc<str>>>, u64>::new();

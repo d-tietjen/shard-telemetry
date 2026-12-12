@@ -2,18 +2,18 @@
 //! The root keeps shared state and public configuration; child modules own execution paths.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 
 use bytes::Bytes;
 use foldhash::HashSet;
-use shard_stream_core::{ShardId, TopicPartition};
+use shard_stream_core::{LogicalOffset, ShardId, TopicId, TopicPartition};
 use shard_stream_engine::{
     DurableAppend, DurableAppendSink, DurableAppendSinkFactory, DurableSinkApply,
     DurableSinkCheckpoint, EngineError, EngineResult,
@@ -40,7 +40,7 @@ use crate::{
     TelemetryEnvelope, TelemetryError, TelemetryObjectTier, TelemetryRecordRef, TelemetryResult,
     TelemetryRouter, TelemetrySignal, TierArtifactKind, TierCheckpoint, TierQueryRange,
     TierRetentionReport, TraceApplyOutcome, TraceId, TraceQuery, TraceStripe, decode_metric_chunk,
-    decode_signal_recovery_state, decode_trace_block, stage_signal_group,
+    decode_trace_block, stage_signal_group,
 };
 
 #[cfg(unix)]
@@ -311,8 +311,10 @@ pub struct TelemetrySinkFactory {
     query_workers: Arc<RwLock<QueryWorkerRegistry>>,
     correlation_buffers: Arc<Mutex<CorrelationBufferPool>>,
     active_log_partition_cache: Arc<Mutex<HashMap<Arc<str>, Vec<TopicPartition>>>>,
+    checkpoint_affinity: Arc<OnceLock<CheckpointAffinity>>,
     validated_signal_cache: Arc<ValidatedSignalCache>,
     native_validation: Mutex<()>,
+    journal_max_append_bytes: Option<usize>,
     tier_caches: Option<TierCaches>,
     object_store: Option<SharedTelemetryObjectStore>,
 }
@@ -499,12 +501,12 @@ impl ValidatedSignalCache {
 
 #[derive(Debug, Default)]
 struct QueryWorkerRegistry {
-    by_shard: HashMap<ShardId, SyncSender<SinkCommand>>,
-    ordered: Vec<(ShardId, SyncSender<SinkCommand>)>,
+    by_shard: HashMap<ShardId, SinkCommandSender>,
+    ordered: Vec<(ShardId, SinkCommandSender)>,
 }
 
 impl QueryWorkerRegistry {
-    fn insert(&mut self, shard_id: ShardId, sender: SyncSender<SinkCommand>) {
+    fn insert(&mut self, shard_id: ShardId, sender: SinkCommandSender) {
         self.by_shard.insert(shard_id, sender);
         self.rebuild_ordered();
     }
@@ -540,9 +542,24 @@ struct TelemetryStripeState {
     log_partitions: u16,
     signal_tiers: HashMap<TelemetrySignal, SignalTierState>,
     indexed_publications: HashMap<TopicPartition, IndexedPublication>,
+    incomplete_signal_index: HashSet<TopicPartition>,
+    checkpoint_affinity: Arc<OnceLock<CheckpointAffinity>>,
     router: TelemetryRouter,
     native_query_work: Option<crate::NativeQueryWorkLimits>,
     native_resident: Option<crate::NativeResidentLimits>,
+}
+
+#[derive(Debug)]
+struct CheckpointAffinity {
+    shard_count: NonZeroU32,
+    topics: BTreeSet<TopicId>,
+}
+
+impl CheckpointAffinity {
+    fn owns(&self, partition: TopicPartition, shard: ShardId) -> bool {
+        self.topics.contains(&partition.topic_id)
+            && partition.partition_id.get() % self.shard_count.get() == shard.get()
+    }
 }
 
 /// One fully indexed boundary whose publication has not yet succeeded.
@@ -592,7 +609,6 @@ struct SignalTierState {
 struct OpenedSignalTier {
     state: SignalTierState,
     checkpoints: Vec<DurableSinkCheckpoint>,
-    recovery_states: Vec<Vec<u8>>,
 }
 
 impl SignalTierState {
@@ -600,29 +616,25 @@ impl SignalTierState {
         signal: TelemetrySignal,
         shard_id: ShardId,
         startup: &CatalogStartup,
-        spool_directory: PathBuf,
+        object_tier: &SinkObjectTierConfig,
         caches: &TierCaches,
-        partitions: Vec<TopicPartition>,
-        publication: (ObjectTierConfig, bool),
+        config: ObjectTierConfig,
+        metrics: &mut MetricStripe,
     ) -> TelemetryResult<Option<OpenedSignalTier>> {
-        let (config, warm_local_cache_on_publish) = publication;
+        let partitions = object_tier
+            .partitions
+            .iter()
+            .copied()
+            .filter(|partition| partition.topic_id == signal.topic_id())
+            .collect::<Vec<_>>();
         if partitions.is_empty() {
             return Ok(None);
         }
         let mut tiers = HashMap::with_capacity(partitions.len());
         let mut checkpoints = Vec::new();
-        let mut recovery_states = Vec::new();
-        if partitions
-            .iter()
-            .any(|partition| partition.topic_id != signal.topic_id())
-        {
-            return Err(TelemetryError::InvalidConfig(
-                "signal object tier contains a partition from another signal",
-            ));
-        }
         for opened in startup.open(shard_id, &partitions, config)? {
-            let (partition, tier) = opened?;
-            if let Some(checkpoint) = tier.root().latest_checkpoint {
+            let (partition, mut tier) = opened?;
+            if let Some(checkpoint) = tier.durable_checkpoint() {
                 checkpoints.push(DurableSinkCheckpoint {
                     topic_partition: partition,
                     next_placement_sequence: shard_stream_core::PlacementSequence::new(
@@ -632,24 +644,10 @@ impl SignalTierState {
                 });
             }
             if signal == TelemetrySignal::Metrics
-                && let Some(entry) = tier.latest_group_cached(&caches.control)?
+                && let Some(recovery_state) =
+                    startup.metric_recovery_state(&mut tier, &caches.control)?
             {
-                let manifest = tier.load_group_cached(&entry, &caches.control)?;
-                let artifact =
-                    manifest
-                        .artifact(TierArtifactKind::QueryIndex)
-                        .ok_or_else(|| {
-                            TelemetryError::CorruptTier("metric group has no recovery index".into())
-                        })?;
-                let encoded = tier.read_artifact_cached(
-                    artifact,
-                    config.max_group_payload_bytes,
-                    &caches.control,
-                )?;
-                recovery_states.push(decode_signal_recovery_state(
-                    &encoded,
-                    TelemetrySignal::Metrics,
-                )?);
+                metrics.restore_accumulator_checkpoints(&recovery_state)?;
             }
             if tiers.insert(partition, tier).is_some() {
                 return Err(TelemetryError::InvalidConfig(
@@ -670,16 +668,16 @@ impl SignalTierState {
             state: Self {
                 signal,
                 tiers,
-                spool_directory: spool_directory
+                spool_directory: object_tier
+                    .spool_directory
                     .join(format!("shard-{}", shard_id.get()))
                     .join(signal_name),
                 control_cache: Arc::clone(&caches.control),
                 payload_cache: Arc::clone(&caches.payload),
-                warm_local_cache_on_publish,
+                warm_local_cache_on_publish: object_tier.warm_local_cache_on_publish,
                 config,
             },
             checkpoints,
-            recovery_states,
         }))
     }
 }
@@ -777,19 +775,23 @@ enum SinkCommand {
     Flush {
         response: SyncSender<TelemetryResult<usize>>,
     },
+    SelectedSourceOffsets {
+        shard_count: NonZeroU32,
+        response: SyncSender<TelemetryResult<Vec<(TopicPartition, LogicalOffset)>>>,
+    },
     RetainObjectTier {
         signal_cutoffs: [u64; 3],
         max_payload_bytes_per_partition: Option<u64>,
         response: SyncSender<TelemetryResult<TierRetentionReport>>,
     },
     RetainedPayloadBytes {
-        response: SyncSender<u64>,
+        response: SyncSender<TelemetryResult<u64>>,
     },
 }
 
 struct SinkState {
     shard_id: ShardId,
-    sender: Mutex<Option<SyncSender<SinkCommand>>>,
+    sender: Mutex<Option<SinkCommandSender>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     query_workers: Arc<RwLock<QueryWorkerRegistry>>,
 }
@@ -903,6 +905,7 @@ pub struct TelemetryService {
     workers: Arc<RwLock<QueryWorkerRegistry>>,
     correlation_buffers: Arc<Mutex<CorrelationBufferPool>>,
     active_log_partition_cache: Arc<Mutex<HashMap<Arc<str>, Vec<TopicPartition>>>>,
+    checkpoint_affinity: Arc<OnceLock<CheckpointAffinity>>,
     tier_caches: Option<TierCaches>,
     object_store: Option<SharedTelemetryObjectStore>,
     router: TelemetryRouter,

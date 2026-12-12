@@ -1,13 +1,144 @@
+use std::io::BufRead;
+use std::time::Instant;
+
+use crate::production::ReadAdmission;
+
+use super::legacy_catalog::LegacyQueryManifest;
+use super::legacy_control::{LegacyControlLimits, VerifiedLegacyControl};
 use super::*;
 
+pub(crate) enum QueryGroupLayout<'a, S> {
+    Cached(Arc<TierGroupManifest>),
+    Legacy(LegacyQueryManifest<'a, S>),
+}
+
+impl<S: TelemetryObjectStore> QueryGroupLayout<'_, S> {
+    pub(crate) fn artifacts(&self) -> &[TierArtifact] {
+        match self {
+            Self::Cached(manifest) => &manifest.artifacts,
+            Self::Legacy(manifest) => &manifest.artifacts,
+        }
+    }
+
+    pub(crate) fn visit_blocks(
+        &mut self,
+        mut visit: impl FnMut(&[TierArtifact], &TierBlockEntry) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        match self {
+            Self::Cached(manifest) => manifest
+                .blocks
+                .iter()
+                .try_for_each(|block| visit(&manifest.artifacts, block)),
+            Self::Legacy(manifest) => manifest.visit_blocks(visit),
+        }
+    }
+}
+
 impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
-    /// Visits cached candidates lazily, retaining only one catalog page.
-    pub(crate) fn for_each_query_group_cached(
+    /// Visits one authenticated group descriptor and its artifact bindings at a time.
+    pub(crate) fn for_each_query_group_block_cached(
         &self,
         range: TierQueryRange,
         cache: &SsdObjectCache,
         correlation: Option<(&CorrelationQuery, TelemetrySignal)>,
         work: Option<crate::NativeQueryWorkLimits>,
+        visit: impl FnMut(&CatalogGroupEntry, &[TierArtifact], &TierBlockEntry) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        let deadline = ReadAdmission::current()
+            .as_deref()
+            .map(ReadAdmission::deadline);
+        self.for_each_query_group_block_cached_until(
+            range,
+            cache,
+            correlation,
+            work,
+            deadline,
+            visit,
+        )
+    }
+
+    pub(super) fn for_each_query_group_block_cached_until(
+        &self,
+        range: TierQueryRange,
+        cache: &SsdObjectCache,
+        correlation: Option<(&CorrelationQuery, TelemetrySignal)>,
+        work: Option<crate::NativeQueryWorkLimits>,
+        deadline: Option<Instant>,
+        mut visit: impl FnMut(
+            &CatalogGroupEntry,
+            &[TierArtifact],
+            &TierBlockEntry,
+        ) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        self.for_each_query_group_cached_until(range, cache, correlation, work, deadline, |group| {
+            self.query_group_layout(group, cache, work, deadline, None)?
+                .visit_blocks(|artifacts, block| visit(group, artifacts, block))
+        })
+    }
+
+    pub(crate) fn query_group_layout<'a>(
+        &'a self,
+        group: &'a CatalogGroupEntry,
+        cache: &SsdObjectCache,
+        work: Option<crate::NativeQueryWorkLimits>,
+        deadline: Option<Instant>,
+        legacy_control_bytes: Option<usize>,
+    ) -> TelemetryResult<QueryGroupLayout<'a, S>> {
+        if let (Some(mut work), Some(deadline)) = (work, deadline)
+            && (work.control(group.manifest_bytes).is_err()
+                || group.manifest_bytes > self.config.max_control_object_bytes)
+        {
+            if let Some(bytes) = legacy_control_bytes {
+                work.max_control_object_bytes = work.max_control_object_bytes.min(bytes);
+            }
+            return self
+                .open_legacy_query_manifest(group, work, deadline)
+                .map(QueryGroupLayout::Legacy);
+        }
+        if let Some(work) = work {
+            work.control(group.manifest_bytes)?;
+        }
+        self.load_group_cached(group, cache)
+            .map(QueryGroupLayout::Cached)
+    }
+
+    pub(crate) fn read_verified_artifact<T>(
+        &self,
+        artifact: &TierArtifact,
+        encoded_limit: u64,
+        range_work_bytes: usize,
+        deadline: Instant,
+        read: impl FnOnce(&mut dyn BufRead) -> TelemetryResult<T>,
+    ) -> TelemetryResult<T> {
+        validate_artifact(artifact)?;
+        let mut verified = VerifiedLegacyControl::verify(
+            &self.store,
+            &artifact.object_key,
+            artifact.bytes,
+            &artifact.checksum,
+            LegacyControlLimits {
+                max_object_bytes: encoded_limit,
+                max_chunk_bytes: (range_work_bytes / 8).min(256 * 1024),
+                max_work_bytes: range_work_bytes,
+                deadline,
+            },
+        )?;
+        let mut reader = verified.reader();
+        let result = read(&mut reader);
+        match reader.take_failure() {
+            Some(error) => Err(error),
+            None => result,
+        }
+    }
+
+    /// Visits the same candidates with an explicit cutoff for legacy control reads.
+    pub(crate) fn for_each_query_group_cached_until(
+        &self,
+        range: TierQueryRange,
+        cache: &SsdObjectCache,
+        correlation: Option<(&CorrelationQuery, TelemetrySignal)>,
+        work: Option<crate::NativeQueryWorkLimits>,
+        deadline: Option<Instant>,
         mut visit: impl FnMut(&CatalogGroupEntry) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         range.validate()?;
@@ -30,11 +161,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             }) {
                 continue;
             }
-            if let Some(work) = work {
-                work.control(page_ref.page_bytes)?;
-            }
-            let page = self.load_page_cached(page_ref, cache)?;
-            for group in &page.groups {
+            let matching = |group: &CatalogGroupEntry| {
                 if !range.overlaps(
                     group.first_offset,
                     group.last_offset,
@@ -51,12 +178,23 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                         signal,
                     )
                 }) {
-                    continue;
+                    return Ok(());
                 }
+                visit(group)
+            };
+            if let (Some(work), Some(deadline)) = (work, deadline)
+                && (work.control(page_ref.page_bytes).is_err()
+                    || page_ref.page_bytes > self.config.max_control_object_bytes)
+            {
+                self.for_each_legacy_page_group(page_ref, work, deadline, matching)?;
+            } else {
                 if let Some(work) = work {
-                    work.control(group.manifest_bytes)?;
+                    work.control(page_ref.page_bytes)?;
                 }
-                visit(group)?;
+                self.load_page_cached(page_ref, cache)?
+                    .groups
+                    .iter()
+                    .try_for_each(matching)?;
             }
         }
         Ok(())

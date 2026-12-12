@@ -3,6 +3,7 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use shard_stream_core::LogicalOffset;
 
+use crate::native_protocol::{NativeResponseEncodingError, encode_bounded_messagepack};
 use crate::{
     LokiEntry, NativeProtocolError, NativeQuery, decode_native_query, encode_native_query,
 };
@@ -178,6 +179,16 @@ pub fn encode_native_log_query_page(
     Ok(encoded)
 }
 
+pub(crate) fn encode_native_log_query_page_with_limit(
+    page: &NativeLogQueryPage,
+    maximum: usize,
+) -> Result<Vec<u8>, NativeResponseEncodingError> {
+    if page.entries.len() > PAGE_RECORD_BATCH {
+        return Err(page_error("native log page contains too many records").into());
+    }
+    encode_bounded_messagepack(*PAGE_RESULT_MAGIC, page, "log page", maximum)
+}
+
 /// Decodes a bounded native log page and validates its grouped entries.
 pub fn decode_native_log_query_page(
     payload: &[u8],
@@ -262,6 +273,14 @@ mod tests {
             next_cursor: Some(cursor),
         };
         let wire = encode_native_log_query_page(page.clone()).expect("page result");
+        assert_eq!(
+            encode_native_log_query_page_with_limit(&page, wire.len()).expect("exact wire cap"),
+            wire,
+        );
+        assert!(matches!(
+            encode_native_log_query_page_with_limit(&page, wire.len() - 1),
+            Err(NativeResponseEncodingError::Capacity)
+        ));
         assert_eq!(
             decode_native_log_query_page(&wire).expect("result round trip"),
             page

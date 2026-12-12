@@ -72,7 +72,67 @@ impl DurableTelemetryStore {
         object_tier_config: ObjectTierConfig,
         limits: DurableTelemetryLimits,
     ) -> Result<Self, LokiApiError> {
+        Self::open_with_storage_limits(config, object_tier_config, limits, None)
+    }
+
+    /// Opens a store with local resource limits and an optional S3 publication reserve.
+    pub fn open_with_storage_limits(
+        config: DurableTelemetryConfig,
+        object_tier_config: ObjectTierConfig,
+        limits: DurableTelemetryLimits,
+        s3_publication_limits: Option<crate::S3ObjectStorePublicationLimits>,
+    ) -> Result<Self, LokiApiError> {
+        Self::open_configured(
+            config,
+            object_tier_config,
+            limits,
+            s3_publication_limits,
+            None,
+        )
+    }
+
+    /// Opens an immutable tier with an aggregate catalog startup allowance.
+    ///
+    /// The allowance covers retained catalog allocations and the serialized
+    /// and decoded working set used during catalog and metric recovery.
+    pub fn open_with_catalog_recovery_limit(
+        config: DurableTelemetryConfig,
+        object_tier_config: ObjectTierConfig,
+        limits: DurableTelemetryLimits,
+        s3_publication_limits: Option<crate::S3ObjectStorePublicationLimits>,
+        catalog_recovery_bytes: usize,
+    ) -> Result<Self, LokiApiError> {
+        Self::open_configured(
+            config,
+            object_tier_config,
+            limits,
+            s3_publication_limits,
+            Some(catalog_recovery_bytes),
+        )
+    }
+
+    fn open_configured(
+        config: DurableTelemetryConfig,
+        object_tier_config: ObjectTierConfig,
+        limits: DurableTelemetryLimits,
+        s3_publication_limits: Option<crate::S3ObjectStorePublicationLimits>,
+        catalog_recovery_bytes: Option<usize>,
+    ) -> Result<Self, LokiApiError> {
         config.validate()?;
+        if catalog_recovery_bytes == Some(0)
+            || (catalog_recovery_bytes.is_some()
+                && config.object_store_directory.is_none()
+                && config.s3_object_store.is_none())
+        {
+            return Err(LokiApiError::configuration(
+                "catalog recovery requires a positive allowance and an immutable object tier",
+            ));
+        }
+        if s3_publication_limits.is_some() && config.s3_object_store.is_none() {
+            return Err(LokiApiError::configuration(
+                "an S3 publication reserve requires an S3 object tier",
+            ));
+        }
         if limits.append_submission_threads == Some(0)
             || limits
                 .append_submission_threads
@@ -204,10 +264,19 @@ impl DurableTelemetryStore {
                 LocalObjectStore::open(directory)
                     .map_err(|error| LokiApiError::internal(error.to_string()))?,
             )),
-            (None, Some(s3)) => Some(SharedTelemetryObjectStore::new(Arc::new(
-                S3ObjectStore::open_with_threads(s3, limits.object_store_threads)
-                    .map_err(|error| LokiApiError::internal(error.to_string()))?,
-            ))),
+            (None, Some(s3)) => {
+                let store = match s3_publication_limits {
+                    Some(publication) => S3ObjectStore::open_with_publication_limits(
+                        s3,
+                        limits.object_store_threads,
+                        None,
+                        publication,
+                    ),
+                    None => S3ObjectStore::open_with_threads(s3, limits.object_store_threads),
+                }
+                .map_err(|error| LokiApiError::internal(error.to_string()))?;
+                Some(SharedTelemetryObjectStore::new(Arc::new(store)))
+            }
             (None, None) => None,
             (Some(_), Some(_)) => unreachable!("configuration validation rejects two backends"),
         };
@@ -228,7 +297,7 @@ impl DurableTelemetryStore {
             })
             .transpose()
             .map_err(|error| LokiApiError::internal(error.to_string()))?;
-        let sink_config = OtlpSinkConfig {
+        let mut sink_config = OtlpSinkConfig {
             stripe: config.stripe,
             signals,
             correlations: limits.correlations,
@@ -242,10 +311,20 @@ impl DurableTelemetryStore {
             object_tier: sink_object_tier,
             ..OtlpSinkConfig::default()
         };
-        let factory = Arc::new(
-            TelemetrySinkFactory::new(engine_config.shard_ids(), sink_config)
-                .map_err(|error| LokiApiError::internal(error.to_string()))?,
-        );
+        if limits.native_query_work.is_some() {
+            sink_config.queue_slots = limits.queue_slots_per_shard;
+        }
+        let factory = match catalog_recovery_bytes {
+            Some(max_bytes) => TelemetrySinkFactory::new_with_catalog_recovery_limit(
+                engine_config.shard_ids(),
+                sink_config,
+                max_bytes,
+                limits.max_batch_bytes,
+            ),
+            None => TelemetrySinkFactory::new(engine_config.shard_ids(), sink_config),
+        }
+        .map(Arc::new)
+        .map_err(|error| LokiApiError::internal(error.to_string()))?;
         let service = factory.service();
         let sink_options = DurableSinkOptions {
             worker_count: durable_sink_worker_count(
@@ -256,30 +335,45 @@ impl DurableTelemetryStore {
             ..DurableSinkOptions::default()
         };
         let engine = Arc::new(
-            StreamEngine::open_with_durable_sink(
+            StreamEngine::open_with_all_components_and_durable_sink(
                 engine_config,
-                DurableSinkConfig::new(factory).with_options(sink_options),
+                None,
+                None,
+                None,
+                Some(DurableSinkConfig::new(factory).with_options(sink_options)),
             )
             .map_err(engine_error)?,
         );
-        match engine.create_partition_affine_topic(TopicConfig {
-            topic_id: LOKI_TOPIC_ID,
-            partitions: config.tenant_partitions,
-            shards: None,
-        }) {
-            Ok(()) | Err(EngineError::TopicAlreadyExists(_)) => {}
-            Err(error) => return Err(engine_error(error)),
-        }
-        for topic_id in [crate::TRACES_TOPIC_ID, crate::METRICS_TOPIC_ID] {
+        let mut source_affine_topics = BTreeSet::new();
+        for topic_id in [
+            LOKI_TOPIC_ID,
+            crate::TRACES_TOPIC_ID,
+            crate::METRICS_TOPIC_ID,
+        ] {
             match engine.create_partition_affine_topic(TopicConfig {
                 topic_id,
                 partitions: config.tenant_partitions,
                 shards: None,
             }) {
-                Ok(()) | Err(EngineError::TopicAlreadyExists(_)) => {}
+                Ok(()) => {
+                    source_affine_topics.insert(topic_id);
+                }
+                // A legacy or reconfigured topic may span multiple owners.
+                // One owner's selected checkpoint cannot cover its raw prefix.
+                Err(EngineError::TopicAlreadyExists(_)) => {}
                 Err(error) => return Err(engine_error(error)),
             }
         }
+        let shard_count = std::num::NonZeroU32::new(config.shard_count)
+            .ok_or_else(|| LokiApiError::internal("standalone shard count must be nonzero"))?;
+        service
+            .certify_checkpoint_affinity(shard_count, source_affine_topics.clone())
+            .map_err(|error| LokiApiError::internal(error.to_string()))?;
+        // Recovering a duplicate-only tail can fill the index journal. Its
+        // checkpoint-only publication requires the source ownership proof above.
+        engine
+            .resume_durable_sink(engine.recovered_partition_sources())
+            .map_err(engine_error)?;
         Ok(Self {
             _data_directory_lease: data_directory_lease,
             engine: engine.into(),
@@ -306,6 +400,7 @@ impl DurableTelemetryStore {
             object_tier_enabled,
             archive_object_tier,
             max_object_payload_bytes_per_partition,
+            source_affine_topics,
             source_reclaimed_offsets: AtomicU64::new(0),
             retired_object_groups: AtomicU64::new(0),
             retired_object_payload_bytes: AtomicU64::new(0),
@@ -445,6 +540,7 @@ impl DurableTelemetryStore {
             object_tier_enabled,
             archive_object_tier: false,
             max_object_payload_bytes_per_partition: None,
+            source_affine_topics: BTreeSet::new(),
             source_reclaimed_offsets: AtomicU64::new(0),
             retired_object_groups: AtomicU64::new(0),
             retired_object_payload_bytes: AtomicU64::new(0),

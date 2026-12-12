@@ -2,8 +2,134 @@
 
 use super::*;
 use crate::NativeQueryWorkLimits;
+use crate::production::ReadAdmission;
 use crate::query_work::LogQueryWorkBudget;
+use crate::tier::QueryGroupLayout;
+use crate::tier_ingest::{DecodedTierIngestFrame, TierIngestIndexReader};
 use std::cmp::Ordering;
+
+pub(super) fn for_each_admitted_tier_log_frame(
+    tier: &TelemetryObjectTier<SharedTelemetryObjectStore>,
+    cache: &SsdObjectCache,
+    range: TierQueryRange,
+    work: NativeQueryWorkLimits,
+    mut visit: impl FnMut(
+        &IndexedFrameAppend,
+        DecodedTierIngestFrame,
+        bool,
+        &str,
+        &ObjectMetadata,
+    ) -> TelemetryResult<()>,
+) -> TelemetryResult<()> {
+    let deadline = ReadAdmission::current()
+        .as_deref()
+        .map(ReadAdmission::deadline);
+    tier.for_each_query_group_cached_until(range, cache, None, Some(work), deadline, |group| {
+        let mut layout = tier.query_group_layout(
+            group,
+            cache,
+            Some(work),
+            deadline,
+            Some(work.max_control_object_bytes / 2),
+        )?;
+        let artifact = |kind| {
+            layout
+                .artifacts()
+                .iter()
+                .find(|artifact| artifact.kind == kind)
+                .cloned()
+                .ok_or_else(|| TelemetryError::CorruptTier("log group artifact is missing".into()))
+        };
+        let index = artifact(TierArtifactKind::QueryIndex)?;
+        let payload = artifact(TierArtifactKind::PayloadPack)?;
+        let metadata = ObjectMetadata {
+            bytes: payload.bytes,
+            version_token: payload.checksum.clone(),
+            content_digest: payload.checksum.clone(),
+        };
+        let mut deliver = |bounds: &IndexedFrameAppend, frame, last| {
+            visit(bounds, frame, last, &payload.object_key, &metadata)
+        };
+        if let QueryGroupLayout::Cached(manifest) = &layout
+            && (deadline.is_none() || work.control(index.bytes).is_ok())
+        {
+            work.control(index.bytes)?;
+            let encoded =
+                tier.read_artifact_cached(&index, work.max_control_object_bytes as u64, cache)?;
+            let result = crate::tier_ingest::decode_tier_ingest_group_with_work_limits(
+                &encoded,
+                &manifest.blocks,
+                Some(work),
+            );
+            match result {
+                Ok(appends) => {
+                    for append in appends {
+                        let bounds = tier_log_append_bounds(
+                            Arc::from(append.tenant),
+                            append.first_offset,
+                            append.last_offset,
+                            append.record_count,
+                        );
+                        let mut frames = append.frames.into_iter().peekable();
+                        while let Some(frame) = frames.next() {
+                            deliver(&bounds, frame, frames.peek().is_none())?;
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(TelemetryError::InvalidQuery(_)) if deadline.is_some() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let deadline = deadline.ok_or(TelemetryError::InvalidQuery(
+            "large legacy log indexes require a bounded read deadline".into(),
+        ))?;
+        // Allow half the control workspace to the page and a quarter to
+        // an oversized manifest. The index range reader and its decoder
+        // share the final quarter.
+        let index_work_bytes = work.max_control_object_bytes / 4;
+        let range_work_bytes = index_work_bytes / 4;
+        let mut decode_work = work;
+        decode_work.max_control_object_bytes = index_work_bytes - range_work_bytes;
+        tier.read_verified_artifact(
+            &index,
+            MAX_TIER_QUERY_INDEX_READ_BYTES,
+            range_work_bytes,
+            deadline,
+            |input| {
+                let mut index_reader =
+                    TierIngestIndexReader::open(input, index.bytes, decode_work)?;
+                layout.visit_blocks(|_, block| {
+                    let decoded = index_reader.read_frame(block)?;
+                    let bounds = tier_log_append_bounds(
+                        Arc::from(decoded.tenant),
+                        decoded.first_offset,
+                        decoded.last_offset,
+                        decoded.record_count,
+                    );
+                    deliver(&bounds, decoded.frame, decoded.last_in_append)
+                })?;
+                index_reader.finish()
+            },
+        )
+    })
+}
+
+fn tier_log_append_bounds(
+    tenant: Arc<str>,
+    first_offset: LogicalOffset,
+    last_offset: LogicalOffset,
+    record_count: u32,
+) -> IndexedFrameAppend {
+    IndexedFrameAppend {
+        tenant,
+        first_offset,
+        last_offset,
+        record_count,
+        frames: Vec::new(),
+        next_checkpoint: None,
+    }
+}
 
 struct LogWinner<'a> {
     query: &'a LogQuery,
@@ -124,7 +250,9 @@ impl LogStripe {
             "missing native log query limits",
         ))?;
         let mut winners = LogWinners::new(query, work);
-        self.visit_bounded_log_matches(query, typed, fields, &mut winners)?;
+        self.visit_bounded_log_matches(query, typed, fields, work, &mut |matched| {
+            winners.offer(matched)
+        })?;
         Ok(winners.finish())
     }
 
@@ -152,7 +280,9 @@ impl LogStripe {
             }
             let mut winners = LogWinners::new(ordering, work);
             for query in queries {
-                self.visit_bounded_log_matches(query, typed, fields, &mut winners)?;
+                self.visit_bounded_log_matches(query, typed, fields, work, &mut |matched| {
+                    winners.offer(matched)
+                })?;
             }
             return Ok(winners.finish());
         }
@@ -170,12 +300,13 @@ impl LogStripe {
         Ok(matches)
     }
 
-    fn visit_bounded_log_matches(
+    pub(super) fn visit_bounded_log_matches(
         &self,
         query: &LogQuery,
         typed: bool,
         fields: bool,
-        winners: &mut LogWinners<'_>,
+        work: NativeQueryWorkLimits,
+        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         if query.limit == Some(0) || query.has_invalid_range() {
             return Ok(());
@@ -192,11 +323,7 @@ impl LogStripe {
                 }) {
                     continue;
                 }
-                check_log_decoded_bytes(
-                    winners.work,
-                    original.message.len(),
-                    "decoded log body bytes",
-                )?;
+                check_log_decoded_bytes(work, original.message.len(), "decoded log body bytes")?;
                 if !query.matches(original) {
                     continue;
                 }
@@ -217,8 +344,21 @@ impl LogStripe {
                     }
                     projected
                 };
-                winners.offer(LogMatch { record })?;
+                emit(LogMatch { record })?;
             }
+        }
+        // Native and legacy frame records may carry tenant only in the append
+        // header. The outer gate below checks that authoritative value.
+        let mut row_query = Cow::Borrowed(query);
+        if query
+            .exact_fields
+            .iter()
+            .any(|field| field.key.as_ref() == "resource.loki.tenant")
+        {
+            row_query
+                .to_mut()
+                .exact_fields
+                .retain(|field| field.key.as_ref() != "resource.loki.tenant");
         }
         if let Some(partition) = self.indexed_frame_partitions.get(&query.topic_partition) {
             for append in &partition.appends {
@@ -229,7 +369,9 @@ impl LogStripe {
                 }
                 for frame in &append.frames {
                     if frame_matches_query_bounds(query, frame) {
-                        self.visit_bounded_log_frame(query, append, frame, typed, fields, winners)?;
+                        self.visit_bounded_log_frame(
+                            &row_query, append, frame, typed, fields, emit,
+                        )?;
                     }
                 }
             }
@@ -240,7 +382,9 @@ impl LogStripe {
         let Some(tier) = state.tiers.get(&query.topic_partition) else {
             return Ok(());
         };
-        tier.for_each_query_group_cached(
+        for_each_admitted_tier_log_frame(
+            tier,
+            &state.control_cache,
             TierQueryRange {
                 first_offset: query.start_offset.map(LogicalOffset::get),
                 last_offset: query.end_offset.map(LogicalOffset::get),
@@ -248,108 +392,57 @@ impl LogStripe {
                 max_timestamp_unix_nanos: query.end_timestamp_unix_nanos,
                 signal_identity: None,
             },
-            &state.control_cache,
-            None,
-            Some(winners.work),
-            |group| {
-                let manifest = tier.load_group_cached(group, &state.control_cache)?;
-                let index = manifest
-                    .artifact(TierArtifactKind::QueryIndex)
-                    .ok_or_else(|| {
-                        TelemetryError::CorruptTier("group has no query index".into())
-                    })?;
-                winners.work.control(index.bytes)?;
-                let encoded = tier.read_artifact_cached(
-                    index,
-                    winners.work.max_control_object_bytes as u64,
-                    &state.control_cache,
-                )?;
-                let appends = crate::tier_ingest::decode_tier_ingest_group_with_work_limits(
-                    &encoded,
-                    &manifest.blocks,
-                    Some(winners.work),
-                )?;
-                let payload = manifest
-                    .artifact(TierArtifactKind::PayloadPack)
-                    .ok_or_else(|| {
-                        TelemetryError::CorruptTier("group has no payload pack".into())
-                    })?;
-                let metadata = ObjectMetadata {
-                    bytes: payload.bytes,
-                    version_token: payload.checksum.clone(),
-                    content_digest: payload.checksum.clone(),
-                };
-                for append in appends {
-                    let bounds = IndexedFrameAppend {
-                        tenant: Arc::from(append.tenant),
-                        first_offset: append.first_offset,
-                        last_offset: append.last_offset,
-                        record_count: append.record_count,
-                        frames: Vec::new(),
-                        next_checkpoint: None,
-                    };
-                    if !append_matches_query_bounds(query, &bounds)
-                        || !log_append_tenant_matches(query, &bounds.tenant)
-                    {
-                        continue;
-                    }
-                    for cold in append.frames {
-                        if !timestamp_bounds_overlap(
-                            query,
-                            cold.min_timestamp_unix_nanos,
-                            cold.max_timestamp_unix_nanos,
-                        ) {
-                            continue;
-                        }
-                        winners.work.encoded(
-                            usize::try_from(cold.payload_bytes)
-                                .map_err(|_| TelemetryError::RecordTooLarge)?,
-                        )?;
-                        winners.work.rows(cold.record_count as usize)?;
-                        check_log_decoded_bytes(
-                            winners.work,
-                            cold.structural_bytes,
-                            "decoded log frame bytes",
-                        )?;
-                        let end = cold
-                            .payload_offset
-                            .checked_add(cold.payload_bytes)
-                            .ok_or(TelemetryError::RecordTooLarge)?;
-                        let bytes = state
-                            .payload_cache
-                            .read_ranges_with_metadata(
-                                tier.object_store(),
-                                &payload.object_key,
-                                &metadata,
-                                std::slice::from_ref(&(cold.payload_offset..end)),
-                            )?
-                            .into_iter()
-                            .next()
-                            .ok_or_else(|| {
-                                TelemetryError::CorruptTier(
-                                    "tiered frame payload is missing".into(),
-                                )
-                            })?;
-                        if blake3::hash(&bytes).to_hex().as_str() != cold.payload_checksum {
-                            return Err(TelemetryError::CorruptTier(
-                                "tiered frame payload checksum failed".into(),
-                            ));
-                        }
-                        let frame = IndexedIngestFrame {
-                            frame_id: cold.frame_id,
-                            cohort: cold.cohort,
-                            record_count: cold.record_count,
-                            structural_bytes: cold.structural_bytes,
-                            min_timestamp_unix_nanos: cold.min_timestamp_unix_nanos,
-                            max_timestamp_unix_nanos: cold.max_timestamp_unix_nanos,
-                            compressed: Bytes::from(bytes),
-                            index: cold.index,
-                        };
-                        self.visit_bounded_log_frame(
-                            query, &bounds, &frame, typed, fields, winners,
-                        )?;
-                    }
+            work,
+            |bounds, cold, _, payload_key, metadata| {
+                if !append_matches_query_bounds(query, bounds)
+                    || !log_append_tenant_matches(query, &bounds.tenant)
+                    || !timestamp_bounds_overlap(
+                        query,
+                        cold.min_timestamp_unix_nanos,
+                        cold.max_timestamp_unix_nanos,
+                    )
+                {
+                    return Ok(());
                 }
+                work.encoded(
+                    usize::try_from(cold.payload_bytes)
+                        .map_err(|_| TelemetryError::RecordTooLarge)?,
+                )?;
+                work.rows(cold.record_count as usize)?;
+                check_log_decoded_bytes(work, cold.structural_bytes, "decoded log frame bytes")?;
+                let end = cold
+                    .payload_offset
+                    .checked_add(cold.payload_bytes)
+                    .ok_or(TelemetryError::RecordTooLarge)?;
+                let bytes = state
+                    .payload_cache
+                    .read_ranges_with_metadata(
+                        tier.object_store(),
+                        payload_key,
+                        metadata,
+                        std::slice::from_ref(&(cold.payload_offset..end)),
+                    )?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        TelemetryError::CorruptTier("tiered frame payload is missing".into())
+                    })?;
+                if blake3::hash(&bytes).to_hex().as_str() != cold.payload_checksum {
+                    return Err(TelemetryError::CorruptTier(
+                        "tiered frame payload checksum failed".into(),
+                    ));
+                }
+                let frame = IndexedIngestFrame {
+                    frame_id: cold.frame_id,
+                    cohort: cold.cohort,
+                    record_count: cold.record_count,
+                    structural_bytes: cold.structural_bytes,
+                    min_timestamp_unix_nanos: cold.min_timestamp_unix_nanos,
+                    max_timestamp_unix_nanos: cold.max_timestamp_unix_nanos,
+                    compressed: Bytes::from(bytes),
+                    index: cold.index,
+                };
+                self.visit_bounded_log_frame(&row_query, bounds, &frame, typed, fields, emit)?;
                 Ok(())
             },
         )
@@ -362,7 +455,7 @@ impl LogStripe {
         frame: &IndexedIngestFrame,
         typed: bool,
         fields: bool,
-        winners: &mut LogWinners<'_>,
+        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         let cached = self.cached_indexed_frame(frame)?;
         let metadata = typed
@@ -420,7 +513,7 @@ impl LogStripe {
                     if !typed && !fields {
                         matched.record.fields = Arc::new(Vec::new());
                     }
-                    winners.offer(matched)?;
+                    emit(matched)?;
                 }
             }
         }

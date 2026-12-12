@@ -24,10 +24,17 @@ mod cache;
 mod catalog_open;
 mod catalog_publish;
 mod catalog_query;
+mod catalog_recovery_publication;
 mod catalog_retention;
+mod catalog_startup_budget;
 mod io;
+mod legacy_catalog;
+mod legacy_control;
+mod legacy_json;
 mod object_store;
 pub(crate) use catalog_open::CatalogStartup;
+pub(crate) use catalog_query::QueryGroupLayout;
+pub(crate) use catalog_startup_budget::CatalogRecoveryBudget;
 use io::*;
 pub(crate) use io::{hash_file, validate_object_key};
 pub use io::{mark_group_offloaded, write_staged_payload_pack};
@@ -1054,6 +1061,42 @@ pub struct CatalogPointer {
     pub root_checksum: String,
 }
 
+// Keep the public root pointer and immutable catalog format independent of
+// the optional durable frontier used by a writer after a payload-free append.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CatalogSelection {
+    #[serde(flatten)]
+    pointer: CatalogPointer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint_override: Option<TierCheckpoint>,
+}
+
+impl CatalogSelection {
+    fn encode(&self) -> TelemetryResult<Vec<u8>> {
+        let bytes = encode_json(self, "catalog CURRENT")?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > POINTER_READ_LIMIT {
+            return Err(TelemetryError::CorruptTier(
+                "catalog CURRENT pointer exceeds its read limit".into(),
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn validate_checkpoint(&self, root: &CatalogRoot) -> TelemetryResult<()> {
+        if self.checkpoint_override.is_some_and(|checkpoint| {
+            root.latest_checkpoint.is_none_or(|anchor| {
+                checkpoint.next_placement_sequence <= anchor.next_placement_sequence
+                    || checkpoint.next_offset <= anchor.next_offset
+            })
+        }) {
+            return Err(TelemetryError::CorruptTier(
+                "catalog CURRENT checkpoint does not advance its immutable root".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Crash-replayable ownership of every object prepared before `CURRENT` moves.
 ///
 /// Each catalog namespace has exactly one fixed `PENDING` key. A publisher
@@ -1294,10 +1337,14 @@ pub struct TelemetryObjectTier<S> {
     partition: TopicPartition,
     namespace: String,
     config: ObjectTierConfig,
+    max_published_page_bytes: Option<u64>,
     root: Arc<CatalogRoot>,
     current_root_key: Option<String>,
     current_version: Option<String>,
+    checkpoint_override: Option<TierCheckpoint>,
     retired_leases: HashMap<String, Weak<CatalogRoot>>,
+    deferred_selection: Option<Box<CatalogSelection>>,
+    recovery_reservation: Option<catalog_recovery_publication::CatalogRecoveryReservation>,
 }
 
 /// Configuration for one byte-bounded SSD object-range cache.

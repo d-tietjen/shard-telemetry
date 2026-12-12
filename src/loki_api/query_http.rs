@@ -1,4 +1,5 @@
 use super::*;
+use crate::production::{ReadAdmission, ReadExecutionError};
 
 pub(super) async fn query_range(
     State(state): State<ApiState>,
@@ -37,7 +38,7 @@ pub(super) async fn execute_query(
         .as_deref()
         .ok_or_else(|| LokiApiError::bad_request("query parameter is required"))?;
     if expression.trim_start().starts_with('{') {
-        execute_stream_query(state, headers, params).await
+        execute_stream_query(state, headers, params, ReadAdmission::current_http()).await
     } else {
         execute_metric_query(state, headers, params, mode).await
     }
@@ -90,6 +91,7 @@ pub(super) async fn execute_stream_query(
     state: ApiState,
     headers: HeaderMap,
     params: QueryParams,
+    admission: Option<Arc<ReadAdmission>>,
 ) -> Result<Json<Value>, LokiApiError> {
     let started = std::time::Instant::now();
     let expression = params
@@ -106,11 +108,16 @@ pub(super) async fn execute_stream_query(
     let store = Arc::clone(&state.store);
     let tenant_for_query = tenant.clone();
     let expression = expression.to_owned();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = ReadAdmission::spawn_blocking(admission.as_ref(), move || {
         store.query_range(&tenant_for_query, &expression, start, end, limit, backward)
     })
     .await
-    .map_err(|error| LokiApiError::internal(format!("query worker failed: {error}")))??;
+    .map_err(|error| match error {
+        ReadExecutionError::Deadline => LokiApiError::timeout("query deadline exceeded"),
+        ReadExecutionError::Worker(error) => {
+            LokiApiError::internal(format!("query worker failed: {error}"))
+        }
+    })??;
     let total_lines_processed = result.lines_processed;
     let total_bytes_processed = result.bytes_processed;
     let entries = result.entries;

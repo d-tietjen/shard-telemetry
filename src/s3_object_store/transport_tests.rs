@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::{ClientConfigKey, ClientOptions, RetryConfig};
@@ -18,7 +18,8 @@ use super::{ValidatedTransportLimits, apply_transport_limits};
 use crate::{
     EvidenceAdmission, EvidenceBatchContext, EvidenceClock, EvidenceCompleteness,
     EvidenceEventIdentity, EvidenceExportLimits, EvidenceLossStatus, EvidenceOwner, OtlpLogEvent,
-    PreparedEvidenceBatch, TelemetryRecordRef, TelemetrySignal, prepare_log_envelope,
+    PreparedEvidenceBatch, ProductionRuntime, ServiceLifecycle, SingleTenantConfig,
+    TelemetryRecordRef, TelemetrySignal, prepare_log_envelope,
 };
 
 fn config() -> S3ObjectStoreConfig {
@@ -164,6 +165,7 @@ enum Behavior {
     Immutable,
     Stall,
     LateManifest(Instant),
+    FailMultipartPart,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,6 +241,33 @@ impl Endpoint {
                     )?;
                     continue;
                 }
+                if matches!(behavior, Behavior::FailMultipartPart) {
+                    match request.method.as_str() {
+                        "GET" => respond(
+                            &mut stream,
+                            "404 Not Found",
+                            &[],
+                            b"<Error><Code>NoSuchKey</Code></Error>",
+                        )?,
+                        "POST" if request.path.contains("?uploads") => respond(
+                            &mut stream,
+                            "200 OK",
+                            &[],
+                            b"<InitiateMultipartUploadResult><UploadId>fixture-upload</UploadId></InitiateMultipartUploadResult>",
+                        )?,
+                        "PUT" if request.path.contains("partNumber=") => respond(
+                            &mut stream,
+                            "503 Service Unavailable",
+                            &[],
+                            b"<Error><Code>SlowDown</Code></Error>",
+                        )?,
+                        "DELETE" if request.path.contains("uploadId=") => {
+                            respond(&mut stream, "204 No Content", &[], b"")?;
+                        }
+                        _ => return Err("unexpected multipart fixture request".into()),
+                    }
+                    continue;
+                }
                 if let Behavior::LateManifest(deadline) = behavior
                     && request.path.contains("/commits/")
                 {
@@ -305,6 +334,14 @@ impl Endpoint {
     }
 
     fn store(&self, limits: S3ObjectStoreTransportLimits) -> S3ObjectStore {
+        self.store_with_publication(limits, None)
+    }
+
+    fn store_with_publication(
+        &self,
+        limits: S3ObjectStoreTransportLimits,
+        publication: Option<S3ObjectStorePublicationLimits>,
+    ) -> S3ObjectStore {
         let mut config = config();
         config.endpoint = Some(self.url.clone());
         config.allow_http = true;
@@ -323,7 +360,15 @@ impl Endpoint {
             builder,
             Some(ValidatedTransportLimits::new(limits).expect("finite real transport policy")),
         );
-        S3ObjectStore::start_with_builder(config, 1, builder).expect("real provider runtime")
+        let publication = publication.map(|publication| {
+            PublicationBudget::new(
+                publication,
+                Duration::from_millis(limits.request_timeout_ms),
+            )
+            .expect("bounded publication fixture")
+        });
+        S3ObjectStore::start_with_builder(config, 1, builder, publication)
+            .expect("real provider runtime")
     }
 
     fn snapshot(&self) -> Vec<Request> {
@@ -384,7 +429,12 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
         .transpose()
         .map_err(|e| e.to_string())?
         .unwrap_or(0);
-    if length > 1024 * 1024 {
+    let body_cap = if path.contains("partNumber=") {
+        MULTIPART_CHUNK_BYTES
+    } else {
+        1024 * 1024
+    };
+    if length > body_cap {
         return Err("fixture body cap".into());
     }
     if headers.get("expect").map(String::as_str) == Some("100-continue") {
@@ -471,6 +521,273 @@ fn explicit_transport_stalled_real_request_returns_only_after_actual_transport_o
     assert!(matches!(result, Err(TelemetryError::ObjectStore(_))));
     assert_eq!(endpoint.snapshot().len(), 1);
     assert!(!endpoint.stopped.load(Ordering::Acquire));
+}
+
+fn read_runtime(query_timeout: Duration) -> ProductionRuntime {
+    let lifecycle = Arc::new(ServiceLifecycle::new());
+    lifecycle.mark_ready();
+    ProductionRuntime::new(
+        SingleTenantConfig {
+            tenant: "s3-deadline-test".into(),
+            bearer_token: "loopback-only-query-test-token".into(),
+            max_http_in_flight: 2,
+            max_ingest_in_flight: 1,
+            max_query_in_flight: 1,
+            ingest_bytes_per_second: 0,
+            ingest_burst_bytes: 0,
+            max_tail_subscribers: 1,
+            max_native_connections: 1,
+            query_timeout,
+            native_auth_timeout: Duration::from_secs(1),
+        },
+        lifecycle,
+    )
+    .expect("valid test runtime")
+    .with_read_memory_budget(4096, 4096)
+    .expect("one bounded read")
+}
+
+#[test]
+fn budgeted_read_deadline_cancels_the_stalled_s3_get_and_releases_admission() {
+    let endpoint = Endpoint::new(Behavior::Stall);
+    let store = endpoint.store(S3ObjectStoreTransportLimits {
+        request_timeout_ms: 3_000,
+        max_retries: 1,
+        ..limits()
+    });
+    let runtime = Arc::new(read_runtime(Duration::from_millis(500)));
+    let (complete, result) = channel();
+    let caller = {
+        let runtime = Arc::clone(&runtime);
+        thread::spawn(move || {
+            let admission = runtime.try_budgeted_read().expect("read admitted");
+            complete
+                .send(ReadAdmission::with_current(Some(&admission), || {
+                    store.get("stalled-read", 32)
+                }))
+                .expect("return the query outcome");
+        })
+    };
+    endpoint
+        .received
+        .recv_timeout(Duration::from_secs(2))
+        .expect("actual GET entered the stalled endpoint");
+    assert!(matches!(
+        result.recv_timeout(Duration::from_secs(1)).expect("query deadline"),
+        Err(TelemetryError::QueryWorkerUnavailable(message))
+            if message == "S3 query read deadline exceeded"
+    ));
+    caller.join().expect("synchronous read caller joins");
+    // The original transport also has to release the permit while the HTTP
+    // fixture is still stalled, ahead of the longer provider deadline.
+    let release_deadline = Instant::now() + Duration::from_secs(1);
+    while runtime.try_budgeted_read().is_none() {
+        assert!(
+            Instant::now() < release_deadline,
+            "S3 read admission stayed occupied"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let requests = endpoint.snapshot();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert!(!endpoint.stopped.load(Ordering::Acquire));
+}
+
+#[test]
+fn budgeted_read_deadline_refuses_expired_reads_and_still_permits_writes() {
+    let endpoint = Endpoint::new(Behavior::Immutable);
+    let store = endpoint.store(limits());
+    let runtime = read_runtime(Duration::from_millis(1));
+    let read = runtime.try_budgeted_read().expect("read admitted");
+    thread::sleep(read.deadline().saturating_duration_since(Instant::now()));
+    ReadAdmission::with_current(Some(&read), || {
+        let outcomes = [
+            store.head("expired-head").map(|_| ()),
+            store.get("expired-get", 32).map(|_| ()),
+            store.get_range("expired-range", 0..2).map(|_| ()),
+        ];
+        for outcome in outcomes {
+            assert!(
+                matches!(outcome, Err(TelemetryError::QueryWorkerUnavailable(message))
+                if message == "S3 query read deadline exceeded")
+            );
+        }
+        store
+            .compare_and_swap("still-writable", None, b"next-generation")
+            .expect("write uses the ordinary S3 transport policy");
+    });
+    let requests = endpoint.snapshot();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "PUT");
+}
+
+fn publication_limits() -> S3ObjectStorePublicationLimits {
+    S3ObjectStorePublicationLimits {
+        max_upload_bytes: S3ObjectStorePublicationLimits::MIN_UPLOAD_BYTES,
+        max_concurrent_uploads: 1,
+    }
+}
+
+#[test]
+fn publication_reserve_rejects_unfunded_multipart_and_zero_slots() {
+    for invalid in [
+        S3ObjectStorePublicationLimits {
+            max_upload_bytes: S3ObjectStorePublicationLimits::MIN_UPLOAD_BYTES - 1,
+            ..publication_limits()
+        },
+        S3ObjectStorePublicationLimits {
+            max_concurrent_uploads: 0,
+            ..publication_limits()
+        },
+    ] {
+        assert!(matches!(
+            S3ObjectStore::open_with_publication_limits(config(), Some(1), None, invalid),
+            Err(TelemetryError::InvalidConfiguration(_))
+        ));
+    }
+}
+
+#[test]
+fn publication_backpressure_precedes_copy_enqueue_and_source_hashing() {
+    let endpoint = Endpoint::new(Behavior::Immutable);
+    let store = endpoint.store_with_publication(
+        S3ObjectStoreTransportLimits {
+            connect_timeout_ms: 25,
+            request_timeout_ms: 75,
+            ..limits()
+        },
+        Some(publication_limits()),
+    );
+    let reservation = store
+        .reserve_publication(PublicationRequest::File)
+        .expect("occupy the only upload slot");
+    for refused in [
+        store.put_bytes_if_absent("second", b"second"),
+        store.compare_and_swap("current", None, b"another generation"),
+        store.put_file_if_absent("file", Path::new("/unused-publication-fixture")),
+    ] {
+        let error = refused.expect_err("occupied reserve");
+        assert!(
+            matches!(error, TelemetryError::ObjectStoreUnavailable(message)
+            if message == "S3 publication backpressure: timed out waiting for upload capacity")
+        );
+    }
+    let oversized = store.reserve_publication(PublicationRequest::Bytes(
+        publication_limits().max_upload_bytes + 1,
+    ));
+    assert!(
+        matches!(oversized, Err(TelemetryError::ObjectStore(message))
+        if message == "S3 publication backpressure: upload payload exceeds the configured byte reserve")
+    );
+    assert!(
+        endpoint.snapshot().is_empty(),
+        "refused writes never reached S3"
+    );
+    drop(reservation);
+    assert!(store.reserve_publication(PublicationRequest::File).is_ok());
+}
+
+#[test]
+fn publication_waits_for_the_last_buffer_owner_without_blocking_reads() {
+    let endpoint = Endpoint::new(Behavior::Immutable);
+    let limits = S3ObjectStorePublicationLimits {
+        max_concurrent_uploads: 2,
+        ..publication_limits()
+    };
+    let store =
+        endpoint.store_with_publication(S3ObjectStoreTransportLimits::default(), Some(limits));
+    store
+        .put_bytes_if_absent("queryable", b"prior object")
+        .expect("actual immutable PUT");
+    let permit = store
+        .reserve_publication(PublicationRequest::File)
+        .expect("min-sized multipart envelope")
+        .expect("configured reserve");
+    let buffer = permit.retain_payload(b"retained payload".to_vec(), None);
+    let provider_copy = buffer.clone();
+    drop(buffer);
+    drop(permit);
+    let (attempting, started) = channel();
+    let (complete, result) = channel();
+    let writer = {
+        let store = store.clone();
+        thread::spawn(move || {
+            attempting.send(()).expect("signal publisher start");
+            complete
+                .send(store.compare_and_swap("current", None, b"next"))
+                .expect("send publisher result");
+        })
+    };
+    started
+        .recv_timeout(Duration::from_secs(5))
+        .expect("publisher started");
+    assert!(matches!(
+        result.recv_timeout(Duration::from_millis(50)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert_eq!(
+        store
+            .get("queryable", 32)
+            .expect("read through occupied reserve"),
+        b"prior object"
+    );
+    drop(provider_copy);
+    result
+        .recv_timeout(Duration::from_secs(5))
+        .expect("publisher completes after handoff")
+        .expect("capacity available after the final buffer owner drops");
+    writer.join().expect("publisher joins");
+    let requests = endpoint.snapshot();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+        ["PUT", "GET", "PUT"]
+    );
+}
+
+#[test]
+fn publication_failed_multipart_joins_reader_and_aborts_before_releasing() {
+    struct FixtureFile(PathBuf);
+    impl Drop for FixtureFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_nanos();
+    let source = FixtureFile(std::env::temp_dir().join(format!(
+        "shard-telemetry-multipart-{}-{nonce}",
+        std::process::id()
+    )));
+    std::fs::File::create_new(&source.0)
+        .expect("owned multipart source")
+        .set_len((4 * MULTIPART_CHUNK_BYTES) as u64)
+        .expect("sparse source longer than the configured window");
+    let endpoint = Endpoint::new(Behavior::FailMultipartPart);
+    let store = endpoint.store_with_publication(limits(), Some(publication_limits()));
+    let error = store
+        .put_file_if_absent("payload", &source.0)
+        .expect_err("provider rejects the first part");
+    assert!(error.to_string().contains("upload multipart part"));
+    let requests = endpoint.requests.lock().expect("provider requests");
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+        ["GET", "POST", "PUT", "DELETE"]
+    );
+    assert_eq!(requests[2].body.len(), MULTIPART_CHUNK_BYTES);
+    assert!(
+        store.reserve_publication(PublicationRequest::File).is_ok(),
+        "aborted multipart and its blocking reader have released the reserve"
+    );
 }
 
 #[test]

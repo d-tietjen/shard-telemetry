@@ -123,6 +123,15 @@ fn log_query_result_round_trips_byte_exact_text_and_metadata() {
     let decoded = decode_native_log_query_result(&encoded).expect("query result decodes");
     assert_eq!(decoded.tenant, "tenant-a");
     assert_eq!(decoded.entries, expected);
+    assert_eq!(
+        encode_native_log_query_result_with_limit("tenant-a", entries(), Some(encoded.len()))
+            .expect("fits its exact wire bytes"),
+        encoded,
+    );
+    assert!(matches!(
+        encode_native_log_query_result_with_limit("tenant-a", entries(), Some(encoded.len() - 1)),
+        Err(NativeResponseEncodingError::Capacity)
+    ));
 }
 
 #[test]
@@ -157,18 +166,29 @@ fn projected_log_query_result_matches_materialized_wire_encoding() {
             .cloned()
             .collect(),
     );
-    let projected = encode_native_log_query_matches(
-        "tenant-a",
-        vec![
-            crate::LogMatch { record: first },
-            crate::LogMatch { record: second },
-        ],
-    )
-    .expect("projected result encodes");
+    let matches = vec![
+        crate::LogMatch { record: first },
+        crate::LogMatch { record: second },
+    ];
+    let projected = encode_native_log_query_matches("tenant-a", matches.clone())
+        .expect("projected result encodes");
     assert_eq!(
         projected,
         encode_native_log_query_result("tenant-a", entries()).unwrap()
     );
+    assert_eq!(
+        encode_native_log_query_matches_with_limit(
+            "tenant-a",
+            matches.clone(),
+            Some(projected.len())
+        )
+        .expect("fits its exact wire bytes"),
+        projected,
+    );
+    assert!(matches!(
+        encode_native_log_query_matches_with_limit("tenant-a", matches, Some(projected.len() - 1)),
+        Err(NativeResponseEncodingError::Capacity)
+    ));
 }
 
 #[test]

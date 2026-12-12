@@ -1,0 +1,248 @@
+use std::io::{BufReader, Cursor};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use shard_stream_core::{LogicalPartitionId, ShardId, TopicPartition};
+
+use super::*;
+use crate::{DurableLog, LOGS_TOPIC_ID, encode_indexed_structural_records};
+
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+struct FixtureDirectory(PathBuf);
+
+impl Drop for FixtureDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture(extra_appends: u64) -> (Vec<u8>, Vec<TierBlockEntry>) {
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let directory = FixtureDirectory(std::env::temp_dir().join(format!(
+        "shard-telemetry-legacy-index-{}-{sequence}",
+        std::process::id()
+    )));
+    fs::create_dir(&directory.0).expect("own fixture directory");
+    let index = directory.0.join("query.sltqix");
+    let packed = directory.0.join("payload.pack");
+    let partition = TopicPartition::new(LOGS_TOPIC_ID, LogicalPartitionId::new(0));
+    let cohort = CompressionCohortId::new(3);
+    let frame = |frame_id, offset, timestamp, message: &str| {
+        let record = DurableLog::new(
+            ShardId::new(0),
+            partition,
+            LogicalOffset::new(offset),
+            timestamp,
+            message,
+            cohort,
+        );
+        let indexed = encode_indexed_structural_records(&[record]).expect("real structural frame");
+        TierIngestFrameSource {
+            frame_id,
+            cohort,
+            record_count: 1,
+            structural_bytes: indexed.structural.len(),
+            min_timestamp_unix_nanos: timestamp,
+            max_timestamp_unix_nanos: timestamp,
+            compressed: Bytes::from(
+                zstd::bulk::compress(&indexed.structural, QUERY_INDEX_LEVEL)
+                    .expect("payload frame"),
+            ),
+            index: Arc::new(indexed.index),
+        }
+    };
+    let mut appends = vec![
+        TierIngestAppendSource {
+            tenant: "tenant-a".into(),
+            first_offset: LogicalOffset::new(5),
+            last_offset: LogicalOffset::new(6),
+            record_count: 2,
+            frames: vec![
+                frame(40, 5, 11, "first frame"),
+                frame(42, 6, 12, "second frame"),
+            ],
+        },
+        TierIngestAppendSource {
+            tenant: "tenant-b".into(),
+            first_offset: LogicalOffset::new(8),
+            last_offset: LogicalOffset::new(8),
+            record_count: 1,
+            frames: vec![frame(50, 8, 16, "third frame")],
+        },
+    ];
+    let repeated_tenant = "legacy-tenant".repeat(5 * 1024);
+    for ordinal in 0..extra_appends {
+        let offset = 20 + ordinal;
+        appends.push(TierIngestAppendSource {
+            tenant: repeated_tenant.clone(),
+            first_offset: LogicalOffset::new(offset),
+            last_offset: LogicalOffset::new(offset),
+            record_count: 1,
+            frames: vec![frame(60 + ordinal, offset, offset, "other archived frame")],
+        });
+    }
+    let blocks = write_tier_ingest_group(&appends, &packed, &index).expect("legacy index writer");
+    (fs::read(index).expect("read actual legacy index"), blocks)
+}
+
+fn work() -> NativeQueryWorkLimits {
+    NativeQueryWorkLimits::for_ram_budget(32 * 1024 * 1024, 1)
+}
+
+type FixtureReader<'a> = TierIngestIndexReader<BufReader<Cursor<&'a [u8]>>>;
+
+fn stream(encoded: &[u8], limits: NativeQueryWorkLimits) -> TelemetryResult<FixtureReader<'_>> {
+    // Split fixed headers and the zstd stream across short buffered reads.
+    TierIngestIndexReader::open(
+        BufReader::with_capacity(7, Cursor::new(encoded)),
+        encoded.len() as u64,
+        limits,
+    )
+}
+
+fn read_all(encoded: &[u8], blocks: &[TierBlockEntry]) -> TelemetryResult<()> {
+    let mut input = stream(encoded, work())?;
+    for block in blocks {
+        input.read_frame(block)?;
+    }
+    input.finish()
+}
+
+#[test]
+fn streams_legacy_frames_in_manifest_order_and_counts_each_append_once() {
+    let (encoded, blocks) = fixture(0);
+    let expected = decode_tier_ingest_group(&encoded, &blocks).expect("ordinary decoder");
+    let mut reader = stream(&encoded, work()).expect("open bounded stream");
+    let mut block_index = 0;
+    let mut counted = Vec::new();
+    for append in expected {
+        for (index, original) in append.frames.iter().enumerate() {
+            let actual = reader
+                .read_frame(&blocks[block_index])
+                .expect("verified frame");
+            assert_eq!(actual.tenant, append.tenant);
+            assert_eq!(actual.first_offset, append.first_offset);
+            assert_eq!(actual.last_offset, append.last_offset);
+            assert_eq!(actual.record_count, append.record_count);
+            assert_eq!(actual.frame.frame_id, original.frame_id);
+            assert_eq!(actual.frame.cohort, original.cohort);
+            assert_eq!(actual.frame.record_count, original.record_count);
+            assert_eq!(actual.frame.structural_bytes, original.structural_bytes);
+            assert_eq!(
+                actual.frame.min_timestamp_unix_nanos,
+                original.min_timestamp_unix_nanos
+            );
+            assert_eq!(
+                actual.frame.max_timestamp_unix_nanos,
+                original.max_timestamp_unix_nanos
+            );
+            assert_eq!(actual.frame.payload_offset, original.payload_offset);
+            assert_eq!(actual.frame.payload_bytes, original.payload_bytes);
+            assert_eq!(actual.frame.payload_checksum, original.payload_checksum);
+            assert_eq!(actual.frame.index, original.index);
+            assert_eq!(actual.last_in_append, index + 1 == append.frames.len());
+            if actual.last_in_append {
+                counted.push((actual.tenant.to_owned(), actual.record_count));
+            }
+            block_index += 1;
+        }
+    }
+    assert_eq!(
+        counted,
+        vec![("tenant-a".into(), 2), ("tenant-b".into(), 1)]
+    );
+    reader.finish().expect("exact stream end");
+}
+
+#[test]
+fn inflated_group_can_exceed_the_codec_slice_if_each_frame_fits() {
+    let (encoded, blocks) = fixture(32);
+    let mut limits = work();
+    limits.max_control_object_bytes = 1152 * 1024;
+    assert!(matches!(
+        decode_tier_ingest_group_with_work_limits(&encoded, &blocks, Some(limits)),
+        Err(TelemetryError::InvalidQuery(_)),
+    ));
+    let mut bounded = stream(&encoded, limits).expect("one streaming window and frame fit");
+    for block in &blocks {
+        bounded.read_frame(block).expect("frame fits in the slice");
+    }
+    bounded
+        .finish()
+        .expect("full group verified at the smaller limit");
+}
+
+#[test]
+fn rejects_missing_extra_and_disagreeing_manifest_blocks() {
+    let (encoded, blocks) = fixture(0);
+    assert!(read_all(&encoded, &blocks[..2]).is_err());
+    let mut extra = blocks.clone();
+    extra.push(blocks[0].clone());
+    assert!(read_all(&encoded, &extra).is_err());
+
+    let mut reordered = blocks.clone();
+    reordered.swap(0, 1);
+    assert!(read_all(&encoded, &reordered).is_err());
+    let mut changed = blocks.clone();
+    changed[1].record_count += 1;
+    assert!(read_all(&encoded, &changed).is_err());
+    let mut changed = blocks.clone();
+    changed[1].payload_offset += 1;
+    assert!(read_all(&encoded, &changed).is_err());
+}
+
+#[test]
+fn requires_an_exact_compressed_extent_with_a_valid_zstd_epilogue() {
+    let (encoded, blocks) = fixture(0);
+    let raw = zstd::bulk::decompress(&encoded[QUERY_INDEX_HEADER_BYTES..], 8 * 1024)
+        .expect("legacy inflated fixture");
+    let mut checked = encoded[..QUERY_INDEX_HEADER_BYTES].to_vec();
+    let mut compressor = zstd::stream::write::Encoder::new(&mut checked, QUERY_INDEX_LEVEL)
+        .expect("checksum encoder");
+    compressor.include_checksum(true).expect("zstd checksum on");
+    compressor.write_all(&raw).expect("write frame body");
+    compressor.finish().expect("write epilogue");
+    read_all(&checked, &blocks).expect("checksummed vintage frame");
+    let last = checked.last_mut().expect("checksum ending");
+    *last ^= 1;
+    assert!(read_all(&checked, &blocks).is_err());
+    checked.pop();
+    assert!(read_all(&checked, &blocks).is_err());
+
+    let mut concatenated = encoded.clone();
+    concatenated.extend_from_slice(&encoded[QUERY_INDEX_HEADER_BYTES..]);
+    assert!(read_all(&concatenated, &blocks).is_err());
+    let mut changed_length = encoded.clone();
+    changed_length[QUERY_INDEX_MAGIC.len()..QUERY_INDEX_HEADER_BYTES]
+        .copy_from_slice(&((raw.len() - 1) as u64).to_le_bytes());
+    assert!(read_all(&changed_length, &blocks).is_err());
+    changed_length[QUERY_INDEX_MAGIC.len()..QUERY_INDEX_HEADER_BYTES]
+        .copy_from_slice(&((raw.len() + 1) as u64).to_le_bytes());
+    assert!(read_all(&changed_length, &blocks).is_err());
+}
+
+#[test]
+fn refuses_frame_allocation_and_zstd_window_outside_the_work_slice() {
+    let (encoded, blocks) = fixture(0);
+    let mut limits = work();
+    limits.max_decoded_sidecar_bytes = 1;
+    let mut reader = stream(&encoded, limits).expect("header fits, first frame does not");
+    assert!(matches!(
+        reader.read_frame(&blocks[0]),
+        Err(TelemetryError::InvalidQuery(_))
+    ));
+
+    let raw = vec![0; 2 * 1024 * 1024];
+    let mut wide = QUERY_INDEX_MAGIC.to_vec();
+    wide.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+    let mut compressor = zstd::bulk::Compressor::new(1).expect("zstd compressor");
+    compressor
+        .set_parameter(zstd::zstd_safe::CParameter::WindowLog(20))
+        .expect("request a 1 MiB back-reference window");
+    wide.extend(compressor.compress(&raw).expect("a wide zstd frame"));
+    assert!(
+        matches!(stream(&wide, work()), Err(TelemetryError::CorruptTier(message))
+        if message.contains("memory"))
+    );
+}

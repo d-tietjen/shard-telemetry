@@ -1,17 +1,36 @@
 use super::*;
 
 impl TelemetryService {
+    /// Records the standalone engine's verified partition-affine topics.
+    ///
+    /// A rotating topic or an independently attached engine cannot infer
+    /// this proof from the set of catalogs opened on a physical stripe.
+    pub(crate) fn certify_checkpoint_affinity(
+        &self,
+        shard_count: NonZeroU32,
+        topics: BTreeSet<TopicId>,
+    ) -> TelemetryResult<()> {
+        self.checkpoint_affinity
+            .set(CheckpointAffinity {
+                shard_count,
+                topics,
+            })
+            .map_err(|_| TelemetryError::InvalidConfig("checkpoint affinity is already configured"))
+    }
+
     /// Forces every owner stripe to publish complete pending append boundaries.
     pub fn flush_object_tier(&self) -> TelemetryResult<usize> {
         let workers = self.worker_senders()?;
         let mut responses = Vec::with_capacity(workers.len());
         for (shard_id, sender) in workers {
             let (response, receiver) = sync_channel(1);
-            sender.send(SinkCommand::Flush { response }).map_err(|_| {
-                TelemetryError::QueryWorkerUnavailable(format!(
-                    "stripe {shard_id} stopped before accepting a flush"
-                ))
-            })?;
+            sender
+                .send(SinkCommand::Flush { response })
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting a flush")
+                    })
+                })?;
             responses.push((shard_id, receiver));
         }
         responses
@@ -24,6 +43,36 @@ impl TelemetryService {
                 })??;
                 Ok(total.saturating_add(published))
             })
+    }
+
+    /// Snapshots the confirmed immutable source offset on each affine owner.
+    pub(crate) fn selected_source_offsets(
+        &self,
+        shard_count: NonZeroU32,
+    ) -> TelemetryResult<HashMap<TopicPartition, LogicalOffset>> {
+        let mut offsets = HashMap::new();
+        // Collect one owner at a time so replies cannot accumulate across the
+        // worker registry. Each reported partition has only one affine owner.
+        for (shard_id, sender) in self.worker_senders()? {
+            let (response, receiver) = sync_channel(1);
+            sender
+                .send(SinkCommand::SelectedSourceOffsets {
+                    shard_count,
+                    response,
+                })
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting a catalog snapshot")
+                    })
+                })?;
+            let selected = receiver.recv().map_err(|_| {
+                TelemetryError::QueryWorkerUnavailable(format!(
+                    "stripe {shard_id} stopped during catalog snapshot"
+                ))
+            })??;
+            offsets.extend(selected);
+        }
+        Ok(offsets)
     }
 
     /// Applies bounded physical retention to every signal catalog in parallel.
@@ -63,10 +112,10 @@ impl TelemetryService {
                     max_payload_bytes_per_partition,
                     response,
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before accepting object retention"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before accepting object retention")
+                    })
                 })?;
             responses.push((shard_id, receiver));
         }
@@ -97,10 +146,10 @@ impl TelemetryService {
             let (response, receiver) = sync_channel(1);
             sender
                 .send(SinkCommand::RetainedPayloadBytes { response })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before reporting resident bytes"
-                    ))
+                .map_err(|error| {
+                    error.query_error(|| {
+                        format!("stripe {shard_id} stopped before reporting resident bytes")
+                    })
                 })?;
             responses.push((shard_id, receiver));
         }
@@ -111,7 +160,7 @@ impl TelemetryService {
                     TelemetryError::QueryWorkerUnavailable(format!(
                         "stripe {shard_id} stopped while reporting resident bytes"
                     ))
-                })?;
+                })??;
                 Ok(total.saturating_add(bytes))
             })
     }

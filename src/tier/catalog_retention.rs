@@ -1,3 +1,4 @@
+use super::catalog_recovery_publication::published_root_charge;
 use super::*;
 
 impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
@@ -12,7 +13,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         cutoff_timestamp_unix_nanos: u64,
     ) -> TelemetryResult<TierRetentionReport> {
         self.reclaim_retired_objects()?;
-        self.recover_pending_transaction()?;
+        let _ = self.recover_pending_transaction()?;
         self.verify_current_pointer()?;
         let Some(final_group_sequence) =
             self.root.pages.last().map(|page| page.last_group_sequence)
@@ -171,19 +172,18 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             version_token: String::new(),
             content_digest: root_checksum,
         };
-        let pointer = CatalogPointer {
-            format_version: TIER_FORMAT_VERSION,
-            generation: next_root.generation,
-            root_key: root_key.clone(),
-            root_bytes: root_metadata.bytes,
-            root_checksum: root_metadata.content_digest.clone(),
+        let selection = CatalogSelection {
+            pointer: CatalogPointer {
+                format_version: TIER_FORMAT_VERSION,
+                generation: next_root.generation,
+                root_key: root_key.clone(),
+                root_bytes: root_metadata.bytes,
+                root_checksum: root_metadata.content_digest.clone(),
+            },
+            checkpoint_override: self.checkpoint_override,
         };
-        let pointer_bytes = encode_json(&pointer, "catalog CURRENT")?;
-        if u64::try_from(pointer_bytes.len()).unwrap_or(u64::MAX) > POINTER_READ_LIMIT {
-            return Err(TelemetryError::CorruptTier(
-                "catalog CURRENT pointer exceeds its read limit".into(),
-            ));
-        }
+        let pointer = &selection.pointer;
+        let pointer_bytes = selection.encode()?;
         let mut owned_objects = replacement_objects
             .iter()
             .map(|(key, _, _)| key.clone())
@@ -199,8 +199,22 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             ),
             owned_objects,
         };
-        self.begin_transaction(&transaction)?;
-        let publication = (|| -> TelemetryResult<ObjectMetadata> {
+        let recovery = if self.recovery_reservation.is_some() {
+            let root = published_root_charge(
+                self.namespace.capacity(),
+                &next_root,
+                pointer,
+                &pointer_bytes,
+                &root_bytes,
+            )?;
+            // Retention preserves the newest metric snapshot and can only shrink
+            // its page. Keep the recovery charge of the selected metric anchor.
+            Some((root, None))
+        } else {
+            None
+        };
+        self.begin_transaction(&transaction, recovery)?;
+        let staged = (|| -> TelemetryResult<()> {
             for (key, bytes, expected) in &replacement_objects {
                 let stored = self.store.put_bytes_if_absent(key, bytes)?;
                 verify_object_metadata(&stored, expected, "retained catalog page")?;
@@ -209,20 +223,17 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 .store
                 .put_bytes_if_absent(&pointer.root_key, &root_bytes)?;
             verify_object_metadata(&stored_root, &root_metadata, "retained catalog root")?;
-            self.store.compare_and_swap(
-                &format!("{}/CURRENT", self.namespace),
-                self.current_version.as_deref(),
-                &pointer_bytes,
-            )
+            Ok(())
         })();
-        let current_metadata = match publication {
-            Ok(metadata) => metadata,
-            Err(error) => return Err(self.abort_transaction(&transaction, error)),
-        };
+        if let Err(error) = staged {
+            return Err(self.abort_transaction(&transaction, error));
+        }
+        let current_metadata = self.select_current(&selection, &pointer_bytes)?;
         let retired_root = Arc::clone(&self.root);
         self.root = Arc::new(next_root);
-        self.current_root_key = Some(pointer.root_key);
+        self.current_root_key = Some(selection.pointer.root_key);
         self.current_version = Some(current_metadata.version_token);
+        self.checkpoint_override = selection.checkpoint_override;
         let retired_lease = Arc::downgrade(&retired_root);
         for retired in newly_retired {
             self.retired_leases
@@ -248,6 +259,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             return Err(TelemetryError::InvalidConfig(
                 "object-tier payload budget must be nonzero",
             ));
+        }
+        if self.deferred_selection.is_some() {
+            let _ = self.recover_pending_transaction()?;
+            self.verify_current_pointer()?;
         }
         let Some(final_group_sequence) =
             self.root.pages.last().map(|page| page.last_group_sequence)

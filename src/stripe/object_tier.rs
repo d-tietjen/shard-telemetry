@@ -1,6 +1,20 @@
 use super::*;
 
 impl LogStripe {
+    pub(crate) fn visit_published_checkpoints(
+        &self,
+        mut visit: impl FnMut(TopicPartition, TierCheckpoint) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        if let Some(state) = &self.tier {
+            for (&partition, tier) in &state.tiers {
+                if let Some(checkpoint) = tier.durable_checkpoint() {
+                    visit(partition, checkpoint)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Seals every active block and returns their immutable descriptors.
     pub fn seal_active_blocks(&mut self) -> TelemetryResult<Vec<BlockDescriptor>> {
         let active_blocks = std::mem::take(&mut self.active_blocks);
@@ -207,30 +221,36 @@ impl LogStripe {
                 },
             ],
         })?;
-        if state.warm_local_cache_on_publish {
-            let entry = tier
-                .latest_group_cached(&state.control_cache)?
-                .ok_or_else(|| {
-                    TelemetryError::CorruptTier(
-                        "published log group is missing from its catalog".into(),
-                    )
-                })?;
-            let _ = tier.load_group_cached(&entry, &state.control_cache)?;
-            let payload_artifact = manifest
-                .artifact(TierArtifactKind::PayloadPack)
-                .ok_or_else(|| TelemetryError::CorruptTier("log group has no payload".into()))?;
-            state
-                .payload_cache
-                .admit_file(payload_artifact, &payload_path)?;
-            let query_index_artifact =
-                manifest
+        if state.warm_local_cache_on_publish
+            && let Err(error) = (|| -> TelemetryResult<()> {
+                let entry = tier
+                    .latest_group_cached(&state.control_cache)?
+                    .ok_or_else(|| {
+                        TelemetryError::CorruptTier(
+                            "published log group is missing from its catalog".into(),
+                        )
+                    })?;
+                let _ = tier.load_group_cached(&entry, &state.control_cache)?;
+                let payload_artifact = manifest
+                    .artifact(TierArtifactKind::PayloadPack)
+                    .ok_or_else(|| {
+                        TelemetryError::CorruptTier("log group has no payload".into())
+                    })?;
+                state
+                    .payload_cache
+                    .admit_file(payload_artifact, &payload_path)?;
+                let query_index_artifact = manifest
                     .artifact(TierArtifactKind::QueryIndex)
                     .ok_or_else(|| {
                         TelemetryError::CorruptTier("log group has no query index".into())
                     })?;
-            state
-                .control_cache
-                .admit_file(query_index_artifact, &query_index_path)?;
+                state
+                    .control_cache
+                    .admit_file(query_index_artifact, &query_index_path)?;
+                Ok(())
+            })()
+        {
+            eprintln!("optional cache warming failed for a published log group: {error}");
         }
         self.indexed_frame_partitions
             .get_mut(&partition)

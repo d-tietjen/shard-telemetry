@@ -1,11 +1,12 @@
 use super::*;
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct EvalContext {
+pub(super) struct EvalContext<'a> {
     pub(super) eval_ms: i64,
     pub(super) start_ms: i64,
     pub(super) end_ms: i64,
     pub(super) lookback: Duration,
+    pub(super) work: &'a super::engine::PromqlWork,
 }
 
 pub(super) fn selector_name(selector: &VectorSelector) -> Option<&str> {
@@ -46,7 +47,7 @@ pub(super) fn matcher_group_matches(
 
 pub(super) fn selector_time(
     selector: &VectorSelector,
-    context: &EvalContext,
+    context: &EvalContext<'_>,
 ) -> Result<i64, PromqlError> {
     let at = match selector.at.as_ref() {
         None => context.eval_ms,
@@ -65,7 +66,7 @@ pub(super) fn selector_time(
 
 pub(super) fn subquery_time(
     subquery: &SubqueryExpr,
-    context: &EvalContext,
+    context: &EvalContext<'_>,
 ) -> Result<i64, PromqlError> {
     let at = match subquery.at.as_ref() {
         None => context.eval_ms,

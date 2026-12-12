@@ -49,25 +49,27 @@ fn request() -> ProviderStatusRequest {
 }
 
 fn runtime(lifecycle: Arc<ServiceLifecycle>, timeout: Duration) -> Arc<ProductionRuntime> {
-    Arc::new(
-        ProductionRuntime::new(
-            SingleTenantConfig {
-                tenant: Arc::from("tenant-a"),
-                bearer_token: Arc::from("synthetic-status-token"),
-                max_http_in_flight: 2,
-                max_ingest_in_flight: 1,
-                max_query_in_flight: 1,
-                ingest_bytes_per_second: 0,
-                ingest_burst_bytes: 0,
-                max_tail_subscribers: 1,
-                max_native_connections: 4,
-                query_timeout: timeout,
-                native_auth_timeout: Duration::from_secs(1),
-            },
-            lifecycle,
-        )
-        .expect("actual production controls"),
+    Arc::new(runtime_config(lifecycle, timeout))
+}
+
+fn runtime_config(lifecycle: Arc<ServiceLifecycle>, timeout: Duration) -> ProductionRuntime {
+    ProductionRuntime::new(
+        SingleTenantConfig {
+            tenant: Arc::from("tenant-a"),
+            bearer_token: Arc::from("synthetic-status-token"),
+            max_http_in_flight: 2,
+            max_ingest_in_flight: 1,
+            max_query_in_flight: 1,
+            ingest_bytes_per_second: 0,
+            ingest_burst_bytes: 0,
+            max_tail_subscribers: 1,
+            max_native_connections: 4,
+            query_timeout: timeout,
+            native_auth_timeout: Duration::from_secs(1),
+        },
+        lifecycle,
     )
+    .expect("actual production controls")
 }
 
 async fn status(
@@ -80,12 +82,32 @@ async fn status(
     let frame =
         NativeFrame::request(NativeOpcode::ProviderStatus, 41, payload).expect("actual frame");
     let digest = blake3::hash(&frame.payload);
+    let read = if let Some(runtime) = config
+        .production
+        .as_ref()
+        .filter(|runtime| runtime.has_read_memory_budget())
+    {
+        match super::server::admit_budgeted_read(
+            runtime,
+            &Arc::new(Semaphore::new(1)),
+            frame.header,
+            config,
+        ) {
+            Ok(lease) => Some(lease),
+            Err(status) => {
+                return error_frame(frame.header, status, "native read capacity exceeded");
+            }
+        }
+    } else {
+        None
+    };
     super::dispatch::dispatch(
         frame.header,
         frame.payload,
         digest,
         Arc::clone(store),
         config,
+        read.as_ref(),
     )
     .await
 }
@@ -220,7 +242,7 @@ async fn provider_status_authentication_tenant_query_gate_and_admission_are_enfo
         .expect("malformed body frame");
     let digest = blake3::hash(&invalid);
     let refused =
-        super::dispatch::dispatch(header, invalid, digest, Arc::clone(&store), &config).await;
+        super::dispatch::dispatch(header, invalid, digest, Arc::clone(&store), &config, None).await;
     assert_eq!(refused.header.status, NativeStatus::BadRequest);
     assert!(
         runtime.try_query().is_some(),
@@ -348,6 +370,15 @@ fn blocked_store(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_status_timeout_owns_checkpoint_query_permit() {
+    assert_provider_status_timeout_owns_checkpoint_query_permit(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn budgeted_provider_status_timeout_owns_checkpoint_read_memory() {
+    assert_provider_status_timeout_owns_checkpoint_query_permit(true).await;
+}
+
+async fn assert_provider_status_timeout_owns_checkpoint_query_permit(budgeted: bool) {
     let directory = Directory::new("physical-timeout");
     let block = Arc::new(CheckpointBlock {
         blocked: Mutex::new(true),
@@ -357,7 +388,15 @@ async fn provider_status_timeout_owns_checkpoint_query_permit() {
     let (store, _engine) = blocked_store(&directory, &block);
     let lifecycle = Arc::new(ServiceLifecycle::new());
     lifecycle.mark_ready();
-    let runtime = runtime(lifecycle, Duration::from_millis(50));
+    let runtime = if budgeted {
+        Arc::new(
+            runtime_config(lifecycle, Duration::from_millis(50))
+                .with_read_memory_budget(16 * 1024, 16 * 1024)
+                .expect("single read allowance"),
+        )
+    } else {
+        runtime(lifecycle, Duration::from_millis(50))
+    };
     let config = NativeServerConfig {
         production: Some(Arc::clone(&runtime)),
         ..NativeServerConfig::default()
@@ -386,6 +425,9 @@ async fn provider_status_timeout_owns_checkpoint_query_permit() {
         runtime.try_query().is_none(),
         "logical deadline cannot release physical work admission"
     );
+    if budgeted {
+        assert!(runtime.try_budgeted_read().is_none());
+    }
     assert_eq!(
         status(&request, &store, &config).await.header.status,
         NativeStatus::TooManyRequests
@@ -721,4 +763,47 @@ async fn provider_status_invalidated_during_real_checkpoint_refuses_encoded_succ
     );
     // This verifies the SDK completion boundary using its actual store/provider;
     // the fixture gate does not establish private engine or HA query ownership.
+}
+
+#[tokio::test]
+async fn budgeted_native_response_holds_reservation_until_writer_deadline() {
+    let lifecycle = Arc::new(ServiceLifecycle::new());
+    lifecycle.mark_ready();
+    let runtime = runtime_config(lifecycle, Duration::from_secs(1))
+        .with_read_memory_budget(1_024, 1_024)
+        .expect("single read allowance");
+    let frame = NativeFrame::request(NativeOpcode::Ping, 43, vec![7; 64]).expect("ping");
+    let config = NativeServerConfig {
+        write_timeout: Duration::from_millis(10),
+        ..NativeServerConfig::default()
+    };
+    let lease = super::server::admit_budgeted_read(
+        &runtime,
+        &Arc::new(Semaphore::new(1)),
+        frame.header,
+        &config,
+    )
+    .expect("budget the ping");
+    let (sender, mut queue) = mpsc::channel(1);
+    let maximum = lease.max_response_bytes;
+    super::server::send_read_response(
+        &sender,
+        ok_frame(frame.header, frame.payload),
+        Some(lease),
+        maximum,
+        config.write_timeout,
+    )
+    .await
+    .expect("queue the budgeted response");
+    assert!(runtime.try_budgeted_read().is_none(), "queue owns the read");
+    let (mut writer, _reader) = tokio::io::duplex(1);
+    let queued = queue.recv().await.expect("response for writer");
+    let error = super::server::write_queued_response(&mut writer, queued, config.write_timeout)
+        .await
+        .expect_err("unread socket reaches the writer deadline");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(
+        runtime.try_budgeted_read().is_some(),
+        "writer settled the read"
+    );
 }

@@ -124,7 +124,7 @@ impl LogStripe {
         for opened in startup.open(self.stream_shard_id, partitions, config)? {
             let (partition, object_tier) = opened?;
             next_frame_id = next_frame_id.max(object_tier.root().next_block_id);
-            if let Some(checkpoint) = object_tier.root().latest_checkpoint {
+            if let Some(checkpoint) = object_tier.durable_checkpoint() {
                 checkpoints.push(DurableSinkCheckpoint {
                     topic_partition: partition,
                     next_placement_sequence: shard_stream_core::PlacementSequence::new(
