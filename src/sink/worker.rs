@@ -397,24 +397,9 @@ pub(super) fn run_sink_worker(
                 inner_queries,
                 response,
             } => {
-                let result = (|| {
-                    let outer = stripe
-                        .logs
-                        .query_partitions_checked_trace_ids(&outer_queries)?
-                        .into_iter()
-                        .collect::<HashSet<_>>();
-                    let inner = stripe
-                        .logs
-                        .query_partitions_checked_trace_ids(&inner_queries)?
-                        .into_iter()
-                        .collect::<HashSet<_>>();
-                    Ok::<Vec<_>, TelemetryError>(
-                        outer
-                            .into_iter()
-                            .filter(|trace_id| inner.contains(trace_id))
-                            .collect(),
-                    )
-                })();
+                let result = stripe
+                    .logs
+                    .query_partitions_checked_trace_id_intersection(&outer_queries, &inner_queries);
                 let _ = response.send((stripe.stream_shard_id, result));
             }
             SinkCommand::CountQueries { queries, response } => {

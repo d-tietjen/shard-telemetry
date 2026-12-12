@@ -250,7 +250,9 @@ impl LogStripe {
             "missing native log query limits",
         ))?;
         let mut winners = LogWinners::new(query, work);
-        self.visit_bounded_log_matches(query, typed, fields, &mut winners)?;
+        self.visit_bounded_log_matches(query, typed, fields, work, &mut |matched| {
+            winners.offer(matched)
+        })?;
         Ok(winners.finish())
     }
 
@@ -278,7 +280,9 @@ impl LogStripe {
             }
             let mut winners = LogWinners::new(ordering, work);
             for query in queries {
-                self.visit_bounded_log_matches(query, typed, fields, &mut winners)?;
+                self.visit_bounded_log_matches(query, typed, fields, work, &mut |matched| {
+                    winners.offer(matched)
+                })?;
             }
             return Ok(winners.finish());
         }
@@ -296,12 +300,13 @@ impl LogStripe {
         Ok(matches)
     }
 
-    fn visit_bounded_log_matches(
+    pub(super) fn visit_bounded_log_matches(
         &self,
         query: &LogQuery,
         typed: bool,
         fields: bool,
-        winners: &mut LogWinners<'_>,
+        work: NativeQueryWorkLimits,
+        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         if query.limit == Some(0) || query.has_invalid_range() {
             return Ok(());
@@ -318,11 +323,7 @@ impl LogStripe {
                 }) {
                     continue;
                 }
-                check_log_decoded_bytes(
-                    winners.work,
-                    original.message.len(),
-                    "decoded log body bytes",
-                )?;
+                check_log_decoded_bytes(work, original.message.len(), "decoded log body bytes")?;
                 if !query.matches(original) {
                     continue;
                 }
@@ -343,8 +344,21 @@ impl LogStripe {
                     }
                     projected
                 };
-                winners.offer(LogMatch { record })?;
+                emit(LogMatch { record })?;
             }
+        }
+        // Native and legacy frame records may carry tenant only in the append
+        // header. The outer gate below checks that authoritative value.
+        let mut row_query = Cow::Borrowed(query);
+        if query
+            .exact_fields
+            .iter()
+            .any(|field| field.key.as_ref() == "resource.loki.tenant")
+        {
+            row_query
+                .to_mut()
+                .exact_fields
+                .retain(|field| field.key.as_ref() != "resource.loki.tenant");
         }
         if let Some(partition) = self.indexed_frame_partitions.get(&query.topic_partition) {
             for append in &partition.appends {
@@ -355,7 +369,9 @@ impl LogStripe {
                 }
                 for frame in &append.frames {
                     if frame_matches_query_bounds(query, frame) {
-                        self.visit_bounded_log_frame(query, append, frame, typed, fields, winners)?;
+                        self.visit_bounded_log_frame(
+                            &row_query, append, frame, typed, fields, emit,
+                        )?;
                     }
                 }
             }
@@ -376,7 +392,7 @@ impl LogStripe {
                 max_timestamp_unix_nanos: query.end_timestamp_unix_nanos,
                 signal_identity: None,
             },
-            winners.work,
+            work,
             |bounds, cold, _, payload_key, metadata| {
                 if !append_matches_query_bounds(query, bounds)
                     || !log_append_tenant_matches(query, &bounds.tenant)
@@ -388,16 +404,12 @@ impl LogStripe {
                 {
                     return Ok(());
                 }
-                winners.work.encoded(
+                work.encoded(
                     usize::try_from(cold.payload_bytes)
                         .map_err(|_| TelemetryError::RecordTooLarge)?,
                 )?;
-                winners.work.rows(cold.record_count as usize)?;
-                check_log_decoded_bytes(
-                    winners.work,
-                    cold.structural_bytes,
-                    "decoded log frame bytes",
-                )?;
+                work.rows(cold.record_count as usize)?;
+                check_log_decoded_bytes(work, cold.structural_bytes, "decoded log frame bytes")?;
                 let end = cold
                     .payload_offset
                     .checked_add(cold.payload_bytes)
@@ -430,7 +442,7 @@ impl LogStripe {
                     compressed: Bytes::from(bytes),
                     index: cold.index,
                 };
-                self.visit_bounded_log_frame(query, bounds, &frame, typed, fields, winners)?;
+                self.visit_bounded_log_frame(&row_query, bounds, &frame, typed, fields, emit)?;
                 Ok(())
             },
         )
@@ -443,7 +455,7 @@ impl LogStripe {
         frame: &IndexedIngestFrame,
         typed: bool,
         fields: bool,
-        winners: &mut LogWinners<'_>,
+        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         let cached = self.cached_indexed_frame(frame)?;
         let metadata = typed
@@ -501,7 +513,7 @@ impl LogStripe {
                     if !typed && !fields {
                         matched.record.fields = Arc::new(Vec::new());
                     }
-                    winners.offer(matched)?;
+                    emit(matched)?;
                 }
             }
         }

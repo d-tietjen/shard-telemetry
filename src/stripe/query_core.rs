@@ -1,4 +1,17 @@
 use super::*;
+use crate::NativeQueryWorkLimits;
+
+#[cfg(test)]
+mod legacy_tests;
+
+// The ordered heap can briefly hold both reservations during growth. Charge
+// the returned row as well, so finalizing the top-K needs no extra allowance.
+const MESSAGE_WINNER_BYTES: usize = 4 * size_of::<MessageRelevanceTopKItem>()
+    + size_of::<LogMessageMatch>()
+    + 2 * size_of::<usize>();
+// Account for hash-table spare buckets and rehashing alongside the output
+// vector. One qualifying trace ID occupies this charge exactly once per owner.
+const TRACE_ID_WINNER_BYTES: usize = 4 * (size_of::<TraceId>() + 1) + size_of::<TraceId>();
 
 impl LogStripe {
     /// Performs one exact Boolean lookup over normalized log records.
@@ -237,6 +250,9 @@ impl LogStripe {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        if let Some(work) = self.native_query_work {
+            return self.query_bounded_messages_top_k(queries, scorer, limit, work);
+        }
         let mut top = BinaryHeap::with_capacity(limit);
         for query in queries {
             self.for_each_checked_message_batch(query, &mut |matches| {
@@ -263,14 +279,154 @@ impl LogStripe {
         Ok(top.into_iter().map(|Reverse(item)| item.matched).collect())
     }
 
+    fn query_bounded_messages_top_k(
+        &self,
+        queries: &[LogQuery],
+        scorer: &crate::analytics::RelevanceScorer,
+        limit: usize,
+        work: NativeQueryWorkLimits,
+    ) -> TelemetryResult<Vec<LogMessageMatch>> {
+        work.winners(limit)?;
+        let mut top = BinaryHeap::<Reverse<MessageRelevanceTopKItem>>::new();
+        let mut retained_bytes = 0usize;
+        let mut offer = |matched: LogMatch| -> TelemetryResult<()> {
+            let record = matched.record;
+            let item = MessageRelevanceTopKItem {
+                score: scorer.score(&record.message),
+                timestamp_unix_nanos: record.timestamp_unix_nanos,
+                offset: record.record_ref.offset.get(),
+                matched: LogMessageMatch {
+                    record_ref: record.record_ref,
+                    timestamp_unix_nanos: record.timestamp_unix_nanos,
+                    message: Some(record.message),
+                    relevance: None,
+                },
+            };
+            let incoming_bytes = message_winner_charge(&item);
+            let outgoing_bytes = if top.len() == limit {
+                let Some(Reverse(worst)) = top.peek().filter(|Reverse(worst)| item > *worst) else {
+                    return Ok(());
+                };
+                message_winner_charge(worst)
+            } else {
+                0
+            };
+            let total = retained_bytes
+                .saturating_sub(outgoing_bytes)
+                .saturating_add(incoming_bytes);
+            if total > work.max_winner_bytes {
+                return Err(TelemetryError::InvalidQuery(
+                    "native query capacity exceeded for retained relevance winners".into(),
+                ));
+            }
+            if top.len() == limit {
+                top.pop();
+            } else {
+                top.try_reserve(1).map_err(|_| {
+                    TelemetryError::InvalidQuery("relevance winner allocation refused".into())
+                })?;
+            }
+            top.push(Reverse(item));
+            retained_bytes = total;
+            Ok(())
+        };
+        for query in queries {
+            self.visit_bounded_log_matches(query, false, false, work, &mut offer)?;
+        }
+        Ok(top.into_iter().map(|Reverse(item)| item.matched).collect())
+    }
+
     pub(crate) fn query_partitions_checked_trace_ids(
         &self,
         queries: &[LogQuery],
     ) -> TelemetryResult<Vec<TraceId>> {
+        if let Some(work) = self.native_query_work {
+            let ids = self.bounded_trace_id_set(queries, work)?;
+            let mut result = trace_id_output(ids.len())?;
+            result.extend(ids);
+            return Ok(result);
+        }
         queries.iter().try_fold(Vec::new(), |mut trace_ids, query| {
             trace_ids.extend(self.query_checked_trace_ids(query)?);
             Ok(trace_ids)
         })
+    }
+
+    pub(crate) fn query_partitions_checked_trace_id_intersection(
+        &self,
+        outer_queries: &[LogQuery],
+        inner_queries: &[LogQuery],
+    ) -> TelemetryResult<Vec<TraceId>> {
+        if let Some(work) = self.native_query_work {
+            let mut outer = self.bounded_trace_id_set(outer_queries, work)?;
+            let mut matches = trace_id_output(outer.len())?;
+            self.visit_bounded_trace_ids(inner_queries, work, &mut |trace_id| {
+                if outer.remove(&trace_id) {
+                    matches.push(trace_id);
+                }
+                Ok(())
+            })?;
+            return Ok(matches);
+        }
+        let outer = self
+            .query_partitions_checked_trace_ids(outer_queries)?
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let inner = self
+            .query_partitions_checked_trace_ids(inner_queries)?
+            .into_iter()
+            .collect::<HashSet<_>>();
+        Ok(outer
+            .into_iter()
+            .filter(|trace_id| inner.contains(trace_id))
+            .collect())
+    }
+
+    fn bounded_trace_id_set(
+        &self,
+        queries: &[LogQuery],
+        work: NativeQueryWorkLimits,
+    ) -> TelemetryResult<HashSet<TraceId>> {
+        let mut ids = HashSet::new();
+        self.visit_bounded_trace_ids(queries, work, &mut |trace_id| {
+            if ids.contains(&trace_id) {
+                return Ok(());
+            }
+            let count = ids.len().saturating_add(1);
+            work.winners(count)?;
+            if count
+                .saturating_mul(TRACE_ID_WINNER_BYTES)
+                .saturating_add(64)
+                > work.max_winner_bytes
+            {
+                return Err(TelemetryError::InvalidQuery(
+                    "native query capacity exceeded for the exact log trace ID set".into(),
+                ));
+            }
+            ids.try_reserve(1).map_err(|_| {
+                TelemetryError::InvalidQuery("exact log trace ID allocation refused".into())
+            })?;
+            ids.insert(trace_id);
+            Ok(())
+        })?;
+        Ok(ids)
+    }
+
+    fn visit_bounded_trace_ids(
+        &self,
+        queries: &[LogQuery],
+        work: NativeQueryWorkLimits,
+        emit: &mut dyn FnMut(TraceId) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        for query in queries {
+            self.visit_bounded_log_matches(query, true, false, work, &mut |matched| {
+                if let Some(trace_id) = matched.record.trace_id {
+                    emit(trace_id)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     pub(super) fn for_each_checked_message_batch(
@@ -757,4 +913,16 @@ impl LogStripe {
         }
         Ok(matches)
     }
+}
+
+fn message_winner_charge(item: &MessageRelevanceTopKItem) -> usize {
+    MESSAGE_WINNER_BYTES.saturating_add(item.matched.message.as_deref().map_or(0, str::len))
+}
+
+fn trace_id_output(count: usize) -> TelemetryResult<Vec<TraceId>> {
+    let mut ids = Vec::new();
+    ids.try_reserve_exact(count).map_err(|_| {
+        TelemetryError::InvalidQuery("exact log trace ID output allocation refused".into())
+    })?;
+    Ok(ids)
 }
