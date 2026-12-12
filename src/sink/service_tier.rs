@@ -1,6 +1,23 @@
 use super::*;
 
 impl TelemetryService {
+    /// Records the standalone engine's verified partition-affine topics.
+    ///
+    /// A rotating topic or an independently attached engine cannot infer
+    /// this proof from the set of catalogs opened on a physical stripe.
+    pub(crate) fn certify_checkpoint_affinity(
+        &self,
+        shard_count: NonZeroU32,
+        topics: BTreeSet<TopicId>,
+    ) -> TelemetryResult<()> {
+        self.checkpoint_affinity
+            .set(CheckpointAffinity {
+                shard_count,
+                topics,
+            })
+            .map_err(|_| TelemetryError::InvalidConfig("checkpoint affinity is already configured"))
+    }
+
     /// Forces every owner stripe to publish complete pending append boundaries.
     pub fn flush_object_tier(&self) -> TelemetryResult<usize> {
         let workers = self.worker_senders()?;

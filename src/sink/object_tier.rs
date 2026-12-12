@@ -80,7 +80,12 @@ pub(super) fn offload_signal_partition(
         TelemetrySignal::Logs => unreachable!("signal was selected above"),
     };
     if payloads.is_empty() {
-        if force {
+        if force
+            && stripe
+                .checkpoint_affinity
+                .get()
+                .is_some_and(|affinity| affinity.owns(partition, stripe.stream_shard_id))
+        {
             let tier = stripe
                 .signal_tiers
                 .get_mut(&signal)
@@ -342,79 +347,88 @@ pub(super) fn for_each_signal_tier_payload(
         let Some(tier) = state.tiers.get(partition) else {
             continue;
         };
-        tier.for_each_query_group_cached(
+        let mut payload = None;
+        tier.for_each_query_group_block_cached(
             range,
             &state.control_cache,
             correlation.map(|query| (query, state.signal)),
             work,
-            |group| {
-                let manifest = tier.load_group_cached(group, &state.control_cache)?;
-                let artifact = manifest
-                    .artifact(TierArtifactKind::PayloadPack)
-                    .ok_or_else(|| {
-                        TelemetryError::CorruptTier("group has no payload pack".into())
-                    })?;
-                let metadata = ObjectMetadata {
-                    bytes: artifact.bytes,
-                    version_token: artifact.checksum.clone(),
-                    content_digest: artifact.checksum.clone(),
-                };
-                for block in manifest.blocks.iter().filter(|block| {
-                    block.compression_codec == expected_codec
-                        && range.signal_identity.is_none_or(|identity| {
-                            block
-                                .min_signal_identity
-                                .zip(block.max_signal_identity)
-                                .is_some_and(|(minimum, maximum)| {
-                                    identity >= minimum && identity <= maximum
-                                })
-                        })
-                        && range
-                            .min_timestamp_unix_nanos
-                            .is_none_or(|minimum| block.max_timestamp_unix_nanos >= minimum)
-                        && range
-                            .max_timestamp_unix_nanos
-                            .is_none_or(|maximum| block.min_timestamp_unix_nanos <= maximum)
-                        && correlation.is_none_or(|query| {
-                            block.correlation_filter.as_ref().is_some_and(|filter| {
-                                if state.signal == TelemetrySignal::Traces {
-                                    block
-                                        .min_signal_identity
-                                        .zip(block.max_signal_identity)
-                                        .is_some_and(|(minimum, maximum)| {
-                                            filter.may_match_trace_block(query, minimum, maximum)
-                                        })
-                                } else {
-                                    filter.may_match(query)
-                                }
+            |group, artifacts, block| {
+                let matches_block = block.compression_codec == expected_codec
+                    && range.signal_identity.is_none_or(|identity| {
+                        block
+                            .min_signal_identity
+                            .zip(block.max_signal_identity)
+                            .is_some_and(|(minimum, maximum)| {
+                                identity >= minimum && identity <= maximum
                             })
+                    })
+                    && range
+                        .min_timestamp_unix_nanos
+                        .is_none_or(|minimum| block.max_timestamp_unix_nanos >= minimum)
+                    && range
+                        .max_timestamp_unix_nanos
+                        .is_none_or(|maximum| block.min_timestamp_unix_nanos <= maximum)
+                    && correlation.is_none_or(|query| {
+                        block.correlation_filter.as_ref().is_some_and(|filter| {
+                            if state.signal == TelemetrySignal::Traces {
+                                block
+                                    .min_signal_identity
+                                    .zip(block.max_signal_identity)
+                                    .is_some_and(|(minimum, maximum)| {
+                                        filter.may_match_trace_block(query, minimum, maximum)
+                                    })
+                            } else {
+                                filter.may_match(query)
+                            }
                         })
-                }) {
-                    if let Some(work) = work {
-                        work.encoded(usize::try_from(block.payload_bytes).unwrap_or(usize::MAX))?;
-                        work.rows(usize::try_from(block.record_count).unwrap_or(usize::MAX))?;
+                    });
+                if !matches_block {
+                    return Ok(());
+                }
+                if payload
+                    .as_ref()
+                    .is_none_or(|(sequence, _, _)| *sequence != group.group_sequence)
+                {
+                    let artifact = artifacts
+                        .iter()
+                        .find(|artifact| artifact.kind == TierArtifactKind::PayloadPack)
+                        .ok_or_else(|| {
+                            TelemetryError::CorruptTier("group has no payload pack".into())
+                        })?;
+                    payload = Some((
+                        group.group_sequence,
+                        artifact.object_key.clone(),
+                        ObjectMetadata {
+                            bytes: artifact.bytes,
+                            version_token: artifact.checksum.clone(),
+                            content_digest: artifact.checksum.clone(),
+                        },
+                    ));
+                }
+                let (_, object_key, metadata) = payload.as_ref().expect("group payload descriptor");
+                if let Some(work) = work {
+                    work.encoded(usize::try_from(block.payload_bytes).unwrap_or(usize::MAX))?;
+                    work.rows(usize::try_from(block.record_count).unwrap_or(usize::MAX))?;
+                }
+                let end = block
+                    .payload_offset
+                    .checked_add(block.payload_bytes)
+                    .ok_or(TelemetryError::RecordTooLarge)?;
+                let encoded = state.payload_cache.read_shared_ranges_with_metadata(
+                    tier.object_store(),
+                    object_key,
+                    metadata,
+                    std::slice::from_ref(&(block.payload_offset..end)),
+                )?;
+                for payload in encoded {
+                    if blake3::hash(payload.as_ref()).to_hex().as_str() != block.payload_checksum {
+                        return Err(TelemetryError::CorruptTier(format!(
+                            "signal block {} payload checksum failed",
+                            block.block_id
+                        )));
                     }
-                    let end = block
-                        .payload_offset
-                        .checked_add(block.payload_bytes)
-                        .ok_or(TelemetryError::RecordTooLarge)?;
-                    let encoded = state.payload_cache.read_shared_ranges_with_metadata(
-                        tier.object_store(),
-                        &artifact.object_key,
-                        &metadata,
-                        std::slice::from_ref(&(block.payload_offset..end)),
-                    )?;
-                    for payload in encoded {
-                        if blake3::hash(payload.as_ref()).to_hex().as_str()
-                            != block.payload_checksum
-                        {
-                            return Err(TelemetryError::CorruptTier(format!(
-                                "signal block {} payload checksum failed",
-                                block.block_id
-                            )));
-                        }
-                        visit(payload.as_ref())?;
-                    }
+                    visit(payload.as_ref())?;
                 }
                 Ok(())
             },

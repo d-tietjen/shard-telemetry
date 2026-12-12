@@ -108,6 +108,7 @@ impl TelemetrySinkFactory {
         let mut recovered_transactions = Vec::new();
         let mut journals = HashMap::new();
         let mut bounded_journal_shards = Vec::new();
+        let checkpoint_affinity = Arc::new(OnceLock::new());
         let object_store = config.object_tier.as_ref().map(|tier| tier.store.clone());
         let journal_recovery = if config.state_directory.is_some()
             && let Some((shards, bytes, max_append_bytes)) = catalog_recovery
@@ -271,6 +272,7 @@ impl TelemetrySinkFactory {
                 signal_tiers,
                 indexed_publications: HashMap::new(),
                 incomplete_signal_index: HashSet::default(),
+                checkpoint_affinity: Arc::clone(&checkpoint_affinity),
                 router: TelemetryRouter::from_config(&config.signals),
                 native_query_work: config.native_query_work,
                 native_resident: config.native_resident,
@@ -377,6 +379,7 @@ impl TelemetrySinkFactory {
             query_workers: Arc::new(RwLock::new(QueryWorkerRegistry::default())),
             correlation_buffers: Arc::new(Mutex::new(CorrelationBufferPool::default())),
             active_log_partition_cache: Arc::new(Mutex::new(HashMap::new())),
+            checkpoint_affinity,
             validated_signal_cache: Arc::new(validated_signal_cache),
             native_validation: Mutex::new(()),
             journal_max_append_bytes: journal_recovery.map(|plan| plan.max_append_bytes),
@@ -404,6 +407,7 @@ impl TelemetrySinkFactory {
             workers: Arc::clone(&self.query_workers),
             correlation_buffers: Arc::clone(&self.correlation_buffers),
             active_log_partition_cache: Arc::clone(&self.active_log_partition_cache),
+            checkpoint_affinity: Arc::clone(&self.checkpoint_affinity),
             tier_caches: self.tier_caches.clone(),
             object_store: self.object_store.clone(),
             router: TelemetryRouter::from_config(&self.config.signals),

@@ -361,6 +361,11 @@ impl DurableTelemetryStore {
                 Err(error) => return Err(engine_error(error)),
             }
         }
+        let shard_count = std::num::NonZeroU32::new(config.shard_count)
+            .ok_or_else(|| LokiApiError::internal("standalone shard count must be nonzero"))?;
+        service
+            .certify_checkpoint_affinity(shard_count, source_affine_topics.clone())
+            .map_err(|error| LokiApiError::internal(error.to_string()))?;
         Ok(Self {
             _data_directory_lease: data_directory_lease,
             engine: engine.into(),

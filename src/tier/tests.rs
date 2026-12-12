@@ -8,6 +8,9 @@ use crate::{
     CompressionCohortId, CompressionPlacementId, CompressionTemperature, DictionaryId, TraceId,
 };
 
+#[path = "tests/legacy_catalog.rs"]
+mod legacy_catalog;
+
 static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct TestDirectory {

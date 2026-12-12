@@ -2,18 +2,18 @@
 //! The root keeps shared state and public configuration; child modules own execution paths.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 
 use bytes::Bytes;
 use foldhash::HashSet;
-use shard_stream_core::{LogicalOffset, ShardId, TopicPartition};
+use shard_stream_core::{LogicalOffset, ShardId, TopicId, TopicPartition};
 use shard_stream_engine::{
     DurableAppend, DurableAppendSink, DurableAppendSinkFactory, DurableSinkApply,
     DurableSinkCheckpoint, EngineError, EngineResult,
@@ -311,6 +311,7 @@ pub struct TelemetrySinkFactory {
     query_workers: Arc<RwLock<QueryWorkerRegistry>>,
     correlation_buffers: Arc<Mutex<CorrelationBufferPool>>,
     active_log_partition_cache: Arc<Mutex<HashMap<Arc<str>, Vec<TopicPartition>>>>,
+    checkpoint_affinity: Arc<OnceLock<CheckpointAffinity>>,
     validated_signal_cache: Arc<ValidatedSignalCache>,
     native_validation: Mutex<()>,
     journal_max_append_bytes: Option<usize>,
@@ -542,9 +543,23 @@ struct TelemetryStripeState {
     signal_tiers: HashMap<TelemetrySignal, SignalTierState>,
     indexed_publications: HashMap<TopicPartition, IndexedPublication>,
     incomplete_signal_index: HashSet<TopicPartition>,
+    checkpoint_affinity: Arc<OnceLock<CheckpointAffinity>>,
     router: TelemetryRouter,
     native_query_work: Option<crate::NativeQueryWorkLimits>,
     native_resident: Option<crate::NativeResidentLimits>,
+}
+
+#[derive(Debug)]
+struct CheckpointAffinity {
+    shard_count: NonZeroU32,
+    topics: BTreeSet<TopicId>,
+}
+
+impl CheckpointAffinity {
+    fn owns(&self, partition: TopicPartition, shard: ShardId) -> bool {
+        self.topics.contains(&partition.topic_id)
+            && partition.partition_id.get() % self.shard_count.get() == shard.get()
+    }
 }
 
 /// One fully indexed boundary whose publication has not yet succeeded.
@@ -890,6 +905,7 @@ pub struct TelemetryService {
     workers: Arc<RwLock<QueryWorkerRegistry>>,
     correlation_buffers: Arc<Mutex<CorrelationBufferPool>>,
     active_log_partition_cache: Arc<Mutex<HashMap<Arc<str>, Vec<TopicPartition>>>>,
+    checkpoint_affinity: Arc<OnceLock<CheckpointAffinity>>,
     tier_caches: Option<TierCaches>,
     object_store: Option<SharedTelemetryObjectStore>,
     router: TelemetryRouter,

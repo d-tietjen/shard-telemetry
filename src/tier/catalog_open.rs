@@ -420,11 +420,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         checkpoint: TierCheckpoint,
     ) -> TelemetryResult<()> {
         let _ = self.recover_pending_transaction()?;
-        let metadata = self.checked_current_metadata()?.ok_or_else(|| {
-            TelemetryError::InvalidConfig(
+        let metadata = self
+            .checked_current_metadata()?
+            .ok_or(TelemetryError::InvalidConfig(
                 "checkpoint-only publication requires a selected catalog root",
-            )
-        })?;
+            ))?;
         let previous = self.durable_checkpoint().ok_or_else(|| {
             TelemetryError::CorruptTier("selected catalog has no durable checkpoint anchor".into())
         })?;

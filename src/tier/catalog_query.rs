@@ -1,3 +1,7 @@
+use std::time::Instant;
+
+use crate::production::ReadAdmission;
+
 use super::*;
 
 impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
@@ -8,6 +12,85 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         cache: &SsdObjectCache,
         correlation: Option<(&CorrelationQuery, TelemetrySignal)>,
         work: Option<crate::NativeQueryWorkLimits>,
+        mut visit: impl FnMut(&CatalogGroupEntry) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        let deadline = ReadAdmission::current()
+            .as_deref()
+            .map(ReadAdmission::deadline);
+        self.for_each_query_group_cached_until(range, cache, correlation, work, deadline, |group| {
+            if let Some(work) = work {
+                work.control(group.manifest_bytes)?;
+            }
+            visit(group)
+        })
+    }
+
+    /// Visits one authenticated group descriptor and its artifact bindings at a time.
+    pub(crate) fn for_each_query_group_block_cached(
+        &self,
+        range: TierQueryRange,
+        cache: &SsdObjectCache,
+        correlation: Option<(&CorrelationQuery, TelemetrySignal)>,
+        work: Option<crate::NativeQueryWorkLimits>,
+        visit: impl FnMut(&CatalogGroupEntry, &[TierArtifact], &TierBlockEntry) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        let deadline = ReadAdmission::current()
+            .as_deref()
+            .map(ReadAdmission::deadline);
+        self.for_each_query_group_block_cached_until(
+            range,
+            cache,
+            correlation,
+            work,
+            deadline,
+            visit,
+        )
+    }
+
+    pub(super) fn for_each_query_group_block_cached_until(
+        &self,
+        range: TierQueryRange,
+        cache: &SsdObjectCache,
+        correlation: Option<(&CorrelationQuery, TelemetrySignal)>,
+        work: Option<crate::NativeQueryWorkLimits>,
+        deadline: Option<Instant>,
+        mut visit: impl FnMut(
+            &CatalogGroupEntry,
+            &[TierArtifact],
+            &TierBlockEntry,
+        ) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        self.for_each_query_group_cached_until(range, cache, correlation, work, deadline, |group| {
+            if let (Some(work), Some(deadline)) = (work, deadline)
+                && (work.control(group.manifest_bytes).is_err()
+                    || group.manifest_bytes > self.config.max_control_object_bytes)
+            {
+                return self.for_each_legacy_group_block(
+                    group,
+                    work,
+                    deadline,
+                    |artifacts, block| visit(group, artifacts, block),
+                );
+            }
+            if let Some(work) = work {
+                work.control(group.manifest_bytes)?;
+            }
+            let manifest = self.load_group_cached(group, cache)?;
+            manifest
+                .blocks
+                .iter()
+                .try_for_each(|block| visit(group, &manifest.artifacts, block))
+        })
+    }
+
+    /// Visits the same candidates with an explicit cutoff for legacy control reads.
+    pub(super) fn for_each_query_group_cached_until(
+        &self,
+        range: TierQueryRange,
+        cache: &SsdObjectCache,
+        correlation: Option<(&CorrelationQuery, TelemetrySignal)>,
+        work: Option<crate::NativeQueryWorkLimits>,
+        deadline: Option<Instant>,
         mut visit: impl FnMut(&CatalogGroupEntry) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         range.validate()?;
@@ -30,11 +113,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             }) {
                 continue;
             }
-            if let Some(work) = work {
-                work.control(page_ref.page_bytes)?;
-            }
-            let page = self.load_page_cached(page_ref, cache)?;
-            for group in &page.groups {
+            let matching = |group: &CatalogGroupEntry| {
                 if !range.overlaps(
                     group.first_offset,
                     group.last_offset,
@@ -51,12 +130,23 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                         signal,
                     )
                 }) {
-                    continue;
+                    return Ok(());
                 }
+                visit(group)
+            };
+            if let (Some(work), Some(deadline)) = (work, deadline)
+                && (work.control(page_ref.page_bytes).is_err()
+                    || page_ref.page_bytes > self.config.max_control_object_bytes)
+            {
+                self.for_each_legacy_page_group(page_ref, work, deadline, matching)?;
+            } else {
                 if let Some(work) = work {
-                    work.control(group.manifest_bytes)?;
+                    work.control(page_ref.page_bytes)?;
                 }
-                visit(group)?;
+                self.load_page_cached(page_ref, cache)?
+                    .groups
+                    .iter()
+                    .try_for_each(matching)?;
             }
         }
         Ok(())

@@ -58,6 +58,9 @@ fn full_journal_forces_publication_of_previous_trace_frontiers() {
     {
         let factory = open().expect("bounded real sink");
         let service = factory.service();
+        service
+            .certify_checkpoint_affinity(NonZeroU32::MIN, BTreeSet::from([partition.topic_id]))
+            .expect("single-owner trace partition is certified");
         let sink = factory.open_shard(shard).expect("real owner");
         let mut blocked = None;
         for ordinal in 0..64 {
@@ -131,6 +134,137 @@ fn full_journal_forces_publication_of_previous_trace_frontiers() {
         })
         .expect("exact trace readback");
     assert_eq!(spans.len(), unique_count);
+    for (offset, span) in spans.iter().enumerate() {
+        assert_eq!(span.record_ref.offset.get(), offset as u64);
+        assert_eq!(span.name.as_ref(), format!("bounded-publication-{offset}"));
+    }
+}
+
+#[test]
+fn rotating_signal_cannot_select_another_owners_unpublished_frontier() {
+    let directory = TempDir::new("rotating-trace-checkpoint");
+    let first_owner = ShardId::new(0);
+    let second_owner = ShardId::new(1);
+    let shard_count = NonZeroU32::new(2).expect("two owners");
+    let partition = TopicPartition::new(crate::TRACES_TOPIC_ID, LogicalPartitionId::new(0));
+    let object_store =
+        LocalObjectStore::open(directory.0.join("objects")).expect("local object tier");
+    let tier_config = ObjectTierConfig::default();
+    let config = OtlpSinkConfig {
+        object_tier: Some(SinkObjectTierConfig {
+            store: SharedTelemetryObjectStore::from(object_store.clone()),
+            spool_directory: directory.0.join("spool"),
+            control_cache_directory: directory.0.join("control"),
+            payload_cache_directory: directory.0.join("payload"),
+            partitions: vec![partition],
+            tier: tier_config,
+            control_cache: SsdCacheConfig::default(),
+            payload_cache: SsdCacheConfig::default(),
+            warm_local_cache_on_publish: false,
+        }),
+        ..OtlpSinkConfig::default()
+    };
+    let (first, initial, selected) =
+        bounded_signal_append(partition, DurableSinkCheckpoint::initial(partition), 0);
+    let (mut second, previous, applied) = bounded_signal_append(partition, selected, 1);
+    second.physical_shard_id = second_owner;
+    second.reservation.placement.virtual_lane_id =
+        shard_stream_core::VirtualLaneId::new(second_owner.get());
+    {
+        let factory = TelemetrySinkFactory::new([first_owner, second_owner], config.clone())
+            .expect("rotating trace fixture opens");
+        let service = factory.service();
+        service
+            .certify_checkpoint_affinity(shard_count, BTreeSet::new())
+            .expect("the rotating topic has no verified owner");
+        let first_sink = factory.open_shard(first_owner).expect("first owner opens");
+        let second_sink = factory
+            .open_shard(second_owner)
+            .expect("second owner opens");
+        assert_eq!(
+            first_sink
+                .apply(initial, &[first], selected)
+                .expect("first trace indexes"),
+            DurableSinkApply::Applied
+        );
+        assert_eq!(
+            service.flush_object_tier().expect("first owner publishes"),
+            1
+        );
+        assert_eq!(
+            second_sink
+                .apply(previous, std::slice::from_ref(&second), applied)
+                .expect("second trace indexes without publishing"),
+            DurableSinkApply::Applied
+        );
+
+        // Only the first owner finishes this flush. The newer global applied
+        // checkpoint belongs to the second owner's still-unpublished payload.
+        let sender = service
+            .worker_sender(first_owner)
+            .expect("first owner is registered");
+        let (response, receiver) = sync_channel(1);
+        assert!(sender.send(SinkCommand::Flush { response }).is_ok());
+        assert_eq!(
+            receiver
+                .recv()
+                .expect("owner replied")
+                .expect("owner flushes"),
+            0
+        );
+
+        let first_tier =
+            TelemetryObjectTier::open(object_store.clone(), first_owner, partition, tier_config)
+                .expect("read selected first owner");
+        let second_tier =
+            TelemetryObjectTier::open(object_store.clone(), second_owner, partition, tier_config)
+                .expect("read second owner");
+        assert_eq!(
+            first_tier
+                .durable_checkpoint()
+                .expect("first root remains selected")
+                .next_offset,
+            selected.next_offset.get()
+        );
+        assert_eq!(second_tier.durable_checkpoint(), None);
+    }
+
+    let factory = TelemetrySinkFactory::new([first_owner, second_owner], config)
+        .expect("reopen rotating trace catalogs");
+    assert_eq!(
+        factory
+            .load_checkpoint(partition)
+            .expect("read recovered checkpoint"),
+        Some(selected)
+    );
+    let _first_sink = factory
+        .open_shard(first_owner)
+        .expect("first owner reopens");
+    let second_sink = factory
+        .open_shard(second_owner)
+        .expect("second owner reopens");
+    assert_eq!(
+        second_sink
+            .apply(previous, &[second], applied)
+            .expect("source tail can replay"),
+        DurableSinkApply::Applied
+    );
+    let service = factory.service();
+    assert_eq!(
+        service
+            .flush_object_tier()
+            .expect("actual payload still publishes"),
+        1
+    );
+    let mut spans = service
+        .query_traces(&TraceQuery {
+            tenant: Arc::from("tenant-a"),
+            limit: 3,
+            ..TraceQuery::default()
+        })
+        .expect("read both rotating owners");
+    spans.sort_unstable_by_key(|span| span.record_ref.offset);
+    assert_eq!(spans.len(), 2);
     for (offset, span) in spans.iter().enumerate() {
         assert_eq!(span.record_ref.offset.get(), offset as u64);
         assert_eq!(span.name.as_ref(), format!("bounded-publication-{offset}"));
