@@ -4,7 +4,7 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
-## [0.4.0] - Unreleased
+## [0.4.0] - 2026-12-12
 
 ### Added
 
