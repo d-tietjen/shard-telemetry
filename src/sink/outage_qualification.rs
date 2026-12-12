@@ -119,6 +119,93 @@ fn full_journal_forces_publication_of_previous_trace_frontiers() {
 }
 
 #[test]
+fn uncovered_same_time_traces_replay_with_the_live_sealing_cadence() {
+    const ROWS: u64 = 36;
+    let directory = TempDir::new("journal-same-time-traces");
+    let shard = ShardId::new(0);
+    let trace = TopicPartition::new(crate::TRACES_TOPIC_ID, LogicalPartitionId::new(0));
+    let metrics = TopicPartition::new(crate::METRICS_TOPIC_ID, LogicalPartitionId::new(0));
+    let object_store = Arc::new(UnavailableImmutableStore {
+        local: LocalObjectStore::open(directory.0.join("objects")).expect("local tier"),
+        unavailable: AtomicBool::new(true),
+        failed_puts: AtomicUsize::new(0),
+    });
+    let resident = crate::NativeResidentLimits::for_ram_budget(1024 * 1024, 1, 1, 1);
+    let mut signals = ShardTelemetryConfig::default();
+    for signal in [&mut signals.traces, &mut signals.metrics] {
+        signal.logical_partitions = NonZeroU16::MIN;
+        signal.physical_stripes = NonZeroU16::MIN;
+        signal.head_memory_bytes_per_stripe = resident.append_work.max_winner_bytes;
+    }
+    let mut partitions = vec![trace, metrics];
+    partitions.sort_unstable();
+    let config = OtlpSinkConfig {
+        signals,
+        native_resident: Some(resident),
+        state_directory: Some(directory.0.join("journal")),
+        object_tier: Some(SinkObjectTierConfig {
+            store: SharedTelemetryObjectStore::new(object_store.clone()),
+            spool_directory: directory.0.join("spool"),
+            control_cache_directory: directory.0.join("control"),
+            payload_cache_directory: directory.0.join("payload"),
+            partitions,
+            tier: ObjectTierConfig::default(),
+            control_cache: SsdCacheConfig::default(),
+            payload_cache: SsdCacheConfig::default(),
+            warm_local_cache_on_publish: false,
+        }),
+        ..OtlpSinkConfig::default()
+    };
+    let reopen = || {
+        TelemetrySinkFactory::new_with_catalog_recovery_limit(
+            [shard],
+            config.clone(),
+            1024 * 1024,
+            4 * 1024,
+        )
+    };
+    let mut checkpoint = DurableSinkCheckpoint::initial(trace);
+    {
+        let factory = reopen().expect("new bounded sink");
+        let sink = factory.open_shard(shard).expect("worker");
+        for ordinal in 0..ROWS {
+            let (append, expected, next) =
+                bounded_trace_append(trace, checkpoint, ordinal, 1, "x".repeat(2048));
+            factory
+                .validate_append(&append.payload, append.reservation.record_count)
+                .expect("one trace fits the head allowance");
+            assert!(matches!(
+                sink.apply(expected, &[append], next).expect("index trace"),
+                DurableSinkApply::Applied
+            ));
+            checkpoint = next;
+        }
+    }
+    assert_eq!(object_store.failed_puts.load(Ordering::Relaxed), 0);
+    assert!(ROWS as usize * 2048 > resident.append_work.max_winner_bytes);
+    let factory = reopen().expect("recover the uncovered tail within the same head cap");
+    let _sink = factory.open_shard(shard).expect("reopened worker");
+    assert_eq!(
+        factory.load_checkpoint(trace).expect("replayed frontier"),
+        Some(checkpoint)
+    );
+    let spans = factory
+        .service()
+        .query_traces(&TraceQuery {
+            tenant: Arc::from("tenant-a"),
+            partition: Some(trace),
+            limit: ROWS as usize + 1,
+            ..TraceQuery::default()
+        })
+        .expect("read recovered traces");
+    assert_eq!(spans.len(), ROWS as usize);
+    for (offset, span) in spans.iter().enumerate() {
+        assert_eq!(span.record_ref.offset.get(), offset as u64);
+        assert_eq!(span.name.as_ref(), format!("bounded-publication-{offset}"));
+    }
+}
+
+#[test]
 fn bounded_native_partitions_plateau_during_outage_and_recover_exactly() {
     let directory = TempDir::new("bounded-native-publication");
     let object_store = Arc::new(UnavailableImmutableStore {
@@ -282,40 +369,13 @@ fn bounded_signal_append(
     ordinal: u64,
 ) -> (DurableAppend, DurableSinkCheckpoint, DurableSinkCheckpoint) {
     if partition.topic_id == crate::TRACES_TOPIC_ID {
-        let mut trace_id = [0_u8; 16];
-        trace_id[..8].copy_from_slice(&u64::from(partition.partition_id.get()).to_be_bytes());
-        trace_id[8..].copy_from_slice(&(ordinal + 1).to_be_bytes());
-        let request = ExportTraceServiceRequest {
-            resource_spans: vec![ResourceSpans {
-                scope_spans: vec![ScopeSpans {
-                    spans: vec![Span {
-                        trace_id: trace_id.to_vec(),
-                        span_id: (ordinal + 1).to_be_bytes().to_vec(),
-                        name: format!("bounded-publication-{ordinal}"),
-                        start_time_unix_nano: ordinal * 60_000_000_000 + 1,
-                        end_time_unix_nano: ordinal * 60_000_000_000 + 2,
-                        attributes: vec![KeyValue {
-                            key: "fixture.payload".into(),
-                            value: Some(AnyValue {
-                                value: Some(Value::StringValue(noise(ordinal as u32 + 1))),
-                            }),
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
-        };
-        let events = OtlpTelemetryDecoder
-            .decode_traces("tenant-a", &request.encode_to_vec())
-            .expect("real bounded trace decoding");
-        let payload = crate::prepare_trace_envelope(partition, events)
-            .expect("trace envelope")
-            .encode()
-            .expect("trace STEL");
-        return bounded_append_boundary(partition, expected, ordinal, payload);
+        return bounded_trace_append(
+            partition,
+            expected,
+            ordinal,
+            ordinal * 60_000_000_000 + 1,
+            noise(ordinal as u32 + 1),
+        );
     }
     let point = crate::DurableMetricPoint {
         stream_shard_id: ShardId::new(0),
@@ -352,6 +412,49 @@ fn bounded_signal_append(
         .expect("native envelope")
         .encode()
         .expect("STEL bytes");
+    bounded_append_boundary(partition, expected, ordinal, payload)
+}
+
+fn bounded_trace_append(
+    partition: TopicPartition,
+    expected: DurableSinkCheckpoint,
+    ordinal: u64,
+    timestamp: u64,
+    value: String,
+) -> (DurableAppend, DurableSinkCheckpoint, DurableSinkCheckpoint) {
+    let mut trace_id = [0_u8; 16];
+    trace_id[..8].copy_from_slice(&u64::from(partition.partition_id.get()).to_be_bytes());
+    trace_id[8..].copy_from_slice(&(ordinal + 1).to_be_bytes());
+    let request = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            scope_spans: vec![ScopeSpans {
+                spans: vec![Span {
+                    trace_id: trace_id.to_vec(),
+                    span_id: (ordinal + 1).to_be_bytes().to_vec(),
+                    name: format!("bounded-publication-{ordinal}"),
+                    start_time_unix_nano: timestamp,
+                    end_time_unix_nano: timestamp + 1,
+                    attributes: vec![KeyValue {
+                        key: "fixture.payload".into(),
+                        value: Some(AnyValue {
+                            value: Some(Value::StringValue(value)),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let events = OtlpTelemetryDecoder
+        .decode_traces("tenant-a", &request.encode_to_vec())
+        .expect("real bounded trace decoding");
+    let payload = crate::prepare_trace_envelope(partition, events)
+        .expect("trace envelope")
+        .encode()
+        .expect("trace STEL");
     bounded_append_boundary(partition, expected, ordinal, payload)
 }
 

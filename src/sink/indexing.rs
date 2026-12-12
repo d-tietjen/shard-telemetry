@@ -50,6 +50,13 @@ pub(super) fn apply_durable_appends(
         // StreamEngine validated this unchanged payload before delivery.
         // Remember successful full indexing before any fallible offload:
         // sealed payloads outlive evictable span retry state during an outage.
+        let signal_partition = matches!(
+            next.topic_partition.topic_id,
+            crate::TRACES_TOPIC_ID | crate::METRICS_TOPIC_ID
+        );
+        if signal_partition {
+            stripe.incomplete_signal_index.insert(next.topic_partition);
+        }
         index_durable_appends(
             stripe,
             appends,
@@ -59,6 +66,9 @@ pub(super) fn apply_durable_appends(
             next,
         )
         .map_err(log_error_to_engine)?;
+        if signal_partition {
+            stripe.incomplete_signal_index.remove(&next.topic_partition);
+        }
         stripe.indexed_publications.insert(
             expected.topic_partition,
             IndexedPublication {

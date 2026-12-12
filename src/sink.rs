@@ -2,7 +2,7 @@
 //! The root keeps shared state and public configuration; child modules own execution paths.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::num::NonZeroU32;
@@ -541,6 +541,7 @@ struct TelemetryStripeState {
     log_partitions: u16,
     signal_tiers: HashMap<TelemetrySignal, SignalTierState>,
     indexed_publications: HashMap<TopicPartition, IndexedPublication>,
+    incomplete_signal_index: HashSet<TopicPartition>,
     router: TelemetryRouter,
     native_query_work: Option<crate::NativeQueryWorkLimits>,
     native_resident: Option<crate::NativeResidentLimits>,

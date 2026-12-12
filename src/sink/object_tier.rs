@@ -1,5 +1,21 @@
 use super::*;
 
+pub(super) fn seal_native_signal_boundary(
+    stripe: &mut TelemetryStripeState,
+    partition: TopicPartition,
+) -> TelemetryResult<()> {
+    if stripe.native_resident.is_some() {
+        // Replay uses the same partition sealing cadence as live indexing.
+        if partition.topic_id == crate::TRACES_TOPIC_ID {
+            let append_time = stripe.traces.partition_append_time(partition);
+            stripe.traces.seal_partition(partition, append_time)?;
+        } else if partition.topic_id == crate::METRICS_TOPIC_ID {
+            stripe.metrics.seal_partition(partition)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn offload_signal_partition(
     stripe: &mut TelemetryStripeState,
     partition: TopicPartition,
@@ -19,18 +35,7 @@ pub(super) fn offload_signal_partition(
     if !state.tiers.contains_key(&partition) {
         return Ok(0);
     }
-    if stripe.native_resident.is_some() {
-        // A bounded native boundary never leaves an older mutable head to
-        // spill into a later admitted append's sealed payload allowance.
-        match signal {
-            TelemetrySignal::Traces => {
-                let append_time = stripe.traces.partition_append_time(partition);
-                stripe.traces.seal_partition(partition, append_time)?;
-            }
-            TelemetrySignal::Metrics => stripe.metrics.seal_partition(partition)?,
-            TelemetrySignal::Logs => unreachable!("signal was selected above"),
-        }
-    }
+    seal_native_signal_boundary(stripe, partition)?;
     let state = stripe
         .signal_tiers
         .get(&signal)
@@ -141,26 +146,31 @@ pub(super) fn offload_signal_partition(
         source,
         (signal == TelemetrySignal::Metrics).then_some(recovery_state.as_slice()),
     )?;
-    if state.warm_local_cache_on_publish {
-        let entry = tier
-            .latest_group_cached(&state.control_cache)?
-            .ok_or_else(|| {
-                TelemetryError::CorruptTier(
-                    "published signal group is missing from its catalog".into(),
-                )
-            })?;
-        let _ = tier.load_group_cached(&entry, &state.control_cache)?;
-        for (artifact, source_path) in manifest.artifacts.iter().zip(&staged_paths) {
-            match artifact.kind {
-                TierArtifactKind::PayloadPack => {
-                    state.payload_cache.admit_file(artifact, source_path)?;
+    if state.warm_local_cache_on_publish
+        && let Err(error) = (|| -> TelemetryResult<()> {
+            let entry = tier
+                .latest_group_cached(&state.control_cache)?
+                .ok_or_else(|| {
+                    TelemetryError::CorruptTier(
+                        "published signal group is missing from its catalog".into(),
+                    )
+                })?;
+            let _ = tier.load_group_cached(&entry, &state.control_cache)?;
+            for (artifact, source_path) in manifest.artifacts.iter().zip(&staged_paths) {
+                match artifact.kind {
+                    TierArtifactKind::PayloadPack => {
+                        state.payload_cache.admit_file(artifact, source_path)?;
+                    }
+                    TierArtifactKind::QueryIndex => {
+                        state.control_cache.admit_file(artifact, source_path)?;
+                    }
+                    TierArtifactKind::Dictionary | TierArtifactKind::DictionaryCatalog => {}
                 }
-                TierArtifactKind::QueryIndex => {
-                    state.control_cache.admit_file(artifact, source_path)?;
-                }
-                TierArtifactKind::Dictionary | TierArtifactKind::DictionaryCatalog => {}
             }
-        }
+            Ok(())
+        })()
+    {
+        eprintln!("optional cache warming failed for a published signal group: {error}");
     }
     for path in staged_paths {
         if let Err(error) = fs::remove_file(&path)
@@ -201,6 +211,11 @@ pub(super) fn flush_object_tiers(
         .collect::<Vec<_>>();
     partitions.sort_unstable();
     for partition in partitions {
+        if stripe.incomplete_signal_index.contains(&partition) {
+            // Another lane's journal pressure cannot select a partially
+            // applied signal batch using an earlier completed watermark.
+            continue;
+        }
         let Some(checkpoint) = stripe
             .indexed_publications
             .get(&partition)

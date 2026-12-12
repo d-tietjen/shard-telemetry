@@ -221,30 +221,36 @@ impl LogStripe {
                 },
             ],
         })?;
-        if state.warm_local_cache_on_publish {
-            let entry = tier
-                .latest_group_cached(&state.control_cache)?
-                .ok_or_else(|| {
-                    TelemetryError::CorruptTier(
-                        "published log group is missing from its catalog".into(),
-                    )
-                })?;
-            let _ = tier.load_group_cached(&entry, &state.control_cache)?;
-            let payload_artifact = manifest
-                .artifact(TierArtifactKind::PayloadPack)
-                .ok_or_else(|| TelemetryError::CorruptTier("log group has no payload".into()))?;
-            state
-                .payload_cache
-                .admit_file(payload_artifact, &payload_path)?;
-            let query_index_artifact =
-                manifest
+        if state.warm_local_cache_on_publish
+            && let Err(error) = (|| -> TelemetryResult<()> {
+                let entry = tier
+                    .latest_group_cached(&state.control_cache)?
+                    .ok_or_else(|| {
+                        TelemetryError::CorruptTier(
+                            "published log group is missing from its catalog".into(),
+                        )
+                    })?;
+                let _ = tier.load_group_cached(&entry, &state.control_cache)?;
+                let payload_artifact = manifest
+                    .artifact(TierArtifactKind::PayloadPack)
+                    .ok_or_else(|| {
+                        TelemetryError::CorruptTier("log group has no payload".into())
+                    })?;
+                state
+                    .payload_cache
+                    .admit_file(payload_artifact, &payload_path)?;
+                let query_index_artifact = manifest
                     .artifact(TierArtifactKind::QueryIndex)
                     .ok_or_else(|| {
                         TelemetryError::CorruptTier("log group has no query index".into())
                     })?;
-            state
-                .control_cache
-                .admit_file(query_index_artifact, &query_index_path)?;
+                state
+                    .control_cache
+                    .admit_file(query_index_artifact, &query_index_path)?;
+                Ok(())
+            })()
+        {
+            eprintln!("optional cache warming failed for a published log group: {error}");
         }
         self.indexed_frame_partitions
             .get_mut(&partition)
