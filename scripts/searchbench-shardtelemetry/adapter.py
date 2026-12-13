@@ -276,7 +276,8 @@ def spec(q: int) -> list[tuple[str, str]]:
         add(p, "message_phrase", "|".join(items) + f":{gap}")
 
     def regex(pattern: str) -> None:
-        add(p, "message_token_regex_ci", pattern)
+        # The scan API searches within a token. SearchBench matches the whole token.
+        add(p, "message_token_regex_ci", f"^{pattern}$")
 
     def service(name: str) -> None:
         add(p, "resource.service.name", name)

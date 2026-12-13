@@ -11,6 +11,8 @@ and protocol interfaces when called out in release notes.
 - Preserve typed log fields in the SearchBench adapter and report ingestion
   acceptance, S3 settlement, and local and S3 storage separately.
   ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+- Match complete tokens in SearchBench regular expressions so a search for
+  `ord.*` excludes `word`. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
 - Bound SearchBench batches and report per-batch acceptance latency separately
   from the final flush. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
 - Use the configured Python interpreter for SearchBench corpus preparation and

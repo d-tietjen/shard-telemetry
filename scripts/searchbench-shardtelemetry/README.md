@@ -54,5 +54,9 @@ The query socket timeout covers that deadline and is at least 180 seconds. Set
 Keep server restarts, OS cache settings, and independent S3 readback evidence
 with the results. A fresh process can reuse local data. Record an S3 cold result
 only when the selected reader actually fetched the required objects. Compare
-result values and projections before ranking timings. Relevance scoring and
-unspecified order or ties can differ between engines.
+result values and projections before ranking timings. The adapter anchors
+regular expressions at both token boundaries to match the
+[pinned ClickHouse queries](https://github.com/javisantana/searchbench/blob/1c980fe76da93132c3010d974e5746df7d276b10/clickhouse/queries.sql#L39-L46).
+For example, Q18 accepts `connection` and excludes `disconnect`. Keep results
+from unanchored adapters separate for Q16–Q19, Q46, Q58, Q74, Q82 and Q87.
+Relevance scoring and unspecified order or ties can differ between engines.

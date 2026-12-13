@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 import io
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -217,6 +218,28 @@ class SearchBenchAdapterTest(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "has 2 rows, expected 100000000"):
                 adapter.load(directory)
         send.assert_not_called()
+
+    def test_regular_expressions_match_whole_tokens(self):
+        # SearchBench evaluates these patterns against each complete token.
+        cases = (
+            ((16, 58, 74, 82, 87), "charg.*", "CHARGE", "discharge"),
+            ((17,), "ord.*", "orders", "word"),
+            ((18, 46), "conn.*", "connection", "disconnect"),
+            ((19,), "c.che", "cache", "cached"),
+        )
+        expected = {q for queries, *_ in cases for q in queries}
+        observed = {
+            q for q in range(1, 93)
+            if "message_token_regex_ci" in dict(adapter.spec(q))
+        }
+        self.assertEqual(observed, expected)
+        for queries, pattern, match, miss in cases:
+            for query in queries:
+                with self.subTest(query=query):
+                    regex = dict(adapter.spec(query))["message_token_regex_ci"]
+                    self.assertIsNotNone(re.search(regex, match, re.IGNORECASE))
+                    self.assertIsNone(re.search(regex, miss, re.IGNORECASE))
+                    self.assertEqual(regex, f"^{pattern}$")
 
     def test_ordered_query_uses_source_projection_and_inclusive_window(self):
         query = dict(adapter.spec(73))
