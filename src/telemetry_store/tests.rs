@@ -2193,7 +2193,7 @@ fn stale_archive_source_refuses_mixed_batches_and_cached_receipts_before_allocat
         topic_partition: partition(id),
         envelope: crate::prepare_log_envelope(
             "demo",
-            &[OtlpLogEvent {
+            &[crate::OtlpLogEvent {
                 message: Arc::from(line),
                 timestamp_unix_nanos: timestamp,
                 ..Default::default()

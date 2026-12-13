@@ -233,7 +233,7 @@ fn configured_partitions(partition_count: u32) -> impl Iterator<Item = TopicPart
         crate::METRICS_TOPIC_ID,
     ]
     .into_iter()
-    .flat_map(|topic_id| {
+    .flat_map(move |topic_id| {
         (0..partition_count)
             .map(move |partition| TopicPartition::new(topic_id, LogicalPartitionId::new(partition)))
     })

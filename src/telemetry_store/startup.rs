@@ -47,15 +47,17 @@ fn resume_local_source(
         ))
     };
     let recovered = engine.recovered_partition_sources();
+    let mut aligned = 0;
     // A cold reader may have no recovered WAL partitions at all. Inspect the
     // already loaded sink checkpoints before replaying any local partition.
     for tp in configured_partitions(partition_count) {
         let Some(checkpoint) = factory.load_checkpoint(tp).map_err(engine_error)? else {
             continue;
         };
+        let has_source = recovered.binary_search(&tp).is_ok();
         match position(checkpoint)? {
-            SourcePosition::Aligned => {}
-            SourcePosition::Replay if recovered.binary_search(&tp).is_ok() => {}
+            SourcePosition::Aligned => aligned += usize::from(has_source),
+            SourcePosition::Replay if has_source => {}
             _ => return Ok(false),
         }
     }
@@ -64,6 +66,11 @@ fn resume_local_source(
     engine
         .resume_durable_sink(recovered)
         .map_err(engine_error)?;
+    // A fully drained restart has no replay work. Avoid a second coordinator
+    // round trip per recovered partition when all cursors already matched.
+    if aligned == recovered.len() {
+        return Ok(true);
+    }
     for &tp in recovered {
         let checkpoint = factory
             .load_checkpoint(tp)
