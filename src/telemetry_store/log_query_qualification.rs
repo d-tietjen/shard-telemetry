@@ -1098,7 +1098,7 @@ fn seal_log_pack_journal_replay_checks_cumulative_work_before_decoding() {
         small,
         config.local_limits.clone(),
     );
-    let error = result.err().expect("unpublished journal exceeds new head");
+    let error = result.expect_err("unpublished journal exceeds new head");
     assert!(error.to_string().contains("log pack work"), "{error}");
 
     // A refused recovery must leave the full acknowledged suffix intact.
