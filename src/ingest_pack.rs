@@ -129,32 +129,20 @@ impl StructuralRecordView for IngestRecordView<'_> {
 
     fn structural_log_metadata(&self) -> Option<StructuralLogMetadataRef<'_>> {
         let event = self.event;
-        let present = event.observed_timestamp_unix_nanos != 0
-            || event.body.is_some()
-            || !event.attributes.is_empty()
-            || event.resource.as_ref() != &crate::ResourceContext::default()
-            || event.scope.as_ref() != &crate::ScopeContext::default()
-            || event.severity_number != 0
-            || !event.severity_text.is_empty()
-            || event.dropped_attributes_count != 0
-            || event.flags != 0
-            || event.trace_id.is_some()
-            || event.span_id.is_some()
-            || !event.event_name.is_empty();
-        present.then_some(StructuralLogMetadataRef {
-            observed_timestamp_unix_nanos: event.observed_timestamp_unix_nanos,
-            body: event.body.as_ref(),
-            attributes: &event.attributes,
-            resource: &event.resource,
-            scope: &event.scope,
-            severity_number: event.severity_number,
-            severity_text: &event.severity_text,
-            dropped_attributes_count: event.dropped_attributes_count,
-            flags: event.flags,
-            trace_id: event.trace_id,
-            span_id: event.span_id,
-            event_name: &event.event_name,
-        })
+        crate::structural::typed_metadata_ref(
+            event.observed_timestamp_unix_nanos,
+            event.body.as_ref(),
+            &event.attributes,
+            &event.resource,
+            &event.scope,
+            event.severity_number,
+            &event.severity_text,
+            event.dropped_attributes_count,
+            event.flags,
+            event.trace_id,
+            event.span_id,
+            &event.event_name,
+        )
     }
 }
 

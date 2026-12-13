@@ -277,8 +277,8 @@ pub(super) fn decode_structural_records_internal_with_projection_and_messages(
                 observed_timestamp_unix_nanos: 0,
                 body: None,
                 attributes: projected_empty_telemetry_attributes(),
-                resource: projected_empty_resource_context(),
-                scope: projected_empty_scope_context(),
+                resource: Arc::clone(projected_empty_resource_context()),
+                scope: Arc::clone(projected_empty_scope_context()),
                 severity_number: 0,
                 severity_text: projected_empty_text(),
                 dropped_attributes_count: 0,
@@ -303,14 +303,14 @@ pub(super) fn projected_empty_telemetry_attributes() -> Arc<Vec<TelemetryAttribu
     Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
 }
 
-pub(super) fn projected_empty_resource_context() -> Arc<ResourceContext> {
+pub(super) fn projected_empty_resource_context() -> &'static Arc<ResourceContext> {
     static EMPTY: OnceLock<Arc<ResourceContext>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(|| Arc::new(ResourceContext::default())))
+    EMPTY.get_or_init(|| Arc::new(ResourceContext::default()))
 }
 
-pub(super) fn projected_empty_scope_context() -> Arc<ScopeContext> {
+pub(super) fn projected_empty_scope_context() -> &'static Arc<ScopeContext> {
     static EMPTY: OnceLock<Arc<ScopeContext>> = OnceLock::new();
-    Arc::clone(EMPTY.get_or_init(|| Arc::new(ScopeContext::default())))
+    EMPTY.get_or_init(|| Arc::new(ScopeContext::default()))
 }
 
 pub(super) fn projected_empty_text() -> Arc<str> {

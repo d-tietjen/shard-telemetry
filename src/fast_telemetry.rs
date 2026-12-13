@@ -472,9 +472,8 @@ mod tests {
         let runtime = Runtime::new(RuntimeConfig::default());
         let registered = runtime.register_metrics(MetricScope::new("api"), TestMetrics::new());
         registered.requests.add(3);
-        registered.in_flight.set(7);
+        registered.in_flight.set(1);
         registered.latency.record(5);
-        registered.latency.record(50);
         registered.payload.record(0);
         registered.payload.record(16);
 
@@ -487,6 +486,9 @@ mod tests {
                 )
             })
             .expect("exporter attachment");
+        assert!(exporter.export_once().is_err());
+        registered.in_flight.set(7);
+        registered.latency.record(50);
         embedded.mark_ready().expect("ready");
         let report = exporter.export_once().expect("snapshot export");
         assert_eq!(report.observed_points, 4);
@@ -515,6 +517,29 @@ mod tests {
             requests.value,
             MetricValue::Sum(NumberValue::Integer(3))
         ));
+        assert!(
+            points
+                .iter()
+                .any(|point| point.identity.name.as_ref() == "in_flight"
+                    && matches!(point.value, MetricValue::Gauge(NumberValue::Integer(7))))
+        );
+        let histogram = points
+            .iter()
+            .find(|point| point.identity.name.as_ref() == "latency_us")
+            .expect("histogram");
+        let MetricValue::ExplicitHistogram(value) = &histogram.value else {
+            panic!("expected explicit histogram");
+        };
+        assert_eq!(value.count, HistogramCount::Integer(2));
+        assert_eq!(value.sum_bits, Some(55.0_f64.to_bits()));
+        assert_eq!(
+            value.bucket_counts.as_slice(),
+            &[
+                HistogramCount::Integer(1),
+                HistogramCount::Integer(1),
+                HistogramCount::Integer(0)
+            ]
+        );
         let distribution = points
             .iter()
             .find(|point| point.identity.name.as_ref() == "payload_bytes")

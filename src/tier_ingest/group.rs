@@ -36,7 +36,6 @@ impl Groups {
         let mut expected = first.first_offset.get();
         let mut count = 0;
         let mut rows = 0;
-        let mut payload = 0;
         let mut structural = 0;
         let mut remaining = scratch;
         for append in appends {
@@ -44,7 +43,8 @@ impl Groups {
                 break;
             };
             let n = frame.record_count as usize;
-            if frame.cohort != head.cohort
+            if n == 0
+                || frame.cohort != head.cohort
                 || append.tenant != first.tenant
                 || append.first_offset.get() != expected
                 || append.next_checkpoint.is_none()
@@ -68,7 +68,6 @@ impl Groups {
             }
             remaining -= charge;
             structural += frame.structural_bytes;
-            payload += frame.compressed.len();
             count += 1;
             rows += n;
             let Some(next) = append.last_offset.get().checked_add(1) else {
@@ -84,6 +83,8 @@ impl Groups {
             .try_reserve_exact(rows)
             .map_err(|_| TelemetryError::RecordTooLarge)?;
         let mut used = 0;
+        let mut payload = 0;
+        let mut selected_bytes = 0;
         for append in &appends[..count] {
             let frame = &append.frames[0];
             decompress_scan_frame(frame, &mut self.structural)?;
@@ -94,39 +95,31 @@ impl Groups {
             {
                 break;
             }
-            let batch = crate::decode_structural_block(&self.structural)?;
+            let start = self.decoded.len();
+            crate::structural::decode_structural_block_into(&self.structural, &mut self.decoded)?;
+            let batch = &self.decoded[start..];
             if batch.len() != frame.record_count as usize
-                || batch
-                    .iter()
-                    .enumerate()
-                    .any(|(i, row)| row.offset.get() != i as u64)
+                || !batch.iter().enumerate().all(|(i, row)| {
+                    row.offset.get() == i as u64 && same_schema(&self.decoded[0], row)
+                })
             {
+                self.decoded.truncate(start);
                 break;
             }
-            let Some(reference) = self.decoded.first().or_else(|| batch.first()) else {
-                break;
-            };
-            if !batch.iter().all(|row| same_schema(reference, row)) {
-                break;
+            for (i, row) in self.decoded[start..].iter_mut().enumerate() {
+                row.offset = LogicalOffset::new((start + i) as u64);
             }
-            let start = self.decoded.len() as u64;
-            self.decoded.extend(batch.into_iter().map(|mut row| {
-                row.offset = LogicalOffset::new(start + row.offset.get());
-                row
-            }));
+            payload += frame.compressed.len();
+            selected_bytes += frame.structural_bytes;
             used += 1;
         }
         if used < 2 {
             return Ok(None);
         }
-        let selected = &appends[..used];
-        if used < count {
-            payload = selected.iter().map(|a| a.frames[0].compressed.len()).sum();
-        }
         // Never re-encode every suffix of a run that did not save space.
         self.passthrough = used - 1;
         let indexed = encode_indexed_structural_records(&self.decoded)?;
-        if indexed.structural.len() > structural
+        if indexed.structural.len() > selected_bytes
             || indexed.embedded_index_bytes > query.max_control_object_bytes
             || crate::structural::validate_structural_query_work_limits(&indexed.structural, query)
                 .is_err()
@@ -137,7 +130,7 @@ impl Groups {
         if compressed.len() >= payload || compressed.len() > query.max_encoded_block_bytes {
             return Ok(None);
         }
-        let last = &selected[used - 1];
+        let last = &appends[used - 1];
         let record_count = self.decoded.len() as u32;
         let frame = IndexedIngestFrame {
             frame_id: last.frames[0].frame_id,

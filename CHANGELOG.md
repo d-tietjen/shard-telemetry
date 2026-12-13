@@ -11,7 +11,7 @@ and protocol interfaces when called out in release notes.
 - Bounded stores group compatible small log appends when that reduces the
   encoded payload. The WAL and existing structural format are unchanged.
 - Reuse typed snapshot storage, scope discovery and stable metric descriptors
-  in the optional fast-telemetry exporter. (EDEN-4434)
+  in the optional fast-telemetry exporter. ([#93](https://github.com/d-tietjen/shard-telemetry/pull/93))
 
 ## [0.5.0] - Unreleased
 
