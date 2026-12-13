@@ -15,12 +15,18 @@ struct Extent {
     waste: u64,
 }
 
+enum Access {
+    Independent,
+    Batch,
+    Scan,
+}
+
 struct Plan<'a> {
     ranges: &'a [Range<u64>],
     size: u64,
     chunk: u64,
     transfer: u64,
-    scan: bool,
+    access: Access,
     deadline: Option<Instant>,
 }
 
@@ -29,7 +35,7 @@ impl<'a> Plan<'a> {
         config: SsdCacheConfig,
         size: u64,
         ranges: &'a [Range<u64>],
-        scan: bool,
+        access: Access,
     ) -> TelemetryResult<Self> {
         let admission = ReadAdmission::current();
         let mut remaining = admission.as_ref().map_or(config.max_read_bytes, |read| {
@@ -65,7 +71,7 @@ impl<'a> Plan<'a> {
             size,
             chunk: config.chunk_bytes.min(transfer),
             transfer,
-            scan,
+            access,
             deadline: admission.as_deref().map(ReadAdmission::deadline),
         };
         check_deadline(plan.deadline)?;
@@ -81,7 +87,7 @@ impl<'a> Plan<'a> {
         let chunk = base..base.saturating_add(self.chunk).min(self.size);
         let mut wanted = start..first.end.min(chunk.end);
         let mut waste = 0;
-        if self.scan {
+        if matches!(self.access, Access::Scan) {
             // A block visitor may start in an already cached sparse extent.
             // Never demand a prefix that precedes the requested block.
             wanted.end = chunk.end;
@@ -108,6 +114,32 @@ impl<'a> Plan<'a> {
             wanted,
             waste,
         }
+    }
+
+    // Even a batch must not pin an oversized cache hit for a few small
+    // slices. Count only unique, fully contained ranges that can share it.
+    fn share_response(&self, index: usize, offset: u64, fetched: &Range<u64>) -> bool {
+        if !matches!(self.access, Access::Batch) {
+            return false;
+        }
+        let start = offset.max(fetched.start);
+        let mut covered_until = start;
+        let mut needed = (fetched.end - fetched.start).div_ceil(2);
+        for range in &self.ranges[index..] {
+            if range.start >= fetched.end {
+                break;
+            }
+            if range.start < start || range.end > fetched.end || range.end <= covered_until {
+                continue;
+            }
+            let useful = range.end - covered_until.max(range.start);
+            if useful >= needed {
+                return true;
+            }
+            needed -= useful;
+            covered_until = range.end;
+        }
+        false
     }
 
     fn advance(&self, mut index: usize, offset: u64) -> usize {
@@ -145,11 +177,11 @@ fn check_deadline(deadline: Option<Instant>) -> TelemetryResult<()> {
 }
 
 trait Output {
-    fn append(&mut self, len: usize, bytes: &Bytes, slice: Range<usize>);
+    fn append(&mut self, len: usize, bytes: &Bytes, slice: Range<usize>, share: bool);
 }
 
 impl Output for Vec<u8> {
-    fn append(&mut self, len: usize, bytes: &Bytes, slice: Range<usize>) {
+    fn append(&mut self, len: usize, bytes: &Bytes, slice: Range<usize>, _share: bool) {
         if self.is_empty() {
             self.reserve_exact(len);
         }
@@ -158,9 +190,9 @@ impl Output for Vec<u8> {
 }
 
 impl Output for CachedObjectRange {
-    fn append(&mut self, len: usize, bytes: &Bytes, slice: Range<usize>) {
+    fn append(&mut self, len: usize, bytes: &Bytes, slice: Range<usize>, share: bool) {
         // A short result must not pin a large provider response after eviction.
-        if slice.len() == len && bytes.len() <= len.saturating_mul(2) {
+        if slice.len() == len && (share || bytes.len() <= len.saturating_mul(2)) {
             self.bytes = bytes.slice(slice);
             return;
         }
@@ -258,7 +290,7 @@ impl<S: TelemetryObjectStore> Payloads<'_, S> {
         if count <= 1 {
             return self.single(current.clone());
         }
-        let plan = Plan::new(self.cache.config, self.metadata.bytes, batch, false)?;
+        let plan = Plan::new(self.cache.config, self.metadata.bytes, batch, Access::Batch)?;
         self.loaded
             .try_reserve_exact(count)
             .map_err(|_| TelemetryError::RecordTooLarge)?;
@@ -300,7 +332,7 @@ impl SsdObjectCache {
             self.config,
             metadata.bytes,
             std::slice::from_ref(&range),
-            false,
+            Access::Independent,
         )?;
         let mut result = Vec::new();
         self.read_into(
@@ -323,7 +355,7 @@ impl SsdObjectCache {
         metadata: &ObjectMetadata,
         ranges: &[Range<u64>],
     ) -> TelemetryResult<Vec<Vec<u8>>> {
-        let plan = Plan::new(self.config, metadata.bytes, ranges, false)?;
+        let plan = Plan::new(self.config, metadata.bytes, ranges, Access::Independent)?;
         let mut results = outputs(ranges.len())?;
         self.read_into(store, key, metadata, plan, &mut results)?;
         Ok(results)
@@ -338,10 +370,29 @@ impl SsdObjectCache {
         metadata: &ObjectMetadata,
         ranges: &[Range<u64>],
     ) -> TelemetryResult<Vec<CachedObjectRange>> {
-        let plan = Plan::new(self.config, metadata.bytes, ranges, false)?;
+        let plan = Plan::new(self.config, metadata.bytes, ranges, Access::Independent)?;
         let mut results = outputs(ranges.len())?;
         self.read_into(store, key, metadata, plan, &mut results)?;
         Ok(results)
+    }
+
+    /// Read sorted ranges for a consumer that processes the whole batch.
+    /// The byte and count limits match `read_ranges_with_metadata`. Borrowed
+    /// results can share dense responses. Use `read_shared_ranges_with_metadata`
+    /// instead when individual results need to outlive their siblings.
+    pub fn read_range_batch_with_metadata<S: TelemetryObjectStore>(
+        &self,
+        store: &S,
+        key: &str,
+        metadata: &ObjectMetadata,
+        ranges: &[Range<u64>],
+    ) -> TelemetryResult<CachedRangeBatch> {
+        let plan = Plan::new(self.config, metadata.bytes, ranges, Access::Batch)?;
+        let mut batch = CachedRangeBatch {
+            ranges: outputs(ranges.len())?,
+        };
+        self.read_into(store, key, metadata, plan, &mut batch.ranges)?;
+        Ok(batch)
     }
 
     /// A bounded traversal consumes one block at a time. Preserve chunk reuse
@@ -358,7 +409,11 @@ impl SsdObjectCache {
             self.config,
             metadata.bytes,
             std::slice::from_ref(&range),
-            scan,
+            if scan {
+                Access::Scan
+            } else {
+                Access::Independent
+            },
         )?;
         let mut result = CachedObjectRange::default();
         self.read_into(
@@ -407,6 +462,7 @@ impl SsdObjectCache {
                     let bytes = self.fetch(store, key, object, &run, plan.chunk, plan.deadline)?;
                     (run, bytes)
                 };
+            let share = plan.share_response(index, offset, &fetched);
             for (range, output) in plan.ranges[index..].iter().zip(&mut results[index..]) {
                 if range.start >= fetched.end {
                     break;
@@ -418,6 +474,7 @@ impl SsdObjectCache {
                         (range.end - range.start) as usize,
                         &bytes,
                         (start - fetched.start) as usize..(end - fetched.start) as usize,
+                        share,
                     );
                 }
             }
@@ -513,7 +570,7 @@ impl SsdObjectCache {
             self.config,
             metadata.bytes,
             std::slice::from_ref(&range),
-            false,
+            Access::Independent,
         )?;
         let object = object_id(key, &metadata.version_token);
         if let Some(hit) = self.cached_bytes(&CacheKey::new(object, &range))? {

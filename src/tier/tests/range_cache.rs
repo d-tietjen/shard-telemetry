@@ -183,6 +183,45 @@ fn overlapping_results_join_once_and_obey_gap_and_response_limits() {
 }
 
 #[test]
+fn dense_batch_borrows_one_buffer_without_pinning_it_for_sparse_or_detached_results() {
+    let dir = TestDirectory::new("cache-batch");
+    let original: Vec<u8> = (0..=255).collect();
+    let (source, meta) = store(&dir, &original);
+    let cache = SsdObjectCache::open(dir.path.join("cache"), config(256, 1024)).expect("cache");
+    let ranges = (0..64).map(|i| i * 4..i * 4 + 4).collect::<Vec<_>>();
+    let read = |ranges: &[Range<u64>]| {
+        cache
+            .read_range_batch_with_metadata(&source, "payload", &meta, ranges)
+            .expect("batch")
+    };
+    assert!(read(&[]).is_empty());
+    let batch = read(&ranges);
+    assert_eq!(batch.len(), ranges.len());
+    assert!(batch.get(64).is_none());
+    let retained = cache
+        .read_shared_ranges_with_metadata(&source, "payload", &meta, &[0..256, 256..256])
+        .expect("cache hit");
+    let chunk = retained[0].as_ref();
+    let mut native = cache.payloads(&source, "payload", &meta);
+    for (i, bytes) in batch.iter().enumerate() {
+        assert_eq!(bytes, &original[i * 4..i * 4 + 4]);
+        let expected = chunk[i * 4..].as_ptr();
+        assert_eq!(bytes.as_ptr(), expected);
+        assert_eq!(native.take(&ranges, i).expect("frame").as_ptr(), expected);
+    }
+    let sparse = read(&vec![4..8; 48]);
+    for bytes in sparse.iter() {
+        assert_eq!(bytes, &original[4..8]);
+        assert_ne!(bytes.as_ptr(), chunk[4..].as_ptr(), "duplicates count once");
+    }
+    let detached = cache
+        .read_shared_ranges_with_metadata(&source, "payload", &meta, &ranges)
+        .expect("owned ranges");
+    assert_ne!(detached[0].as_ref().as_ptr(), chunk.as_ptr());
+    assert_eq!(source.stats().range_requests, 1);
+}
+
+#[test]
 fn sparse_hits_survive_a_change_of_query_shape_and_skip_cached_islands() {
     let dir = TestDirectory::new("cache-sparse");
     let original: Vec<u8> = (0..=255).collect();

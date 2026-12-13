@@ -271,11 +271,19 @@ To bound bookkeeping for small ranges, the directory retains one entry per
 maximum of 262,144. The separate SSD byte limit includes framing. RAM
 entries cost at least the smaller of 256 bytes and 1/64 of the raw budget.
 
-Both batched read methods accept ranges in ascending start order, including
+Batched read methods accept ranges in ascending start order, including
 overlaps. The total requested lengths, counting duplicates, must fit
 `max_read_bytes` and the current read admission if smaller. Divide that
 effective byte limit by 64 and clamp to 16 through 65,536 for the maximum
 number of ranges. Native log readers split larger selections automatically.
+
+Use `read_range_batch_with_metadata` to scan several results together. It
+returns a `CachedRangeBatch` whose `get` and `iter` methods borrow byte slices.
+The batch and the native frame cursor can share a response when the union
+of fully covered ranges uses at least half of its bytes. Duplicates count
+only once. Use `read_shared_ranges_with_metadata` to keep a range after
+dropping its siblings. That method copies short slices when retaining them
+would keep more than twice their length alive.
 
 A sparse read can reuse part of a resident interval. Cold requests may join
 across adjacent chunks up to the read limit, 64 chunks and 8 MiB (or one

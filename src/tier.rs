@@ -1537,6 +1537,38 @@ pub struct SsdCacheStats {
     pub source_bytes: u64,
 }
 
+/// Immutable results with a single lifetime. Dense reads can share a
+/// response without allowing one borrowed slice to outlive the batch.
+#[derive(Debug, Default)]
+pub struct CachedRangeBatch {
+    ranges: Vec<CachedObjectRange>,
+}
+
+impl CachedRangeBatch {
+    /// Number of requested ranges, including empty ones.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    /// Whether the request contained no ranges.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+
+    /// Borrow one result by its position in the request.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&[u8]> {
+        self.ranges.get(index).map(AsRef::as_ref)
+    }
+
+    /// Borrow the results in request order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[u8]> + DoubleEndedIterator {
+        self.ranges.iter().map(AsRef::as_ref)
+    }
+}
+
 /// An exact immutable object range with shared ownership of its backing bytes.
 #[derive(Debug, Clone, Default)]
 pub struct CachedObjectRange {

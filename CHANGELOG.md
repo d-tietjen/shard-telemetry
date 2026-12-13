@@ -11,11 +11,13 @@ and protocol interfaces when called out in release notes.
 - Reuse the selected manifest and catalog page for optional SSD warming.
   Embedded Writer mode skips warming. Queued exports and demand reads take
   precedence over optional cache fills.
-- Coalesce overlapping and nearby object reads. The two public batched
+- Coalesce overlapping and nearby object reads. The public batched
   `SsdObjectCache` methods now bound the sum of result lengths and the
   number of ranges per call. Split larger requests as described in the
   [SSD cache guide](docs/architecture/tiered-storage.md#ssd-tier).
-  Native log queries split large selections automatically.
+  Native log queries split large selections automatically. Use
+  `read_range_batch_with_metadata` to borrow dense results together
+  without copying every slice.
 - A local cache from an earlier version starts cold. The new format binds
   each cached interval to the object version and absolute byte bounds.
   Durable objects, checkpoints and wire formats are unchanged.
