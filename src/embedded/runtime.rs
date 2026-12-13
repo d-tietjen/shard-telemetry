@@ -1,6 +1,17 @@
 use super::*;
 
 impl EmbeddedTelemetryRuntime {
+    /// True when the recovered archive can be queried but its matching local
+    /// source must be restored before ingestion. Independent of memory profile.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        self.store.is_read_only()
+    }
+
+    pub(crate) fn require_writable_source(&self) -> Result<(), LokiApiError> {
+        self.store.require_writable_source()
+    }
+
     /// Returns S3 queue occupancy and high-water marks across every shard.
     #[must_use]
     pub fn publication_stats(&self) -> Option<crate::PublicationStats> {
@@ -194,6 +205,7 @@ impl EmbeddedTelemetryRuntime {
         self: &Arc<Self>,
         interval: Duration,
     ) -> Result<EmbeddedMaintenanceWorker, LokiApiError> {
+        self.require_writable_source()?;
         if interval.is_zero() {
             return Err(LokiApiError::configuration(
                 "embedded maintenance interval must be nonzero",
@@ -361,6 +373,7 @@ impl EmbeddedTelemetryRuntime {
                 "embedded telemetry is not ready to accept direct ingestion",
             ));
         }
+        self.require_writable_source()?;
         Ok(lease)
     }
 }
