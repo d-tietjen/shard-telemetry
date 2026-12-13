@@ -360,6 +360,15 @@ fn uncovered_same_time_traces_replay_with_the_live_sealing_cadence() {
 
 #[test]
 fn bounded_native_partitions_plateau_during_outage_and_recover_exactly() {
+    bounded_outage(false);
+}
+
+#[test]
+fn background_publication_retains_metrics_and_spans_once_until_recovery() {
+    bounded_outage(true);
+}
+
+fn bounded_outage(background: bool) {
     let directory = TempDir::new("bounded-native-publication");
     let object_store = Arc::new(UnavailableImmutableStore {
         local: LocalObjectStore::open(directory.0.join("objects")).expect("real local tier"),
@@ -417,8 +426,13 @@ fn bounded_native_partitions_plateau_during_outage_and_recover_exactly() {
     let mut checkpoints = active_partitions.map(DurableSinkCheckpoint::initial);
     let mut blocked = Vec::new();
     {
-        let factory = TelemetrySinkFactory::new([ShardId::new(0)], config.clone())
+        let mut factory = TelemetrySinkFactory::new([ShardId::new(0)], config.clone())
             .expect("bounded real factory");
+        if background {
+            factory = factory
+                .with_background_publication(2, 4 << 20, 1024 * 1024)
+                .expect("shared publisher");
+        }
         let service = factory.service();
         let sink = factory.open_shard(ShardId::new(0)).expect("real owner");
         for (index, partition) in active_partitions.into_iter().enumerate() {
@@ -500,6 +514,14 @@ fn bounded_native_partitions_plateau_during_outage_and_recover_exactly() {
             0
         );
         verify_bounded_signals(&service, active_partitions, counts);
+        if background {
+            let stats = service.publication_stats().expect("publisher stats");
+            assert_eq!(
+                (stats.jobs, stats.payload_bytes, stats.handoff_bytes),
+                (0, 0, 0)
+            );
+            assert!(stats.failures >= 4 && stats.published_groups >= 4);
+        }
     }
     let factory =
         TelemetrySinkFactory::new([ShardId::new(0)], config).expect("reopen published state");

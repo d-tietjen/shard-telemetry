@@ -209,6 +209,9 @@ impl Drop for ReservedReceiver {
 #[derive(Default)]
 struct ReservedState {
     writes: VecDeque<SinkCommand>,
+    // Every entry holds a global permit. A reply must never compete with
+    // ordinary commands for a full write queue, including during shutdown.
+    completed: VecDeque<Finished>,
     read: Option<OwnerCommand>,
     closed: bool,
 }
@@ -264,7 +267,10 @@ impl ReservedCommands {
         let closed = RecvTimeoutError::Disconnected;
         let state = self.state.lock().map_err(|_| closed)?;
         let idle = |state: &mut ReservedState| {
-            !state.closed && state.writes.is_empty() && state.read.is_none()
+            !state.closed
+                && state.writes.is_empty()
+                && state.read.is_none()
+                && state.completed.is_empty()
         };
         let mut state = if let Some(wait) = timeout {
             let (mut state, _) = self
@@ -278,6 +284,9 @@ impl ReservedCommands {
         } else {
             self.ready.wait_while(state, idle).map_err(|_| closed)?
         };
+        if !state.completed.is_empty() {
+            return Err(RecvTimeoutError::Timeout);
+        }
         // The owner finishes its active command before selecting another one.
         // Settle expired reads even if the write queue remains busy.
         if state.read.as_ref().is_some_and(OwnerCommand::read_expired) {
@@ -296,6 +305,99 @@ pub(super) fn run_owned_sink_worker(shared: Arc<owned_log::Shared>) {
     owned_log::run(shared);
 }
 
+#[derive(Clone)]
+pub(super) struct CompletionQueue(Arc<ReservedCommands>);
+
+impl CompletionQueue {
+    pub(super) fn finish(&self, finished: Finished) {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.completed.push_back(finished);
+        self.0.ready.notify_one();
+    }
+
+    fn pop(&self, wait: bool) -> Option<Finished> {
+        let mut state = self
+            .0
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if wait {
+            state = self
+                .0
+                .ready
+                .wait_while(state, |s| s.completed.is_empty())
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        state.completed.pop_front()
+    }
+}
+
+type WaitingApply = (
+    DurableSinkCheckpoint,
+    SyncSender<EngineResult<DurableSinkApply>>,
+);
+
+struct Background {
+    publisher: Arc<Publisher>,
+    queue: CompletionQueue,
+    // A deadline seal has no waiting apply. Both kinds of jobs fence writes
+    // to their own partition, while the rest of the owner stays available.
+    active: HashMap<TopicPartition, Option<WaitingApply>>,
+}
+
+fn publication_error(error: TelemetryError) -> EngineError {
+    match error {
+        TelemetryError::ObjectStoreUnavailable(reason) => {
+            EngineError::DurableSinkUnavailable(reason)
+        }
+        error => log_error_to_engine(error),
+    }
+}
+
+impl Background {
+    fn retire(
+        &mut self,
+        stripe: &mut TelemetryStripeState,
+        checkpoints: &Mutex<HashMap<TopicPartition, DurableSinkCheckpoint>>,
+        journal: Option<&SinkJournal>,
+        wait: bool,
+    ) {
+        while !self.active.is_empty() {
+            let Some(finished) = self.queue.pop(wait) else {
+                break;
+            };
+            let partition = finished.0.partition;
+            let result = Transfer::install(stripe, finished);
+            match self
+                .active
+                .remove(&partition)
+                .expect("exactly one completion per admitted partition")
+            {
+                Some((next, response)) => {
+                    let result = result
+                        .map_err(publication_error)
+                        .and_then(|count| finish_apply(stripe, checkpoints, journal, next, count));
+                    let _ = response.send(result);
+                }
+                None => {
+                    if let Err(error) = result {
+                        stripe.logs.defer_log_seal(partition);
+                        eprintln!("log deadline publication failed, retry scheduled: {error}");
+                    } else if let Some(journal) = journal
+                        && let Err(error) = release_journal_publications(stripe, journal)
+                    {
+                        eprintln!("log deadline journal release failed: {error}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn run_sink_worker(
     mut stripe: TelemetryStripeState,
     checkpoints: Arc<Mutex<HashMap<TopicPartition, DurableSinkCheckpoint>>>,
@@ -303,19 +405,46 @@ pub(super) fn run_sink_worker(
     active_log_partition_cache: Arc<Mutex<HashMap<Arc<str>, Vec<TopicPartition>>>>,
     validated_signal_cache: Arc<ValidatedSignalCache>,
     receiver: SinkCommandReceiver,
+    publisher: Option<Arc<Publisher>>,
 ) {
+    let mut background = publisher.map(|publisher| {
+        let CommandReceiver::Reserved(receiver) = &receiver.0 else {
+            unreachable!("background publication reserves writes");
+        };
+        Background {
+            publisher,
+            queue: CompletionQueue(Arc::clone(&receiver.0)),
+            active: HashMap::new(),
+        }
+    });
     let mut apply_failure_reported = false;
     loop {
+        if let Some(owner) = &mut background {
+            owner.retire(&mut stripe, &checkpoints, journal.as_deref(), false);
+        }
         let mut deadline = stripe.logs.next_log_seal();
         // Check before dispatch too, so a hot partition cannot starve a quiet one.
         if let Some((at, partition)) = deadline
             && at <= Instant::now()
         {
-            let result = stripe.logs.offload_log_partition(partition, true);
+            let result = if let Some(owner) = &mut background {
+                owner
+                    .publisher
+                    .schedule(&mut stripe, partition, None, &owner.queue)
+                    .map(|scheduled| {
+                        if scheduled {
+                            owner.active.insert(partition, None);
+                        }
+                        0
+                    })
+            } else {
+                stripe.logs.offload_log_partition(partition, true)
+            };
             if let Err(error) = result {
                 stripe.logs.defer_log_seal(partition);
                 eprintln!("log deadline publication failed, retry scheduled: {error}");
-            } else if let Some(journal) = &journal
+            } else if background.is_none()
+                && let Some(journal) = &journal
                 && let Err(error) = release_journal_publications(&stripe, journal)
             {
                 eprintln!("log deadline journal release failed: {error}");
@@ -326,7 +455,12 @@ pub(super) fn run_sink_worker(
         let pending = match receiver.recv_until(deadline.map(|(at, _)| at)) {
             Ok(command) => command,
             Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(owner) = &mut background {
+                    owner.retire(&mut stripe, &checkpoints, journal.as_deref(), true);
+                }
+                break;
+            }
         };
         if pending.read_expired() {
             pending.reject_expired_read(stripe.stream_shard_id);
@@ -336,17 +470,79 @@ pub(super) fn run_sink_worker(
             .read_admission
             .as_ref()
             .map(|admission| ReadAdmission::enter(Some(admission)));
+        if matches!(
+            &pending.command,
+            SinkCommand::Flush { .. }
+                | SinkCommand::RetainObjectTier { .. }
+                | SinkCommand::SelectedSourceOffsets { .. }
+        ) && let Some(owner) = &mut background
+        {
+            owner.retire(&mut stripe, &checkpoints, journal.as_deref(), true);
+        }
         match pending.command {
-            SinkCommand::Apply(command) => {
-                let result = apply_durable_appends(
-                    &mut stripe,
-                    &checkpoints,
-                    journal.as_deref(),
-                    &validated_signal_cache,
-                    command.expected,
-                    &command.appends,
-                    command.next,
-                );
+            SinkCommand::Apply(mut command) => {
+                let next = command.next;
+                let partition = next.topic_partition;
+                let result = (|| {
+                    if background
+                        .as_ref()
+                        .is_some_and(|owner| owner.active.contains_key(&partition))
+                    {
+                        return Err(EngineError::DurableSinkUnavailable(
+                            "partition is publishing".into(),
+                        ));
+                    }
+                    if let Some(result) = index_apply(
+                        &mut stripe,
+                        &checkpoints,
+                        journal.as_deref(),
+                        &validated_signal_cache,
+                        &mut command,
+                        background.as_ref().map(|owner| owner.publisher.as_ref()),
+                        background
+                            .as_ref()
+                            .is_none_or(|owner| owner.active.is_empty()),
+                    )? {
+                        return Ok(Some(result));
+                    }
+                    if partition.topic_id == crate::LOGS_TOPIC_ID
+                        && let Ok(mut cache) = active_log_partition_cache.lock()
+                    {
+                        cache.clear();
+                    }
+                    let published = if let Some(owner) = &background {
+                        if owner
+                            .publisher
+                            .schedule(&mut stripe, partition, Some(next), &owner.queue)
+                            .map_err(publication_error)?
+                        {
+                            return Ok(None);
+                        }
+                        0
+                    } else {
+                        inline_publication(&mut stripe, next)?
+                    };
+                    finish_apply(
+                        &mut stripe,
+                        &checkpoints,
+                        journal.as_deref(),
+                        next,
+                        published,
+                    )
+                    .map(Some)
+                })();
+                let result = match result {
+                    Ok(None) => {
+                        background
+                            .as_mut()
+                            .expect("scheduled a background job")
+                            .active
+                            .insert(partition, Some((next, command.response)));
+                        continue;
+                    }
+                    Ok(Some(applied)) => Ok(applied),
+                    Err(error) => Err(error),
+                };
                 if let Err(error) = &result {
                     if !apply_failure_reported {
                         eprintln!(
@@ -357,15 +553,6 @@ pub(super) fn run_sink_worker(
                     apply_failure_reported = true;
                 } else {
                     apply_failure_reported = false;
-                }
-                if result.is_ok()
-                    && command
-                        .appends
-                        .iter()
-                        .any(|append| append.topic_partition().topic_id == crate::LOGS_TOPIC_ID)
-                    && let Ok(mut cache) = active_log_partition_cache.lock()
-                {
-                    cache.clear();
                 }
                 let _ = command.response.send(result);
             }
@@ -505,7 +692,11 @@ pub(super) fn run_sink_worker(
                 ));
             }
             SinkCommand::Flush { response } => {
-                let mut result = flush_object_tiers(&mut stripe, &checkpoints);
+                let mut result = flush_object_tiers(
+                    &mut stripe,
+                    background.as_ref().map(|owner| owner.publisher.as_ref()),
+                    &checkpoints,
+                );
                 if let Some(journal) = &journal {
                     let released = release_journal_publications(&stripe, journal);
                     if result.is_ok()

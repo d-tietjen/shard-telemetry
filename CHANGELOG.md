@@ -4,6 +4,17 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.8.0] - Unreleased
+
+### Changed
+
+- Embedded S3 stores publish sealed groups on a bounded pool shared across
+  shards. Independent partitions can progress while an upload is pending.
+  Use `publication_stats()` to inspect occupancy and backpressure. The
+  WAL and indexed acknowledgement boundaries are unchanged.
+- Create small immutable files in a single conditional PUT. A bounded
+  embedded uploader recycles the same buffer across multipart transfers.
+
 ## [0.7.0] - Unreleased
 
 ### Changed

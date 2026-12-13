@@ -14,8 +14,8 @@ pub(super) fn append_sizes(tenant: &str, frames: &[IndexedIngestFrame]) -> (u64,
 }
 
 impl LogStripe {
-    /// Publication runs on the same owner after append materialization ends.
-    /// Reuse that allowance without borrowing from concurrent readers.
+    /// Inline publication can reuse the owner's append allowance. A detached
+    /// publisher also clamps this to its independently funded scratch space.
     pub(crate) fn set_group_scratch_bytes(&mut self, bytes: usize) {
         if let Some(tier) = self.tier.as_mut() {
             tier.group_scratch_bytes = bytes;
@@ -102,28 +102,101 @@ impl LogStripe {
         partition: TopicPartition,
         force: bool,
     ) -> TelemetryResult<usize> {
-        let Some(config) = self.tier.as_ref().map(|tier| tier.config) else {
+        let Some(mut job) = self.prepare_publication(partition, force, usize::MAX)? else {
             return Ok(0);
         };
-        let mut published = 0usize;
-        while let Some(resident) = self.indexed_frame_partitions.get(&partition) {
-            // Constant work on the common path. Only walk the frame list when
-            // we have enough data to publish a complete append prefix.
-            let seal = force
-                || config
-                    .log_pack_work_bytes
-                    .is_some_and(|limit| resident.pending_work >= limit / 2);
-            if resident.pending_frames == 0
-                || (!seal
-                    && resident.pending_bytes < config.target_group_payload_bytes
-                    && resident.pending_frames < config.max_blocks_per_group)
-            {
-                break;
-            }
-            self.offload_one_indexed_group(partition)?;
-            published = published.saturating_add(1);
+        let result = job.publish();
+        self.install_publication(job);
+        result
+    }
+
+    pub(crate) fn due_log_bytes(&self, partition: TopicPartition, force: bool) -> Option<u64> {
+        let config = self.tier.as_ref()?.config;
+        let resident = self.indexed_frame_partitions.get(&partition)?;
+        (resident.sealed.is_none()
+            && due(
+                config,
+                force,
+                resident.pending_work,
+                resident.pending_frames,
+                resident.pending_bytes,
+            ))
+        .then_some(resident.pending_bytes)
+    }
+
+    pub(crate) fn prepare_publication(
+        &mut self,
+        partition: TopicPartition,
+        force: bool,
+        scratch: usize,
+    ) -> TelemetryResult<Option<LogPublication>> {
+        if self.due_log_bytes(partition, force).is_none() {
+            return Ok(None);
         }
-        Ok(published)
+        let state = self.tier.as_mut().expect("due log has a tier");
+        let tier = state
+            .tiers
+            .get_mut(&partition)
+            .ok_or(TelemetryError::InvalidConfig("missing log partition tier"))?;
+        let pending = self
+            .indexed_frame_partitions
+            .get_mut(&partition)
+            .expect("due log is resident");
+        if let Some(deadline) = pending.seal_at {
+            state.deadlines.remove(&(deadline, partition));
+        }
+        let appends = Arc::new(std::mem::take(&mut pending.appends));
+        pending.sealed = Some(Arc::clone(&appends));
+        let scratch = scratch.min(state.group_scratch_bytes);
+        Ok(Some(LogPublication {
+            partition,
+            tier: tier.take_writer(),
+            spool_directory: state.spool_directory.clone(),
+            warm_local_cache_on_publish: state.warm_local_cache_on_publish,
+            control_cache: Arc::clone(&state.control_cache),
+            payload_cache: Arc::clone(&state.payload_cache),
+            config: state.config,
+            grouping: self
+                .native_query_work
+                .filter(|_| scratch > 0)
+                .map(|work| (work, scratch)),
+            force,
+            appends,
+            published: 0,
+            work: pending.pending_work,
+            bytes: pending.pending_bytes,
+            frames: pending.pending_frames,
+        }))
+    }
+
+    pub(crate) fn install_publication(&mut self, job: LogPublication) {
+        let partition = job.partition;
+        let state = self
+            .tier
+            .as_mut()
+            .expect("publishing tier remains attached");
+        *state
+            .tiers
+            .get_mut(&partition)
+            .expect("publishing partition remains attached") = job.tier;
+        let pending = self
+            .indexed_frame_partitions
+            .get_mut(&partition)
+            .expect("publishing partition remains resident");
+        // A later group may fail after earlier groups committed. Retire exactly
+        // that prefix and preserve the old deadline for any unsent suffix.
+        pending.sealed = None;
+        pending.appends = Arc::try_unwrap(job.appends)
+            .expect("only the owner and publisher share the append vector");
+        pending.appends.drain(..job.published);
+        pending.pending_work = job.work;
+        pending.pending_bytes = job.bytes;
+        pending.pending_frames = job.frames;
+        if pending.pending_frames == 0 {
+            pending.seal_at = None;
+        } else if let Some(deadline) = pending.seal_at {
+            state.deadlines.insert((deadline, partition));
+        }
     }
 
     pub(crate) fn reclaim_retired_object_generations(&mut self) -> TelemetryResult<()> {
@@ -172,158 +245,6 @@ impl LogStripe {
             total.retired_objects = total.retired_objects.saturating_add(report.retired_objects);
         }
         Ok(total)
-    }
-
-    fn offload_one_indexed_group(&mut self, partition: TopicPartition) -> TelemetryResult<()> {
-        let state = self
-            .tier
-            .as_ref()
-            .ok_or(TelemetryError::InvalidConfig("object tier is not attached"))?;
-        let config = state.config;
-        let resident = &self.indexed_frame_partitions[&partition];
-        let mut selected_appends = 0usize;
-        let mut selected_payload_bytes = 0u64;
-        let mut selected_frames = 0usize;
-        let mut selected_work = 0usize;
-        for append in &resident.appends {
-            if append.next_checkpoint.is_none() {
-                break;
-            }
-            let (append_payload_bytes, work) = append_sizes(&append.tenant, &append.frames);
-            let append_frames = append.frames.len();
-            if append_payload_bytes > config.max_group_payload_bytes - selected_payload_bytes
-                || append_frames > config.max_blocks_per_group - selected_frames
-            {
-                if selected_appends == 0 {
-                    return Err(TelemetryError::ObjectStore(
-                        "one durable append exceeds the object-tier group limit".into(),
-                    ));
-                }
-                break;
-            }
-            selected_appends += 1;
-            selected_work = selected_work.saturating_add(work);
-            selected_payload_bytes = selected_payload_bytes
-                .checked_add(append_payload_bytes)
-                .ok_or(TelemetryError::RecordTooLarge)?;
-            selected_frames = selected_frames
-                .checked_add(append_frames)
-                .ok_or(TelemetryError::RecordTooLarge)?;
-            if selected_payload_bytes >= config.target_group_payload_bytes
-                || selected_frames == config.max_blocks_per_group
-            {
-                break;
-            }
-        }
-        if selected_appends == 0 {
-            return Err(TelemetryError::CorruptTier(
-                "pending log prefix lacks a checkpoint".into(),
-            ));
-        }
-
-        let sources = &resident.appends[..selected_appends];
-        let checkpoint = resident.appends[selected_appends - 1]
-            .next_checkpoint
-            .expect("selected checkpointed append has a next checkpoint");
-        let state = self
-            .tier
-            .as_mut()
-            .expect("object tier was checked before group selection");
-        let tier = state
-            .tiers
-            .get_mut(&partition)
-            .expect("selected partition has an object tier");
-        let group_sequence = tier
-            .root()
-            .pages
-            .last()
-            .map_or(0, |page| page.last_group_sequence.saturating_add(1));
-        let group_directory = state.spool_directory.join(format!(
-            "topic-{}-partition-{}/group-{group_sequence:020}",
-            partition.topic_id.get(),
-            partition.partition_id.get()
-        ));
-        let payload_path = group_directory.join("payload.pack");
-        let query_index_path = group_directory.join("query-index.sltqix");
-        // Only bounded readers bypass hot caches keyed by the original frame ID.
-        let grouping = self
-            .native_query_work
-            .filter(|_| state.group_scratch_bytes > 0)
-            .map(|work| (work, state.group_scratch_bytes));
-        let blocks = write_tier_ingest_group(sources, &payload_path, &query_index_path, grouping)?;
-        let manifest = tier.publish_group(TierGroupSource {
-            group_sequence,
-            checkpoint: TierCheckpoint {
-                next_placement_sequence: checkpoint.next_placement_sequence.get(),
-                next_offset: checkpoint.next_offset.get(),
-            },
-            blocks,
-            artifacts: vec![
-                TierArtifactSource {
-                    kind: TierArtifactKind::PayloadPack,
-                    name: "payload.pack".into(),
-                    path: payload_path.clone(),
-                },
-                TierArtifactSource {
-                    kind: TierArtifactKind::QueryIndex,
-                    name: "query-index.sltqix".into(),
-                    path: query_index_path.clone(),
-                },
-            ],
-        })?;
-        if state.warm_local_cache_on_publish
-            && let Err(error) = (|| -> TelemetryResult<()> {
-                let entry = tier
-                    .latest_group_cached(&state.control_cache)?
-                    .ok_or_else(|| {
-                        TelemetryError::CorruptTier(
-                            "published log group is missing from its catalog".into(),
-                        )
-                    })?;
-                let _ = tier.load_group_cached(&entry, &state.control_cache)?;
-                let payload_artifact = manifest
-                    .artifact(TierArtifactKind::PayloadPack)
-                    .ok_or_else(|| {
-                        TelemetryError::CorruptTier("log group has no payload".into())
-                    })?;
-                state
-                    .payload_cache
-                    .admit_file(payload_artifact, &payload_path)?;
-                let query_index_artifact = manifest
-                    .artifact(TierArtifactKind::QueryIndex)
-                    .ok_or_else(|| {
-                        TelemetryError::CorruptTier("log group has no query index".into())
-                    })?;
-                state
-                    .control_cache
-                    .admit_file(query_index_artifact, &query_index_path)?;
-                Ok(())
-            })()
-        {
-            eprintln!("optional cache warming failed for a published log group: {error}");
-        }
-        // Keep both payload and deadline intact on every failed publication.
-        // A leftover suffix inherits the earlier deadline, never a later one.
-        let pending = self
-            .indexed_frame_partitions
-            .get_mut(&partition)
-            .expect("resident partition remains present");
-        pending.appends.drain(..selected_appends);
-        pending.pending_work -= selected_work;
-        pending.pending_bytes -= selected_payload_bytes;
-        pending.pending_frames -= selected_frames;
-        if pending.pending_frames == 0
-            && let Some(deadline) = pending.seal_at.take()
-        {
-            state.deadlines.remove(&(deadline, partition));
-        }
-        remove_published_spool_file(&payload_path);
-        remove_published_spool_file(&query_index_path);
-        let _ = fs::remove_dir(&group_directory);
-        if let Some(parent) = group_directory.parent() {
-            let _ = fs::remove_dir(parent);
-        }
-        Ok(())
     }
 
     /// Marks a sealed block as durably written to the object tier.
@@ -535,5 +456,169 @@ impl LogStripe {
             },
             Arc::from(compressed),
         ))
+    }
+}
+
+fn due(config: ObjectTierConfig, force: bool, work: usize, frames: usize, bytes: u64) -> bool {
+    frames != 0
+        && (force
+            || config
+                .log_pack_work_bytes
+                .is_some_and(|limit| work >= limit / 2)
+            || bytes >= config.target_group_payload_bytes
+            || frames >= config.max_blocks_per_group)
+}
+
+/// One immutable prefix with exclusive ownership of its catalog transaction.
+pub(crate) struct LogPublication {
+    partition: TopicPartition,
+    tier: TelemetryObjectTier<SharedTelemetryObjectStore>,
+    spool_directory: PathBuf,
+    warm_local_cache_on_publish: bool,
+    control_cache: Arc<SsdObjectCache>,
+    payload_cache: Arc<SsdObjectCache>,
+    config: ObjectTierConfig,
+    grouping: Option<(crate::NativeQueryWorkLimits, usize)>,
+    force: bool,
+    appends: Arc<Vec<IndexedFrameAppend>>,
+    published: usize,
+    work: usize,
+    bytes: u64,
+    frames: usize,
+}
+
+impl LogPublication {
+    pub(crate) fn publish(&mut self) -> TelemetryResult<usize> {
+        let mut groups = 0;
+        while due(self.config, self.force, self.work, self.frames, self.bytes) {
+            self.publish_one()?;
+            groups += 1;
+        }
+        Ok(groups)
+    }
+
+    fn publish_one(&mut self) -> TelemetryResult<()> {
+        let config = self.config;
+        let partition = self.partition;
+        let remaining = &self.appends[self.published..];
+        let mut selected_appends = 0usize;
+        let mut selected_payload_bytes = 0u64;
+        let mut selected_frames = 0usize;
+        let mut selected_work = 0usize;
+        for append in remaining {
+            if append.next_checkpoint.is_none() {
+                break;
+            }
+            let (append_payload_bytes, work) = append_sizes(&append.tenant, &append.frames);
+            let append_frames = append.frames.len();
+            if append_payload_bytes > config.max_group_payload_bytes - selected_payload_bytes
+                || append_frames > config.max_blocks_per_group - selected_frames
+            {
+                if selected_appends == 0 {
+                    return Err(TelemetryError::ObjectStore(
+                        "one durable append exceeds the object-tier group limit".into(),
+                    ));
+                }
+                break;
+            }
+            selected_appends += 1;
+            selected_work = selected_work.saturating_add(work);
+            selected_payload_bytes = selected_payload_bytes
+                .checked_add(append_payload_bytes)
+                .ok_or(TelemetryError::RecordTooLarge)?;
+            selected_frames = selected_frames
+                .checked_add(append_frames)
+                .ok_or(TelemetryError::RecordTooLarge)?;
+            if selected_payload_bytes >= config.target_group_payload_bytes
+                || selected_frames == config.max_blocks_per_group
+            {
+                break;
+            }
+        }
+        if selected_appends == 0 {
+            return Err(TelemetryError::CorruptTier(
+                "pending log prefix lacks a checkpoint".into(),
+            ));
+        }
+
+        let sources = &remaining[..selected_appends];
+        let checkpoint = remaining[selected_appends - 1]
+            .next_checkpoint
+            .expect("selected checkpointed append has a next checkpoint");
+        let tier = &mut self.tier;
+        let group_sequence = tier
+            .root()
+            .pages
+            .last()
+            .map_or(0, |page| page.last_group_sequence.saturating_add(1));
+        let group_directory = self.spool_directory.join(format!(
+            "topic-{}-partition-{}/group-{group_sequence:020}",
+            partition.topic_id.get(),
+            partition.partition_id.get()
+        ));
+        let payload_path = group_directory.join("payload.pack");
+        let query_index_path = group_directory.join("query-index.sltqix");
+        let grouping = self.grouping;
+        let blocks = write_tier_ingest_group(sources, &payload_path, &query_index_path, grouping)?;
+        let manifest = tier.publish_group(TierGroupSource {
+            group_sequence,
+            checkpoint: TierCheckpoint {
+                next_placement_sequence: checkpoint.next_placement_sequence.get(),
+                next_offset: checkpoint.next_offset.get(),
+            },
+            blocks,
+            artifacts: vec![
+                TierArtifactSource {
+                    kind: TierArtifactKind::PayloadPack,
+                    name: "payload.pack".into(),
+                    path: payload_path.clone(),
+                },
+                TierArtifactSource {
+                    kind: TierArtifactKind::QueryIndex,
+                    name: "query-index.sltqix".into(),
+                    path: query_index_path.clone(),
+                },
+            ],
+        })?;
+        if self.warm_local_cache_on_publish
+            && let Err(error) = (|| -> TelemetryResult<()> {
+                let entry = tier
+                    .latest_group_cached(&self.control_cache)?
+                    .ok_or_else(|| {
+                        TelemetryError::CorruptTier(
+                            "published log group is missing from its catalog".into(),
+                        )
+                    })?;
+                let _ = tier.load_group_cached(&entry, &self.control_cache)?;
+                let payload_artifact = manifest
+                    .artifact(TierArtifactKind::PayloadPack)
+                    .ok_or_else(|| {
+                        TelemetryError::CorruptTier("log group has no payload".into())
+                    })?;
+                self.payload_cache
+                    .admit_file(payload_artifact, &payload_path)?;
+                let query_index_artifact = manifest
+                    .artifact(TierArtifactKind::QueryIndex)
+                    .ok_or_else(|| {
+                        TelemetryError::CorruptTier("log group has no query index".into())
+                    })?;
+                self.control_cache
+                    .admit_file(query_index_artifact, &query_index_path)?;
+                Ok(())
+            })()
+        {
+            eprintln!("optional cache warming failed for a published log group: {error}");
+        }
+        self.published += selected_appends;
+        self.work -= selected_work;
+        self.bytes -= selected_payload_bytes;
+        self.frames -= selected_frames;
+        remove_published_spool_file(&payload_path);
+        remove_published_spool_file(&query_index_path);
+        let _ = fs::remove_dir(&group_directory);
+        if let Some(parent) = group_directory.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+        Ok(())
     }
 }

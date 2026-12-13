@@ -2,15 +2,20 @@ use crate::sink_journal::LegacyJournalAppendOutcome;
 
 use super::*;
 
-pub(super) fn apply_durable_appends(
+/// An immediate result is returned for a conflict. Otherwise the complete
+/// indexed transaction stays pinned until any due publication has settled.
+pub(super) fn index_apply(
     stripe: &mut TelemetryStripeState,
     checkpoints: &Mutex<HashMap<TopicPartition, DurableSinkCheckpoint>>,
     journal: Option<&SinkJournal>,
     validated_signal_cache: &ValidatedSignalCache,
-    expected: DurableSinkCheckpoint,
-    appends: &[DurableAppend],
-    next: DurableSinkCheckpoint,
-) -> EngineResult<DurableSinkApply> {
+    command: &mut SinkApplyCommand,
+    publisher: Option<&Publisher>,
+    can_flush: bool,
+) -> EngineResult<Option<DurableSinkApply>> {
+    let expected = command.expected;
+    let next = command.next;
+    let appends = command.appends.as_slice();
     if expected.topic_partition != next.topic_partition {
         return Err(EngineError::DurableSinkCheckpoint(
             "expected and next checkpoints refer to different partitions".into(),
@@ -34,7 +39,7 @@ pub(super) fn apply_durable_appends(
         .copied()
         .unwrap_or_else(|| DurableSinkCheckpoint::initial(expected.topic_partition));
     if !checkpoint_allows_lane_gap(actual, expected) {
-        return Ok(DurableSinkApply::CheckpointConflict(actual));
+        return Ok(Some(DurableSinkApply::CheckpointConflict(actual)));
     }
 
     if let Some(indexed) = stripe.indexed_publications.get(&expected.topic_partition) {
@@ -45,7 +50,7 @@ pub(super) fn apply_durable_appends(
         }
     } else {
         if let Some(journal) = journal {
-            append_to_journal(stripe, checkpoints, journal, expected, appends, next)?;
+            append_to_journal(stripe, checkpoints, journal, command, publisher, can_flush)?;
         }
         // StreamEngine validated this unchanged payload before delivery.
         // Remember successful full indexing before any fallible offload:
@@ -74,10 +79,17 @@ pub(super) fn apply_durable_appends(
             IndexedPublication {
                 expected,
                 next,
-                appends: appends.to_vec(),
+                appends: std::mem::take(&mut command.appends),
             },
         );
     }
+    Ok(None)
+}
+
+pub(super) fn inline_publication(
+    stripe: &mut TelemetryStripeState,
+    next: DurableSinkCheckpoint,
+) -> EngineResult<usize> {
     let published_logs = stripe
         .logs
         .offload_log_partition(next.topic_partition, false)
@@ -91,7 +103,17 @@ pub(super) fn apply_durable_appends(
     } else {
         0
     };
-    if (published_logs != 0 || published_signals != 0)
+    Ok(published_logs.saturating_add(published_signals))
+}
+
+pub(super) fn finish_apply(
+    stripe: &mut TelemetryStripeState,
+    checkpoints: &Mutex<HashMap<TopicPartition, DurableSinkCheckpoint>>,
+    journal: Option<&SinkJournal>,
+    next: DurableSinkCheckpoint,
+    published: usize,
+) -> EngineResult<DurableSinkApply> {
+    if published != 0
         && let Some(journal) = journal
     {
         release_journal_publications(stripe, journal).map_err(log_error_to_engine)?;
@@ -110,13 +132,13 @@ fn append_to_journal(
     stripe: &mut TelemetryStripeState,
     checkpoints: &Mutex<HashMap<TopicPartition, DurableSinkCheckpoint>>,
     journal: &SinkJournal,
-    expected: DurableSinkCheckpoint,
-    appends: &[DurableAppend],
-    next: DurableSinkCheckpoint,
+    command: &SinkApplyCommand,
+    publisher: Option<&Publisher>,
+    can_flush: bool,
 ) -> EngineResult<()> {
     let append = || {
         journal
-            .append(expected, appends, next)
+            .append(command.expected, &command.appends, command.next)
             .map_err(log_error_to_engine)
     };
     if matches!(append()?, LegacyJournalAppendOutcome::Appended) {
@@ -129,7 +151,12 @@ fn append_to_journal(
     if matches!(append()?, LegacyJournalAppendOutcome::Appended) {
         return Ok(());
     }
-    let publication = flush_object_tiers(stripe, checkpoints);
+    if !can_flush {
+        return Err(EngineError::DurableSinkUnavailable(
+            "journal is waiting for an active publication".into(),
+        ));
+    }
+    let publication = flush_object_tiers(stripe, publisher, checkpoints);
     release_journal_publications(stripe, journal).map_err(log_error_to_engine)?;
     match append()? {
         LegacyJournalAppendOutcome::Appended => Ok(()),

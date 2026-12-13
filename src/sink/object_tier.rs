@@ -22,18 +22,58 @@ pub(super) fn offload_signal_partition(
     checkpoint: DurableSinkCheckpoint,
     force: bool,
 ) -> TelemetryResult<usize> {
+    let Some(plan) = signal_plan(stripe, partition, checkpoint, force)? else {
+        return Ok(0);
+    };
+    let mut job = plan.prepare(stripe)?;
+    let result = job.publish();
+    job.install(stripe, result.is_ok());
+    result
+}
+
+pub(super) struct SignalPlan {
+    partition: TopicPartition,
+    signal: TelemetrySignal,
+    checkpoint: DurableSinkCheckpoint,
+    count: usize,
+    pub(super) bytes: u64,
+}
+
+fn stats<'a>(
+    payloads: impl Iterator<Item = &'a crate::SignalTierPayload>,
+) -> TelemetryResult<(usize, u64, u64)> {
+    payloads
+        .into_iter()
+        .try_fold((0, 0_u64, 0_u64), |(count, total, latest), payload| {
+            let total = total
+                .checked_add(payload.payload.len() as u64)
+                .ok_or(TelemetryError::RecordTooLarge)?;
+            Ok((
+                count + 1,
+                total,
+                latest.max(payload.max_timestamp_unix_nanos),
+            ))
+        })
+}
+
+pub(super) fn signal_plan(
+    stripe: &mut TelemetryStripeState,
+    partition: TopicPartition,
+    checkpoint: DurableSinkCheckpoint,
+    force: bool,
+) -> TelemetryResult<Option<SignalPlan>> {
     let signal = if partition.topic_id == crate::TRACES_TOPIC_ID {
         TelemetrySignal::Traces
     } else if partition.topic_id == crate::METRICS_TOPIC_ID {
         TelemetrySignal::Metrics
     } else {
-        return Ok(0);
+        return Ok(None);
     };
     let Some(state) = stripe.signal_tiers.get(&signal) else {
-        return Ok(0);
+        return Ok(None);
     };
     if !state.tiers.contains_key(&partition) {
-        return Ok(0);
+        return Ok(None);
     }
     seal_native_signal_boundary(stripe, partition)?;
     let state = stripe
@@ -42,44 +82,33 @@ pub(super) fn offload_signal_partition(
         .ok_or(TelemetryError::InvalidConfig(
             "native signal tier disappeared",
         ))?;
-    let pending = match signal {
-        TelemetrySignal::Traces => stripe.traces.pending_partition(partition),
-        TelemetrySignal::Metrics => stripe.metrics.pending_partition(partition),
-        TelemetrySignal::Logs => unreachable!("signal was selected above"),
+    let (mut count, mut bytes, latest) = match signal {
+        TelemetrySignal::Traces => stats(stripe.traces.pending_partition(partition))?,
+        TelemetrySignal::Metrics => stats(stripe.metrics.pending_partition(partition))?,
+        TelemetrySignal::Logs => unreachable!("selected above"),
     };
-    let pending_bytes = pending.iter().try_fold(0u64, |total, payload| {
-        total
-            .checked_add(
-                u64::try_from(payload.payload.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
-            )
-            .ok_or(TelemetryError::RecordTooLarge)
-    })?;
-    let block_trigger = state.config.max_blocks_per_group.saturating_div(2).max(1);
+    let config = state.config;
     if !force
-        && pending_bytes < state.config.target_group_payload_bytes
-        && pending.len() < block_trigger
+        && bytes < config.target_group_payload_bytes
+        && count < (config.max_blocks_per_group / 2).max(1)
     {
-        return Ok(0);
+        return Ok(None);
     }
 
-    match signal {
-        TelemetrySignal::Traces => {
-            let now_nanos = pending
-                .iter()
-                .map(|payload| payload.max_timestamp_unix_nanos)
-                .max()
-                .unwrap_or(0);
-            stripe.traces.seal_partition(partition, now_nanos)?;
-        }
-        TelemetrySignal::Metrics => stripe.metrics.seal_partition(partition)?,
-        TelemetrySignal::Logs => unreachable!("signal was selected above"),
+    if stripe.native_resident.is_none() {
+        (count, bytes, _) = match signal {
+            TelemetrySignal::Traces => {
+                stripe.traces.seal_partition(partition, latest)?;
+                stats(stripe.traces.pending_partition(partition))?
+            }
+            TelemetrySignal::Metrics => {
+                stripe.metrics.seal_partition(partition)?;
+                stats(stripe.metrics.pending_partition(partition))?
+            }
+            TelemetrySignal::Logs => unreachable!("selected above"),
+        };
     }
-    let mut payloads = match signal {
-        TelemetrySignal::Traces => stripe.traces.pending_partition(partition),
-        TelemetrySignal::Metrics => stripe.metrics.pending_partition(partition),
-        TelemetrySignal::Logs => unreachable!("signal was selected above"),
-    };
-    if payloads.is_empty() {
+    if count == 0 {
         if force
             && stripe
                 .checkpoint_affinity
@@ -106,126 +135,224 @@ pub(super) fn offload_signal_partition(
                 tier.advance_checkpoint_only(next)?;
             }
         }
-        return Ok(0);
+        return Ok(None);
     }
-    payloads.sort_unstable_by_key(|payload| payload.resident_id);
-    let payload_bytes = payloads.iter().try_fold(0u64, |total, payload| {
-        total
-            .checked_add(
-                u64::try_from(payload.payload.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
-            )
-            .ok_or(TelemetryError::RecordTooLarge)
-    })?;
-    let recovery_state = match signal {
-        TelemetrySignal::Metrics => stripe
-            .metrics
-            .accumulator_checkpoints_for_partition(partition)?,
-        TelemetrySignal::Traces => Vec::new(),
-        TelemetrySignal::Logs => unreachable!("signal was selected above"),
-    };
-    let state = stripe
-        .signal_tiers
-        .get_mut(&signal)
-        .expect("signal tier was checked above");
-    if payloads.len() > state.config.max_blocks_per_group
-        || payload_bytes > state.config.max_group_payload_bytes
-    {
+    if count > config.max_blocks_per_group || bytes > config.max_group_payload_bytes {
         return Err(TelemetryError::ObjectStore(format!(
-            "complete {signal:?} partition boundary needs {} blocks and {payload_bytes} bytes, exceeding the configured object group bound",
-            payloads.len()
+            "complete {signal:?} partition boundary needs {count} blocks and {bytes} bytes, exceeding the configured object group bound"
         )));
     }
-    let tier = state
-        .tiers
-        .get_mut(&partition)
-        .expect("signal partition tier was checked above");
-    let group_sequence = tier
-        .root()
-        .pages
-        .last()
-        .map_or(0, |page| page.last_group_sequence.saturating_add(1));
-    let first_block_id = tier.root().next_block_id;
-    let group_directory = state.spool_directory.join(format!(
-        "topic-{:032x}-partition-{}/group-{group_sequence:020}",
-        partition.topic_id.get(),
-        partition.partition_id.get()
-    ));
-    let source = stage_signal_group(
-        &group_directory,
-        "signal",
+    Ok(Some(SignalPlan {
+        partition,
         signal,
-        group_sequence,
-        first_block_id,
-        TierCheckpoint {
-            next_placement_sequence: checkpoint.next_placement_sequence.get(),
-            next_offset: checkpoint.next_offset.get(),
-        },
-        &payloads,
-        &recovery_state,
-    )?;
-    let staged_paths = source
-        .artifacts
-        .iter()
-        .map(|artifact| artifact.path.clone())
-        .collect::<Vec<_>>();
-    let manifest = tier.publish_group_with_recovery(
-        source,
-        (signal == TelemetrySignal::Metrics).then_some(recovery_state.as_slice()),
-    )?;
-    if state.warm_local_cache_on_publish
-        && let Err(error) = (|| -> TelemetryResult<()> {
-            let entry = tier
-                .latest_group_cached(&state.control_cache)?
-                .ok_or_else(|| {
-                    TelemetryError::CorruptTier(
-                        "published signal group is missing from its catalog".into(),
-                    )
-                })?;
-            let _ = tier.load_group_cached(&entry, &state.control_cache)?;
-            for (artifact, source_path) in manifest.artifacts.iter().zip(&staged_paths) {
-                match artifact.kind {
-                    TierArtifactKind::PayloadPack => {
-                        state.payload_cache.admit_file(artifact, source_path)?;
-                    }
-                    TierArtifactKind::QueryIndex => {
-                        state.control_cache.admit_file(artifact, source_path)?;
-                    }
-                    TierArtifactKind::Dictionary | TierArtifactKind::DictionaryCatalog => {}
-                }
-            }
-            Ok(())
-        })()
-    {
-        eprintln!("optional cache warming failed for a published signal group: {error}");
+        checkpoint,
+        count,
+        bytes,
+    }))
+}
+
+impl SignalPlan {
+    pub(super) fn work_bytes(&self, stripe: &TelemetryStripeState) -> usize {
+        let recovery = if self.signal == TelemetrySignal::Metrics {
+            stripe.metrics.checkpoint_work_bytes(self.partition)
+        } else {
+            0
+        };
+        self.count
+            .saturating_mul(std::mem::size_of::<crate::SignalTierPayload>())
+            .saturating_add(recovery)
     }
-    for path in staged_paths {
-        if let Err(error) = fs::remove_file(&path)
-            && error.kind() != std::io::ErrorKind::NotFound
+
+    pub(super) fn prepare(
+        self,
+        stripe: &mut TelemetryStripeState,
+    ) -> TelemetryResult<SignalPublication> {
+        let Self {
+            signal,
+            partition,
+            checkpoint,
+            count,
+            ..
+        } = self;
+        let mut payloads = Vec::with_capacity(count);
+        match signal {
+            TelemetrySignal::Traces => {
+                payloads.extend(stripe.traces.pending_partition(partition).cloned())
+            }
+            TelemetrySignal::Metrics => {
+                payloads.extend(stripe.metrics.pending_partition(partition).cloned())
+            }
+            TelemetrySignal::Logs => unreachable!("selected above"),
+        }
+        payloads.sort_unstable_by_key(|payload| payload.resident_id);
+        let recovery_state = match signal {
+            TelemetrySignal::Metrics => stripe
+                .metrics
+                .accumulator_checkpoints_for_partition(partition)?,
+            TelemetrySignal::Traces => Vec::new(),
+            TelemetrySignal::Logs => unreachable!("signal was selected above"),
+        };
+        let state = stripe
+            .signal_tiers
+            .get_mut(&signal)
+            .expect("signal tier was checked above");
+        let tier = state
+            .tiers
+            .get_mut(&partition)
+            .expect("selected signal tier")
+            .take_writer();
+        Ok(SignalPublication {
+            signal,
+            partition,
+            checkpoint,
+            payloads,
+            recovery_state,
+            tier,
+            spool_directory: state.spool_directory.clone(),
+            warm_local_cache_on_publish: state.warm_local_cache_on_publish,
+            control_cache: Arc::clone(&state.control_cache),
+            payload_cache: Arc::clone(&state.payload_cache),
+        })
+    }
+}
+
+pub(super) struct SignalPublication {
+    signal: TelemetrySignal,
+    partition: TopicPartition,
+    checkpoint: DurableSinkCheckpoint,
+    payloads: Vec<crate::SignalTierPayload>,
+    recovery_state: Vec<u8>,
+    tier: TelemetryObjectTier<SharedTelemetryObjectStore>,
+    spool_directory: PathBuf,
+    warm_local_cache_on_publish: bool,
+    control_cache: Arc<SsdObjectCache>,
+    payload_cache: Arc<SsdObjectCache>,
+}
+
+impl SignalPublication {
+    pub(super) fn publish(&mut self) -> TelemetryResult<usize> {
+        let tier = &mut self.tier;
+        let partition = self.partition;
+        let signal = self.signal;
+        let checkpoint = self.checkpoint;
+        let group_sequence = tier
+            .root()
+            .pages
+            .last()
+            .map_or(0, |page| page.last_group_sequence.saturating_add(1));
+        let first_block_id = tier.root().next_block_id;
+        let group_directory = self.spool_directory.join(format!(
+            "topic-{:032x}-partition-{}/group-{group_sequence:020}",
+            partition.topic_id.get(),
+            partition.partition_id.get()
+        ));
+        let source = stage_signal_group(
+            &group_directory,
+            "signal",
+            signal,
+            group_sequence,
+            first_block_id,
+            TierCheckpoint {
+                next_placement_sequence: checkpoint.next_placement_sequence.get(),
+                next_offset: checkpoint.next_offset.get(),
+            },
+            &self.payloads,
+            &self.recovery_state,
+        )?;
+        let staged_paths = source
+            .artifacts
+            .iter()
+            .map(|artifact| artifact.path.clone())
+            .collect::<Vec<_>>();
+        let manifest = tier.publish_group_with_recovery(
+            source,
+            (signal == TelemetrySignal::Metrics).then_some(self.recovery_state.as_slice()),
+        )?;
+        if self.warm_local_cache_on_publish
+            && let Err(error) = (|| -> TelemetryResult<()> {
+                let entry = tier
+                    .latest_group_cached(&self.control_cache)?
+                    .ok_or_else(|| {
+                        TelemetryError::CorruptTier(
+                            "published signal group is missing from its catalog".into(),
+                        )
+                    })?;
+                let _ = tier.load_group_cached(&entry, &self.control_cache)?;
+                for (artifact, source_path) in manifest.artifacts.iter().zip(&staged_paths) {
+                    match artifact.kind {
+                        TierArtifactKind::PayloadPack => {
+                            self.payload_cache.admit_file(artifact, source_path)?;
+                        }
+                        TierArtifactKind::QueryIndex => {
+                            self.control_cache.admit_file(artifact, source_path)?;
+                        }
+                        TierArtifactKind::Dictionary | TierArtifactKind::DictionaryCatalog => {}
+                    }
+                }
+                Ok(())
+            })()
         {
-            eprintln!(
-                "shard-telemetry retained published signal spool {} after cleanup failed: {error}",
-                path.display()
-            );
+            eprintln!("optional cache warming failed for a published signal group: {error}");
+        }
+        for path in staged_paths {
+            if let Err(error) = fs::remove_file(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "shard-telemetry retained published signal spool {} after cleanup failed: {error}",
+                    path.display()
+                );
+            }
+        }
+        let _ = fs::remove_dir(&group_directory);
+        Ok(1)
+    }
+
+    pub(super) fn install(self, stripe: &mut TelemetryStripeState, published: bool) {
+        let state = stripe
+            .signal_tiers
+            .get_mut(&self.signal)
+            .expect("publishing tier remains attached");
+        *state
+            .tiers
+            .get_mut(&self.partition)
+            .expect("publishing partition remains attached") = self.tier;
+        if !published {
+            return;
+        }
+        let resident_ids = self
+            .payloads
+            .iter()
+            .map(|payload| payload.resident_id)
+            .collect::<Vec<_>>();
+        match self.signal {
+            TelemetrySignal::Traces => stripe.traces.release_published_blocks(&resident_ids),
+            TelemetrySignal::Metrics => stripe.metrics.release_published_chunks(&resident_ids),
+            TelemetrySignal::Logs => unreachable!("signal was selected above"),
         }
     }
-    let _ = fs::remove_dir(&group_directory);
-    let resident_ids = payloads
-        .iter()
-        .map(|payload| payload.resident_id)
-        .collect::<Vec<_>>();
-    match signal {
-        TelemetrySignal::Traces => stripe.traces.release_published_blocks(&resident_ids),
-        TelemetrySignal::Metrics => stripe.metrics.release_published_chunks(&resident_ids),
-        TelemetrySignal::Logs => unreachable!("signal was selected above"),
-    }
-    Ok(1)
 }
 
 pub(super) fn flush_object_tiers(
     stripe: &mut TelemetryStripeState,
+    publisher: Option<&Publisher>,
     checkpoints: &Mutex<HashMap<TopicPartition, DurableSinkCheckpoint>>,
 ) -> TelemetryResult<usize> {
-    let mut published = stripe.logs.flush_log_partitions()?;
+    let mut published = if let Some(pool) = publisher {
+        let mut total = 0usize;
+        while let Some((_, partition)) = stripe.logs.next_log_seal() {
+            let count = pool.flush(stripe, partition, None)?;
+            if count == 0 {
+                return Err(TelemetryError::CorruptTier(
+                    "pending log partition has no publishable frames".into(),
+                ));
+            }
+            total = total.saturating_add(count);
+        }
+        total
+    } else {
+        stripe.logs.flush_log_partitions()?
+    };
     let checkpoints = checkpoints
         .lock()
         .map_err(|_| TelemetryError::StorageIo("sink checkpoint lock is poisoned".into()))?
@@ -250,9 +377,10 @@ pub(super) fn flush_object_tiers(
         else {
             continue;
         };
-        published = published.saturating_add(offload_signal_partition(
-            stripe, partition, checkpoint, true,
-        )?);
+        published = published.saturating_add(match publisher {
+            Some(pool) => pool.flush(stripe, partition, Some(checkpoint))?,
+            None => offload_signal_partition(stripe, partition, checkpoint, true)?,
+        });
     }
     stripe.logs.reclaim_retired_object_generations()?;
     for state in stripe.signal_tiers.values_mut() {

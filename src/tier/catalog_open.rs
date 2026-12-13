@@ -485,6 +485,18 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         Ok(())
     }
 
+    /// Leave readers on the old root and transfer the only writable handle.
+    /// Even a failed transaction must return that handle to preserve any
+    /// deferred selection and the recovery reservation for the next attempt.
+    pub(crate) fn take_writer(&mut self) -> Self
+    where
+        S: Clone,
+    {
+        let mut snapshot = self.read_snapshot();
+        snapshot.checkpoint_override = self.checkpoint_override;
+        std::mem::replace(self, snapshot)
+    }
+
     /// Share just the selected immutable generation with a reader. Do not
     /// transfer publication state, retirement queues or recovery reservations.
     pub(crate) fn read_snapshot(&self) -> Self

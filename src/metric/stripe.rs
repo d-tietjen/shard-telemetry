@@ -265,6 +265,25 @@ impl MetricStripe {
             .map_err(|error| TelemetryError::StorageIo(error.to_string()))
     }
 
+    pub(crate) fn checkpoint_work_bytes(&self, partition: TopicPartition) -> usize {
+        let restored = self
+            .recovered_accumulators
+            .values()
+            .filter(|checkpoint| checkpoint.topic_partition == partition)
+            .count();
+        let active = self
+            .series
+            .values()
+            .filter(|head| head.topic_partition == partition)
+            .count();
+        // Every value is a fixed-width scalar. Bound the sorted checkpoints,
+        // MessagePack tags and vector growth before copying any state.
+        restored
+            .saturating_add(active)
+            .saturating_mul(512)
+            .saturating_add(16)
+    }
+
     pub(crate) fn accumulator_checkpoints_for_partition(
         &self,
         partition: TopicPartition,
@@ -858,12 +877,13 @@ impl MetricStripe {
         Ok(())
     }
 
-    pub(crate) fn pending_partition(&self, partition: TopicPartition) -> Vec<SignalTierPayload> {
+    pub(crate) fn pending_partition(
+        &self,
+        partition: TopicPartition,
+    ) -> impl Iterator<Item = &SignalTierPayload> {
         self.pending_chunks
             .iter()
-            .filter(|payload| payload.topic_partition == partition)
-            .cloned()
-            .collect()
+            .filter(move |payload| payload.topic_partition == partition)
     }
 
     pub(crate) fn release_published_chunks(&mut self, resident_ids: &[u64]) {

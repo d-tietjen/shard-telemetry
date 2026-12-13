@@ -53,7 +53,7 @@ impl LogStripe {
         let has_indexed_frames = self
             .indexed_frame_partitions
             .get(&query.topic_partition)
-            .is_some_and(|partition| !partition.appends.is_empty());
+            .is_some_and(|partition| !partition.visible().is_empty());
         if !has_indexed_frames && self.tier.is_none() {
             if let Some(limit) = query.limit {
                 matches.truncate(limit);
@@ -146,7 +146,7 @@ impl LogStripe {
             let Some(partition) = self.indexed_frame_partitions.get(&query.topic_partition) else {
                 continue;
             };
-            for append in &partition.appends {
+            for append in partition.visible() {
                 if !append_matches_query_bounds(query, append) {
                     continue;
                 }
@@ -450,7 +450,7 @@ impl LogStripe {
             .collect::<Vec<_>>();
         emit(hot_matches)?;
         if let Some(partition) = self.indexed_frame_partitions.get(&query.topic_partition) {
-            for append in &partition.appends {
+            for append in partition.visible() {
                 if !append_matches_query_bounds(query, append) {
                     continue;
                 }
@@ -487,7 +487,7 @@ impl LogStripe {
             .filter_map(|matched| matched.record.trace_id)
             .collect::<Vec<_>>();
         if let Some(partition) = self.indexed_frame_partitions.get(&query.topic_partition) {
-            for append in &partition.appends {
+            for append in partition.visible() {
                 if !append_matches_query_bounds(query, append) {
                     continue;
                 }

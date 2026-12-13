@@ -380,7 +380,7 @@ impl LogStripe {
                 .retain(|field| field.key.as_ref() != "resource.loki.tenant");
         }
         if let Some(partition) = self.indexed_frame_partitions.get(&query.topic_partition) {
-            for append in &partition.appends {
+            for append in partition.visible() {
                 if !append_matches_query_bounds(query, append)
                     || !log_append_tenant_matches(query, &append.tenant)
                 {

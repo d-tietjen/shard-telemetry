@@ -63,6 +63,11 @@ pub use owned_log::{
 mod factory;
 mod indexing;
 mod object_tier;
+mod publication;
+#[cfg(test)]
+mod publication_qualification;
+pub use publication::PublicationStats;
+use publication::{Finished, Publisher, Transfer};
 #[cfg(test)]
 mod outage_qualification;
 mod service_logs;
@@ -317,6 +322,7 @@ pub struct TelemetrySinkFactory {
     journal_max_append_bytes: Option<usize>,
     tier_caches: Option<TierCaches>,
     object_store: Option<SharedTelemetryObjectStore>,
+    publisher: Option<Arc<Publisher>>,
 }
 
 const MAX_VALIDATED_SIGNAL_CACHE_ENTRIES: usize = 32;
@@ -912,6 +918,7 @@ pub struct TelemetryService {
     checkpoint_affinity: Arc<OnceLock<CheckpointAffinity>>,
     tier_caches: Option<TierCaches>,
     object_store: Option<SharedTelemetryObjectStore>,
+    publisher: Option<Arc<Publisher>>,
     router: TelemetryRouter,
     max_ingest_bytes: usize,
     native_query_work: Option<crate::NativeQueryWorkLimits>,

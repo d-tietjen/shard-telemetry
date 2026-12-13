@@ -326,7 +326,7 @@ fn engine_config(path: &Path) -> EngineConfig {
     }
 }
 
-fn payload() -> Vec<u8> {
+pub(super) fn payload() -> Vec<u8> {
     let protobuf = ExportLogsServiceRequest {
         resource_logs: vec![ResourceLogs {
             resource: None,

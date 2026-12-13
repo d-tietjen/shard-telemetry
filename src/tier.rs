@@ -369,7 +369,7 @@ pub fn stage_signal_group(
     fs::create_dir_all(directory).map_err(|error| storage_io("create signal tier spool", error))?;
     let payload_path = directory.join(format!("{file_stem}.payload"));
     let index_path = directory.join(format!("{file_stem}.index"));
-    let mut payload_pack = Vec::new();
+    let mut payload_end = 0_u64;
     let mut blocks = Vec::with_capacity(payloads.len());
     let topic_partition = payloads[0].topic_partition;
     for (ordinal, payload) in payloads.iter().enumerate() {
@@ -386,11 +386,12 @@ pub fn stage_signal_group(
                 "signal tier payload has invalid bounds".into(),
             ));
         }
-        let payload_offset =
-            u64::try_from(payload_pack.len()).map_err(|_| TelemetryError::RecordTooLarge)?;
+        let payload_offset = payload_end;
         let payload_bytes =
             u64::try_from(payload.payload.len()).map_err(|_| TelemetryError::RecordTooLarge)?;
-        payload_pack.extend_from_slice(&payload.payload);
+        payload_end = payload_end
+            .checked_add(payload_bytes)
+            .ok_or(TelemetryError::RecordTooLarge)?;
         blocks.push(TierBlockEntry::for_signal_payload(
             signal,
             first_block_id
@@ -410,7 +411,13 @@ pub fn stage_signal_group(
         )?);
     }
     let index = encode_signal_index(signal, recovery_state)?;
-    write_bytes_atomically(&payload_path, &payload_pack)?;
+    write_atomically(&payload_path, |file| {
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        for payload in payloads {
+            writer.write_all(&payload.payload)?;
+        }
+        writer.flush()
+    })?;
     write_bytes_atomically(&index_path, &index)?;
     Ok(TierGroupSource {
         group_sequence,

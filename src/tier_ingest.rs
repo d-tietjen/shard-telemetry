@@ -126,7 +126,10 @@ fn write_group(
         .filter(|_| pack)
         .map(|(work, _)| Packer::new(budget, work))
         .unwrap_or_default();
-    let mut payload = open_truncated(payload_path, "create ingest payload pack")?;
+    let mut payload = std::io::BufWriter::with_capacity(
+        64 * 1024,
+        open_truncated(payload_path, "create ingest payload pack")?,
+    );
     let mut raw_index = Vec::new();
     // The stored count is known only after grouping complete append prefixes.
     append_u32(&mut raw_index, 0);
@@ -279,6 +282,10 @@ fn write_group(
         return Err(TelemetryError::RecordTooLarge);
     }
     payload
+        .flush()
+        .map_err(|error| storage_io("flush ingest payload pack", error))?;
+    payload
+        .get_ref()
         .sync_data()
         .map_err(|error| storage_io("sync ingest payload pack", error))?;
     let compressed_index = zstd::bulk::compress(&raw_index, QUERY_INDEX_LEVEL)
