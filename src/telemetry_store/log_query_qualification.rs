@@ -756,6 +756,21 @@ fn log_scan_cursor_freezes_watermarks_and_stops_on_disconnect() {
         .expect_err("cancel");
     assert!(error.to_string().contains("disconnect"));
     assert_eq!(crate::stripe::take_scan_counts().0, 2);
+    // A delete selector forces residual filtering even for a small limit.
+    // The first match must end the scan without fetching subsequent frames.
+    store
+        .create_delete("scan", 1, 2, r#"{app="other"}"#.to_owned(), 3)
+        .expect("delete");
+    request.limit = Some(1);
+    let mut limited = Vec::new();
+    store
+        .scan_analytics(&request, &mut |batch| {
+            limited.extend(batch.iter().map(|row| row.offset));
+            Ok(())
+        })
+        .expect("early limit");
+    assert_eq!(limited, [1]);
+    assert_eq!(crate::stripe::take_scan_counts().0, 1);
     append(7);
     drop(store);
     fs::remove_dir_all(config.store.data_directory).expect("cleanup");

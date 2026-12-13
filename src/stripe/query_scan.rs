@@ -164,7 +164,7 @@ impl LogScan {
         let charge = size_of::<Self>()
             + size_of::<Published>()
             + size_of::<TopicPartition>()
-            + 8 * size_of::<usize>();
+            + size_of::<[usize; 8]>();
         if n > maximum / charge {
             return Err(capacity());
         }
@@ -449,9 +449,9 @@ impl<'a> Decoder<'a> {
             self.check_deadline()?;
             self.selected.clear();
             let stop = (start + chunk).min(offsets.len());
-            for i in start..stop {
-                if self.query.timestamp_matches(timestamps[i]) {
-                    self.selected.push(i as u32);
+            for (i, &timestamp) in timestamps[start..stop].iter().enumerate() {
+                if self.query.timestamp_matches(timestamp) {
+                    self.selected.push((start + i) as u32);
                 }
             }
             if self.selected.is_empty() {
