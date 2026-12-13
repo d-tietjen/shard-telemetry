@@ -523,6 +523,18 @@ fn explicit_transport_stalled_real_request_returns_only_after_actual_transport_o
     assert!(!endpoint.stopped.load(Ordering::Acquire));
 }
 
+#[test]
+fn exact_response_reuses_whole_bodies_and_releases_unused_capacity() {
+    let body = Bytes::from(vec![7; 4096]);
+    let base = body.as_ptr();
+    let complete = exact_response(body);
+    assert_eq!(complete.as_ptr(), base);
+    let portion = Bytes::from(complete).slice(8..12);
+    let exact = exact_response(portion);
+    assert_eq!(exact, [7; 4]);
+    assert_eq!(exact.capacity(), 4);
+}
+
 fn read_runtime(query_timeout: Duration) -> ProductionRuntime {
     let lifecycle = Arc::new(ServiceLifecycle::new());
     lifecycle.mark_ready();
@@ -599,9 +611,24 @@ fn budgeted_read_deadline_refuses_expired_reads_and_still_permits_writes() {
     let endpoint = Endpoint::new(Behavior::Immutable);
     let store = endpoint.store(limits());
     let runtime = read_runtime(Duration::from_millis(1));
+    let file = FixtureFile::new();
+    let directory = file.0.with_extension("cache");
+    let cache =
+        crate::SsdObjectCache::open(&directory, crate::SsdCacheConfig::default()).expect("cache");
     let read = runtime.try_budgeted_read().expect("read admitted");
     thread::sleep(read.deadline().saturating_duration_since(Instant::now()));
     ReadAdmission::with_current(Some(&read), || {
+        let metadata = ObjectMetadata {
+            bytes: 32,
+            version_token: "immutable".into(),
+            content_digest: String::new(),
+        };
+        assert!(matches!(
+            cache.read_ranges_with_metadata(&store, "expired", &metadata, &[0..15, 14..20]),
+            Err(TelemetryError::QueryWorkerUnavailable(_))
+        ));
+        assert_eq!(cache.stats(), crate::SsdCacheStats::default());
+        std::fs::remove_dir(&directory).expect("no partial file");
         let outcomes = [
             store.head("expired-head").map(|_| ()),
             store.get("expired-get", 32).map(|_| ()),
@@ -748,24 +775,127 @@ fn publication_waits_for_the_last_buffer_owner_without_blocking_reads() {
     );
 }
 
+struct FixtureFile(PathBuf);
+
+impl FixtureFile {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("shard-file-{}-{nonce}", std::process::id()));
+        std::fs::File::create_new(&path).expect("owned file");
+        Self(path)
+    }
+}
+
+impl Drop for FixtureFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn publication_single_put_reuses_its_body_and_checks_immutable_retries() {
+    let endpoint = Endpoint::new(Behavior::Immutable);
+    let mut store = endpoint.store_with_publication(limits(), Some(publication_limits()));
+    store
+        .restrict_transfers(1, MULTIPART_CHUNK_BYTES)
+        .expect("one file slot");
+    let source = FixtureFile::new();
+    let body = vec![19; 128 * 1024 + 1];
+    std::fs::write(&source.0, &body).expect("write");
+    let meta = store.put_file_if_absent("pack", &source.0).expect("create");
+    assert_eq!(meta.bytes, body.len() as u64);
+    assert_eq!(meta.content_digest, blake3::hash(&body).to_hex().as_str());
+    let permit = store
+        .reserve_publication(PublicationRequest::File)
+        .expect("available")
+        .expect("configured");
+    let buffer = permit.file_buffer(body.len());
+    let pointer = buffer.as_ptr();
+    assert_eq!(buffer, body);
+    let request = permit.retain_payload(buffer, None);
+    let retry = request.clone();
+    drop(request);
+    drop(permit);
+    let budget = store.publication.as_ref().expect("budget");
+    assert_eq!(
+        budget.snapshot(),
+        (MULTIPART_CHUNK_BYTES, 1, MULTIPART_CHUNK_BYTES)
+    );
+    drop(retry);
+    let next = budget
+        .reserve(PublicationRequest::File)
+        .expect("slot released");
+    let reused = next.file_buffer(32);
+    assert_eq!(reused.as_ptr(), pointer);
+    drop(reused);
+    drop(next);
+    store
+        .put_file_if_absent("pack", &source.0)
+        .expect("identical retry");
+    std::fs::write(&source.0, vec![20; body.len()]).expect("replace");
+    assert!(
+        store
+            .put_file_if_absent("pack", &source.0)
+            .expect_err("digest conflict")
+            .to_string()
+            .contains("different bytes")
+    );
+    let requests = endpoint.snapshot();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.method.as_str())
+            .collect::<Vec<_>>(),
+        ["PUT", "PUT", "GET", "PUT", "GET"]
+    );
+    assert_eq!(requests[0].body, body);
+    assert_eq!(budget.snapshot(), (0, 0, MULTIPART_CHUNK_BYTES));
+}
+
+#[test]
+fn publication_serial_parts_use_one_allocation_through_the_final_short_part() {
+    let mut budget =
+        PublicationBudget::new(publication_limits(), Duration::from_secs(1)).expect("budget");
+    budget
+        .restrict_transfers(1, MULTIPART_CHUNK_BYTES)
+        .expect("lane");
+    let budget = Arc::new(budget);
+    let source = FixtureFile::new();
+    let size = (2 * MULTIPART_CHUNK_BYTES + 37) as u64;
+    std::fs::File::options()
+        .write(true)
+        .open(&source.0)
+        .expect("source")
+        .set_len(size)
+        .expect("length");
+    let permit = budget.reserve(PublicationRequest::File).expect("permit");
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let path = source.0.clone();
+    let reader = thread::spawn(move || read_file_chunks(path, size, sender, Some(permit)));
+    let first = receiver.blocking_recv().expect("first").bytes;
+    let address = first.as_ptr();
+    let retry = first.clone();
+    drop(first);
+    assert!(receiver.try_recv().is_err());
+    drop(retry);
+    for len in [MULTIPART_CHUNK_BYTES, 37] {
+        let body = receiver.blocking_recv().expect("next").bytes;
+        assert_eq!(body.len(), len);
+        assert_eq!(body.as_ptr(), address);
+    }
+    reader.join().expect("reader").expect("complete");
+    assert_eq!(budget.snapshot(), (0, 0, MULTIPART_CHUNK_BYTES));
+}
+
 #[test]
 fn publication_failed_multipart_joins_reader_and_aborts_before_releasing() {
-    struct FixtureFile(PathBuf);
-    impl Drop for FixtureFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
-    }
-
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("system clock")
-        .as_nanos();
-    let source = FixtureFile(std::env::temp_dir().join(format!(
-        "shard-telemetry-multipart-{}-{nonce}",
-        std::process::id()
-    )));
-    std::fs::File::create_new(&source.0)
+    let source = FixtureFile::new();
+    std::fs::File::options()
+        .write(true)
+        .open(&source.0)
         .expect("owned multipart source")
         .set_len((4 * MULTIPART_CHUNK_BYTES) as u64)
         .expect("sparse source longer than the configured window");
@@ -775,6 +905,10 @@ fn publication_failed_multipart_joins_reader_and_aborts_before_releasing() {
         .put_file_if_absent("payload", &source.0)
         .expect_err("provider rejects the first part");
     assert!(error.to_string().contains("upload multipart part"));
+    assert_eq!(
+        store.publication.as_ref().expect("budget").snapshot(),
+        (0, 0, publication_limits().max_upload_bytes)
+    );
     let requests = endpoint.requests.lock().expect("provider requests");
     assert_eq!(
         requests
@@ -893,4 +1027,45 @@ fn explicit_transport_real_verified_final_manifest_success_remains_success_after
         format!("/bucket/writer/{}", batch.reference().manifest_key)
     );
     assert_eq!(requests[1].body, batch.manifest_bytes());
+}
+
+#[test]
+fn profiled_uploads_share_one_charge_until_the_last_body_drops() {
+    use crate::{EmbeddedEvictionPolicy, EmbeddedMemoryProfile, EmbeddedTelemetryConfig};
+    for profile in [EmbeddedMemoryProfile::Writer, EmbeddedMemoryProfile::Reader] {
+        let cfg = EmbeddedTelemetryConfig::bounded(
+            "unused",
+            Duration::from_secs(300),
+            EmbeddedEvictionPolicy::OffloadToS3(config()),
+        )
+        .with_memory_profile(profile, 256 << 20);
+        let limits = cfg
+            .s3_publication_limits()
+            .expect("plan")
+            .expect("publication");
+        let endpoint = Endpoint::new(Behavior::Immutable);
+        let store =
+            endpoint.store_with_publication(S3ObjectStoreTransportLimits::default(), Some(limits));
+        let budget = store.publication.as_ref().expect("budget");
+        for _ in 0..64 {
+            let permit = store
+                .reserve_publication(PublicationRequest::File)
+                .expect("permit")
+                .expect("budgeted");
+            let body = permit.retain_payload(vec![1; 1024], None);
+            let retry = body.clone();
+            drop(permit);
+            drop(body);
+            let (bytes, active, peak) = budget.snapshot();
+            assert_eq!(active, 1);
+            assert!(bytes > 0 && bytes == peak && peak <= limits.max_upload_bytes);
+            drop(retry);
+            assert_eq!(budget.snapshot(), (0, 0, peak));
+        }
+        eprintln!(
+            "{profile:?} publication: used, active, peak {:?} cap {}",
+            budget.snapshot(),
+            limits.max_upload_bytes
+        );
+    }
 }

@@ -40,7 +40,7 @@ use crate::{
     TelemetryEnvelope, TelemetryError, TelemetryObjectTier, TelemetryRecordRef, TelemetryResult,
     TelemetryRouter, TelemetrySignal, TierArtifactKind, TierCheckpoint, TierQueryRange,
     TierRetentionReport, TraceApplyOutcome, TraceId, TraceQuery, TraceStripe, decode_metric_chunk,
-    decode_trace_block, stage_signal_group,
+    decode_trace_block,
 };
 
 #[cfg(unix)]
@@ -63,6 +63,11 @@ pub use owned_log::{
 mod factory;
 mod indexing;
 mod object_tier;
+mod publication;
+#[cfg(test)]
+mod publication_qualification;
+pub use publication::PublicationStats;
+use publication::{Finished, Publisher, Transfer};
 #[cfg(test)]
 mod outage_qualification;
 mod service_logs;
@@ -101,8 +106,8 @@ pub struct SinkObjectTierConfig {
     pub payload_cache: SsdCacheConfig,
     /// Admit newly published payloads and indexes to the local caches.
     ///
-    /// This is enabled for S3-backed embedded stores so recent data is local
-    /// immediately after upload instead of only after its first query.
+    /// Best effort, after catalog selection and only with spare local capacity.
+    /// Embedded S3 writers using the Writer profile disable this work.
     pub warm_local_cache_on_publish: bool,
 }
 
@@ -317,6 +322,7 @@ pub struct TelemetrySinkFactory {
     journal_max_append_bytes: Option<usize>,
     tier_caches: Option<TierCaches>,
     object_store: Option<SharedTelemetryObjectStore>,
+    publisher: Option<Arc<Publisher>>,
 }
 
 const MAX_VALIDATED_SIGNAL_CACHE_ENTRIES: usize = 32;
@@ -702,6 +708,10 @@ enum SinkCommand {
         include_fields: bool,
         response: SyncSender<(ShardId, TelemetryResult<Vec<LogMatch>>)>,
     },
+    ScanLogs {
+        request: crate::stripe::ScanRequest,
+        response: SyncSender<TelemetryResult<crate::stripe::ScanWindow>>,
+    },
     QueryProjectedSingle {
         query: LogQuery,
         include_typed_metadata: bool,
@@ -908,6 +918,7 @@ pub struct TelemetryService {
     checkpoint_affinity: Arc<OnceLock<CheckpointAffinity>>,
     tier_caches: Option<TierCaches>,
     object_store: Option<SharedTelemetryObjectStore>,
+    publisher: Option<Arc<Publisher>>,
     router: TelemetryRouter,
     max_ingest_bytes: usize,
     native_query_work: Option<crate::NativeQueryWorkLimits>,

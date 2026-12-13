@@ -858,12 +858,13 @@ impl MetricStripe {
         Ok(())
     }
 
-    pub(crate) fn pending_partition(&self, partition: TopicPartition) -> Vec<SignalTierPayload> {
+    pub(crate) fn pending_partition(
+        &self,
+        partition: TopicPartition,
+    ) -> impl Iterator<Item = &SignalTierPayload> {
         self.pending_chunks
             .iter()
-            .filter(|payload| payload.topic_partition == partition)
-            .cloned()
-            .collect()
+            .filter(move |payload| payload.topic_partition == partition)
     }
 
     pub(crate) fn release_published_chunks(&mut self, resident_ids: &[u64]) {

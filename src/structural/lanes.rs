@@ -6,31 +6,34 @@ pub(super) fn encode_seekable_record_lane(
 ) -> TelemetryResult<Vec<u8>> {
     let mut encoded = Vec::with_capacity(payload.len().saturating_add(16 + checkpoints.len() * 3));
     encoded.extend_from_slice(payload);
+    let tail = seekable_directory(payload.len(), checkpoints, |word| {
+        write_varint(word, &mut encoded);
+        Ok(())
+    })?;
+    encoded.extend_from_slice(&tail);
+    Ok(encoded)
+}
+
+pub(super) fn seekable_directory(
+    payload_bytes: usize,
+    checkpoints: &[usize],
+    mut emit: impl FnMut(u64) -> TelemetryResult<()>,
+) -> TelemetryResult<[u8; 4]> {
     let directory_start =
-        u32::try_from(encoded.len()).map_err(|_| TelemetryError::RecordTooLarge)?;
-    write_varint(
-        u64::try_from(SEEK_CHECKPOINT_INTERVAL).map_err(|_| TelemetryError::RecordTooLarge)?,
-        &mut encoded,
-    );
-    write_varint(
-        u64::try_from(checkpoints.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
-        &mut encoded,
-    );
-    let mut previous = 0usize;
-    for (index, checkpoint) in checkpoints.iter().copied().enumerate() {
-        if (index == 0 && checkpoint != 0) || (index > 0 && checkpoint < previous) {
+        u32::try_from(payload_bytes).map_err(|_| TelemetryError::RecordTooLarge)?;
+    emit(SEEK_CHECKPOINT_INTERVAL as u64)?;
+    emit(checkpoints.len() as u64)?;
+    let mut previous = 0;
+    for (index, &checkpoint) in checkpoints.iter().enumerate() {
+        if (index == 0 && checkpoint != 0) || checkpoint < previous {
             return Err(TelemetryError::InvalidBlockEncoding(
                 "record lane checkpoints are not ordered",
             ));
         }
-        write_varint(
-            u64::try_from(checkpoint - previous).map_err(|_| TelemetryError::RecordTooLarge)?,
-            &mut encoded,
-        );
+        emit((checkpoint - previous) as u64)?;
         previous = checkpoint;
     }
-    encoded.extend_from_slice(&directory_start.to_le_bytes());
-    Ok(encoded)
+    Ok(directory_start.to_le_bytes())
 }
 
 pub(super) fn decode_seekable_record_lane(

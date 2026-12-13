@@ -81,6 +81,7 @@ fn embedded_budget_builder_bounds_local_and_s3_managed_storage() {
     )
     .with_storage_budgets(256 * 1024 * 1024, 1024 * 1024 * 1024);
     archived.validate().expect("S3 budgets validate");
+    assert_eq!(archived.local_limits.durable_sink_threads, Some(3));
     let publication = archived
         .s3_publication_limits()
         .expect("publication plan is valid")
@@ -408,4 +409,86 @@ fn built_in_worker_runs_retention_and_reports_health() {
     runtime.drain().expect("runtime drains");
     drop(runtime);
     std::fs::remove_dir_all(directory).expect("cleanup");
+}
+
+#[test]
+fn profiled_s3_memory_reserves_both_paths_and_refuses_oversubscription() {
+    const CAP: u64 = 256 << 20;
+    let config = EmbeddedTelemetryConfig::bounded(
+        "unused",
+        Duration::from_secs(600),
+        EmbeddedEvictionPolicy::OffloadToS3(S3ObjectStoreConfig {
+            bucket: "telemetry".into(),
+            prefix: "test".into(),
+            region: Some("us-east-1".into()),
+            endpoint: None,
+            allow_http: false,
+            virtual_hosted_style: false,
+        }),
+    );
+    let plan = |profile| {
+        let mut configured = config.clone().with_memory_profile(profile, CAP);
+        let plan = configured.memory_plan().expect("plan").expect("cap");
+        eprintln!("{profile:?} {plan:?} charged {}", plan.charged_bytes());
+        assert!(plan.charged_bytes() <= CAP);
+        assert!(plan.queues > 0 && plan.append_work > 0 && plan.query_work > 0);
+        assert!(plan.publication >= crate::S3ObjectStorePublicationLimits::MIN_UPLOAD_BYTES as u64);
+        configured.local_limits.payload_cache.memory_bytes = CAP;
+        assert!(configured.validate().is_err());
+        assert!(
+            config
+                .clone()
+                .with_memory_profile(profile, 24 << 20)
+                .validate()
+                .is_err()
+        );
+        plan
+    };
+    let writer = plan(EmbeddedMemoryProfile::Writer);
+    let reader = plan(EmbeddedMemoryProfile::Reader);
+    assert!(writer.queues > reader.queues && writer.publication > reader.publication);
+    assert!(writer.heads > reader.heads && reader.caches > writer.caches);
+    assert!(reader.catalog > writer.catalog && reader.query_work > writer.query_work);
+}
+
+#[test]
+fn profiled_writer_drains_partial_tail_and_reader_can_resume_writes() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("profiled-log-{}-{nonce}", std::process::id()));
+    let config = EmbeddedTelemetryConfig::bounded_local(&dir, Duration::from_secs(600));
+    for (offset, profile) in [
+        (0, EmbeddedMemoryProfile::Writer),
+        (1, EmbeddedMemoryProfile::Reader),
+    ] {
+        let runtime =
+            EmbeddedTelemetryRuntime::open(config.clone().with_memory_profile(profile, 64 << 20))
+                .expect("open");
+        runtime.mark_ready().expect("ready");
+        let event = OtlpLogEvent {
+            timestamp_unix_nanos: nonce as u64 + offset,
+            message: Arc::from("test"),
+            ..OtlpLogEvent::default()
+        };
+        let ack = runtime
+            .append_log_events("a", vec![event], true)
+            .expect("write");
+        assert_eq!(ack.partitions[0].first_offset, offset);
+        let rows = runtime
+            .query_native(&NativeQuery {
+                tenant: "a".into(),
+                labels: BTreeMap::new(),
+                terms: vec![],
+                start_timestamp_unix_nanos: None,
+                end_timestamp_unix_nanos: None,
+                limit: 10,
+                direction: NativeQueryDirection::OldestFirst,
+            })
+            .expect("read");
+        assert_eq!(rows.len() as u64, offset + 1);
+        runtime.drain().expect("drain");
+    }
+    std::fs::remove_dir_all(dir).expect("cleanup");
 }

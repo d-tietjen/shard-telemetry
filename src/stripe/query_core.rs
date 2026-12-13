@@ -53,7 +53,7 @@ impl LogStripe {
         let has_indexed_frames = self
             .indexed_frame_partitions
             .get(&query.topic_partition)
-            .is_some_and(|partition| !partition.appends.is_empty());
+            .is_some_and(|partition| partition.visible().next().is_some());
         if !has_indexed_frames && self.tier.is_none() {
             if let Some(limit) = query.limit {
                 matches.truncate(limit);
@@ -146,7 +146,7 @@ impl LogStripe {
             let Some(partition) = self.indexed_frame_partitions.get(&query.topic_partition) else {
                 continue;
             };
-            for append in &partition.appends {
+            for append in partition.visible() {
                 if !append_matches_query_bounds(query, append) {
                     continue;
                 }
@@ -450,7 +450,7 @@ impl LogStripe {
             .collect::<Vec<_>>();
         emit(hot_matches)?;
         if let Some(partition) = self.indexed_frame_partitions.get(&query.topic_partition) {
-            for append in &partition.appends {
+            for append in partition.visible() {
                 if !append_matches_query_bounds(query, append) {
                     continue;
                 }
@@ -487,7 +487,7 @@ impl LogStripe {
             .filter_map(|matched| matched.record.trace_id)
             .collect::<Vec<_>>();
         if let Some(partition) = self.indexed_frame_partitions.get(&query.topic_partition) {
-            for append in &partition.appends {
+            for append in partition.visible() {
                 if !append_matches_query_bounds(query, append) {
                     continue;
                 }
@@ -543,7 +543,7 @@ impl LogStripe {
                 candidates = indexed_frame_candidates_for_append(
                     query,
                     &frame.index,
-                    frame.record_count,
+                    frame.record_count(),
                     append.tenant.as_ref(),
                 );
             }
@@ -557,17 +557,17 @@ impl LogStripe {
                     indexed_frame_candidates_for_append(
                         query,
                         &frame.index,
-                        frame.record_count,
+                        frame.record_count(),
                         append.tenant.as_ref(),
                     )
                 });
         } else if message_cache_can_supply_the_base {
-            candidates = (0..frame.record_count).collect();
+            candidates = (0..frame.record_count()).collect();
         } else {
             candidates = indexed_frame_candidates_for_append(
                 query,
                 &frame.index,
-                frame.record_count,
+                frame.record_count(),
                 append.tenant.as_ref(),
             );
         }
@@ -594,7 +594,7 @@ impl LogStripe {
             return Ok(Vec::new());
         }
         let cached = self.cached_indexed_frame(frame)?;
-        let relevance_stats = self.cached_message_token_stats(&cached, frame.record_count)?;
+        let relevance_stats = self.cached_message_token_stats(&cached, frame.record_count())?;
         let mut matches = Vec::with_capacity(candidates.len());
         let needs_message_filter =
             used_message_cache_base && !cached_message_predicate_is_exact(&query.predicate);
@@ -671,7 +671,7 @@ impl LogStripe {
                     indexed_frame_candidates_for_append(
                         query,
                         &frame.index,
-                        frame.record_count,
+                        frame.record_count(),
                         append.tenant.as_ref(),
                     )
                 })
@@ -679,7 +679,7 @@ impl LogStripe {
             indexed_frame_candidates_for_append(
                 query,
                 &frame.index,
-                frame.record_count,
+                frame.record_count(),
                 append.tenant.as_ref(),
             )
         };
@@ -793,7 +793,7 @@ impl LogStripe {
                 return Ok(Vec::new());
             }
         }
-        let trace_ids = self.cached_trace_ids(&cached, frame.record_count)?;
+        let trace_ids = self.cached_trace_ids(&cached, frame.record_count())?;
         Ok(verified
             .into_iter()
             .filter_map(|ordinal| {
@@ -860,7 +860,7 @@ impl LogStripe {
             return Ok(Vec::new());
         }
         let cached = self.cached_indexed_frame(frame)?;
-        let relevance_stats = self.cached_message_token_stats(&cached, frame.record_count)?;
+        let relevance_stats = self.cached_message_token_stats(&cached, frame.record_count())?;
         let mut matches = Vec::with_capacity(candidates.len());
         let needs_message_filter =
             used_message_cache_base && !cached_message_predicate_is_exact(&query.predicate);

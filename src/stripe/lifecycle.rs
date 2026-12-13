@@ -147,6 +147,8 @@ impl LogStripe {
         self.next_frame_id = next_frame_id;
         let (control_cache, payload_cache) = caches;
         self.tier = Some(StripeTierState {
+            group_scratch_bytes: 0,
+            deadlines: Default::default(),
             tiers,
             spool_directory,
             control_cache,
@@ -162,7 +164,7 @@ impl LogStripe {
     pub(crate) fn retained_payload_bytes(&self) -> u64 {
         self.indexed_frame_partitions
             .values()
-            .flat_map(|partition| &partition.appends)
+            .flat_map(|partition| partition.visible())
             .flat_map(|append| &append.frames)
             .map(|frame| u64::try_from(frame.compressed.len()).unwrap_or(u64::MAX))
             .sum()

@@ -129,7 +129,7 @@ impl LogStripe {
         if self
             .indexed_frame_partitions
             .get(&query.topic_partition)
-            .is_none_or(|partition| partition.appends.is_empty())
+            .is_none_or(|partition| partition.visible().next().is_none())
             && self.tier.is_none()
         {
             let Some(partition) = self.partitions.get(&query.topic_partition) else {
@@ -172,7 +172,7 @@ impl LogStripe {
         } else {
             Vec::new()
         };
-        for append in &partition.appends {
+        for append in partition.visible() {
             if !append_matches_query_bounds(query, append) {
                 continue;
             }
@@ -217,7 +217,7 @@ impl LogStripe {
                     indexed_frame_candidates_for_append(
                         query,
                         &frame.index,
-                        frame.record_count,
+                        frame.record_count(),
                         append.tenant.as_ref(),
                     )
                 })
@@ -225,7 +225,7 @@ impl LogStripe {
             indexed_frame_candidates_for_append(
                 query,
                 &frame.index,
-                frame.record_count,
+                frame.record_count(),
                 append.tenant.as_ref(),
             )
         };
@@ -283,7 +283,7 @@ impl LogStripe {
         }
         let mut matches: Vec<LogMatch> = Vec::new();
         let page_head = query.sort == crate::QuerySort::Timestamp && query.limit == Some(1);
-        for append in &partition.appends {
+        for append in partition.visible() {
             if !append_matches_query_bounds(query, append) {
                 continue;
             }

@@ -82,7 +82,8 @@ pub struct S3ObjectStoreTransportLimits {
 /// Independent publication capacity shared by every clone of an S3 adapter.
 ///
 /// Byte PUTs and conditional replacements charge their copied payload size.
-/// File PUTs charge the multipart data buffers before hashing the source file.
+/// File PUTs reserve a reusable transfer window before reading the source.
+/// A file fitting that window needs just one conditional request.
 /// Reads do not consume this reserve. Admission can wait for available capacity
 /// before materializing or queuing the payload. Oversized uploads and admission
 /// timeouts return object-store backpressure.
@@ -290,6 +291,12 @@ impl S3ObjectStore {
     }
 }
 
+// Reclaim an exclusively owned provider allocation. Keep only the selected
+// bytes when a small response is a view into a larger network buffer.
+fn exact_response(bytes: Bytes) -> Vec<u8> {
+    Vec::from(bytes).into_boxed_slice().into_vec()
+}
+
 fn read_deadline_error() -> TelemetryError {
     TelemetryError::QueryWorkerUnavailable("S3 query read deadline exceeded".into())
 }
@@ -298,12 +305,31 @@ fn abandoned_operation() -> TelemetryError {
     TelemetryError::ObjectStore("S3 operation was abandoned".into())
 }
 
-impl TelemetryObjectStore for S3ObjectStore {
-    fn put_bytes_if_absent(&self, key: &str, bytes: &[u8]) -> TelemetryResult<ObjectMetadata> {
-        let path = self.object_path(key)?;
-        let reservation = self.reserve_publication(PublicationRequest::Bytes(bytes.len()))?;
+impl S3ObjectStore {
+    pub(crate) fn restrict_transfers(
+        &mut self,
+        workers: usize,
+        bytes: usize,
+    ) -> TelemetryResult<()> {
+        self.publication
+            .as_mut()
+            .and_then(Arc::get_mut)
+            .ok_or_else(|| {
+                TelemetryError::InvalidConfiguration(
+                    "S3 transfer capacity must be set before sharing".into(),
+                )
+            })?
+            .restrict_transfers(workers, bytes)
+    }
+
+    fn put_immutable(
+        &self,
+        key: &str,
+        path: ObjectPath,
+        bytes: Bytes,
+        reservation: Option<Arc<PublicationReservation>>,
+    ) -> TelemetryResult<ObjectMetadata> {
         let key = key.to_owned();
-        let bytes = copy_upload_payload(bytes, reservation.as_ref());
         let digest = blake3::hash(&bytes).to_hex().to_string();
         self.execute(move |store| {
             Box::pin(async move {
@@ -313,21 +339,18 @@ impl TelemetryObjectStore for S3ObjectStore {
                     attributes: digest_attributes(&digest),
                     ..PutOptions::default()
                 };
+                let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 match store
-                    .put_opts(&path, PutPayload::from(bytes.clone()), options)
+                    .put_opts(&path, PutPayload::from(bytes), options)
                     .await
                 {
-                    Ok(result) => Ok(metadata_from_put(
-                        u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-                        result,
-                        digest,
-                    )),
+                    Ok(result) => Ok(metadata_from_put(size, result, digest)),
                     Err(CloudError::AlreadyExists { .. }) => {
                         let existing = store
                             .get(&path)
                             .await
                             .map_err(|error| cloud_error("read immutable retry", &key, error))?;
-                        if existing.meta.size != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+                        if existing.meta.size != size
                             || existing_digest(&existing.attributes).as_deref() != Some(&digest)
                         {
                             return Err(TelemetryError::ObjectStore(format!(
@@ -341,11 +364,47 @@ impl TelemetryObjectStore for S3ObjectStore {
             })
         })
     }
+}
+
+impl TelemetryObjectStore for S3ObjectStore {
+    fn put_bytes_if_absent(&self, key: &str, bytes: &[u8]) -> TelemetryResult<ObjectMetadata> {
+        let path = self.object_path(key)?;
+        let reservation = self.reserve_publication(PublicationRequest::Bytes(bytes.len()))?;
+        self.put_immutable(
+            key,
+            path,
+            copy_upload_payload(bytes, reservation.as_ref()),
+            reservation,
+        )
+    }
 
     fn put_file_if_absent(&self, key: &str, source: &Path) -> TelemetryResult<ObjectMetadata> {
         let reservation = self.reserve_publication(PublicationRequest::File)?;
-        let expected = hash_file(source)?;
         let path = self.object_path(key)?;
+        let mut file = std::fs::File::open(source).map_err(source_error)?;
+        let length = file.metadata().map_err(source_error)?.len();
+        let limit = reservation
+            .as_ref()
+            .map_or(MULTIPART_CHUNK_BYTES, |r| r.file_limit());
+        if let Ok(size) = usize::try_from(length)
+            && size <= limit
+        {
+            let mut buffer = file_buffer(reservation.as_ref(), size);
+            file.read_exact(&mut buffer).map_err(source_error)?;
+            check_eof(&mut file)?;
+            let bytes = match &reservation {
+                Some(permit) => permit.retain_payload(buffer, None),
+                None => Bytes::from(buffer),
+            };
+            return self.put_immutable(key, path, bytes, reservation);
+        }
+        drop(file);
+        if let Some(permit) = &reservation
+            && !permit.serial_parts()
+        {
+            permit.discard_buffer();
+        }
+        let expected = hash_file(source)?;
         let key = key.to_owned();
         let source = source.to_path_buf();
         self.execute(move |store| {
@@ -397,7 +456,7 @@ impl TelemetryObjectStore for S3ObjectStore {
                 result
                     .bytes()
                     .await
-                    .map(|bytes| bytes.to_vec())
+                    .map(exact_response)
                     .map_err(|error| cloud_error("read body", &key, error))
             })
         })
@@ -416,7 +475,7 @@ impl TelemetryObjectStore for S3ObjectStore {
                 store
                     .get_range(&path, range)
                     .await
-                    .map(|bytes| bytes.to_vec())
+                    .map(exact_response)
                     .map_err(|error| cloud_error("read range", &key, error))
             })
         })
@@ -527,14 +586,19 @@ async fn upload_file(
         .put_multipart_opts(path, options)
         .await
         .map_err(|error| cloud_error("start multipart upload", key, error))?;
-    let window = reservation
-        .as_ref()
-        .map_or(MultipartWindow::LEGACY, |permit| permit.multipart_window());
+    let window = match &reservation {
+        Some(permit) if permit.serial_parts() => MultipartWindow {
+            in_flight: 1,
+            queued: 1,
+        },
+        Some(permit) => permit.multipart_window(),
+        None => MultipartWindow::LEGACY,
+    };
     let (sender, receiver) = tokio::sync::mpsc::channel(window.queued);
     let reader_source = source.to_path_buf();
     let reader_reservation = reservation.clone();
     let reader = tokio::task::spawn_blocking(move || {
-        read_file_chunks(reader_source, sender, reader_reservation)
+        read_file_chunks(reader_source, expected_bytes, sender, reader_reservation)
     });
     let parts_result = upload_parts(upload.as_mut(), receiver, window.in_flight, key).await;
     let reader_result = reader
@@ -640,28 +704,48 @@ struct FileUploadChunk {
     released: Option<oneshot::Receiver<()>>,
 }
 
+fn source_error(error: std::io::Error) -> TelemetryError {
+    TelemetryError::StorageIo(format!("read S3 source: {error}"))
+}
+
+fn check_eof(file: &mut std::fs::File) -> TelemetryResult<()> {
+    if file.read(&mut [0]).map_err(source_error)? != 0 {
+        return Err(TelemetryError::CorruptTier(
+            "S3 source grew during transfer".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn file_buffer(reservation: Option<&Arc<PublicationReservation>>, size: usize) -> Vec<u8> {
+    reservation.map_or_else(|| vec![0; size], |r| r.file_buffer(size))
+}
+
 fn read_file_chunks(
     source: PathBuf,
+    mut remaining: u64,
     sender: tokio::sync::mpsc::Sender<FileUploadChunk>,
     reservation: Option<Arc<PublicationReservation>>,
-) -> Result<(), TelemetryError> {
-    let mut file = std::fs::File::open(&source)
-        .map_err(|error| TelemetryError::StorageIo(format!("open S3 source: {error}")))?;
-    loop {
-        let mut chunk = vec![0; MULTIPART_CHUNK_BYTES];
-        let read = file
-            .read(&mut chunk)
-            .map_err(|error| TelemetryError::StorageIo(format!("read S3 source: {error}")))?;
-        if read == 0 {
-            return Ok(());
-        }
-        chunk.truncate(read);
+) -> TelemetryResult<()> {
+    let mut file = std::fs::File::open(&source).map_err(source_error)?;
+    while remaining != 0 {
+        let size = remaining.min(MULTIPART_CHUNK_BYTES as u64) as usize;
+        let mut chunk = file_buffer(reservation.as_ref(), size);
+        file.read_exact(&mut chunk).map_err(source_error)?;
+        remaining -= size as u64;
+        let mut reuse = None;
         let chunk = match &reservation {
             Some(reservation) => {
                 let (settled, released) = oneshot::channel();
+                let released = if reservation.serial_parts() {
+                    reuse = Some(released);
+                    None
+                } else {
+                    Some(released)
+                };
                 FileUploadChunk {
                     bytes: reservation.retain_payload(chunk, Some(settled)),
-                    released: Some(released),
+                    released,
                 }
             }
             None => FileUploadChunk {
@@ -672,7 +756,13 @@ fn read_file_chunks(
         if sender.blocking_send(chunk).is_err() {
             return Ok(());
         }
+        // For a single-slot file lane the reader, rather than the scheduler,
+        // waits for the provider's last retry handle before reusing the bytes.
+        if let Some(settled) = reuse {
+            let _ = settled.blocking_recv();
+        }
     }
+    check_eof(&mut file)
 }
 
 fn digest_attributes(digest: &str) -> Attributes {

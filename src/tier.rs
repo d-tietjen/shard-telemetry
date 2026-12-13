@@ -1,7 +1,7 @@
 //! Object-tier ownership: object stores, catalog transactions and queries, SSD cache, and storage I/O.
 //! The root keeps catalog models and stable exports; child modules own their behavior.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
@@ -21,23 +21,27 @@ use crate::{
 };
 
 mod cache;
+pub(crate) use cache::Payloads;
 mod catalog_open;
 mod catalog_publish;
 mod catalog_query;
 mod catalog_recovery_publication;
 mod catalog_retention;
 mod catalog_startup_budget;
+mod compact_manifest;
 mod io;
 mod legacy_catalog;
 mod legacy_control;
 mod legacy_json;
 mod object_store;
+mod signal_recovery;
 pub(crate) use catalog_open::CatalogStartup;
 pub(crate) use catalog_query::QueryGroupLayout;
 pub(crate) use catalog_startup_budget::CatalogRecoveryBudget;
 use io::*;
 pub(crate) use io::{hash_file, validate_object_key};
 pub use io::{mark_group_offloaded, write_staged_payload_pack};
+pub(crate) use signal_recovery::SignalRecovery;
 #[cfg(test)]
 mod tests;
 pub use object_store::{
@@ -49,7 +53,7 @@ const TIER_FORMAT_VERSION: u8 = 1;
 const CHECKSUM_ALGORITHM: &str = "blake3";
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const POINTER_READ_LIMIT: u64 = 64 * 1024;
-const CACHE_HEADER_MAGIC: &[u8; 8] = b"SLCACHE1";
+const CACHE_HEADER_MAGIC: &[u8; 8] = b"SLCACHE2";
 const SIGNAL_INDEX_MAGIC: &[u8; 4] = b"STSI";
 const SIGNAL_INDEX_HEADER_BYTES: usize = 16;
 const CACHE_HEADER_BYTES: usize = 8 + 8 + 32;
@@ -357,6 +361,29 @@ pub fn stage_signal_group(
     payloads: &[SignalTierPayload],
     recovery_state: &[u8],
 ) -> TelemetryResult<TierGroupSource> {
+    stage_signal_files(
+        spool_directory,
+        file_stem,
+        signal,
+        group_sequence,
+        first_block_id,
+        checkpoint,
+        payloads,
+        Some(recovery_state),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stage_signal_files(
+    spool_directory: impl AsRef<Path>,
+    file_stem: &str,
+    signal: TelemetrySignal,
+    group_sequence: u64,
+    first_block_id: u64,
+    checkpoint: TierCheckpoint,
+    payloads: &[SignalTierPayload],
+    recovery_state: Option<&[u8]>,
+) -> TelemetryResult<TierGroupSource> {
     if payloads.is_empty() || !matches!(signal, TelemetrySignal::Traces | TelemetrySignal::Metrics)
     {
         return Err(TelemetryError::ObjectStore(
@@ -368,7 +395,7 @@ pub fn stage_signal_group(
     fs::create_dir_all(directory).map_err(|error| storage_io("create signal tier spool", error))?;
     let payload_path = directory.join(format!("{file_stem}.payload"));
     let index_path = directory.join(format!("{file_stem}.index"));
-    let mut payload_pack = Vec::new();
+    let mut payload_end = 0_u64;
     let mut blocks = Vec::with_capacity(payloads.len());
     let topic_partition = payloads[0].topic_partition;
     for (ordinal, payload) in payloads.iter().enumerate() {
@@ -385,11 +412,12 @@ pub fn stage_signal_group(
                 "signal tier payload has invalid bounds".into(),
             ));
         }
-        let payload_offset =
-            u64::try_from(payload_pack.len()).map_err(|_| TelemetryError::RecordTooLarge)?;
+        let payload_offset = payload_end;
         let payload_bytes =
             u64::try_from(payload.payload.len()).map_err(|_| TelemetryError::RecordTooLarge)?;
-        payload_pack.extend_from_slice(&payload.payload);
+        payload_end = payload_end
+            .checked_add(payload_bytes)
+            .ok_or(TelemetryError::RecordTooLarge)?;
         blocks.push(TierBlockEntry::for_signal_payload(
             signal,
             first_block_id
@@ -408,9 +436,21 @@ pub fn stage_signal_group(
             payload.correlation_filter.clone(),
         )?);
     }
-    let index = encode_signal_index(signal, recovery_state)?;
-    write_bytes_atomically(&payload_path, &payload_pack)?;
-    write_bytes_atomically(&index_path, &index)?;
+    write_atomically(&payload_path, |file| {
+        let buffer = if payloads.len() == 1 {
+            0
+        } else {
+            payload_end.min(64 * 1024) as usize
+        };
+        let mut writer = std::io::BufWriter::with_capacity(buffer, file);
+        for payload in payloads {
+            writer.write_all(&payload.payload)?;
+        }
+        writer.flush()
+    })?;
+    if let Some(state) = recovery_state {
+        write_bytes_atomically(&index_path, &encode_signal_index(signal, state)?)?;
+    }
     Ok(TierGroupSource {
         group_sequence,
         checkpoint,
@@ -1257,6 +1297,11 @@ pub struct ObjectTierConfig {
     pub max_group_payload_bytes: u64,
     /// Hard limit for independently compressed blocks in one group.
     pub max_blocks_per_group: usize,
+    /// Maximum wait from the first pending log append to an owner-initiated seal.
+    pub log_seal_interval: std::time::Duration,
+    /// Optional per-partition allowance for pending log frames and index work.
+    /// Half is reserved for the incoming append before sealing the prefix.
+    pub log_pack_work_bytes: Option<usize>,
     /// Maximum group entries per immutable catalog page.
     pub groups_per_page: usize,
     /// Maximum bytes read for any root, page, or group manifest.
@@ -1275,6 +1320,8 @@ impl Default for ObjectTierConfig {
             target_group_payload_bytes: 1024 * 1024 * 1024,
             max_group_payload_bytes: 2 * 1024 * 1024 * 1024,
             max_blocks_per_group: 4_096,
+            log_seal_interval: std::time::Duration::from_secs(30),
+            log_pack_work_bytes: None,
             groups_per_page: 1_024,
             max_control_object_bytes: 64 * 1024 * 1024,
             max_retired_objects: 4_096,
@@ -1291,6 +1338,20 @@ impl ObjectTierConfig {
         {
             return Err(TelemetryError::InvalidConfig(
                 "object tier group payload limits are invalid",
+            ));
+        }
+        if self.log_pack_work_bytes.is_some_and(|bytes| bytes < 4096) {
+            return Err(TelemetryError::InvalidConfig(
+                "log pack work allowance must be at least 4 KiB",
+            ));
+        }
+        if self.log_seal_interval.is_zero()
+            || std::time::Instant::now()
+                .checked_add(self.log_seal_interval)
+                .is_none()
+        {
+            return Err(TelemetryError::InvalidConfig(
+                "object tier requires a finite nonzero log seal interval",
             ));
         }
         if self.max_blocks_per_group == 0 {
@@ -1329,6 +1390,13 @@ impl ObjectTierConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SealedRetry {
+    sequence: u64,
+    checkpoint: TierCheckpoint,
+    reclaim_after: u64,
+}
+
 /// Partition-scoped immutable object tier with a conditionally published root.
 #[derive(Debug)]
 pub struct TelemetryObjectTier<S> {
@@ -1338,12 +1406,16 @@ pub struct TelemetryObjectTier<S> {
     namespace: String,
     config: ObjectTierConfig,
     max_published_page_bytes: Option<u64>,
+    legacy_manifest_writes: bool,
     root: Arc<CatalogRoot>,
     current_root_key: Option<String>,
     current_version: Option<String>,
     checkpoint_override: Option<TierCheckpoint>,
     retired_leases: HashMap<String, Weak<CatalogRoot>>,
     deferred_selection: Option<Box<CatalogSelection>>,
+    // Only the owner of this exact resident group may finish a deferred
+    // selection. Retention must not move its root behind the owner's back.
+    sealed_retry: Option<SealedRetry>,
     recovery_reservation: Option<catalog_recovery_publication::CatalogRecoveryReservation>,
 }
 
@@ -1354,9 +1426,10 @@ pub struct SsdCacheConfig {
     pub max_bytes: u64,
     /// Object range chunk size.
     pub chunk_bytes: u64,
-    /// Maximum bytes returned by one cache read.
+    /// Maximum total payload bytes returned by one cache read, including a batch.
     pub max_read_bytes: u64,
-    /// Maximum verified immutable chunk bytes retained in RAM.
+    /// Maximum verified immutable chunk bytes retained in RAM. Small entries
+    /// pay a minimum retention charge. The SSD index is also count bounded.
     pub memory_bytes: u64,
     /// Maximum decoded catalog-page and group-manifest bytes retained in RAM.
     pub parsed_memory_bytes: u64,
@@ -1392,21 +1465,25 @@ impl SsdCacheConfig {
 
 #[derive(Debug)]
 struct CacheEntry {
-    path: PathBuf,
     bytes: u64,
     stamp: u64,
 }
 
 #[derive(Debug)]
 struct MemoryCacheEntry {
-    bytes: Arc<[u8]>,
+    bytes: bytes::Bytes,
+    charge: u64,
     stamp: u64,
 }
 
 #[derive(Debug, Clone)]
 enum ParsedControlObject {
     CatalogPage(Arc<CatalogPage>),
-    GroupManifest(Arc<TierGroupManifest>),
+    Prepared(Arc<compact_manifest::Prepared>),
+    GroupManifest(
+        Arc<TierGroupManifest>,
+        Option<Box<compact_manifest::Binding>>,
+    ),
     TierIngestGroup(Arc<[DecodedTierIngestAppend]>),
 }
 
@@ -1419,9 +1496,9 @@ struct ParsedControlEntry {
 
 #[derive(Debug, Default)]
 struct CacheState {
-    entries: HashMap<String, CacheEntry>,
+    entries: BTreeMap<cache::CacheKey, CacheEntry>,
     used_bytes: u64,
-    memory_entries: HashMap<String, MemoryCacheEntry>,
+    memory_entries: BTreeMap<cache::CacheKey, MemoryCacheEntry>,
     memory_used_bytes: u64,
     parsed_entries: HashMap<String, ParsedControlEntry>,
     parsed_used_bytes: u64,
@@ -1454,38 +1531,53 @@ pub struct SsdCacheStats {
     pub parsed_entries: usize,
     /// Conservative decoded-control memory accounted against the RAM budget.
     pub parsed_used_bytes: u64,
-    /// Chunks fetched from object storage since open.
+    /// Range responses fetched from object storage since open. One can fill several chunks.
     pub misses: u64,
     /// Object-store payload bytes fetched by cache misses since open.
     pub source_bytes: u64,
 }
 
-/// One immutable object range backed by a shared verified cache chunk.
-#[derive(Debug, Clone)]
-pub struct CachedObjectRange {
-    bytes: Arc<[u8]>,
-    start: usize,
-    end: usize,
+/// Immutable results with a single lifetime. Dense reads can share a
+/// response without allowing one borrowed slice to outlive the batch.
+#[derive(Debug, Default)]
+pub struct CachedRangeBatch {
+    ranges: Vec<CachedObjectRange>,
 }
 
-impl CachedObjectRange {
-    fn empty() -> Self {
-        Self::from_owned(Vec::new())
+impl CachedRangeBatch {
+    /// Number of requested ranges, including empty ones.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ranges.len()
     }
 
-    fn from_owned(bytes: Vec<u8>) -> Self {
-        let end = bytes.len();
-        Self {
-            bytes: Arc::from(bytes),
-            start: 0,
-            end,
-        }
+    /// Whether the request contained no ranges.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
     }
+
+    /// Borrow one result by its position in the request.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&[u8]> {
+        self.ranges.get(index).map(AsRef::as_ref)
+    }
+
+    /// Borrow the results in request order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &[u8]> + DoubleEndedIterator {
+        self.ranges.iter().map(AsRef::as_ref)
+    }
+}
+
+/// An exact immutable object range with shared ownership of its backing bytes.
+#[derive(Debug, Clone, Default)]
+pub struct CachedObjectRange {
+    bytes: bytes::Bytes,
 }
 
 impl AsRef<[u8]> for CachedObjectRange {
     fn as_ref(&self) -> &[u8] {
-        &self.bytes[self.start..self.end]
+        &self.bytes
     }
 }
 

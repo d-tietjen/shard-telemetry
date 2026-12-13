@@ -17,8 +17,7 @@ use crate::ingest_pack::{
 };
 use crate::query::{bounded_levenshtein, scan_clickhouse_tokens, text_matches};
 use crate::tier_ingest::{
-    DecodedTierIngestAppend, TierIngestAppendSource, TierIngestFrameSource,
-    decode_tier_ingest_group, write_tier_ingest_group,
+    DecodedTierIngestAppend, decode_tier_ingest_group, write_tier_ingest_group,
 };
 use crate::{
     AnalyticsGroupKey, BlockCatalog, BlockDescriptor, BlockId, CaseSensitivity,
@@ -193,23 +192,53 @@ enum TimestampOrder {
 }
 
 #[derive(Debug)]
-struct IndexedFrameAppend {
-    tenant: Arc<str>,
-    first_offset: LogicalOffset,
-    last_offset: LogicalOffset,
-    record_count: u32,
-    frames: Vec<IndexedIngestFrame>,
-    next_checkpoint: Option<DurableSinkCheckpoint>,
+pub(crate) struct IndexedFrameAppend {
+    pub(crate) tenant: Arc<str>,
+    pub(crate) first_offset: LogicalOffset,
+    pub(crate) last_offset: LogicalOffset,
+    pub(crate) record_count: u32,
+    pub(crate) frames: Vec<IndexedIngestFrame>,
+    pub(crate) next_checkpoint: Option<DurableSinkCheckpoint>,
 }
 
 #[derive(Debug, Default)]
 struct IndexedFramePartition {
+    // Charged only while the resident append owns the compressed frames.
+    pending_work: usize,
+    pending_frames: usize,
+    pending_bytes: u64,
+    seal_at: Option<std::time::Instant>,
     appends: Vec<IndexedFrameAppend>,
+    // Populated only during an upload. Readers and the publisher share the
+    // same frames, including every variable-length field and packed body.
+    sealed: Option<Arc<Vec<IndexedFrameAppend>>>,
     indexed_through: Option<LogicalOffset>,
+}
+
+impl IndexedFramePartition {
+    fn visible(&self) -> impl DoubleEndedIterator<Item = &IndexedFrameAppend> {
+        self.sealed
+            .iter()
+            .flat_map(|v| v.iter())
+            .chain(&self.appends)
+    }
+
+    fn visible_from(&self, start: u64) -> impl Iterator<Item = &IndexedFrameAppend> {
+        let prefix = self.sealed.as_ref().map_or(&[][..], |v| v.as_slice());
+        [prefix, self.appends.as_slice()]
+            .into_iter()
+            .flat_map(move |entries| {
+                let from = entries.partition_point(|a| a.last_offset.get() < start);
+                entries[from..].iter()
+            })
+    }
 }
 
 #[derive(Debug)]
 struct StripeTierState {
+    group_scratch_bytes: usize,
+    // One entry per nonempty partition. No timer thread or periodic sweep.
+    deadlines: std::collections::BTreeSet<(std::time::Instant, TopicPartition)>,
     tiers: HashMap<TopicPartition, TelemetryObjectTier<SharedTelemetryObjectStore>>,
     spool_directory: PathBuf,
     control_cache: Arc<SsdObjectCache>,
@@ -345,7 +374,8 @@ struct CachedMessageTokenStats {
 
 #[derive(Debug)]
 struct CachedIndexedFrame {
-    structural: Arc<[u8]>,
+    // The frame already has a shared owner. Keep the decoder allocation.
+    structural: Vec<u8>,
     embedded_index: Arc<EmbeddedFrameIndex>,
     templates: Arc<[Vec<Vec<u8>>]>,
     attribute_tables: Arc<DecodedAttributeTables>,
@@ -453,6 +483,8 @@ fn materialize_indexed_group_value(
 #[derive(Debug, Default)]
 struct IndexedFrameQueryCache {
     entries: HashMap<u64, Arc<CachedIndexedFrame>>,
+    // Only the frame each active cold query is decoding, never its full selection.
+    borrowed: Vec<(u64, Arc<CachedIndexedFrame>)>,
     eviction_order: VecDeque<u64>,
     bytes: usize,
 }
@@ -771,6 +803,7 @@ mod cache;
 pub(crate) use cache::*;
 mod lifecycle;
 mod object_tier;
+pub(crate) use object_tier::LogPublication;
 mod query_aggregate;
 mod query_bounded;
 mod query_cache;
@@ -778,7 +811,11 @@ mod query_core;
 use query_bounded::check_log_decoded_bytes;
 mod query_frame;
 mod query_hot;
+mod query_scan;
 mod query_tier;
+#[cfg(test)]
+pub(crate) use query_scan::take_scan_counts;
+pub(crate) use query_scan::{LogScan, ScanRequest, ScanWindow};
 
 impl ShardStreamDurableSink for LogStripe {
     fn on_durable_append(&mut self, record: DurableLog) -> TelemetryResult<IndexReceipt> {

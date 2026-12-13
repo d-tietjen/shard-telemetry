@@ -76,7 +76,7 @@ impl LogStripe {
             let Some(partition) = self.indexed_frame_partitions.get(&query.topic_partition) else {
                 continue;
             };
-            for append in &partition.appends {
+            for append in partition.visible() {
                 if !append_matches_query_bounds(query, append) {
                     continue;
                 }
@@ -94,7 +94,7 @@ impl LogStripe {
                             indexed_frame_candidates_for_append_with_phrase_mode(
                                 query,
                                 &frame.index,
-                                frame.record_count,
+                                frame.record_count(),
                                 append.tenant.as_ref(),
                                 true,
                             )
@@ -224,22 +224,17 @@ impl LogStripe {
                         bounds.first_offset,
                         bounds.last_offset,
                         bounds.record_count,
-                        cold_frame.clone(),
+                        cold_frame,
                         candidates,
                         range_index,
                     ));
                 }
             }
-            let mut payloads = if ranges.is_empty() {
-                Vec::new()
-            } else {
-                state.payload_cache.read_ranges_with_metadata(
-                    tier.object_store(),
-                    &payload_artifact.object_key,
-                    &payload_metadata,
-                    &ranges,
-                )?
-            };
+            let mut payloads = state.payload_cache.payloads(
+                tier.object_store(),
+                &payload_artifact.object_key,
+                &payload_metadata,
+            );
             for (
                 tenant,
                 first_offset,
@@ -250,27 +245,8 @@ impl LogStripe {
                 range_index,
             ) in selected
             {
-                let compressed = range_index
-                    .map(|index| Bytes::from(std::mem::take(&mut payloads[index])))
-                    .unwrap_or_default();
-                if range_index.is_some()
-                    && blake3::hash(&compressed).to_hex().as_str() != cold_frame.payload_checksum
-                {
-                    return Err(TelemetryError::CorruptTier(format!(
-                        "tiered frame {} payload checksum failed",
-                        cold_frame.frame_id
-                    )));
-                }
-                let frame = IndexedIngestFrame {
-                    frame_id: cold_frame.frame_id,
-                    cohort: cold_frame.cohort,
-                    record_count: cold_frame.record_count,
-                    structural_bytes: cold_frame.structural_bytes,
-                    min_timestamp_unix_nanos: cold_frame.min_timestamp_unix_nanos,
-                    max_timestamp_unix_nanos: cold_frame.max_timestamp_unix_nanos,
-                    compressed,
-                    index: cold_frame.index,
-                };
+                let (frame, _borrow) =
+                    self.resolve_tier_frame(cold_frame, &ranges, range_index, &mut payloads)?;
                 let append = IndexedFrameAppend {
                     tenant,
                     first_offset,
@@ -365,12 +341,12 @@ impl LogStripe {
             let posting = match group {
                 AnalyticsGroupKey::SeverityText => self.cached_field_postings(
                     &cached,
-                    frame.record_count,
+                    frame.record_count(),
                     "attr.loki.metadata.severity_text",
                 )?,
                 AnalyticsGroupKey::ScopeName => self.cached_field_postings(
                     &cached,
-                    frame.record_count,
+                    frame.record_count(),
                     "attr.loki.metadata.scope_name",
                 )?,
                 AnalyticsGroupKey::Minute => None,
@@ -489,7 +465,7 @@ impl LogStripe {
             None => 0,
         };
         if let Some(partition) = self.indexed_frame_partitions.get(&query.topic_partition) {
-            for append in &partition.appends {
+            for append in partition.visible() {
                 if !append_matches_query_bounds(query, append) {
                     continue;
                 }
@@ -862,7 +838,7 @@ impl LogStripe {
                     indexed_frame_candidates_for_append(
                         query,
                         &frame.index,
-                        frame.record_count,
+                        frame.record_count(),
                         append.tenant.as_ref(),
                     )
                 },
@@ -872,7 +848,7 @@ impl LogStripe {
             indexed_frame_candidates_for_append(
                 query,
                 &frame.index,
-                frame.record_count,
+                frame.record_count(),
                 append.tenant.as_ref(),
             )
         };
@@ -1035,7 +1011,7 @@ impl LogStripe {
                     .ok_or(TelemetryError::RecordTooLarge)?;
             }
             if let Some(partition) = self.indexed_frame_partitions.get(topic_partition) {
-                for append in &partition.appends {
+                for append in partition.visible() {
                     if append.tenant.as_ref() == tenant {
                         total = total
                             .checked_add(u64::from(append.record_count))
@@ -1343,22 +1319,17 @@ impl LogStripe {
                         bounds.first_offset,
                         bounds.last_offset,
                         bounds.record_count,
-                        cold_frame.clone(),
+                        cold_frame,
                         candidates,
                         range_index,
                     ));
                 }
             }
-            let mut payloads = if ranges.is_empty() {
-                Vec::new()
-            } else {
-                state.payload_cache.read_ranges_with_metadata(
-                    tier.object_store(),
-                    &payload_artifact.object_key,
-                    &payload_metadata,
-                    &ranges,
-                )?
-            };
+            let mut payloads = state.payload_cache.payloads(
+                tier.object_store(),
+                &payload_artifact.object_key,
+                &payload_metadata,
+            );
             for (
                 tenant,
                 first_offset,
@@ -1369,27 +1340,8 @@ impl LogStripe {
                 range_index,
             ) in selected
             {
-                let compressed = range_index
-                    .map(|index| Bytes::from(std::mem::take(&mut payloads[index])))
-                    .unwrap_or_default();
-                if range_index.is_some()
-                    && blake3::hash(&compressed).to_hex().as_str() != cold_frame.payload_checksum
-                {
-                    return Err(TelemetryError::CorruptTier(format!(
-                        "tiered frame {} payload checksum failed",
-                        cold_frame.frame_id
-                    )));
-                }
-                let frame = IndexedIngestFrame {
-                    frame_id: cold_frame.frame_id,
-                    cohort: cold_frame.cohort,
-                    record_count: cold_frame.record_count,
-                    structural_bytes: cold_frame.structural_bytes,
-                    min_timestamp_unix_nanos: cold_frame.min_timestamp_unix_nanos,
-                    max_timestamp_unix_nanos: cold_frame.max_timestamp_unix_nanos,
-                    compressed,
-                    index: cold_frame.index,
-                };
+                let (frame, _borrow) =
+                    self.resolve_tier_frame(cold_frame, &ranges, range_index, &mut payloads)?;
                 let bounds = IndexedFrameAppend {
                     tenant,
                     first_offset,
@@ -1482,19 +1434,10 @@ impl LogStripe {
                         "tiered frame payload checksum failed".into(),
                     ));
                 }
-                let frame = IndexedIngestFrame {
-                    frame_id: cold.frame_id,
-                    cohort: cold.cohort,
-                    record_count: cold.record_count,
-                    structural_bytes: cold.structural_bytes,
-                    min_timestamp_unix_nanos: cold.min_timestamp_unix_nanos,
-                    max_timestamp_unix_nanos: cold.max_timestamp_unix_nanos,
-                    compressed: Bytes::from(compressed),
-                    index: cold.index,
-                };
+                let frame = cold.with_payload(Bytes::from(compressed));
                 let cached = self.cached_indexed_frame(&frame)?;
                 let metadata = typed
-                    .then(|| self.cached_typed_metadata(&cached, frame.record_count))
+                    .then(|| self.cached_typed_metadata(&cached, frame.record_count()))
                     .transpose()?;
                 for ordinal in candidates {
                     for record in decode_structural_records_with_cached_frame_data(

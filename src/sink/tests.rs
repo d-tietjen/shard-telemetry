@@ -1,3 +1,4 @@
+use crate::stage_signal_group;
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -308,7 +309,7 @@ impl Drop for TempDir {
     }
 }
 
-fn engine_config(path: &Path) -> EngineConfig {
+pub(super) fn engine_config(path: &Path) -> EngineConfig {
     EngineConfig {
         data_dir: path.to_path_buf(),
         object_store_dir: None,
@@ -326,7 +327,7 @@ fn engine_config(path: &Path) -> EngineConfig {
     }
 }
 
-fn payload() -> Vec<u8> {
+pub(super) fn payload() -> Vec<u8> {
     let protobuf = ExportLogsServiceRequest {
         resource_logs: vec![ResourceLogs {
             resource: None,
@@ -683,7 +684,7 @@ fn trace_and_metric_queries_survive_object_tier_restart() {
         LocalObjectStore::open(directory.0.join("objects")).expect("object store opens");
     let mut partitions = vec![trace_partition, metric_partition];
     partitions.sort_unstable();
-    let config = OtlpSinkConfig {
+    let mut config = OtlpSinkConfig {
         signals,
         object_tier: Some(SinkObjectTierConfig {
             store: SharedTelemetryObjectStore::from(object_store),
@@ -695,6 +696,8 @@ fn trace_and_metric_queries_survive_object_tier_restart() {
                 target_group_payload_bytes: 1,
                 max_group_payload_bytes: 8 * 1024 * 1024,
                 max_blocks_per_group: 64,
+                log_seal_interval: std::time::Duration::from_secs(30),
+                log_pack_work_bytes: None,
                 groups_per_page: 8,
                 max_control_object_bytes: 64 * 1024,
                 max_retired_objects: 64,
@@ -715,7 +718,7 @@ fn trace_and_metric_queries_survive_object_tier_restart() {
                 memory_bytes: 4 * 1024 * 1024,
                 parsed_memory_bytes: 0,
             },
-            warm_local_cache_on_publish: false,
+            warm_local_cache_on_publish: true,
         }),
         ..OtlpSinkConfig::default()
     };
@@ -741,8 +744,20 @@ fn trace_and_metric_queries_survive_object_tier_restart() {
         );
         assert_eq!(service.flush_object_tier().expect("signals flush"), 2);
         assert_eq!(service.retained_payload_bytes().expect("resident bytes"), 0);
+        assert_eq!(
+            service.object_store_stats().expect("store").range_requests,
+            0
+        );
+        let cache = service.object_tier_cache_stats().expect("cache");
+        assert_eq!((cache.control.entries, cache.payload.entries), (6, 2));
     }
 
+    // Reopen independently. A successful writer cache fill proves nothing
+    // about what a fresh reader can recover from the published objects.
+    let reader = config.object_tier.as_mut().expect("tier");
+    reader.control_cache_directory = directory.0.join("cold-control");
+    reader.payload_cache_directory = directory.0.join("cold-payload");
+    reader.warm_local_cache_on_publish = false;
     let recovered = TelemetrySinkFactory::new([ShardId::new(0)], config)
         .expect("factory reopens cold catalogs");
     assert_eq!(

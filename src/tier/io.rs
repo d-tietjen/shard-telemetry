@@ -6,15 +6,13 @@ pub(super) fn evict_memory_to_budgets(state: &mut CacheState, raw_budget: u64, p
             .memory_entries
             .iter()
             .min_by_key(|(key, entry)| (entry.stamp, *key))
-            .map(|(key, _)| key.clone())
+            .map(|(key, _)| *key)
         else {
             state.memory_used_bytes = 0;
             break;
         };
         if let Some(removed) = state.memory_entries.remove(&key) {
-            state.memory_used_bytes = state
-                .memory_used_bytes
-                .saturating_sub(u64::try_from(removed.bytes.len()).unwrap_or(u64::MAX));
+            state.memory_used_bytes = state.memory_used_bytes.saturating_sub(removed.charge);
         }
     }
     while state.parsed_used_bytes > parsed_budget {
@@ -391,6 +389,13 @@ pub(super) fn metadata_for_path_if_present(path: &Path) -> TelemetryResult<Optio
 }
 
 pub(super) fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> TelemetryResult<()> {
+    write_atomically(path, |file| file.write_all(bytes))
+}
+
+pub(super) fn write_atomically(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> TelemetryResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| storage_io("create object parent directory", error))?;
@@ -398,12 +403,12 @@ pub(super) fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> TelemetryResu
     let temporary = temporary_path(path);
     let mut file = OpenOptions::new()
         .create_new(true)
+        .read(true)
         .write(true)
         .open(&temporary)
         .map_err(|error| storage_io("create temporary object", error))?;
     let result = (|| {
-        file.write_all(bytes)
-            .map_err(|error| storage_io("write temporary object", error))?;
+        write(&mut file).map_err(|error| storage_io("write temporary object", error))?;
         file.sync_data()
             .map_err(|error| storage_io("sync temporary object", error))?;
         fs::rename(&temporary, path)
@@ -494,45 +499,64 @@ pub(super) fn object_io(key: &str, operation: &str, error: std::io::Error) -> Te
     TelemetryError::ObjectStore(format!("{operation} object {key}: {error}"))
 }
 
-pub(super) fn write_cache_chunk_atomically(path: &Path, bytes: &[u8]) -> TelemetryResult<()> {
-    let mut framed = Vec::with_capacity(bytes.len().saturating_add(CACHE_HEADER_BYTES));
-    framed.extend_from_slice(CACHE_HEADER_MAGIC);
-    framed.extend_from_slice(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
-    framed.extend_from_slice(blake3::hash(bytes).as_bytes());
-    framed.extend_from_slice(bytes);
-    write_bytes_atomically(path, &framed)
+pub(super) fn write_cache_chunk_atomically(
+    path: &Path,
+    key: cache::CacheKey,
+    bytes: &[u8],
+) -> TelemetryResult<()> {
+    let mut header = [0; CACHE_HEADER_BYTES];
+    header[..8].copy_from_slice(CACHE_HEADER_MAGIC);
+    header[8..16].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+    header[16..].copy_from_slice(key.checksum(bytes).as_bytes());
+    write_atomically(path, |file| {
+        file.write_all(&header)?;
+        file.write_all(bytes)
+    })
 }
 
-pub(super) fn read_cache_chunk(path: &Path) -> TelemetryResult<Vec<u8>> {
-    let framed = fs::read(path).map_err(|error| storage_io("read SSD cache chunk", error))?;
-    if framed.len() < CACHE_HEADER_BYTES || &framed[..8] != CACHE_HEADER_MAGIC {
+pub(super) fn read_cache_chunk(
+    path: &Path,
+    key: cache::CacheKey,
+    expected: usize,
+) -> TelemetryResult<Vec<u8>> {
+    let mut file = File::open(path).map_err(|error| storage_io("open SSD cache chunk", error))?;
+    let mut header = [0; CACHE_HEADER_BYTES];
+    file.read_exact(&mut header)
+        .map_err(|error| storage_io("read SSD cache header", error))?;
+    let len = file
+        .metadata()
+        .map_err(|error| storage_io("inspect SSD cache chunk", error))?
+        .len();
+    if &header[..8] != CACHE_HEADER_MAGIC
+        || header[8..16] != (expected as u64).to_le_bytes()
+        || len.checked_sub(CACHE_HEADER_BYTES as u64) != Some(expected as u64)
+    {
         return Err(TelemetryError::CorruptTier(
             "SSD cache chunk header is invalid".into(),
         ));
     }
-    let bytes = u64::from_le_bytes(
-        framed[8..16]
-            .try_into()
-            .map_err(|_| TelemetryError::CorruptTier("SSD cache length is invalid".into()))?,
-    );
-    let payload = &framed[CACHE_HEADER_BYTES..];
-    if u64::try_from(payload.len()).unwrap_or(u64::MAX) != bytes
-        || blake3::hash(payload).as_bytes() != &framed[16..48]
-    {
+    let mut payload = vec![0; expected];
+    file.read_exact(&mut payload)
+        .map_err(|error| storage_io("read SSD cache chunk", error))?;
+    if key.checksum(&payload).as_bytes() != &header[16..48] {
         return Err(TelemetryError::CorruptTier(
             "SSD cache chunk failed integrity verification".into(),
         ));
     }
-    Ok(payload.to_vec())
+    Ok(payload)
 }
 
-pub(super) fn evict_locked(state: &mut CacheState, max_bytes: u64) -> TelemetryResult<()> {
-    while state.used_bytes > max_bytes {
+pub(super) fn evict_locked(
+    state: &mut CacheState,
+    root: &Path,
+    config: SsdCacheConfig,
+) -> TelemetryResult<()> {
+    while state.used_bytes > config.max_bytes || state.entries.len() > config.directory_limit() {
         let Some((key, _)) = state
             .entries
             .iter()
             .min_by_key(|(key, entry)| (entry.stamp, *key))
-            .map(|(key, entry)| (key.clone(), entry.stamp))
+            .map(|(key, entry)| (*key, entry.stamp))
         else {
             state.used_bytes = 0;
             break;
@@ -542,7 +566,7 @@ pub(super) fn evict_locked(state: &mut CacheState, max_bytes: u64) -> TelemetryR
             .remove(&key)
             .expect("selected cache entry still exists");
         state.used_bytes = state.used_bytes.saturating_sub(entry.bytes);
-        remove_cache_file(&entry.path)?;
+        remove_cache_file(&root.join(key.filename()))?;
     }
     Ok(())
 }

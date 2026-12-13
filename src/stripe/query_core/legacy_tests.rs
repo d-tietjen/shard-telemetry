@@ -23,6 +23,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_manifest(ROWS, true)
+    }
+
+    fn with_manifest(rows: u64, legacy: bool) -> Self {
         let sequence = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let directory = std::env::temp_dir().join(format!(
             "shard-telemetry-legacy-projections-{}-{sequence}",
@@ -36,8 +40,16 @@ impl Fixture {
             shard: ShardId::new(0),
         };
         let mut writer = fixture.open(ObjectTierConfig::default());
+        writer
+            .tier
+            .as_mut()
+            .expect("attached tier")
+            .tiers
+            .get_mut(&fixture.partition)
+            .expect("attached partition")
+            .set_legacy_group_manifest_writes(legacy);
         let mut checkpoint = DurableSinkCheckpoint::initial(fixture.partition);
-        for offset in 0..ROWS {
+        for offset in 0..rows {
             let message: Arc<str> = Arc::from(match offset % 4 {
                 0 => "error retry",
                 1 => "error error",
@@ -72,16 +84,21 @@ impl Fixture {
             checkpoint = next;
         }
         assert_eq!(
-            writer
-                .offload_indexed_groups(true)
-                .expect("legacy publication"),
+            writer.flush_log_partitions().expect("legacy publication"),
             1
         );
         let group = writer.tier.as_ref().expect("attached tier").tiers[&fixture.partition]
             .latest_group()
             .expect("legacy page")
             .expect("legacy group");
-        assert!(group.manifest_bytes > CONTROL_LIMIT);
+        assert!(
+            group
+                .manifest_key
+                .ends_with(if legacy { ".json" } else { ".bin" })
+        );
+        if legacy && rows == ROWS {
+            assert!(group.manifest_bytes > CONTROL_LIMIT);
+        }
         fixture
     }
 
@@ -154,6 +171,27 @@ fn admitted(test: impl FnOnce()) {
     .expect("bounded read reserve");
     let admission = runtime.try_budgeted_read().expect("one read lease");
     ReadAdmission::with_current(Some(&admission), test);
+}
+
+#[test]
+fn compact_manifest_single_row_reopens_under_the_same_small_index_limit() {
+    for legacy in [true, false] {
+        let fixture = Fixture::with_manifest(1, legacy);
+        let mut reader = fixture.bounded();
+        let mut work = NativeQueryWorkLimits::for_ram_budget(64 << 20, 1);
+        work.max_control_object_bytes = CONTROL_LIMIT as usize;
+        reader.set_query_work_limits(Some(work));
+        let read = || {
+            let rows = reader
+                .query_bounded(&fixture.query(), false, true)
+                .expect("single row cold query");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].record.record_ref.offset.get(), 0);
+            assert_eq!(rows[0].record.message.as_ref(), "error retry");
+        };
+        read();
+        admitted(read);
+    }
 }
 
 #[test]

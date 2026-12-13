@@ -1,6 +1,27 @@
 use super::*;
 
+pub(super) fn append_sizes(tenant: &str, frames: &[IndexedIngestFrame]) -> (u64, usize) {
+    let mut compressed = 0usize;
+    let mut structural = 0usize;
+    for frame in frames {
+        compressed = compressed.saturating_add(frame.compressed.len());
+        structural = structural.saturating_add(frame.structural_bytes);
+    }
+    (
+        compressed as u64,
+        crate::ingest_pack::log_append_work(tenant.len(), frames.len(), compressed, structural),
+    )
+}
+
 impl LogStripe {
+    /// Inline publication can reuse the owner's append allowance. A detached
+    /// publisher also clamps this to its independently funded scratch space.
+    pub(crate) fn set_group_scratch_bytes(&mut self, bytes: usize) {
+        if let Some(tier) = self.tier.as_mut() {
+            tier.group_scratch_bytes = bytes;
+        }
+    }
+
     pub(crate) fn visit_published_checkpoints(
         &self,
         mut visit: impl FnMut(TopicPartition, TierCheckpoint) -> TelemetryResult<()>,
@@ -25,25 +46,247 @@ impl LogStripe {
         Ok(sealed)
     }
 
-    /// Publishes complete indexed append boundaries to immutable object storage.
-    ///
-    /// When `force` is false, only groups at the configured target size are
-    /// published. A forced pass seals every remaining checkpointed append.
-    pub(crate) fn offload_indexed_groups(&mut self, force: bool) -> TelemetryResult<usize> {
-        let Some(state) = self.tier.as_ref() else {
-            return Ok(0);
+    /// Journal replay can rebuild an entire suffix before the first live seal.
+    /// Account for those earlier appends before decoding the next frame.
+    pub(crate) fn log_pack_admission(
+        &self,
+        partition: TopicPartition,
+    ) -> (Option<ObjectTierConfig>, usize) {
+        let Some(tier) = self
+            .tier
+            .as_ref()
+            .filter(|tier| tier.config.log_pack_work_bytes.is_some())
+        else {
+            return (None, 0);
         };
-        let partitions = state.tiers.keys().copied().collect::<Vec<_>>();
+        let pending = self
+            .indexed_frame_partitions
+            .get(&partition)
+            .map_or(0, |resident| resident.pending_work);
+        (Some(tier.config), pending)
+    }
+
+    pub(crate) fn next_log_seal(&self) -> Option<(std::time::Instant, TopicPartition)> {
+        self.tier.as_ref()?.deadlines.first().copied()
+    }
+
+    pub(crate) fn defer_log_seal(&mut self, partition: TopicPartition) {
+        if let Some(tier) = &mut self.tier
+            && let Some(pending) = self.indexed_frame_partitions.get_mut(&partition)
+            && let Some(previous) = pending.seal_at
+        {
+            tier.deadlines.remove(&(previous, partition));
+            let at = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            tier.deadlines.insert((at, partition));
+            pending.seal_at = Some(at);
+        }
+    }
+
+    /// Explicit flush uses the same nonempty set as the owner timer.
+    pub(crate) fn flush_log_partitions(&mut self) -> TelemetryResult<usize> {
         let mut published = 0usize;
-        for partition in partitions {
-            loop {
-                if !self.offload_one_indexed_group(partition, force)? {
-                    break;
-                }
-                published = published.saturating_add(1);
+        while let Some((_, partition)) = self.next_log_seal() {
+            let count = self.offload_log_partition(partition, true)?;
+            if count == 0 {
+                return Err(TelemetryError::CorruptTier(
+                    "pending log partition has no publishable frames".into(),
+                ));
             }
+            published = published.saturating_add(count);
         }
         Ok(published)
+    }
+
+    pub(crate) fn offload_log_partition(
+        &mut self,
+        partition: TopicPartition,
+        force: bool,
+    ) -> TelemetryResult<usize> {
+        let mut count = 0;
+        while let Some(plan) = self.log_plan(partition, force)? {
+            let mut job = self.prepare_publication(partition, plan, usize::MAX)?;
+            let result = job.publish(|| usize::MAX);
+            self.install_publication(job);
+            count += result?;
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn log_plan(
+        &self,
+        partition: TopicPartition,
+        force: bool,
+    ) -> TelemetryResult<Option<LogPlan>> {
+        let Some(state) = self.tier.as_ref() else {
+            return Ok(None);
+        };
+        let config = state.config;
+        let retry = state
+            .tiers
+            .get(&partition)
+            .and_then(TelemetryObjectTier::sealed_retry_checkpoint);
+        let Some(resident) = self.indexed_frame_partitions.get(&partition) else {
+            return Ok(None);
+        };
+        if resident.sealed.is_some()
+            || !due(
+                config,
+                force,
+                resident.pending_work,
+                resident.pending_frames,
+                resident.pending_bytes,
+            )
+        {
+            return Ok(None);
+        }
+        let remaining = &resident.appends;
+        let mut selected_appends = 0usize;
+        let mut selected_payload_bytes = 0u64;
+        let mut selected_frames = 0usize;
+        let mut selected_work = 0usize;
+        for append in remaining {
+            if append.next_checkpoint.is_none() {
+                break;
+            }
+            let (append_payload_bytes, work) = append_sizes(&append.tenant, &append.frames);
+            let append_frames = append.frames.len();
+            if append_payload_bytes > config.max_group_payload_bytes - selected_payload_bytes
+                || append_frames > config.max_blocks_per_group - selected_frames
+            {
+                if selected_appends == 0 {
+                    return Err(TelemetryError::ObjectStore(
+                        "one durable append exceeds the object-tier group limit".into(),
+                    ));
+                }
+                break;
+            }
+            selected_appends += 1;
+            selected_work = selected_work.saturating_add(work);
+            selected_payload_bytes = selected_payload_bytes
+                .checked_add(append_payload_bytes)
+                .ok_or(TelemetryError::RecordTooLarge)?;
+            selected_frames = selected_frames
+                .checked_add(append_frames)
+                .ok_or(TelemetryError::RecordTooLarge)?;
+            // A quiet seal can be awaiting a CURRENT readback while later
+            // appends arrive. Never merge them into the unresolved prefix.
+            if retry.is_some_and(|boundary| {
+                append.next_checkpoint.is_some_and(|next| {
+                    boundary.next_offset == next.next_offset.get()
+                        && boundary.next_placement_sequence == next.next_placement_sequence.get()
+                })
+            }) || selected_payload_bytes >= config.target_group_payload_bytes
+                || selected_frames == config.max_blocks_per_group
+            {
+                break;
+            }
+        }
+        if selected_appends == 0 {
+            return Err(TelemetryError::CorruptTier(
+                "pending log prefix lacks a checkpoint".into(),
+            ));
+        }
+
+        Ok(Some(LogPlan {
+            count: selected_appends,
+            bytes: selected_payload_bytes,
+            frames: selected_frames,
+            work: selected_work,
+            // Move the smaller side when a complete append crosses the hard
+            // group limit. The common whole-vector transfer needs no array.
+            split_bytes: selected_appends
+                .min(remaining.len() - selected_appends)
+                .saturating_mul(size_of::<IndexedFrameAppend>()),
+        }))
+    }
+
+    pub(crate) fn prepare_publication(
+        &mut self,
+        partition: TopicPartition,
+        plan: LogPlan,
+        scratch: usize,
+    ) -> TelemetryResult<LogPublication> {
+        let state = self.tier.as_mut().expect("due log has a tier");
+        let tier = state
+            .tiers
+            .get_mut(&partition)
+            .ok_or(TelemetryError::InvalidConfig("missing log partition tier"))?;
+        let pending = self
+            .indexed_frame_partitions
+            .get_mut(&partition)
+            .expect("due log is resident");
+        if let Some(deadline) = pending.seal_at {
+            state.deadlines.remove(&(deadline, partition));
+        }
+        let count = plan.count;
+        let prefix = if count == pending.appends.len() {
+            std::mem::take(&mut pending.appends)
+        } else if count <= pending.appends.len() - count {
+            pending.appends.drain(..count).collect()
+        } else {
+            let tail = pending.appends.split_off(count);
+            std::mem::replace(&mut pending.appends, tail)
+        };
+        let appends = Arc::new(prefix);
+        pending.sealed = Some(Arc::clone(&appends));
+        let scratch = scratch.min(state.group_scratch_bytes);
+        Ok(LogPublication {
+            partition,
+            tier: tier.take_writer(),
+            spool_directory: state.spool_directory.clone(),
+            warm_local_cache_on_publish: state.warm_local_cache_on_publish,
+            control_cache: Arc::clone(&state.control_cache),
+            payload_cache: Arc::clone(&state.payload_cache),
+            grouping: self
+                .native_query_work
+                .filter(|_| scratch > 0)
+                .map(|work| (work, scratch)),
+            plan,
+            appends,
+            committed: false,
+        })
+    }
+
+    pub(crate) fn install_publication(&mut self, job: LogPublication) {
+        let partition = job.partition;
+        let state = self
+            .tier
+            .as_mut()
+            .expect("publishing tier remains attached");
+        *state
+            .tiers
+            .get_mut(&partition)
+            .expect("publishing partition remains attached") = job.tier;
+        let pending = self
+            .indexed_frame_partitions
+            .get_mut(&partition)
+            .expect("publishing partition remains resident");
+        // A later group may fail after earlier groups committed. Retire exactly
+        // that prefix and preserve the old deadline for any unsent suffix.
+        pending.sealed = None;
+        let mut prefix = Arc::try_unwrap(job.appends)
+            .expect("only the owner and publisher share the append vector");
+        if job.committed {
+            pending.pending_work -= job.plan.work;
+            pending.pending_bytes -= job.plan.bytes;
+            pending.pending_frames -= job.plan.frames;
+            if pending.appends.is_empty() {
+                prefix.clear();
+                pending.appends = prefix;
+            }
+        } else if prefix.capacity() >= prefix.len() + pending.appends.len() {
+            prefix.append(&mut pending.appends);
+            pending.appends = prefix;
+        } else {
+            // The owner's original vector retains enough space after drain.
+            pending.appends.append(&mut prefix);
+            pending.appends.rotate_right(job.plan.count);
+        }
+        if pending.pending_frames == 0 {
+            pending.seal_at = None;
+        } else if let Some(deadline) = pending.seal_at {
+            state.deadlines.insert((deadline, partition));
+        }
     }
 
     pub(crate) fn reclaim_retired_object_generations(&mut self) -> TelemetryResult<()> {
@@ -92,178 +335,6 @@ impl LogStripe {
             total.retired_objects = total.retired_objects.saturating_add(report.retired_objects);
         }
         Ok(total)
-    }
-
-    pub(super) fn offload_one_indexed_group(
-        &mut self,
-        partition: TopicPartition,
-        force: bool,
-    ) -> TelemetryResult<bool> {
-        let state = self
-            .tier
-            .as_ref()
-            .ok_or(TelemetryError::InvalidConfig("object tier is not attached"))?;
-        let config = state.config;
-        let Some(resident) = self.indexed_frame_partitions.get(&partition) else {
-            return Ok(false);
-        };
-        let mut selected_appends = 0usize;
-        let mut selected_payload_bytes = 0u64;
-        let mut selected_frames = 0usize;
-        for append in &resident.appends {
-            if append.next_checkpoint.is_none() {
-                break;
-            }
-            let append_payload_bytes = append.frames.iter().try_fold(0u64, |total, frame| {
-                total
-                    .checked_add(
-                        u64::try_from(frame.compressed.len())
-                            .map_err(|_| TelemetryError::RecordTooLarge)?,
-                    )
-                    .ok_or(TelemetryError::RecordTooLarge)
-            })?;
-            let append_frames = append.frames.len();
-            if append_payload_bytes > config.max_group_payload_bytes
-                || append_frames > config.max_blocks_per_group
-            {
-                return Err(TelemetryError::ObjectStore(
-                    "one durable append exceeds the object-tier group limit".into(),
-                ));
-            }
-            if selected_appends > 0
-                && (selected_payload_bytes.saturating_add(append_payload_bytes)
-                    > config.max_group_payload_bytes
-                    || selected_frames.saturating_add(append_frames) > config.max_blocks_per_group)
-            {
-                break;
-            }
-            selected_appends += 1;
-            selected_payload_bytes = selected_payload_bytes
-                .checked_add(append_payload_bytes)
-                .ok_or(TelemetryError::RecordTooLarge)?;
-            selected_frames = selected_frames
-                .checked_add(append_frames)
-                .ok_or(TelemetryError::RecordTooLarge)?;
-            if selected_payload_bytes >= config.target_group_payload_bytes {
-                break;
-            }
-        }
-        if selected_appends == 0
-            || (!force && selected_payload_bytes < config.target_group_payload_bytes)
-        {
-            return Ok(false);
-        }
-
-        let sources = resident.appends[..selected_appends]
-            .iter()
-            .map(|append| TierIngestAppendSource {
-                tenant: append.tenant.to_string(),
-                first_offset: append.first_offset,
-                last_offset: append.last_offset,
-                record_count: append.record_count,
-                frames: append
-                    .frames
-                    .iter()
-                    .map(|frame| TierIngestFrameSource {
-                        frame_id: frame.frame_id,
-                        cohort: frame.cohort,
-                        record_count: frame.record_count,
-                        structural_bytes: frame.structural_bytes,
-                        min_timestamp_unix_nanos: frame.min_timestamp_unix_nanos,
-                        max_timestamp_unix_nanos: frame.max_timestamp_unix_nanos,
-                        compressed: frame.compressed.clone(),
-                        index: frame.index.clone(),
-                    })
-                    .collect(),
-            })
-            .collect::<Vec<_>>();
-        let checkpoint = resident.appends[selected_appends - 1]
-            .next_checkpoint
-            .expect("selected checkpointed append has a next checkpoint");
-        let state = self
-            .tier
-            .as_mut()
-            .expect("object tier was checked before group selection");
-        let tier = state
-            .tiers
-            .get_mut(&partition)
-            .expect("selected partition has an object tier");
-        let group_sequence = tier
-            .root()
-            .pages
-            .last()
-            .map_or(0, |page| page.last_group_sequence.saturating_add(1));
-        let group_directory = state.spool_directory.join(format!(
-            "topic-{}-partition-{}/group-{group_sequence:020}",
-            partition.topic_id.get(),
-            partition.partition_id.get()
-        ));
-        let payload_path = group_directory.join("payload.pack");
-        let query_index_path = group_directory.join("query-index.sltqix");
-        let blocks = write_tier_ingest_group(&sources, &payload_path, &query_index_path)?;
-        let manifest = tier.publish_group(TierGroupSource {
-            group_sequence,
-            checkpoint: TierCheckpoint {
-                next_placement_sequence: checkpoint.next_placement_sequence.get(),
-                next_offset: checkpoint.next_offset.get(),
-            },
-            blocks,
-            artifacts: vec![
-                TierArtifactSource {
-                    kind: TierArtifactKind::PayloadPack,
-                    name: "payload.pack".into(),
-                    path: payload_path.clone(),
-                },
-                TierArtifactSource {
-                    kind: TierArtifactKind::QueryIndex,
-                    name: "query-index.sltqix".into(),
-                    path: query_index_path.clone(),
-                },
-            ],
-        })?;
-        if state.warm_local_cache_on_publish
-            && let Err(error) = (|| -> TelemetryResult<()> {
-                let entry = tier
-                    .latest_group_cached(&state.control_cache)?
-                    .ok_or_else(|| {
-                        TelemetryError::CorruptTier(
-                            "published log group is missing from its catalog".into(),
-                        )
-                    })?;
-                let _ = tier.load_group_cached(&entry, &state.control_cache)?;
-                let payload_artifact = manifest
-                    .artifact(TierArtifactKind::PayloadPack)
-                    .ok_or_else(|| {
-                        TelemetryError::CorruptTier("log group has no payload".into())
-                    })?;
-                state
-                    .payload_cache
-                    .admit_file(payload_artifact, &payload_path)?;
-                let query_index_artifact = manifest
-                    .artifact(TierArtifactKind::QueryIndex)
-                    .ok_or_else(|| {
-                        TelemetryError::CorruptTier("log group has no query index".into())
-                    })?;
-                state
-                    .control_cache
-                    .admit_file(query_index_artifact, &query_index_path)?;
-                Ok(())
-            })()
-        {
-            eprintln!("optional cache warming failed for a published log group: {error}");
-        }
-        self.indexed_frame_partitions
-            .get_mut(&partition)
-            .expect("resident partition remains present")
-            .appends
-            .drain(..selected_appends);
-        remove_published_spool_file(&payload_path);
-        remove_published_spool_file(&query_index_path);
-        let _ = fs::remove_dir(&group_directory);
-        if let Some(parent) = group_directory.parent() {
-            let _ = fs::remove_dir(parent);
-        }
-        Ok(true)
     }
 
     /// Marks a sealed block as durably written to the object tier.
@@ -475,5 +546,99 @@ impl LogStripe {
             },
             Arc::from(compressed),
         ))
+    }
+}
+
+fn due(config: ObjectTierConfig, force: bool, work: usize, frames: usize, bytes: u64) -> bool {
+    frames != 0
+        && (force
+            || config
+                .log_pack_work_bytes
+                .is_some_and(|limit| work >= limit / 2)
+            || bytes >= config.target_group_payload_bytes
+            || frames >= config.max_blocks_per_group)
+}
+
+pub(crate) struct LogPlan {
+    count: usize,
+    frames: usize,
+    work: usize,
+    pub(crate) bytes: u64,
+    pub(crate) split_bytes: usize,
+}
+
+/// One immutable prefix with exclusive ownership of its catalog transaction.
+pub(crate) struct LogPublication {
+    partition: TopicPartition,
+    tier: TelemetryObjectTier<SharedTelemetryObjectStore>,
+    spool_directory: PathBuf,
+    warm_local_cache_on_publish: bool,
+    control_cache: Arc<SsdObjectCache>,
+    payload_cache: Arc<SsdObjectCache>,
+    grouping: Option<(crate::NativeQueryWorkLimits, usize)>,
+    appends: Arc<Vec<IndexedFrameAppend>>,
+    plan: LogPlan,
+    committed: bool,
+}
+
+impl LogPublication {
+    pub(crate) fn publish(&mut self, spare: impl Fn() -> usize) -> TelemetryResult<usize> {
+        let partition = self.partition;
+        let sources = self.appends.as_slice();
+        let checkpoint = sources[self.plan.count - 1]
+            .next_checkpoint
+            .expect("selected checkpointed append has a next checkpoint");
+        let tier = &mut self.tier;
+        let group_sequence = tier
+            .root()
+            .pages
+            .last()
+            .map_or(0, |page| page.last_group_sequence.saturating_add(1));
+        let group_directory = self.spool_directory.join(format!(
+            "topic-{}-partition-{}/group-{group_sequence:020}",
+            partition.topic_id.get(),
+            partition.partition_id.get()
+        ));
+        let payload_path = group_directory.join("payload.pack");
+        let query_index_path = group_directory.join("query-index.sltqix");
+        let grouping = self.grouping;
+        let blocks = write_tier_ingest_group(sources, &payload_path, &query_index_path, grouping)?;
+        let selected = tier.publish_sealed_group(
+            TierGroupSource {
+                group_sequence,
+                checkpoint: TierCheckpoint {
+                    next_placement_sequence: checkpoint.next_placement_sequence.get(),
+                    next_offset: checkpoint.next_offset.get(),
+                },
+                blocks,
+                artifacts: vec![
+                    TierArtifactSource {
+                        kind: TierArtifactKind::PayloadPack,
+                        name: "payload.pack".into(),
+                        path: payload_path.clone(),
+                    },
+                    TierArtifactSource {
+                        kind: TierArtifactKind::QueryIndex,
+                        name: "query-index.sltqix".into(),
+                        path: query_index_path.clone(),
+                    },
+                ],
+            },
+            None,
+        )?;
+        self.committed = true;
+        if self.warm_local_cache_on_publish
+            && let Some(selected) = selected
+            && let Err(error) = selected.warm(&self.control_cache, &self.payload_cache, spare)
+        {
+            eprintln!("optional cache warming failed for a published log group: {error}");
+        }
+        remove_published_spool_file(&payload_path);
+        remove_published_spool_file(&query_index_path);
+        let _ = fs::remove_dir(&group_directory);
+        if let Some(parent) = group_directory.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+        Ok(1)
     }
 }

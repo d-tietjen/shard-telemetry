@@ -17,6 +17,7 @@ pub(crate) use bounded_index::with_recovery_phase;
 #[cfg(unix)]
 pub(crate) use bounded_index::{EmbeddedIndexFailure, EmbeddedIndexState};
 mod decoder;
+pub(crate) mod pack;
 pub(crate) use bounded_index::{
     EmbeddedIndexDecodeLimits, PreparedEmbeddedFrameIndex, RetainedEmbeddedIndexError,
 };
@@ -50,6 +51,7 @@ pub(crate) fn require_message_payload_consumed(input: &[u8], cursor: usize) -> T
 }
 mod wire;
 use wire::*;
+pub(crate) use wire::{varint_length, write_varint};
 
 use crate::{
     DurableLog, MetadataField, ResourceContext, ScopeContext, SpanId, TelemetryAttribute,
@@ -718,7 +720,7 @@ impl StructuralRecordView for DecodedStructuralRecord {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn typed_metadata_ref<'a>(
+pub(crate) fn typed_metadata_ref<'a>(
     observed_timestamp_unix_nanos: u64,
     body: Option<&'a TelemetryValue>,
     attributes: &'a [TelemetryAttribute],
@@ -735,8 +737,9 @@ fn typed_metadata_ref<'a>(
     let present = observed_timestamp_unix_nanos != 0
         || body.is_some()
         || !attributes.is_empty()
-        || resource != &ResourceContext::default()
-        || scope != &ScopeContext::default()
+        // Borrow the decoder's defaults without allocating or cloning per row.
+        || resource != projected_empty_resource_context().as_ref()
+        || scope != projected_empty_scope_context().as_ref()
         || severity_number != 0
         || !severity_text.is_empty()
         || dropped_attributes_count != 0
@@ -897,6 +900,16 @@ pub(crate) fn decode_embedded_frame_index_section(
 /// The caller supplies the descriptor's partition, shard, and compression
 /// cohort when rebuilding a complete [`DurableLog`].
 pub fn decode_structural_block(encoded: &[u8]) -> TelemetryResult<Vec<DecodedStructuralRecord>> {
+    let mut rows = Vec::new();
+    decode_structural_block_into(encoded, &mut rows)?;
+    Ok(rows)
+}
+
+/// Append one complete block to the owning stripe's reusable row buffer.
+pub(crate) fn decode_structural_block_into(
+    encoded: &[u8],
+    rows: &mut Vec<DecodedStructuralRecord>,
+) -> TelemetryResult<()> {
     if encoded.get(..STRUCTURAL_BLOCK_MAGIC.len()) != Some(STRUCTURAL_BLOCK_MAGIC) {
         return Err(TelemetryError::InvalidBlockEncoding(
             "missing structural block magic",
@@ -942,35 +955,39 @@ pub fn decode_structural_block(encoded: &[u8]) -> TelemetryResult<Vec<DecodedStr
         &messages,
         &fields,
     )?;
-    Ok(offsets
-        .into_iter()
-        .zip(timestamps)
-        .zip(messages)
-        .zip(fields)
-        .zip(typed_metadata)
-        .map(
-            |((((offset, timestamp_unix_nanos), message), fields), metadata)| {
-                DecodedStructuralRecord {
-                    offset,
-                    timestamp_unix_nanos,
-                    message,
-                    fields,
-                    observed_timestamp_unix_nanos: metadata.observed_timestamp_unix_nanos,
-                    body: metadata.body,
-                    attributes: metadata.attributes,
-                    resource: metadata.resource,
-                    scope: metadata.scope,
-                    severity_number: metadata.severity_number,
-                    severity_text: metadata.severity_text,
-                    dropped_attributes_count: metadata.dropped_attributes_count,
-                    flags: metadata.flags,
-                    trace_id: metadata.trace_id,
-                    span_id: metadata.span_id,
-                    event_name: metadata.event_name,
-                }
-            },
-        )
-        .collect())
+    rows.try_reserve_exact(record_count)
+        .map_err(|_| TelemetryError::RecordTooLarge)?;
+    rows.extend(
+        offsets
+            .into_iter()
+            .zip(timestamps)
+            .zip(messages)
+            .zip(fields)
+            .zip(typed_metadata)
+            .map(
+                |((((offset, timestamp_unix_nanos), message), fields), metadata)| {
+                    DecodedStructuralRecord {
+                        offset,
+                        timestamp_unix_nanos,
+                        message,
+                        fields,
+                        observed_timestamp_unix_nanos: metadata.observed_timestamp_unix_nanos,
+                        body: metadata.body,
+                        attributes: metadata.attributes,
+                        resource: metadata.resource,
+                        scope: metadata.scope,
+                        severity_number: metadata.severity_number,
+                        severity_text: metadata.severity_text,
+                        dropped_attributes_count: metadata.dropped_attributes_count,
+                        flags: metadata.flags,
+                        trace_id: metadata.trace_id,
+                        span_id: metadata.span_id,
+                        event_name: metadata.event_name,
+                    }
+                },
+            ),
+    );
+    Ok(())
 }
 
 /// Reconstructs only selected record ordinals from one structural block.

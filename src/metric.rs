@@ -21,9 +21,11 @@ use crate::{
     estimated_telemetry_attribute_bytes,
 };
 
+mod checkpoint;
 mod codec;
 mod query_bounded;
 mod query_helpers;
+pub(crate) use checkpoint::CheckpointPlan;
 mod stripe;
 #[cfg(test)]
 mod tests;

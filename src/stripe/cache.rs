@@ -395,7 +395,7 @@ impl CachedIndexedFrame {
                         )
                 });
         self.structural
-            .len()
+            .capacity()
             .saturating_add(self.embedded_index.cache_bytes())
             .saturating_add(
                 self.attribute_tables
@@ -700,7 +700,15 @@ impl IndexedFrameQueryCache {
         // Hits do not update the eviction order. Maintaining an exact LRU here
         // would make every frame hit scan the order queue; insertion-order
         // eviction keeps the bounded cache out of the query hot path.
-        self.entries.get(&frame_id).cloned()
+        self.entries
+            .get(&frame_id)
+            .or_else(|| {
+                self.borrowed
+                    .iter()
+                    .find(|(id, _)| *id == frame_id)
+                    .map(|(_, frame)| frame)
+            })
+            .cloned()
     }
 
     pub(super) fn insert(&mut self, frame_id: u64, cached: Arc<CachedIndexedFrame>) {

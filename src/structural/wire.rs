@@ -26,7 +26,7 @@ pub(super) fn structural_sections(encoded: &[u8]) -> TelemetryResult<(usize, &[u
 }
 
 #[inline]
-pub(super) fn write_varint(value: u64, encoded: &mut Vec<u8>) {
+pub(crate) fn write_varint(value: u64, encoded: &mut Vec<u8>) {
     if value < 0x80 {
         encoded.push(value as u8);
     } else {
@@ -34,7 +34,7 @@ pub(super) fn write_varint(value: u64, encoded: &mut Vec<u8>) {
     }
 }
 
-pub(super) fn varint_length(mut value: u64) -> usize {
+pub(crate) fn varint_length(mut value: u64) -> usize {
     let mut length = 1usize;
     while value >= 0x80 {
         value >>= 7;

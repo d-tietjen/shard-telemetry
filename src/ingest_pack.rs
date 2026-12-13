@@ -129,32 +129,20 @@ impl StructuralRecordView for IngestRecordView<'_> {
 
     fn structural_log_metadata(&self) -> Option<StructuralLogMetadataRef<'_>> {
         let event = self.event;
-        let present = event.observed_timestamp_unix_nanos != 0
-            || event.body.is_some()
-            || !event.attributes.is_empty()
-            || event.resource.as_ref() != &crate::ResourceContext::default()
-            || event.scope.as_ref() != &crate::ScopeContext::default()
-            || event.severity_number != 0
-            || !event.severity_text.is_empty()
-            || event.dropped_attributes_count != 0
-            || event.flags != 0
-            || event.trace_id.is_some()
-            || event.span_id.is_some()
-            || !event.event_name.is_empty();
-        present.then_some(StructuralLogMetadataRef {
-            observed_timestamp_unix_nanos: event.observed_timestamp_unix_nanos,
-            body: event.body.as_ref(),
-            attributes: &event.attributes,
-            resource: &event.resource,
-            scope: &event.scope,
-            severity_number: event.severity_number,
-            severity_text: &event.severity_text,
-            dropped_attributes_count: event.dropped_attributes_count,
-            flags: event.flags,
-            trace_id: event.trace_id,
-            span_id: event.span_id,
-            event_name: &event.event_name,
-        })
+        crate::structural::typed_metadata_ref(
+            event.observed_timestamp_unix_nanos,
+            event.body.as_ref(),
+            &event.attributes,
+            &event.resource,
+            &event.scope,
+            event.severity_number,
+            &event.severity_text,
+            event.dropped_attributes_count,
+            event.flags,
+            event.trace_id,
+            event.span_id,
+            &event.event_name,
+        )
     }
 }
 
@@ -172,12 +160,20 @@ pub(crate) struct PreparedIngestPack {
 pub(crate) struct IndexedIngestFrame {
     pub(crate) frame_id: u64,
     pub(crate) cohort: CompressionCohortId,
-    pub(crate) record_count: u32,
     pub(crate) structural_bytes: usize,
     pub(crate) min_timestamp_unix_nanos: u64,
     pub(crate) max_timestamp_unix_nanos: u64,
     pub(crate) compressed: Bytes,
+    pub(crate) templates: Option<Arc<crate::structural::pack::Templates>>,
     pub(crate) index: Arc<EmbeddedFrameIndex>,
+}
+
+impl IndexedIngestFrame {
+    // The verified index owns the count. Keeping a second copy would grow
+    // the WAL admission charge even when no pack dictionary is attached.
+    pub(crate) fn record_count(&self) -> u32 {
+        self.index.record_count()
+    }
 }
 
 #[cfg(test)]
@@ -276,6 +272,29 @@ fn prepare_grouped_ingest_pack<R: StructuralRecordView>(
     })
 }
 
+pub(crate) fn compress_structural_into(
+    structural: &[u8],
+    out: &mut Vec<u8>,
+) -> TelemetryResult<()> {
+    out.clear();
+    out.try_reserve_exact(zstd::zstd_safe::compress_bound(structural.len()))
+        .map_err(|_| TelemetryError::RecordTooLarge)?;
+    INGEST_COMPRESSOR.with_borrow_mut(|compressor| {
+        compressor
+            .compress_to_buffer(structural, out)
+            .map(|_| ())
+            .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))
+    })
+}
+
+pub(crate) fn compress_structural(structural: &[u8]) -> TelemetryResult<Vec<u8>> {
+    INGEST_COMPRESSOR.with_borrow_mut(|compressor| {
+        compressor
+            .compress(structural)
+            .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))
+    })
+}
+
 fn append_ingest_group<R: StructuralRecordView>(
     encoded: &mut Vec<u8>,
     transient_context: &mut Vec<u8>,
@@ -288,11 +307,7 @@ fn append_ingest_group<R: StructuralRecordView>(
     if structural.len() > MAX_INGEST_STRUCTURAL_BYTES {
         return Err(TelemetryError::RecordTooLarge);
     }
-    let compressed = INGEST_COMPRESSOR.with_borrow_mut(|compressor| {
-        compressor
-            .compress(&structural)
-            .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))
-    })?;
+    let compressed = compress_structural(&structural)?;
     transient_context.extend_from_slice(&cohort.get().to_le_bytes());
     transient_context.extend_from_slice(
         &u32::try_from(records.len())
@@ -347,27 +362,76 @@ pub(crate) fn validate_ingest_pack(
     payload: &[u8],
     expected_record_count: u32,
 ) -> TelemetryResult<()> {
-    validate_ingest_pack_with_work_limits(payload, expected_record_count, None)
+    validate_publishable_ingest_pack(payload, expected_record_count, None, None, 0, 0)
 }
 
-pub(crate) fn validate_ingest_pack_with_work_limits(
+/// Declared charge for the input, the decoded index, seal scratch and
+/// descriptors. Compute it from durable lengths, including on replay, before
+/// materializing a second representation. Structural bytes include the index.
+pub(crate) fn log_append_work(
+    tenant: usize,
+    frames: usize,
+    payload: usize,
+    structural: usize,
+) -> usize {
+    tenant
+        .saturating_mul(2)
+        .saturating_add(std::mem::size_of::<crate::stripe::IndexedFrameAppend>() * 2)
+        .saturating_add(frames.saturating_mul(
+            INGEST_GROUP_HEADER_BYTES
+                + std::mem::size_of::<IndexedIngestFrame>()
+                + std::mem::size_of::<crate::TierBlockEntry>()
+                + std::mem::size_of::<EmbeddedFrameIndex>(),
+        ))
+        .saturating_add(payload)
+        .saturating_add(structural.saturating_mul(3))
+}
+
+/// The WAL cannot split a single append at a frame boundary after admission.
+pub(crate) fn validate_publishable_ingest_pack(
     payload: &[u8],
     expected_record_count: u32,
     limits: Option<crate::NativeQueryWorkLimits>,
+    tier: Option<crate::ObjectTierConfig>,
+    tenant_bytes: usize,
+    pending_work: usize,
 ) -> TelemetryResult<()> {
     if let Some(limits) = limits {
         limits.encoded(payload.len())?;
         limits.rows(expected_record_count as usize)?;
     }
     let mut cursor = IngestPackCursor::new(payload, expected_record_count)?;
+    let headers = INGEST_PACK_HEADER_BYTES + cursor.group_count * INGEST_GROUP_HEADER_BYTES;
+    let compressed = payload.len().saturating_sub(headers);
+    if let Some(tier) = tier
+        && (cursor.group_count > tier.max_blocks_per_group
+            || compressed as u64 > tier.max_group_payload_bytes)
+    {
+        return Err(TelemetryError::InvalidConfig(
+            "one log append exceeds the object-tier group limit",
+        ));
+    }
     let mut structural_bytes = 0_usize;
     for _ in 0..cursor.group_count {
         let group = cursor.next_group()?;
+        structural_bytes = structural_bytes.saturating_add(group.structural_bytes);
         if let Some(limits) = limits {
-            structural_bytes = structural_bytes.saturating_add(group.structural_bytes);
             limits.metric_values(structural_bytes)?;
         }
         validate_group(&group)?;
+    }
+    if let Some(cap) = tier.and_then(|tier| tier.log_pack_work_bytes) {
+        let work = log_append_work(
+            tenant_bytes,
+            cursor.group_count,
+            compressed,
+            structural_bytes,
+        );
+        if work > cap / 2 || work > cap.saturating_sub(pending_work) {
+            return Err(TelemetryError::InvalidConfig(
+                "pending appends exceed the log pack work allowance",
+            ));
+        }
     }
     cursor.finish()
 }
@@ -516,11 +580,11 @@ fn decode_indexed_ingest_frames_inner(
         frames.push(IndexedIngestFrame {
             frame_id: 0,
             cohort: group.cohort,
-            record_count: index.record_count(),
             structural_bytes: group.structural_bytes,
             min_timestamp_unix_nanos: group.min_timestamp_unix_nanos,
             max_timestamp_unix_nanos: group.max_timestamp_unix_nanos,
             compressed: payload.slice(group.compressed_range),
+            templates: None,
             index: Arc::new(index),
         });
     }
@@ -540,19 +604,36 @@ pub(crate) fn decode_indexed_ingest_records(
     decode_structural_records(&structural, record_ordinals)
 }
 
-pub(crate) fn decompress_indexed_ingest_frame(
+/// Reuse the scan's single structural scratch allocation across object ranges.
+pub(crate) fn decompress_scan_frame(
     frame: &IndexedIngestFrame,
-) -> TelemetryResult<Vec<u8>> {
-    let structural = INGEST_DECOMPRESSOR.with_borrow_mut(|decompressor| {
+    structural: &mut Vec<u8>,
+) -> TelemetryResult<()> {
+    structural.clear();
+    structural
+        .try_reserve_exact(frame.structural_bytes)
+        .map_err(|_| TelemetryError::RecordTooLarge)?;
+    INGEST_DECOMPRESSOR.with_borrow_mut(|decompressor| {
         decompressor
-            .decompress(&frame.compressed, frame.structural_bytes)
+            .decompress_to_buffer(&frame.compressed, &mut *structural)
             .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))
     })?;
+    if frame.templates.is_some() {
+        crate::structural::pack::restore(frame, structural)?;
+    }
     if structural.len() != frame.structural_bytes {
         return Err(TelemetryError::InvalidBlockEncoding(
             "compressed ingest structural length mismatch",
         ));
     }
+    Ok(())
+}
+
+pub(crate) fn decompress_indexed_ingest_frame(
+    frame: &IndexedIngestFrame,
+) -> TelemetryResult<Vec<u8>> {
+    let mut structural = Vec::new();
+    decompress_scan_frame(frame, &mut structural)?;
     Ok(structural)
 }
 
@@ -857,7 +938,7 @@ mod tests {
         for (validated, fast) in live.iter().zip(&live_after_validation) {
             assert_eq!(validated.frame_id, fast.frame_id);
             assert_eq!(validated.cohort, fast.cohort);
-            assert_eq!(validated.record_count, fast.record_count);
+            assert_eq!(validated.record_count(), fast.record_count());
             assert_eq!(validated.structural_bytes, fast.structural_bytes);
             assert_eq!(
                 validated.min_timestamp_unix_nanos,
@@ -880,7 +961,7 @@ mod tests {
             let candidates = live.index.term_candidate_ordinals("completed");
             let decoded = decode_indexed_ingest_records(live, &candidates)
                 .expect("static term candidates selectively decode");
-            assert_eq!(decoded.len(), live.record_count as usize);
+            assert_eq!(decoded.len(), live.record_count() as usize);
             let api_candidates = live.index.field_candidate_ordinals("service", "api");
             let api = decode_indexed_ingest_records(live, &api_candidates)
                 .expect("field candidates selectively decode");

@@ -1,6 +1,12 @@
 use super::*;
 
 impl EmbeddedTelemetryRuntime {
+    /// Returns S3 queue occupancy and high-water marks across every shard.
+    #[must_use]
+    pub fn publication_stats(&self) -> Option<crate::PublicationStats> {
+        self.store.publication_stats()
+    }
+
     /// Returns the common logical signal partition count used for local routing.
     #[must_use]
     pub fn telemetry_partition_count(&self) -> u32 {
@@ -21,13 +27,17 @@ impl EmbeddedTelemetryRuntime {
         let data_directory = config.store.data_directory.clone();
         let max_ssd_bytes = config.max_ssd_bytes;
         let max_lifetime_rollup_bytes = config.local_limits.max_lifetime_rollup_bytes;
+        let catalog = config.memory_plan()?.map_or(0, |plan| plan.catalog);
+        let store = DurableTelemetryStore::open_configured(
+            config.store,
+            config.object_tier,
+            config.local_limits,
+            s3_publication_limits,
+            (catalog != 0).then(|| usize_from_u64(catalog)),
+            config.memory_profile != EmbeddedMemoryProfile::Writer,
+        )?;
         let runtime = Self {
-            store: Arc::new(DurableTelemetryStore::open_with_storage_limits(
-                config.store,
-                config.object_tier,
-                config.local_limits,
-                s3_publication_limits,
-            )?),
+            store: Arc::new(store),
             data_directory,
             max_ssd_bytes,
             max_lifetime_rollup_bytes,
@@ -288,6 +298,17 @@ impl EmbeddedTelemetryRuntime {
     ) -> Result<NativeTelemetryAppendAck, LokiApiError> {
         let _lease = self.begin_ingest()?;
         self.store.append_metric_points(points, wait_for_index)
+    }
+
+    #[cfg(feature = "fast-telemetry")]
+    pub(crate) fn append_metric_snapshot(
+        &self,
+        partitions: Vec<crate::NativePartitionAppend>,
+        wait_for_index: bool,
+    ) -> Result<NativeTelemetryAppendAck, LokiApiError> {
+        let _lease = self.begin_ingest()?;
+        self.store
+            .append_prepared_telemetry_partitions(partitions, wait_for_index)
     }
 
     /// Flushes pending local blocks and reclaims complete WAL/object groups

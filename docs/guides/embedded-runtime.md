@@ -58,6 +58,22 @@ allocated directory bytes, rollup bytes and series, WAL payload bytes, index
 backlog, retention failures, quota headroom, and the last successful
 maintenance time.
 
+### Snapshot sizing
+
+Keep the exporter on a background thread. Applications still update their
+original fast-telemetry handles. The exporter refreshes its scope list when
+the registry grows and checks each descriptor against the current scope,
+label names and values, instrument kind, unit and help text before reuse.
+Concurrent export attempts return a report with `skipped_busy`.
+
+Set `with_max_points_per_export` to bound a single visit and `with_max_series` to
+bound distinct identities over the exporter's lifetime. A rejected series
+does not build its histogram buckets. The exporter keeps its typed vector
+capacity and descriptors for the next snapshot, and clears sampled values on
+success and error. A subsequent export reads fresh cumulative values. Use the
+same explicit timestamp only when retrying the same observation. Budget the
+host registry, exporter and labels separately from the embedded store.
+
 ## Retention and correlation
 
 The durable store preserves separate log, trace, and raw metric retention
@@ -87,12 +103,87 @@ and decoding work for lower retained memory. Stores without a RAM budget keep
 the default navigation policy; `DurableTelemetryLimits.correlations` can select
 an explicit policy or disable navigation independently.
 
+## Embedded memory profiles
+
+Choose the eviction destination and partition counts first. For an embedded
+device sending data to S3, use `config.with_memory_profile(EmbeddedMemoryProfile::Writer, 256 << 20)`.
+For a service that primarily reads the archive, choose `EmbeddedMemoryProfile::Reader`.
+Call `config.memory_plan()?` before opening to inspect the aggregate byte limits.
+Both profiles keep separate write capacity when queries reach their limits.
+
+| Component | Writer | Reader |
+| --- | ---: | ---: |
+| S3 buffers, when enabled | 1/5 of total | 1/12 of total |
+| Catalog recovery and publication | 1/8 after S3 | 1/4 after S3 |
+| Write queues | 1/12 of store | 1/24 of store |
+| Three query work areas together | 1/8 of store | 1/4 of store |
+| Signal heads | 3/4 of remaining component budget | 1/2 of remaining component budget |
+
+S3 requires at least one 24 MiB window. A retry that shares a request body
+keeps its original charge until the final owner drops the bytes. The store
+allowance is what remains after publication and catalog reservations. The
+component budget also excludes the queues, native resident data, append
+scratch and query work. Dictionaries and caches use the remaining space.
+The plan measures declared engine charges. Keep separate process headroom
+for the allocator, thread stacks, transport internals and caller-owned data.
+The default `Balanced` profile retains the prior split and leaves startup
+sizing to the host.
+
+## Log publication
+
+The shard owner seals a complete append prefix at the byte target, at
+the frame limit, or when the next append would exceed either hard limit.
+An append that cannot fit by itself fails before the WAL write. Profiled
+stores also reserve half of each partition's log work allowance for incoming
+data. The charge covers encoded bytes, structural data, index work and
+descriptors. The other half triggers publication as it fills.
+If the unpublished recovery journal exceeds a newly reduced work limit,
+opening the store fails before decoding the next frame. Reopen with the
+previous allowance and drain the store before reducing the limit.
+
+`ObjectTierConfig::log_seal_interval` defaults to 30 seconds. The first pending
+append sets a deadline. Later traffic cannot extend it. The owner checks
+deadlines between commands and wakes when idle. An active storage operation
+can delay a seal. A failed timed publication retains the pending prefix and
+schedules a retry after one second. Explicit flush and runtime drain also
+seal partial packs. Indexed acknowledgement retains its original meaning.
+Use a successful drain to confirm publication of the tail before shutdown.
+
+### Small log appends
+
+An owner with bounded append and query work can combine consecutive small
+appends into one existing structural frame at publication. Each run stays in
+one partition and tenant and requires one cohort, matching resource, scope
+and field shape, and contiguous offsets. It stops at a gap, a mixed append,
+a changed schema or a work limit. The maximum candidate has 256 rows and
+64 KiB of structural input. Original WAL offsets and the selected checkpoint
+remain unchanged. The owner retains the source frames until publication
+succeeds and keeps the old representation if recompression cannot shrink
+the payload. This trades extra encoding work on fragmented writes for fewer
+stored frames. Large source frames keep their original boundaries.
+
+### Upgrading readers and writers
+
+Install 0.7.0 or later on every reader and recovery host before upgrading
+an embedded writer to 0.7.0. The writer publishes [compact group manifests](../architecture/tiered-storage.md#compact-group-manifests)
+for all signals. Readers can open earlier JSON groups in the same catalog.
+
+Since 0.6.0, bounded owners can share log template literals across frames
+in the existing query index. New readers handle both `SLTQIX1` and `SLTQIX2`,
+including a mix of packed and original frames after restart. The WAL,
+acknowledgement boundary and object count are unchanged.
+
+A pre-0.6.0 reader cannot open a pack that uses the new index. Keep a
+compatible reader for any prefix containing these packs. To roll back
+every component, restore a pre-upgrade snapshot into a separate prefix
+and reconcile subsequent writes first. See the [format and limits](../architecture/compression.md#pack-local-log-templates).
+
 ## Query work limits
 
 RAM-budget mode also supplies `DurableTelemetryLimits.native_query_work`.
 Its `NativeQueryWorkLimits` declare per-owner ceilings for encoded blocks,
 decoded sidecar/variable-value bytes and rows, control objects, distinct winners, and cumulative
-winner materialization. Each byte fragment is derived from one sixteenth of
+winner materialization. By default each byte fragment is derived from one sixteenth of
 the store's RAM allowance divided across configured physical owner stripes; adding
 logical partitions does not multiply that allowance. Cache chunks/read bounds
 follow these ceilings. Cold native queries visit one catalog page, manifest and
@@ -129,9 +220,57 @@ storage. Configurations that omit the RAM budget preserve their existing
 journal-only or memory-only choices.
 
 With an S3 tier, `with_max_ram_bytes` first reserves publication capacity for
-at least one multipart window. The remaining allowance determines the store's
+at least one 24 MiB worker window. The remaining allowance determines the store's
 resident, append, and query limits. An embedded runtime refuses a budget that
 cannot fund both publication and local storage before opening the store.
+
+## Background S3 publication
+
+An embedded S3 writer sends sealed groups to one pool shared by every shard.
+The uploader builds log packs and stages immutable files. While a file is
+in flight the stripe can answer queries from the previous catalog and the
+same resident bytes. Other partitions can make progress. The stripe installs
+each new catalog root before releasing its resident prefix. Only one job
+per partition can be outstanding on that stripe. Embedded S3 writers default
+to at least three durable sink dispatchers so a single shard can serve
+independent signals. Partitions routed through the same dispatcher still
+serialize. An explicit dispatcher count takes precedence.
+
+With a RAM limit, the pool uses the existing S3 reservation. Half pays for
+request bodies, one quarter for handoff bookkeeping and metric checkpoints,
+and one quarter for packing scratch. Each worker gets one transfer lane and
+one share of the scratch space. The worker count is limited by 24 MiB per
+worker, the partition count across signals and a ceiling of 16. Without a
+RAM limit the runtime defaults to 64 MiB per physical shard for up to four
+workers. The host must still budget for the rest of the process.
+
+- The shared queue admits up to two jobs per worker, including running jobs
+  and completions waiting for their owner. Payloads stay charged to resident
+  storage. A second cap limits the bytes referenced by those jobs to the
+  larger of the maximum group size and half the S3 reservation.
+- A file fitting its transfer lane (up to 56 MiB) uses one create-only PUT.
+  Larger files use 8 MiB parts and a short final part. A worker waits for
+  the provider to release the part, including retry handles, before reusing
+  its buffer. A partially failed attempt retains the indexed boundary.
+- When capacity runs out the sink returns backpressure. The durable source
+  retains the pending transaction. Once storage recovers the sink retries
+  the same boundary without indexing it twice. A quiet log partition retries
+  its timed seal after one second. If a response is lost after catalog
+  selection, the retry confirms the original group before retiring its
+  rows. Later appends stay separate. Cleanup failures after selection
+  leave exact object keys for the next cleanup pass.
+- The owner snapshots metric accumulators as part of sealing. Beyond
+  1,024 series per partition it uses a spool file and sorts at most
+  16,384 series keys at a time. The extra scans and local file I/O trade
+  CPU time for bounded snapshot memory. The restart budget and index
+  size limits still apply.
+
+A successful local WAL append can precede remote visibility. A caller using
+`wait_for_index` also waits for any publication triggered by that boundary.
+Small partial groups can still be resident. Use `drain()` for a confirmed
+flush of the tail. `runtime.publication_stats()` returns the current and peak
+job count, referenced payload bytes, handoff charges, backpressure count,
+published groups and failed attempts. A local-only store returns `None`.
 
 ## S3 request limits
 
@@ -184,10 +323,16 @@ transport adapters must also enforce their own complete encoded-frame ceiling.
 
 ## Offload and rollups
 
-Use `EmbeddedEvictionPolicy::OffloadToS3` instead of `Delete` to preserve full
-raw history. Publication is write-through: a group becomes authoritative in a
-dedicated S3 prefix before its payload and index are admitted to the bounded
-local SSD cache. Do not reuse the central server's catalog prefix.
+Use `EmbeddedEvictionPolicy::OffloadToS3` to preserve full raw history.
+Give each writer its own S3 catalog prefix. A group becomes authoritative
+when the writer confirms its catalog selection. Cache fills never trigger a
+remote read or change the outcome of that commit.
+
+The Writer memory profile skips optional SSD warming. Reader and Balanced
+profiles can reuse the encoded page, manifest and verified local staging
+files when space and uploader time permit. A queued export takes precedence.
+A skipped fill means the first query may read S3. See the
+[SSD cache guide](../architecture/tiered-storage.md#ssd-tier) for limits.
 
 `query_lifetime_metric_rollups` returns a crash-safe, bounded-cardinality local
 summary without reading S3 or expired raw records. Monotonic cumulative

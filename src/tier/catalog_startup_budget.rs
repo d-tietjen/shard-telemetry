@@ -169,7 +169,11 @@ pub(super) fn metric_accumulator_charge(state: &[u8]) -> TelemetryResult<Recover
             ));
         }
     };
-    if count >= state.len() {
+    metric_shape_charge(count, state.len())
+}
+
+pub(super) fn metric_shape_charge(count: usize, bytes: usize) -> TelemetryResult<RecoveryCharge> {
+    if count >= bytes {
         return Err(TelemetryError::CorruptTier(
             "invalid metric recovery array length".into(),
         ));
@@ -178,11 +182,9 @@ pub(super) fn metric_accumulator_charge(state: &[u8]) -> TelemetryResult<Recover
     let retained = count.saturating_mul(4 * (entry + size_of::<crate::SeriesFingerprint>() + 1));
     Ok(RecoveryCharge {
         retained,
-        scratch: retained
-            .saturating_add(state.len())
-            .saturating_add(allocation::<crate::SeriesAccumulatorCheckpoint>(
-                CountedArray(count),
-            )),
+        scratch: retained.saturating_add(bytes).saturating_add(allocation::<
+            crate::SeriesAccumulatorCheckpoint,
+        >(CountedArray(count))),
     })
 }
 

@@ -529,12 +529,13 @@ impl TraceStripe {
         Ok(block)
     }
 
-    pub(crate) fn pending_partition(&self, partition: TopicPartition) -> Vec<SignalTierPayload> {
+    pub(crate) fn pending_partition(
+        &self,
+        partition: TopicPartition,
+    ) -> impl Iterator<Item = &SignalTierPayload> {
         self.pending_blocks
             .iter()
-            .filter(|payload| payload.topic_partition == partition)
-            .cloned()
-            .collect()
+            .filter(move |payload| payload.topic_partition == partition)
     }
 
     pub(crate) fn release_published_blocks(&mut self, resident_ids: &[u64]) {

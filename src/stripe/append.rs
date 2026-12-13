@@ -313,6 +313,27 @@ impl LogStripe {
             .indexed_frame_partitions
             .entry(topic_partition)
             .or_default();
+        if partition.sealed.is_some() {
+            return Err(TelemetryError::ObjectStoreUnavailable(
+                "partition publication in progress".into(),
+            ));
+        }
+        if let Some(tier) = &mut self.tier
+            && next_checkpoint.is_some()
+            && tier.tiers.contains_key(&topic_partition)
+        {
+            if partition.seal_at.is_none() {
+                let deadline = std::time::Instant::now()
+                    .checked_add(tier.config.log_seal_interval)
+                    .ok_or(TelemetryError::InvalidConfig("log seal deadline overflow"))?;
+                tier.deadlines.insert((deadline, topic_partition));
+                partition.seal_at = Some(deadline);
+            }
+            let (compressed, work) = super::object_tier::append_sizes(&tenant, &frames);
+            partition.pending_frames = partition.pending_frames.saturating_add(frames.len());
+            partition.pending_bytes = partition.pending_bytes.saturating_add(compressed);
+            partition.pending_work = partition.pending_work.saturating_add(work);
+        }
         partition.appends.push(IndexedFrameAppend {
             tenant,
             first_offset,

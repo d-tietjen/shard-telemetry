@@ -691,85 +691,117 @@ impl LokiStore for DurableTelemetryStore {
         } else {
             self.tenant_partitions(&request.tenant)?
         };
-        for partition in partitions {
-            let mut next_offset = None;
-            loop {
-                let page_limit = if request.order.is_some() {
-                    8_192
+        // Freeze all partition frontiers before emitting a row. No stripe
+        // worker waits for Arrow serialization or downstream backpressure.
+        let project_only = delete_filter.is_empty()
+            && request.trace_id.is_none()
+            && request.span_id.is_none()
+            && request.series_id.is_none()
+            && request.name.is_none()
+            && request.labels.is_empty()
+            && request.metadata.is_empty()
+            && request.attributes.is_empty()
+            && request.resource_attributes.is_empty()
+            && request.scope_attributes.is_empty()
+            && request.terms.is_empty()
+            && request.message_tokens.is_empty()
+            && request.case_insensitive_message_tokens.is_empty()
+            && request.predicate == LogPredicate::MatchAll;
+        self.service
+            .admit_log_snapshots(partitions.len())
+            .map_err(|error| LokiApiError::too_many_requests(error.to_string()))?;
+        let scans = partitions
+            .into_iter()
+            .map(|partition| {
+                self.service
+                    .log_scan(partition)
+                    .map(|scan| (partition, scan))
+                    .map_err(|e| LokiApiError::internal(e.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let response_limit = crate::production::ReadAdmission::current()
+            .map_or(usize::MAX, |read| read.reserved_bytes() / 4);
+        let mut rows = Vec::new();
+        for (partition, scan) in scans {
+            let mut query =
+                LogQuery::new(partition).with_field(TENANT_FIELD, request.tenant.as_ref());
+            query.start_timestamp_unix_nanos = request.start_timestamp_unix_nanos;
+            query.end_timestamp_unix_nanos = request.end_timestamp_unix_nanos;
+            query = apply_analytics_log_filters(query, request);
+            let (max_rows, max_bytes) = scan.batch_limits();
+            let max_rows = max_rows.min(crate::analytics::DEFAULT_SCAN_BATCH_ROWS);
+            let max_bytes = max_bytes.min(response_limit);
+            let mut batch_bytes = 0usize;
+            let mut consume = |matched: LogMatch| -> Result<bool, LokiApiError> {
+                let row = if project_only {
+                    crate::analytics::projected_log_row(
+                        &request.tenant,
+                        &matched.record,
+                        &request.columns,
+                    )?
+                } else if delete_filter.is_empty() {
+                    analytics_row_from_match(&request.tenant, matched)?
                 } else {
-                    8_192usize.min(limit.saturating_sub(emitted))
-                };
-                if page_limit == 0 {
-                    return Ok(());
-                }
-                let mut query = LogQuery::new(partition)
-                    .with_limit(page_limit)
-                    .with_field(TENANT_FIELD, request.tenant.as_ref());
-                query.start_offset = next_offset.map(LogicalOffset::new);
-                query.start_timestamp_unix_nanos =
-                    self.retained_query_start(request.start_timestamp_unix_nanos);
-                query.end_timestamp_unix_nanos = request.end_timestamp_unix_nanos;
-                query = apply_analytics_log_filters(query, request);
-                let matches = if let Some(shard_id) = self.standalone_owner_shard(partition) {
-                    self.service
-                        .query_partition_projected_on_shard_with_fields(
-                            shard_id,
-                            &query,
-                            post_filter_include_typed_metadata,
-                            post_filter_include_fields,
-                        )
-                        .map_err(|error| LokiApiError::internal(error.to_string()))?
-                } else {
-                    self.service
-                        .query_partitions_projected_with_fields(
-                            std::slice::from_ref(&query),
-                            post_filter_include_typed_metadata,
-                            post_filter_include_fields,
-                        )
-                        .map_err(|error| LokiApiError::internal(error.to_string()))?
-                };
-                if matches.is_empty() {
-                    break;
-                }
-                let returned = matches.len();
-                let final_offset = matches
-                    .last()
-                    .expect("non-empty page")
-                    .record
-                    .record_ref
-                    .offset
-                    .get();
-                let mut rows = Vec::new();
-                for matched in matches {
-                    let row = if delete_filter.is_empty() {
-                        analytics_row_from_match(&request.tenant, matched)?
-                    } else {
-                        let (row, entry) = analytics_row_and_entry(&request.tenant, matched)?;
-                        if delete_filter.matches(&entry) {
-                            continue;
-                        }
-                        row
-                    };
-                    if !crate::analytics::row_matches(&row, request) {
-                        continue;
+                    let (row, entry) = analytics_row_and_entry(&request.tenant, matched)?;
+                    if delete_filter.matches(&entry) {
+                        return Ok(true);
                     }
-                    if let Some(ordered_rows) = &mut ordered_rows {
-                        ordered_rows.offer(row)?;
-                    } else {
-                        rows.push(row);
-                    }
+                    row
+                };
+                if !project_only && !crate::analytics::row_matches(&row, request) {
+                    return Ok(true);
                 }
-                if !rows.is_empty() {
+                if let Some(ordered_rows) = &mut ordered_rows {
+                    ordered_rows.offer(row)?;
+                    return Ok(true);
+                }
+                let charge = ordered_rows::ordered_log_row_bytes(&row);
+                if charge > max_bytes {
+                    return Err(LokiApiError::too_many_requests(
+                        "log row exceeds the read allowance",
+                    ));
+                }
+                if batch_bytes.saturating_add(charge) > max_bytes {
                     emit(&rows)?;
-                    emitted = emitted.saturating_add(rows.len());
+                    rows.clear();
+                    batch_bytes = 0;
                 }
-                if (request.order.is_none() && emitted == limit) || returned < page_limit {
-                    break;
+                batch_bytes += charge;
+                rows.push(row);
+                emitted += 1;
+                if rows.len() == max_rows || emitted == limit {
+                    emit(&rows)?;
+                    rows.clear();
+                    batch_bytes = 0;
                 }
-                let Some(start) = final_offset.checked_add(1) else {
-                    break;
-                };
-                next_offset = Some(start);
+                Ok(emitted < limit)
+            };
+            let mut stopped = None;
+            let result = scan.visit(
+                &query,
+                post_filter_include_typed_metadata,
+                post_filter_include_fields || !delete_filter.is_empty(),
+                &mut |matched| {
+                    match consume(matched) {
+                        Ok(true) => Ok(()),
+                        outcome => {
+                            // Short-circuit the fallible object visitor, then
+                            // preserve the consumer's original status below.
+                            stopped = Some(outcome.map(|_| ()));
+                            Err(crate::TelemetryError::InvalidQuery(
+                                "scan consumer finished".into(),
+                            ))
+                        }
+                    }
+                },
+            );
+            if let Some(outcome) = stopped {
+                return outcome;
+            }
+            result.map_err(|error| LokiApiError::internal(error.to_string()))?;
+            if !rows.is_empty() {
+                emit(&rows)?;
+                rows.clear();
             }
         }
         if let Some(ordered_rows) = ordered_rows {

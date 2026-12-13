@@ -3,13 +3,16 @@ use std::time::Instant;
 
 use crate::production::ReadAdmission;
 
+use super::compact_manifest::{Body, CompactGroup};
 use super::legacy_catalog::LegacyQueryManifest;
 use super::legacy_control::{LegacyControlLimits, VerifiedLegacyControl};
 use super::*;
 
 pub(crate) enum QueryGroupLayout<'a, S> {
     Cached(Arc<TierGroupManifest>),
+    Prepared(Arc<compact_manifest::Prepared>),
     Legacy(LegacyQueryManifest<'a, S>),
+    Compact(CompactGroup<'a, S>),
 }
 
 impl<S: TelemetryObjectStore> QueryGroupLayout<'_, S> {
@@ -17,6 +20,8 @@ impl<S: TelemetryObjectStore> QueryGroupLayout<'_, S> {
         match self {
             Self::Cached(manifest) => &manifest.artifacts,
             Self::Legacy(manifest) => &manifest.artifacts,
+            Self::Compact(group) => group.artifacts(),
+            Self::Prepared(group) => group.artifacts(),
         }
     }
 
@@ -30,6 +35,8 @@ impl<S: TelemetryObjectStore> QueryGroupLayout<'_, S> {
                 .iter()
                 .try_for_each(|block| visit(&manifest.artifacts, block)),
             Self::Legacy(manifest) => manifest.visit_blocks(visit),
+            Self::Compact(group) => group.visit(visit),
+            Self::Prepared(group) => group.visit(visit),
         }
     }
 }
@@ -91,12 +98,53 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             if let Some(bytes) = legacy_control_bytes {
                 work.max_control_object_bytes = work.max_control_object_bytes.min(bytes);
             }
-            return self
-                .open_legacy_query_manifest(group, work, deadline)
-                .map(QueryGroupLayout::Legacy);
+            return self.open_large_query_manifest(group, work, deadline);
         }
         if let Some(work) = work {
             work.control(group.manifest_bytes)?;
+        }
+        if group.has_compact_manifest() {
+            group.validate()?;
+            let limit = usize::try_from(self.config.max_control_object_bytes).unwrap_or(usize::MAX);
+            let limit = work.map_or(limit, |w| limit.min(w.max_control_object_bytes));
+            if group.manifest_bytes > limit as u64 {
+                return Err(TelemetryError::InvalidQuery(
+                    "compact group exceeds control limit".into(),
+                ));
+            }
+            if cache.config.parsed_memory_bytes > 0
+                && let Some(layout) = cache.compact_layout_hit(group, self, limit)?
+            {
+                return Ok(layout);
+            }
+            let (body, reused) = if group.manifest_bytes > cache.max_read_bytes() {
+                (
+                    Body::Owned(self.store.get(&group.manifest_key, group.manifest_bytes)?),
+                    false,
+                )
+            } else {
+                self.manifest_range(group, cache)?
+            };
+            // Only a repeat scan of a RAM-resident manifest may promote it.
+            // Neither a streaming scan nor an SSD miss should pollute this cache.
+            if reused
+                && cache.config.parsed_memory_bytes > 0
+                && let Some(prepared) = compact_manifest::Prepared::build(
+                    self,
+                    group,
+                    body.local()?,
+                    limit,
+                    cache.config.parsed_memory_bytes,
+                )?
+            {
+                cache.admit_parsed_control(
+                    group.manifest_key.clone(),
+                    ParsedControlObject::Prepared(Arc::clone(&prepared)),
+                    group.manifest_bytes,
+                )?;
+                return Ok(QueryGroupLayout::Prepared(prepared));
+            }
+            return CompactGroup::open(self, group, body, limit).map(QueryGroupLayout::Compact);
         }
         self.load_group_cached(group, cache)
             .map(QueryGroupLayout::Cached)
@@ -378,30 +426,56 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         cache: &SsdObjectCache,
     ) -> TelemetryResult<Arc<TierGroupManifest>> {
         entry.validate()?;
+        if entry.manifest_bytes > self.config.max_control_object_bytes {
+            return Err(TelemetryError::InvalidQuery(
+                "manifest exceeds tier control allowance".into(),
+            ));
+        }
         if entry.manifest_bytes > cache.max_read_bytes() {
             return self.load_group(entry).map(Arc::new);
         }
-        if let Some(manifest) = cache.parsed_manifest_hit(&entry.manifest_key)? {
+        if let Some(manifest) = cache.parsed_manifest_hit(entry, self)? {
             return Ok(manifest);
         }
+        let (bytes, _) = self.manifest_range(entry, cache)?;
+        let manifest = Arc::new(self.decode_group(entry, bytes.local()?)?);
+        if cache.config.parsed_memory_bytes > 0 {
+            let binding = if entry.has_compact_manifest() {
+                Some(Box::new(compact_manifest::Binding::checked(
+                    entry,
+                    bytes.local()?,
+                )?))
+            } else {
+                None
+            };
+            cache.admit_parsed_control(
+                entry.manifest_key.clone(),
+                ParsedControlObject::GroupManifest(Arc::clone(&manifest), binding),
+                entry.manifest_bytes,
+            )?;
+        }
+        Ok(manifest)
+    }
+
+    fn manifest_range(
+        &self,
+        entry: &CatalogGroupEntry,
+        cache: &SsdObjectCache,
+    ) -> TelemetryResult<(Body<'_, S>, bool)> {
         let metadata = ObjectMetadata {
             bytes: entry.manifest_bytes,
             version_token: entry.manifest_checksum.clone(),
             content_digest: entry.manifest_checksum.clone(),
         };
-        let bytes = cache.read_range_with_metadata(
-            &self.store,
-            &entry.manifest_key,
-            &metadata,
-            0..entry.manifest_bytes,
-        )?;
-        let manifest = Arc::new(self.decode_group(entry, &bytes)?);
-        cache.admit_parsed_control(
-            entry.manifest_key.clone(),
-            ParsedControlObject::GroupManifest(Arc::clone(&manifest)),
-            entry.manifest_bytes,
-        )?;
-        Ok(manifest)
+        let range = 0..entry.manifest_bytes;
+        if entry.manifest_bytes <= cache.config.chunk_bytes {
+            let (bytes, reused) =
+                cache.shared_chunk_status(&self.store, &entry.manifest_key, &metadata, range)?;
+            return Ok((Body::Cached(bytes), reused));
+        }
+        cache
+            .read_range_with_metadata(&self.store, &entry.manifest_key, &metadata, range)
+            .map(|bytes| (Body::Owned(bytes), false))
     }
 
     /// Reads and verifies a complete immutable artifact on demand.
@@ -526,6 +600,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             &entry.manifest_checksum,
             "group manifest",
         )?;
+        if entry.has_compact_manifest() {
+            return compact_manifest::load(self, entry, bytes, true);
+        }
         let manifest: TierGroupManifest = decode_json(bytes, "group manifest")?;
         manifest.validate(
             self.shard_id,

@@ -11,8 +11,7 @@ block selection. The stripe-local zstd context compresses each resulting
 payload. This retains the single-writer stripe model, durable offsets, and
 exact record reconstruction while giving each codec homogeneous data.
 
-Logs, traces, and metrics all use the single pre-release v1 durable format, but
-their payloads remain signal-native:
+Logs, traces, and metrics use signal-specific payloads.
 
 - log frames use structural templates, Pco timestamps, field dictionaries, and
   the compressed-domain term/field index;
@@ -68,12 +67,11 @@ summaries combine the exact primary trace-ID range with the Bloom filter for
 linked trace IDs. Group/page unions can increase false positives but cannot
 create false negatives; decoded records remain the exact authority.
 
-Selected payload extents are sorted and read as one batch. The cache retains
-the current 4 MiB chunk in memory and returns adjacent single-chunk extents as
-shared views, so one query neither reopens the same SSD chunk for every block,
-repeats an object range request, nor copies every selected extent. This is an
-execution optimization only: every block retains its own checksum and is
-verified independently before decode.
+The reader groups selected payload extents into
+[bounded range batches](tiered-storage.md#ssd-tier). Overlaps share a fetch.
+A short result gets its own bytes when borrowing would retain more than
+twice its length. Each block retains its checksum and is verified
+independently before decode.
 
 One historical error-loop corpus reached 33.13x with bzip2 and 27.56x with zstd-9 as
 raw 8 MiB blocks. A trained dictionary and the current line-template prototype
@@ -132,16 +130,16 @@ flowchart LR
   I --> J["Object storage"]
 ```
 
-Pre-release blocks use one current structural layout. Their descriptor records
-the dictionary ID, codec, source size, structural size, and stored size. No
-multi-version compatibility layer is needed before the first release.
+Block descriptors record the codec, source size, structural size and stored
+size. The optional Zstd dictionary ID is independent of log template IDs.
 
 ### Current implementation
 
-`src/structural.rs` implements exactly one pre-release layout. Its header is a
-record count followed by length-delimited sections for offset deltas, a Pco
-numeric timestamp stream, templates, bodies, attribute dictionaries, and
-fields. It is decoded only after the enclosing zstd payload is decompressed.
+The WAL and standalone blocks use the self-contained `STLG` layout. A record
+count precedes length-delimited sections for offset deltas, Pco timestamps,
+templates, bodies, attribute dictionaries, fields, typed metadata and the
+embedded index. At publication bounded stores can also use the pack layout
+below. Both forms use the same structural reader after expansion.
 
 The encoder is deliberately lossless:
 
@@ -160,6 +158,40 @@ The encoder is deliberately lossless:
 The block descriptor records both logical `source_bytes` and the actual
 `structural_bytes`, so compression reports can distinguish representation gains
 from zstd's byte-codec gains.
+
+### Pack-local log templates
+
+Starting with 0.6.0, bounded owners can write a `SLTQIX2` query index for
+single-tenant packs. Its Zstd stream starts with a little-endian 32-bit byte
+length and an immutable table of length-delimited literal fragments. Each
+definition begins with its fragment count. Table ordinals are local to this
+pack. The writer checks exact fragment bytes on every hash match. Scope
+versions, attribute types, timestamps and correlation IDs stay in their
+original sections. Sharing text never merges record identities.
+
+The high bit of the index field length identifies a packed `SLP2` frame.
+The other frames are self-contained. In a packed frame a single section
+replaces the templates and bodies. It stores one byte per local template
+for its table ordinal, the original body length, a raw fallback column and
+one column per slot in template order. Each column declares a physical type
+and a byte length. The existing row layout IDs select which slots occur.
+There is no separate validity bitmap. A frame can change the physical type
+of a slot without changing the literal definition.
+
+Canonical decimal values use unsigned, signed ZigZag or unsigned delta
+varints when smaller. Mixed text, noncanonical numbers such as `0042` and
+overflow use length-prefixed bytes. The reader checks column boundaries,
+rebuilds the seek directory and requires the original expanded length before
+passing the frame to existing queries. This adds CPU to reads of selected
+frames. The index is still in the same object and requires no dictionary GET.
+
+The writer caps the table at 256 definitions and 32 KiB. One frame has at
+most 64 templates, 64 total slots, 8,192 rows and 512 KiB of structural
+input. Work limits can reduce those caps. Larger or incompatible frames
+remain self-contained. A candidate must shrink the compressed payload and
+the combined savings must cover the uncompressed table and its length.
+The decision is an estimate of index overhead, since the whole index gets
+compressed together.
 
 ### Single-pass attribute planning
 
@@ -458,7 +490,7 @@ borrowed byte ranges. This removes a `pread`-to-`Vec` copy from performance
 measurement without putting memory mapping or unsafe code in the storage
 library. Production callers may provide any stable borrowed input buffer.
 
-The current single pre-release format, with locality disabled, stored
+The original standalone format, with locality disabled, stored
 620,912,446 bytes at 138.34x and 6,012.68 MiB/s on 16 physical cores. All
 10,240 payload checksums and sampled exact reconstructions passed. It is
 7,561,221 bytes smaller than the accepted historical Pco-8 result even though
@@ -673,7 +705,7 @@ strictly validated.
 
 ## Signal-native semantic deduplication
 
-The single pre-release format removes duplication at the type boundary before
+The structural format removes duplication at the type boundary before
 general-purpose compression. This is deliberately signal-specific because the
 remaining entropy differs sharply between logs, traces, and metrics.
 

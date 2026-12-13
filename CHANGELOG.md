@@ -4,7 +4,7 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
-## [0.4.1] - Unreleased
+## [0.9.1] - Unreleased
 
 ### Fixed
 
@@ -13,6 +13,87 @@ and protocol interfaces when called out in release notes.
   ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
 - Use the configured Python interpreter for SearchBench corpus preparation and
   honor longer query cutoffs in the adapter. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+
+## [0.9.0] - Unreleased
+
+### Changed
+
+- Reuse the selected manifest and catalog page for optional SSD warming.
+  Embedded Writer mode skips warming. Queued exports and demand reads take
+  precedence over optional cache fills.
+- Coalesce overlapping and nearby object reads. The public batched
+  `SsdObjectCache` methods now bound the sum of result lengths and the
+  number of ranges per call. Split larger requests as described in the
+  [SSD cache guide](docs/architecture/tiered-storage.md#ssd-tier).
+  Native log queries split large selections automatically. Use
+  `read_range_batch_with_metadata` to borrow dense results together
+  without copying every slice.
+- A local cache from an earlier version starts cold. The new format binds
+  each cached interval to the object version and absolute byte bounds.
+  Durable objects, checkpoints and wire formats are unchanged.
+
+## [0.8.0] - Unreleased
+
+### Changed
+
+- Embedded S3 stores publish sealed groups on a bounded pool shared across
+  shards. Independent partitions can progress while an upload is pending.
+  Use `publication_stats()` to inspect occupancy and backpressure. The
+  WAL and indexed acknowledgement boundaries are unchanged.
+- Create small immutable files in a single conditional PUT. A bounded
+  embedded uploader recycles the same buffer across multipart transfers (#96).
+
+## [0.7.0] - Unreleased
+
+### Changed
+
+- Store group metadata in a single compact binary manifest. Bounded readers
+  can scan one block descriptor at a time. Upgrade readers first. JSON
+  groups remain readable alongside new groups.
+  ([#95](https://github.com/d-tietjen/shard-telemetry/pull/95))
+
+## [0.6.0] - Unreleased
+
+### Changed
+
+- Bounded writers share immutable log templates within a pack and store
+  ordered message variables in typed columns when this saves space.
+  Upgrade all readers before writing new packs. Existing packs remain
+  readable. ([#94](https://github.com/d-tietjen/shard-telemetry/pull/94))
+
+## [0.5.1] - Unreleased
+
+### Changed
+
+- Bounded stores group compatible small log appends when that reduces the
+  encoded payload. The WAL and existing structural format are unchanged.
+- Reuse typed snapshot storage, scope discovery and stable metric descriptors
+  in the optional fast-telemetry exporter. ([#93](https://github.com/d-tietjen/shard-telemetry/pull/93))
+
+## [0.5.0] - Unreleased
+
+### Added
+
+- Choose Writer or Reader memory profiles for embedded stores. Inspect the
+  byte split with `memory_plan()` before opening the store. (EDEN-4433)
+
+### Changed
+
+- Seal log packs on frame, payload, memory and age limits. The writer borrows
+  the selected frames until publication succeeds. ShardStream 0.4.1 supplies
+  checkpoint-driven WAL reclamation for shared partitions.
+- Struct literal migration requires `memory_profile` on
+  `EmbeddedTelemetryConfig`, and `log_seal_interval` and `log_pack_work_bytes`
+  on `ObjectTierConfig`. Builders and tier defaults supply these fields.
+  Existing data and acknowledgement modes are unchanged.
+
+## [0.4.1] - Unreleased
+
+### Fixed
+
+- Stream analytical log pages from one set of partition watermarks. Read
+  published frames outside ingestion workers and release the generation when
+  the reader finishes or disconnects. (EDEN-4432)
 
 ## [0.4.0] - 2026-12-12
 

@@ -1,21 +1,107 @@
 use super::catalog_recovery_publication::{RecoveryCharge, published_root_charge};
 use super::*;
 
+/// Only freshly selected groups have buffers eligible for write-through.
+/// A replay keeps the original binding and performs no optional readback.
+pub(crate) struct SelectedGroup {
+    manifest: TierGroupManifest,
+    fresh: Option<FreshObjects>,
+}
+
+struct FreshObjects {
+    entry: CatalogGroupEntry,
+    manifest_bytes: Vec<u8>,
+    page: CatalogPageRef,
+    page_bytes: Vec<u8>,
+    artifacts: Vec<(String, PathBuf, ObjectMetadata)>,
+}
+
+impl SelectedGroup {
+    pub(crate) fn warm(
+        self,
+        control: &SsdObjectCache,
+        payload: &SsdObjectCache,
+        spare: impl Fn() -> usize,
+    ) -> TelemetryResult<()> {
+        let Some(fresh) = self.fresh else {
+            return Ok(());
+        };
+        // Consume the exact serializations whose checksums CURRENT selected.
+        control.warm_bytes(
+            &fresh.page.page_key,
+            &fresh.page.page_checksum,
+            &fresh.page_bytes,
+            &spare,
+        )?;
+        control.warm_bytes(
+            &fresh.entry.manifest_key,
+            &fresh.entry.manifest_checksum,
+            &fresh.manifest_bytes,
+            &spare,
+        )?;
+        drop((fresh.page_bytes, fresh.manifest_bytes));
+        let mut scratch = Vec::new();
+        for (artifact, (_, path, _)) in self.manifest.artifacts.iter().zip(fresh.artifacts) {
+            let cache = match artifact.kind {
+                TierArtifactKind::PayloadPack => payload,
+                TierArtifactKind::QueryIndex => control,
+                TierArtifactKind::Dictionary | TierArtifactKind::DictionaryCatalog => continue,
+            };
+            cache.warm_file(artifact, &path, &mut scratch, &spare)?;
+        }
+        Ok(())
+    }
+}
+
 impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
+    /// Write the original JSON group manifest while older readers remain.
+    ///
+    /// This affects future publications on this handle only. Reapply on open
+    /// during a rolling upgrade. Existing immutable groups are never rewritten.
+    /// The default is the compact format. Other objects retain their own versions.
+    pub fn set_legacy_group_manifest_writes(&mut self, enabled: bool) {
+        self.legacy_manifest_writes = enabled;
+    }
+
     /// Publishes a complete immutable group and conditionally advances `CURRENT`.
     ///
     /// A fixed `PENDING` ownership record is selected before any immutable
     /// object is created. A crash or stale writer can therefore relinquish
     /// every exact transaction key without object listing or tracing GC.
     pub fn publish_group(&mut self, source: TierGroupSource) -> TelemetryResult<TierGroupManifest> {
-        self.publish_group_with_recovery(source, None)
+        let manifest = self.publish_transaction(source, None, false)?.manifest;
+        self.reclaim_retired_objects()?;
+        Ok(manifest)
     }
 
-    pub(crate) fn publish_group_with_recovery(
+    /// For a resident prefix CURRENT is the point of no return. A later
+    /// cleanup error leaves exact keys on the selected root for flush or
+    /// recovery. The owner must retire the prefix rather than replay it.
+    pub(crate) fn publish_sealed_group(
         &mut self,
         source: TierGroupSource,
-        metric_state: Option<&[u8]>,
-    ) -> TelemetryResult<TierGroupManifest> {
+        metric_state: Option<&SignalRecovery>,
+    ) -> TelemetryResult<Option<SelectedGroup>> {
+        if let Some(retry) = self.sealed_retry
+            && self.resume_sealed_selection(retry, source.group_sequence, source.checkpoint)?
+        {
+            // The prior attempt already staged and verified its manifest.
+            // Omit optional cache warming rather than fetching it again.
+            return Ok(None);
+        }
+        let manifest = self.publish_transaction(source, metric_state, true)?;
+        if let Err(error) = self.reclaim_retired_objects() {
+            eprintln!("selected group has deferred retirement work: {error}");
+        }
+        Ok(Some(manifest))
+    }
+
+    fn publish_transaction(
+        &mut self,
+        source: TierGroupSource,
+        metric_state: Option<&SignalRecovery>,
+        sealed: bool,
+    ) -> TelemetryResult<SelectedGroup> {
         self.reclaim_retired_objects()?;
         let _ = self.recover_pending_transaction()?;
         self.verify_current_pointer()?;
@@ -25,28 +111,29 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 TelemetryError::ObjectStore("catalog generation exhausted".into())
             })?;
         let transaction_id = self.transaction_id(next_generation);
+        let path = format!(
+            "{}/transactions/{}/groups/{:020}",
+            self.namespace, transaction_id, source.group_sequence
+        );
         let mut artifacts = Vec::with_capacity(source.artifacts.len());
         let mut artifact_objects = Vec::with_capacity(source.artifacts.len());
-        for artifact_source in &source.artifacts {
+        for artifact_source in source.artifacts {
             let source_metadata = hash_file(&artifact_source.path)?;
             let object_key = format!(
-                "{}/transactions/{}/groups/{:020}/{}-{}-{}",
-                self.namespace,
-                transaction_id,
-                source.group_sequence,
+                "{path}/{}-{}-{}",
                 artifact_source.kind.key_name(),
                 artifact_source.name,
                 source_metadata.content_digest
             );
             artifacts.push(TierArtifact {
                 kind: artifact_source.kind,
-                name: artifact_source.name.clone(),
+                name: artifact_source.name,
                 object_key: object_key.clone(),
                 bytes: source_metadata.bytes,
                 checksum_algorithm: CHECKSUM_ALGORITHM.into(),
                 checksum: source_metadata.content_digest.clone(),
             });
-            artifact_objects.push((object_key, artifact_source.path.clone(), source_metadata));
+            artifact_objects.push((object_key, artifact_source.path, source_metadata));
         }
         let manifest = TierGroupManifest {
             format_version: TIER_FORMAT_VERSION,
@@ -55,7 +142,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             shard_id: self.shard_id.get(),
             topic_id: self.partition.topic_id.get().to_string(),
             partition_id: self.partition.partition_id.get(),
-            blocks: source.blocks.clone(),
+            blocks: source.blocks,
             artifacts,
         };
         manifest.validate(
@@ -64,24 +151,6 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             self.config.max_blocks_per_group,
             self.config.max_group_payload_bytes,
         )?;
-        let manifest_bytes = encode_json(&manifest, "group manifest")?;
-        ensure_control_size(
-            manifest_bytes.len(),
-            self.config.max_control_object_bytes,
-            "group manifest",
-        )?;
-        let manifest_checksum = checksum_bytes(&manifest_bytes);
-        let manifest_key = format!(
-            "{}/transactions/{}/groups/{:020}/manifest-{}.json",
-            self.namespace, transaction_id, manifest.group_sequence, manifest_checksum
-        );
-        let manifest_metadata = ObjectMetadata {
-            bytes: u64::try_from(manifest_bytes.len()).unwrap_or(u64::MAX),
-            version_token: String::new(),
-            content_digest: manifest_checksum,
-        };
-        let entry = CatalogGroupEntry::from_manifest(&manifest, manifest_key, &manifest_metadata)?;
-
         let last_page = self
             .root
             .pages
@@ -100,7 +169,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                         "group sequence was retried with different contents".into(),
                     ));
                 }
-                return Ok(existing);
+                return Ok(SelectedGroup {
+                    manifest: existing,
+                    fresh: None,
+                });
             }
             if source.group_sequence < last_group.group_sequence {
                 return Err(TelemetryError::ObjectStore(
@@ -126,6 +198,31 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             ));
         }
 
+        // Retries bind the selected object, including during a rolling upgrade.
+        // Only a new group needs to fit the writer's current encoding.
+        let compact = if self.legacy_manifest_writes {
+            None
+        } else {
+            compact_manifest::encode(&manifest, &path, self.config.max_control_object_bytes)?
+        };
+        let (manifest_bytes, extension) = match compact {
+            Some(bytes) => (bytes, "bin"),
+            None => (encode_json(&manifest, "group manifest")?, "json"),
+        };
+        ensure_control_size(
+            manifest_bytes.len(),
+            self.config.max_control_object_bytes,
+            "group manifest",
+        )?;
+        let manifest_checksum = checksum_bytes(&manifest_bytes);
+        let manifest_key = format!("{path}/manifest-{manifest_checksum}.{extension}");
+        let manifest_metadata = ObjectMetadata {
+            bytes: u64::try_from(manifest_bytes.len()).unwrap_or(u64::MAX),
+            version_token: String::new(),
+            content_digest: manifest_checksum,
+        };
+        let entry = CatalogGroupEntry::from_manifest(&manifest, manifest_key, &manifest_metadata)?;
+
         let (page, page_bytes, replace_last) = self.prepare_catalog_page(last_page, &entry)?;
         let page_checksum = checksum_bytes(&page_bytes);
         let page_key = format!(
@@ -140,6 +237,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let page_ref = CatalogPageRef::from_page(&page, page_key, &page_metadata)?;
 
         let mut next_root = (*self.root).clone();
+        // The owner may be serving reads from the current root. Reclaim
+        // already retired keys on the candidate, leaving the old Arc intact.
+        if Arc::strong_count(&self.root) > 1 && !next_root.retired_objects.is_empty() {
+            self.reclaim_keys(&mut next_root.retired_objects)?;
+        }
         next_root.generation = next_generation;
         next_root.latest_checkpoint = Some(source.checkpoint);
         let first_block_id = manifest
@@ -270,6 +372,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 }
                 Some(RecoveryCharge::metric(
                     &page_bytes,
+                    &entry,
                     &manifest_bytes,
                     index.bytes,
                     state,
@@ -313,7 +416,17 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if let Err(error) = staged {
             return Err(self.abort_transaction(&transaction, error));
         }
-        let current_metadata = self.select_current(&selection, &pointer_bytes)?;
+        let current_metadata = self
+            .select_current(&selection, &pointer_bytes)
+            .inspect_err(|_| {
+                if sealed {
+                    self.sealed_retry = Some(SealedRetry {
+                        sequence: manifest.group_sequence,
+                        checkpoint: manifest.checkpoint,
+                        reclaim_after: transaction.reclaim_after_unix_millis,
+                    });
+                }
+            })?;
         let retired_root = Arc::clone(&self.root);
         self.root = Arc::new(next_root);
         self.current_root_key = Some(selection.pointer.root_key);
@@ -326,8 +439,16 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         }
         drop(retired_root);
         self.complete_transaction();
-        self.reclaim_retired_objects()?;
-        Ok(manifest)
+        Ok(SelectedGroup {
+            manifest,
+            fresh: Some(FreshObjects {
+                entry,
+                manifest_bytes,
+                page: page_ref,
+                page_bytes,
+                artifacts: artifact_objects,
+            }),
+        })
     }
 
     fn prepare_catalog_page(

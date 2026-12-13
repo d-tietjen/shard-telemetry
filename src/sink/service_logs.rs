@@ -453,6 +453,41 @@ impl TelemetryService {
         )
     }
 
+    pub(crate) fn admit_log_snapshots(&self, count: usize) -> TelemetryResult<()> {
+        let read_bytes = crate::production::ReadAdmission::current()
+            .map_or(usize::MAX, |read| read.reserved_bytes() / 4);
+        let maximum = self
+            .native_query_work
+            .map_or(read_bytes, |w| read_bytes.min(w.max_control_object_bytes));
+        crate::stripe::LogScan::check_snapshot_count(count, maximum)
+    }
+
+    pub(crate) fn log_scan(
+        &self,
+        partition: TopicPartition,
+    ) -> TelemetryResult<crate::stripe::LogScan> {
+        let shard_id = self.owner_shard_for_partition(partition)?;
+        let sender = self.worker_sender(shard_id)?;
+        crate::stripe::LogScan::open(
+            partition,
+            shard_id,
+            self.native_query_work,
+            move |request| {
+                let (response, receiver) = sync_channel(1);
+                sender
+                    .send(SinkCommand::ScanLogs { request, response })
+                    .map_err(|error| {
+                        error.query_error(|| format!("stripe {shard_id} stopped before scan"))
+                    })?;
+                receiver.recv().map_err(|_| {
+                    TelemetryError::QueryWorkerUnavailable(format!(
+                        "stripe {shard_id} stopped during scan"
+                    ))
+                })?
+            },
+        )
+    }
+
     pub(crate) fn query_partition_projected_on_shard_with_fields(
         &self,
         shard_id: ShardId,

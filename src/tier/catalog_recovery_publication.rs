@@ -35,11 +35,17 @@ impl RecoveryCharge {
 
     pub(super) fn metric(
         page: &[u8],
+        entry: &CatalogGroupEntry,
         manifest: &[u8],
         index_bytes: u64,
-        state: &[u8],
+        state: &SignalRecovery,
     ) -> TelemetryResult<Self> {
-        let charge = metric_accumulator_charge(state)?;
+        let charge = match state {
+            SignalRecovery::Inline(bytes) => metric_accumulator_charge(bytes)?,
+            SignalRecovery::Staged { entries, bytes } => {
+                super::catalog_startup_budget::metric_shape_charge(*entries, *bytes)?
+            }
+        };
         let index_scratch = usize::try_from(index_bytes)
             .unwrap_or(usize::MAX)
             .saturating_mul(3);
@@ -49,7 +55,7 @@ impl RecoveryCharge {
                 .scratch
                 .max(index_scratch)
                 .max(encoded_json_scratch(page)?)
-                .max(encoded_json_scratch(manifest)?),
+                .max(compact_manifest::recovery_scratch(entry, manifest)?),
         })
     }
 }

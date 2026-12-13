@@ -1,6 +1,12 @@
 use super::*;
 
 impl DurableTelemetryStore {
+    /// Returns background S3 publisher usage, or None for a local-only store.
+    #[must_use]
+    pub fn publication_stats(&self) -> Option<crate::PublicationStats> {
+        self.service.publication_stats()
+    }
+
     /// Returns the maximum encoded STEL envelope accepted by this store.
     ///
     /// Each envelope must fit the engine's append ceiling. The complete set of
@@ -88,6 +94,7 @@ impl DurableTelemetryStore {
             limits,
             s3_publication_limits,
             None,
+            true,
         )
     }
 
@@ -108,15 +115,17 @@ impl DurableTelemetryStore {
             limits,
             s3_publication_limits,
             Some(catalog_recovery_bytes),
+            true,
         )
     }
 
-    fn open_configured(
+    pub(crate) fn open_configured(
         config: DurableTelemetryConfig,
         object_tier_config: ObjectTierConfig,
         limits: DurableTelemetryLimits,
         s3_publication_limits: Option<crate::S3ObjectStorePublicationLimits>,
         catalog_recovery_bytes: Option<usize>,
+        warm_on_publish: bool,
     ) -> Result<Self, LokiApiError> {
         config.validate()?;
         if catalog_recovery_bytes == Some(0)
@@ -221,7 +230,7 @@ impl DurableTelemetryStore {
                 "signal retention requires a recovery journal or immutable object tier",
             ));
         }
-        let data_directory_lease = DataDirectoryLease::acquire(&config.data_directory)?;
+        let data_directory_lease = Arc::new(DataDirectoryLease::acquire(&config.data_directory)?);
         let lifetime_rollups = max_lifetime_rollup_series
             .map(|max_series| {
                 MetricRollupCatalog::open(
@@ -256,6 +265,7 @@ impl DurableTelemetryStore {
             append_linger: config.append_linger,
         };
         let archive_object_tier = config.s3_object_store.is_some();
+        let mut background = None;
         let object_store = match (
             config.object_store_directory.as_ref(),
             config.s3_object_store.clone(),
@@ -265,16 +275,33 @@ impl DurableTelemetryStore {
                     .map_err(|error| LokiApiError::internal(error.to_string()))?,
             )),
             (None, Some(s3)) => {
-                let store = match s3_publication_limits {
-                    Some(publication) => S3ObjectStore::open_with_publication_limits(
-                        s3,
-                        limits.object_store_threads,
-                        None,
-                        publication,
-                    ),
-                    None => S3ObjectStore::open_with_threads(s3, limits.object_store_threads),
-                }
+                let publication = s3_publication_limits.unwrap_or_else(|| {
+                    let workers = (config.shard_count as usize).clamp(1, 4);
+                    crate::S3ObjectStorePublicationLimits {
+                        max_upload_bytes: workers * 64 * 1024 * 1024,
+                        max_concurrent_uploads: workers,
+                    }
+                });
+                let workers = publication
+                    .max_concurrent_uploads
+                    .min(16)
+                    .min(
+                        publication.max_upload_bytes
+                            / crate::S3ObjectStorePublicationLimits::MIN_UPLOAD_BYTES,
+                    )
+                    .min((config.tenant_partitions as usize).saturating_mul(3));
+                let transfers = publication.max_upload_bytes / 2;
+                let mut store = S3ObjectStore::open_with_publication_limits(
+                    s3,
+                    limits.object_store_threads,
+                    None,
+                    publication,
+                )
                 .map_err(|error| LokiApiError::internal(error.to_string()))?;
+                store
+                    .restrict_transfers(workers, transfers)
+                    .map_err(|error| LokiApiError::internal(error.to_string()))?;
+                background = Some((workers, publication.max_upload_bytes - transfers));
                 Some(SharedTelemetryObjectStore::new(Arc::new(store)))
             }
             (None, None) => None,
@@ -292,7 +319,7 @@ impl DurableTelemetryStore {
                     tier: object_tier_config,
                     control_cache: limits.control_cache,
                     payload_cache: limits.payload_cache,
-                    warm_local_cache_on_publish: archive_object_tier,
+                    warm_local_cache_on_publish: archive_object_tier && warm_on_publish,
                 })
             })
             .transpose()
@@ -323,6 +350,17 @@ impl DurableTelemetryStore {
             ),
             None => TelemetrySinkFactory::new(engine_config.shard_ids(), sink_config),
         }
+        .and_then(|factory| match background {
+            None => Ok(factory),
+            Some((workers, budget)) => factory.with_background_publication(
+                workers,
+                budget,
+                object_tier_config
+                    .max_group_payload_bytes
+                    .max(budget as u64),
+                Some(Arc::clone(&data_directory_lease)),
+            ),
+        })
         .map(Arc::new)
         .map_err(|error| LokiApiError::internal(error.to_string()))?;
         let service = factory.service();
@@ -496,7 +534,7 @@ impl DurableTelemetryStore {
             })?)
             .ok_or_else(|| LokiApiError::configuration("tenant_partitions must be nonzero"))?;
         let append_submission_pool = build_append_submission_pool(ingest_stripes_per_tenant, None)?;
-        let data_directory_lease = DataDirectoryLease::acquire(&data_directory)?;
+        let data_directory_lease = Arc::new(DataDirectoryLease::acquire(&data_directory)?);
         let deletes = DeleteCatalog::open(data_directory.join("delete-catalog-v1.json"))?;
         let append_receipts = AppendReceiptCatalog::open(&data_directory)?;
         for topic_id in [

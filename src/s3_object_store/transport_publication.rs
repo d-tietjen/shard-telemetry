@@ -51,8 +51,12 @@ pub(super) enum PublicationRequest {
 
 #[derive(Default)]
 struct UsedPublicationCapacity {
+    #[cfg(test)]
+    peak_bytes: usize,
     bytes: usize,
     uploads: usize,
+    // The idle allocation counts against the same cap as all active bodies.
+    idle: Vec<u8>,
 }
 
 pub(super) struct PublicationBudget {
@@ -60,6 +64,7 @@ pub(super) struct PublicationBudget {
     used: Mutex<UsedPublicationCapacity>,
     released: Condvar,
     wait_timeout: Duration,
+    file_lane: Option<usize>,
 }
 
 impl PublicationBudget {
@@ -80,7 +85,36 @@ impl PublicationBudget {
             used: Mutex::new(UsedPublicationCapacity::default()),
             released: Condvar::new(),
             wait_timeout,
+            file_lane: None,
         })
+    }
+
+    /// Embedded publishers already budget the queue and staging separately.
+    /// Each worker has room for one retryable file body or one part at a time.
+    pub(super) fn restrict_transfers(
+        &mut self,
+        workers: usize,
+        bytes: usize,
+    ) -> TelemetryResult<()> {
+        if workers == 0
+            || workers > self.limits.max_concurrent_uploads
+            || bytes > self.limits.max_upload_bytes
+            || bytes / workers < MULTIPART_CHUNK_BYTES
+        {
+            return Err(TelemetryError::InvalidConfiguration(
+                "insufficient embedded S3 transfer capacity".into(),
+            ));
+        }
+        self.limits.max_concurrent_uploads = workers;
+        self.limits.max_upload_bytes = bytes;
+        self.file_lane = Some((bytes / workers).min(MultipartWindow::LEGACY.buffer_bytes()));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn snapshot(&self) -> (usize, usize, usize) {
+        let used = self.used.lock().expect("publication capacity");
+        (used.bytes, used.uploads, used.peak_bytes)
     }
 
     pub(super) fn reserve(
@@ -89,7 +123,9 @@ impl PublicationBudget {
     ) -> TelemetryResult<Arc<PublicationReservation>> {
         let minimum_bytes = match request {
             PublicationRequest::Bytes(bytes) => bytes,
-            PublicationRequest::File => S3ObjectStorePublicationLimits::MIN_UPLOAD_BYTES,
+            PublicationRequest::File => self
+                .file_lane
+                .unwrap_or(S3ObjectStorePublicationLimits::MIN_UPLOAD_BYTES),
         };
         if minimum_bytes > self.limits.max_upload_bytes {
             return Err(backpressure(
@@ -115,6 +151,7 @@ impl PublicationBudget {
         let available = self.limits.max_upload_bytes - used.bytes;
         let (bytes, multipart) = match request {
             PublicationRequest::Bytes(bytes) => (bytes, None),
+            PublicationRequest::File if self.file_lane.is_some() => (minimum_bytes, None),
             PublicationRequest::File => {
                 let window = MultipartWindow::fitting(available).ok_or_else(|| {
                     backpressure("multipart upload buffers exceed available bytes")
@@ -122,12 +159,26 @@ impl PublicationBudget {
                 (window.buffer_bytes(), Some(window))
             }
         };
+        let buffer = if matches!(request, PublicationRequest::File) && used.idle.capacity() <= bytes
+        {
+            std::mem::take(&mut used.idle)
+        } else {
+            if used.idle.capacity() > available - bytes {
+                used.idle = Vec::new();
+            }
+            Vec::new()
+        };
         used.bytes += bytes;
         used.uploads += 1;
+        #[cfg(test)]
+        {
+            used.peak_bytes = used.peak_bytes.max(used.bytes);
+        }
         Ok(Arc::new(PublicationReservation {
             budget: Arc::clone(self),
             bytes,
             multipart,
+            buffer: Mutex::new(buffer),
         }))
     }
 }
@@ -140,9 +191,34 @@ pub(super) struct PublicationReservation {
     budget: Arc<PublicationBudget>,
     bytes: usize,
     multipart: Option<MultipartWindow>,
+    buffer: Mutex<Vec<u8>>,
 }
 
 impl PublicationReservation {
+    pub(super) fn file_limit(&self) -> usize {
+        self.bytes
+    }
+
+    pub(super) fn serial_parts(&self) -> bool {
+        self.budget.file_lane.is_some()
+    }
+
+    pub(super) fn file_buffer(&self, size: usize) -> Vec<u8> {
+        let mut buffer =
+            std::mem::take(&mut *self.buffer.lock().unwrap_or_else(PoisonError::into_inner));
+        // Drop an undersized backing allocation before acquiring a larger one.
+        if buffer.capacity() < size {
+            drop(buffer);
+            return vec![0; size];
+        }
+        buffer.resize(size, 0);
+        buffer
+    }
+
+    pub(super) fn discard_buffer(&self) {
+        *self.buffer.lock().unwrap_or_else(PoisonError::into_inner) = Vec::new();
+    }
+
     pub(super) fn multipart_window(&self) -> MultipartWindow {
         self.multipart.unwrap_or(MultipartWindow::LEGACY)
     }
@@ -154,7 +230,7 @@ impl PublicationReservation {
     ) -> Bytes {
         Bytes::from_owner(ReservedPayload {
             bytes,
-            _reservation: Arc::clone(self),
+            reservation: Arc::clone(self),
             _released: released,
         })
     }
@@ -167,6 +243,17 @@ impl Drop for PublicationReservation {
             .used
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let buffer = self
+            .buffer
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if buffer.capacity() > used.idle.capacity() {
+            used.idle = std::mem::take(buffer);
+        } else {
+            // Release the losing allocation before another worker can spend
+            // the returned capacity.
+            drop(std::mem::take(buffer));
+        }
         used.bytes -= self.bytes;
         used.uploads -= 1;
         drop(used);
@@ -177,9 +264,23 @@ impl Drop for PublicationReservation {
 struct ReservedPayload {
     bytes: Vec<u8>,
     // Provider and retry copies of Bytes retain the same allocation and charge.
-    _reservation: Arc<PublicationReservation>,
+    reservation: Arc<PublicationReservation>,
     // Dropping the final payload owner also wakes the multipart slot waiter.
     _released: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for ReservedPayload {
+    fn drop(&mut self) {
+        // A pipelined multipart reader needs its entire window. Only recycle
+        // a complete file body or the one outstanding part of a serial reader.
+        if self._released.is_none() || self.reservation.serial_parts() {
+            *self
+                .reservation
+                .buffer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = std::mem::take(&mut self.bytes);
+        }
+    }
 }
 
 impl AsRef<[u8]> for ReservedPayload {

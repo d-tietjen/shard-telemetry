@@ -28,7 +28,11 @@ pub struct NativeQueryWorkLimits {
 
 impl NativeQueryWorkLimits {
     pub(crate) fn for_ram_budget(bytes: u64, stripes: u64) -> Self {
-        let fragment = usize::try_from(bytes / 16 / stripes.max(1))
+        Self::for_fragment(bytes / 16, stripes)
+    }
+
+    pub(crate) fn for_fragment(bytes: u64, stripes: u64) -> Self {
+        let fragment = usize::try_from(bytes / stripes.max(1))
             .unwrap_or(usize::MAX)
             .max(1);
         let row_bytes = std::mem::size_of::<crate::DurableSpan>()

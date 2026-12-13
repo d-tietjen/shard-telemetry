@@ -23,15 +23,19 @@ impl EmbeddedTelemetryConfig {
         // Embedded mode still owns one append-submission and durable-sink
         // dispatcher pool. Size both from the physical shard topology so a
         // multi-shard embedded store retains the same owner parallelism as a
-        // standalone server. A one-shard store keeps the existing one-thread
-        // footprint.
+        // standalone server. A remote sink also needs independent delivery
+        // lanes so an indexed wait on logs cannot stop both other signals.
         let worker_count = usize::try_from(store.shard_count)
             .unwrap_or(64)
             .clamp(1, 64);
         let local_limits = DurableTelemetryLimits {
             max_lifetime_rollup_series: Some(100_000),
             append_submission_threads: Some(worker_count),
-            durable_sink_threads: Some(worker_count),
+            durable_sink_threads: Some(if store.s3_object_store.is_some() {
+                worker_count.max(3)
+            } else {
+                worker_count
+            }),
             queue_slots_per_shard: 64,
             queue_bytes_per_shard: 2 * 1024 * 1024,
             target_pack_bytes: 512 * 1024,
@@ -44,6 +48,7 @@ impl EmbeddedTelemetryConfig {
             local_limits,
             object_tier: ObjectTierConfig::default(),
             max_ram_bytes: None,
+            memory_profile: EmbeddedMemoryProfile::Balanced,
             max_ssd_bytes: None,
             shutdown_flush_timeout: Duration::from_secs(30),
         }
@@ -139,6 +144,57 @@ impl EmbeddedTelemetryConfig {
         self.apply_store_ram_limits(store_bytes)
     }
 
+    /// Selects an embedded memory policy and derives all limits from one cap.
+    /// Call after choosing the topology and eviction destination.
+    #[must_use]
+    pub fn with_memory_profile(mut self, profile: EmbeddedMemoryProfile, max_bytes: u64) -> Self {
+        self.memory_profile = profile;
+        self.with_max_ram_bytes(max_bytes)
+    }
+
+    /// Validates the configured byte split before opening files or starting workers.
+    pub fn memory_plan(&self) -> Result<Option<EmbeddedMemoryPlan>, LokiApiError> {
+        let Some(max_bytes) = self.max_ram_bytes else {
+            if self.memory_profile != EmbeddedMemoryProfile::Balanced {
+                return Err(LokiApiError::configuration(
+                    "Reader and Writer require max_ram_bytes",
+                ));
+            }
+            return Ok(None);
+        };
+        let store_bytes = self.store_ram_bytes(max_bytes)?;
+        if self.memory_profile != EmbeddedMemoryProfile::Balanced {
+            let log_head = self.local_limits.signals.logs.head_memory_bytes_per_stripe;
+            let available = log_head / self.store.tenant_partitions.max(1) as usize;
+            if self
+                .object_tier
+                .log_pack_work_bytes
+                .is_none_or(|bytes| bytes < 4096 || bytes > available)
+            {
+                return Err(LokiApiError::configuration(
+                    "log pack work exceeds the profiled log head",
+                ));
+            }
+        }
+        let mut plan = self.validate_store_ram_limits(store_bytes)?;
+        plan.catalog = self.catalog_bytes(max_bytes)?;
+        plan.publication = max_bytes - store_bytes - plan.catalog;
+        if plan.charged_bytes() > max_bytes {
+            return Err(LokiApiError::configuration(
+                "embedded memory plan exceeds max_ram_bytes",
+            ));
+        }
+        Ok(Some(plan))
+    }
+
+    fn query_fragment(&self, bytes: u64) -> u64 {
+        match self.memory_profile {
+            EmbeddedMemoryProfile::Balanced => bytes / 16,
+            EmbeddedMemoryProfile::Writer => bytes / 24,
+            EmbeddedMemoryProfile::Reader => bytes / 12,
+        }
+    }
+
     fn apply_store_ram_limits(mut self, max_bytes: u64) -> Self {
         self.local_limits.correlations = crate::CorrelationConfig::disabled();
         let stripes = u64::from(
@@ -164,7 +220,10 @@ impl EmbeddedTelemetryConfig {
             .object_tier
             .max_group_payload_bytes
             .min(resident.max_payload_bytes_per_partition);
-        let work = crate::NativeQueryWorkLimits::for_ram_budget(max_bytes, physical_shards);
+        let work = crate::NativeQueryWorkLimits::for_fragment(
+            self.query_fragment(max_bytes),
+            physical_shards,
+        );
         self.local_limits.native_query_work = Some(work);
         for (cache, ceiling) in [
             (
@@ -180,7 +239,11 @@ impl EmbeddedTelemetryConfig {
             cache.chunk_bytes = cache.chunk_bytes.min(ceiling).max(1);
             cache.max_read_bytes = cache.max_read_bytes.min(ceiling).max(cache.chunk_bytes);
         }
-        let queue_total = (max_bytes / 16).max(1);
+        let queue_total = match self.memory_profile {
+            EmbeddedMemoryProfile::Balanced => max_bytes / 16,
+            EmbeddedMemoryProfile::Writer => max_bytes / 12,
+            EmbeddedMemoryProfile::Reader => max_bytes / 24,
+        };
         self.local_limits.queue_bytes_per_shard =
             usize_from_u64((queue_total / physical_shards).max(1));
         self.local_limits.queue_slots_per_shard = self
@@ -213,10 +276,23 @@ impl EmbeddedTelemetryConfig {
                 u16::try_from(self.store.tenant_partitions).unwrap_or(u16::MAX),
             ))
             .saturating_sub(resident.materialization_reserve_bytes(physical_shards))
-            .saturating_sub(max_bytes / 16 * 3);
-        let head_total = component_bytes.saturating_mul(2) / 3;
+            .saturating_sub(self.query_fragment(max_bytes) * 3);
+        let head_total = match self.memory_profile {
+            EmbeddedMemoryProfile::Balanced => component_bytes.saturating_mul(2) / 3,
+            EmbeddedMemoryProfile::Writer => component_bytes.saturating_mul(3) / 4,
+            EmbeddedMemoryProfile::Reader => component_bytes / 2,
+        };
         let head_per_stripe = head_total / stripes;
-        let logs = (head_per_stripe / 8).max(1);
+        let logs = match self.memory_profile {
+            EmbeddedMemoryProfile::Balanced => (head_per_stripe / 8).max(1),
+            _ => {
+                let logs = (head_per_stripe / 3).max(1);
+                self.object_tier.log_pack_work_bytes = Some(usize_from_u64(
+                    logs / u64::from(self.store.tenant_partitions.max(1)),
+                ));
+                logs
+            }
+        };
         let traces = (head_per_stripe / 4).max(1);
         let metrics = head_per_stripe
             .saturating_sub(logs)
@@ -262,7 +338,7 @@ impl EmbeddedTelemetryConfig {
         self
     }
 
-    pub(super) fn s3_publication_limits(
+    pub(crate) fn s3_publication_limits(
         &self,
     ) -> Result<Option<S3ObjectStorePublicationLimits>, LokiApiError> {
         let Some(total_bytes) = self
@@ -273,7 +349,21 @@ impl EmbeddedTelemetryConfig {
         };
         usize::try_from(total_bytes)
             .ok()
-            .and_then(S3ObjectStorePublicationLimits::for_ram_budget)
+            .and_then(|bytes| {
+                let reserve = match self.memory_profile {
+                    EmbeddedMemoryProfile::Balanced => {
+                        return S3ObjectStorePublicationLimits::for_ram_budget(bytes);
+                    }
+                    EmbeddedMemoryProfile::Writer => bytes / 5,
+                    EmbeddedMemoryProfile::Reader => bytes / 12,
+                };
+                let window = S3ObjectStorePublicationLimits::MIN_UPLOAD_BYTES;
+                let max_upload_bytes = reserve.max(window);
+                (max_upload_bytes < bytes).then_some(S3ObjectStorePublicationLimits {
+                    max_upload_bytes,
+                    max_concurrent_uploads: max_upload_bytes / window,
+                })
+            })
             .map(Some)
             .ok_or_else(|| {
                 LokiApiError::configuration(
@@ -282,13 +372,44 @@ impl EmbeddedTelemetryConfig {
             })
     }
 
-    fn store_ram_bytes(&self, max_bytes: u64) -> Result<u64, LokiApiError> {
+    fn after_publication(&self, max_bytes: u64) -> Result<u64, LokiApiError> {
+        if max_bytes > isize::MAX as u64 {
+            return Err(LokiApiError::configuration(
+                "embedded RAM exceeds the supported address space",
+            ));
+        }
         Ok(self
             .s3_publication_limits()?
             .map_or(max_bytes, |publication| {
                 max_bytes
                     .saturating_sub(u64::try_from(publication.max_upload_bytes).unwrap_or(u64::MAX))
             }))
+    }
+
+    fn catalog_bytes(&self, max_bytes: u64) -> Result<u64, LokiApiError> {
+        let available = self.after_publication(max_bytes)?;
+        let catalog = match self.memory_profile {
+            EmbeddedMemoryProfile::Balanced => return Ok(0),
+            EmbeddedMemoryProfile::Writer => available / 8,
+            EmbeddedMemoryProfile::Reader => available / 4,
+        };
+        let fixed = u64::from(self.store.shard_count)
+            .saturating_mul(u64::from(self.store.tenant_partitions))
+            .saturating_mul(3)
+            .saturating_mul(
+                (std::mem::size_of::<crate::TelemetryObjectTier<crate::SharedTelemetryObjectStore>>(
+                ) + std::mem::size_of::<crate::CatalogRoot>()) as u64,
+            );
+        if catalog.saturating_sub(fixed) / 4 < 64 * 1024 {
+            return Err(LokiApiError::configuration(
+                "embedded RAM cannot reserve catalog recovery and control scratch",
+            ));
+        }
+        Ok(catalog)
+    }
+
+    fn store_ram_bytes(&self, max_bytes: u64) -> Result<u64, LokiApiError> {
+        Ok(self.after_publication(max_bytes)? - self.catalog_bytes(max_bytes)?)
     }
 
     /// Sets the steady-state local data budget and derives cache/group limits.
@@ -402,9 +523,7 @@ impl EmbeddedTelemetryConfig {
                 "embedded RAM and SSD budgets must be nonzero",
             ));
         }
-        if let Some(max_bytes) = self.max_ram_bytes {
-            self.validate_store_ram_limits(self.store_ram_bytes(max_bytes)?)?;
-        }
+        self.memory_plan()?;
         if let Some(max_bytes) = self.max_ssd_bytes {
             let caches = self
                 .local_limits
@@ -429,7 +548,10 @@ impl EmbeddedTelemetryConfig {
         Ok(())
     }
 
-    fn validate_store_ram_limits(&self, max_bytes: u64) -> Result<(), LokiApiError> {
+    fn validate_store_ram_limits(
+        &self,
+        max_bytes: u64,
+    ) -> Result<EmbeddedMemoryPlan, LokiApiError> {
         if self.store.object_store_directory.is_none() && self.store.s3_object_store.is_none() {
             return Err(LokiApiError::configuration(
                 "bounded embedded RAM requires a local or S3 immutable object tier",
@@ -492,8 +614,8 @@ impl EmbeddedTelemetryConfig {
         }
         work.validate()
             .map_err(|error| LokiApiError::configuration(error.to_string()))?;
-        let ceiling = crate::NativeQueryWorkLimits::for_ram_budget(
-            max_bytes,
+        let ceiling = crate::NativeQueryWorkLimits::for_fragment(
+            self.query_fragment(max_bytes),
             u64::from(self.store.shard_count.max(1)),
         );
         if work.max_encoded_block_bytes > ceiling.max_encoded_block_bytes
@@ -539,19 +661,22 @@ impl EmbeddedTelemetryConfig {
         let queues = u64::try_from(self.local_limits.queue_bytes_per_shard)
             .unwrap_or(u64::MAX)
             .saturating_mul(u64::from(self.store.shard_count.max(1)));
-        if heads
-            .saturating_add(dictionaries)
-            .saturating_add(caches)
-            .saturating_add(queues)
-            .saturating_add(resident.reserved_bytes(trace_parts, trace_parts))
-            .saturating_add(resident.materialization_reserve_bytes(owners))
-            .saturating_add(max_bytes / 16 * 3)
-            > max_bytes
-        {
+        let plan = EmbeddedMemoryPlan {
+            catalog: 0,
+            publication: 0,
+            heads,
+            dictionaries,
+            caches,
+            queues,
+            resident: resident.reserved_bytes(trace_parts, trace_parts),
+            append_work: resident.materialization_reserve_bytes(owners),
+            query_work: self.query_fragment(max_bytes) * 3,
+        };
+        if plan.charged_bytes() > max_bytes {
             return Err(LokiApiError::configuration(
                 "embedded component RAM limits exceed max_ram_bytes",
             ));
         }
-        Ok(())
+        Ok(plan)
     }
 }

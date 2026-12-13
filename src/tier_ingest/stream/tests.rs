@@ -2,6 +2,8 @@ use std::io::{BufReader, Cursor};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::ingest_pack::IndexedIngestFrame;
+use bytes::Bytes;
 use shard_stream_core::{LogicalPartitionId, ShardId, TopicPartition};
 
 use super::*;
@@ -38,10 +40,9 @@ fn fixture(extra_appends: u64) -> (Vec<u8>, Vec<TierBlockEntry>) {
             cohort,
         );
         let indexed = encode_indexed_structural_records(&[record]).expect("real structural frame");
-        TierIngestFrameSource {
+        IndexedIngestFrame {
             frame_id,
             cohort,
-            record_count: 1,
             structural_bytes: indexed.structural.len(),
             min_timestamp_unix_nanos: timestamp,
             max_timestamp_unix_nanos: timestamp,
@@ -49,11 +50,13 @@ fn fixture(extra_appends: u64) -> (Vec<u8>, Vec<TierBlockEntry>) {
                 zstd::bulk::compress(&indexed.structural, QUERY_INDEX_LEVEL)
                     .expect("payload frame"),
             ),
+            templates: None,
             index: Arc::new(indexed.index),
         }
     };
     let mut appends = vec![
-        TierIngestAppendSource {
+        IndexedFrameAppend {
+            next_checkpoint: None,
             tenant: "tenant-a".into(),
             first_offset: LogicalOffset::new(5),
             last_offset: LogicalOffset::new(6),
@@ -63,7 +66,8 @@ fn fixture(extra_appends: u64) -> (Vec<u8>, Vec<TierBlockEntry>) {
                 frame(42, 6, 12, "second frame"),
             ],
         },
-        TierIngestAppendSource {
+        IndexedFrameAppend {
+            next_checkpoint: None,
             tenant: "tenant-b".into(),
             first_offset: LogicalOffset::new(8),
             last_offset: LogicalOffset::new(8),
@@ -71,10 +75,11 @@ fn fixture(extra_appends: u64) -> (Vec<u8>, Vec<TierBlockEntry>) {
             frames: vec![frame(50, 8, 16, "third frame")],
         },
     ];
-    let repeated_tenant = "legacy-tenant".repeat(5 * 1024);
+    let repeated_tenant: Arc<str> = "legacy-tenant".repeat(5 * 1024).into();
     for ordinal in 0..extra_appends {
         let offset = 20 + ordinal;
-        appends.push(TierIngestAppendSource {
+        appends.push(IndexedFrameAppend {
+            next_checkpoint: None,
             tenant: repeated_tenant.clone(),
             first_offset: LogicalOffset::new(offset),
             last_offset: LogicalOffset::new(offset),
@@ -82,7 +87,8 @@ fn fixture(extra_appends: u64) -> (Vec<u8>, Vec<TierBlockEntry>) {
             frames: vec![frame(60 + ordinal, offset, offset, "other archived frame")],
         });
     }
-    let blocks = write_tier_ingest_group(&appends, &packed, &index).expect("legacy index writer");
+    let blocks =
+        write_tier_ingest_group(&appends, &packed, &index, None).expect("legacy index writer");
     (fs::read(index).expect("read actual legacy index"), blocks)
 }
 
@@ -245,4 +251,150 @@ fn refuses_frame_allocation_and_zstd_window_outside_the_work_slice() {
         matches!(stream(&wide, work()), Err(TelemetryError::CorruptTier(message))
         if message.contains("memory"))
     );
+}
+
+#[test]
+fn shared_templates_mix_legacy_frames_and_bound_both_readers() {
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let dir = FixtureDirectory(std::env::temp_dir().join(format!(
+        "shared-log-index-{}-{sequence}",
+        std::process::id()
+    )));
+    fs::create_dir(&dir.0).expect("own test directory");
+    let payload = dir.0.join("payload");
+    let ix = dir.0.join("index");
+    let partition = TopicPartition::new(LOGS_TOPIC_ID, LogicalPartitionId::new(0));
+    let cohort = CompressionCohortId::new(3);
+    let mut appends = Vec::new();
+    let mut originals = Vec::new();
+    let mut next = 0;
+    for id in 0..4u64 {
+        let n = if id == 1 { 1 } else { 256 };
+        let records: Vec<_> = (0..n)
+            .map(|offset| {
+                let message = if n == 1 {
+                    "free form".to_string()
+                } else if id == 2 {
+                    // Same fragments and a new textual spelling for slot two.
+                    format!(
+                        "shared immutable message with value [{}] and code [{:05}]",
+                        9_000_000_000 + next + offset,
+                        200 + offset % 4
+                    )
+                } else {
+                    format!(
+                        "shared immutable message with value [{}] and code [{}]",
+                        9_000_000_000 + next + offset,
+                        200 + offset % 4
+                    )
+                };
+                DurableLog::new(
+                    ShardId::new(0),
+                    partition,
+                    LogicalOffset::new(offset),
+                    next + offset + 1,
+                    message,
+                    cohort,
+                )
+            })
+            .collect();
+        let indexed = encode_indexed_structural_records(&records).expect("structural");
+        let frame = IndexedIngestFrame {
+            frame_id: id,
+            cohort,
+            structural_bytes: indexed.structural.len(),
+            min_timestamp_unix_nanos: next + 1,
+            max_timestamp_unix_nanos: next + n,
+            compressed: crate::ingest_pack::compress_structural(&indexed.structural)
+                .expect("compress")
+                .into(),
+            index: Arc::new(indexed.index),
+            templates: None,
+        };
+        originals.push(indexed.structural);
+        appends.push(IndexedFrameAppend {
+            next_checkpoint: None,
+            tenant: "one".into(),
+            first_offset: LogicalOffset::new(next),
+            last_offset: LogicalOffset::new(next + n - 1),
+            record_count: n as u32,
+            frames: vec![frame],
+        });
+        next += n;
+    }
+    let blocks =
+        write_tier_ingest_group(&appends, &payload, &ix, Some((work(), 4 << 20))).expect("write");
+    let bytes = Bytes::from(fs::read(&payload).expect("payload"));
+    let index = fs::read(&ix).expect("index");
+    assert!(index.starts_with(PACK_INDEX_MAGIC));
+    let raw = zstd::bulk::decompress(
+        &index[QUERY_INDEX_HEADER_BYTES..],
+        work().max_control_object_bytes,
+    )
+    .expect("raw");
+    let literal = b"shared immutable message";
+    assert_eq!(
+        raw.windows(literal.len()).filter(|w| *w == literal).count(),
+        1
+    );
+    let ordinary = decode_tier_ingest_group_with_work_limits(&index, &blocks, Some(work()))
+        .expect("regular reader");
+    let mut reader = stream(&index, work()).expect("stream");
+    for (i, block) in blocks.iter().enumerate() {
+        let item = reader.read_frame(block).expect("streamed");
+        let cold = &ordinary[i].frames[0];
+        assert_eq!(cold.templates.is_some(), i != 1);
+        if let Some(dict) = &cold.templates {
+            assert!(Arc::ptr_eq(
+                dict,
+                ordinary[0].frames[0].templates.as_ref().expect("shared")
+            ));
+        }
+        let start = block.payload_offset as usize;
+        for frame in [cold, &item.frame] {
+            let frame =
+                frame.with_payload(bytes.slice(start..start + block.payload_bytes as usize));
+            assert_eq!(
+                crate::ingest_pack::decompress_indexed_ingest_frame(&frame).expect("restore"),
+                originals[i]
+            );
+        }
+    }
+    reader.finish().expect("end");
+    let mut limited = work();
+    limited.max_decoded_sidecar_bytes = originals[0].len();
+    assert!(decode_tier_ingest_group_with_work_limits(&index, &blocks, Some(limited)).is_err());
+    assert!(
+        stream(&index, limited)
+            .expect("header")
+            .read_frame(&blocks[0])
+            .is_err()
+    );
+    let mut broken = raw;
+    broken[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut corrupt = index[..QUERY_INDEX_HEADER_BYTES].to_vec();
+    corrupt.extend(zstd::bulk::compress(&broken, 1).expect("corrupt"));
+    assert!(stream(&corrupt, work()).is_err());
+    assert!(decode_tier_ingest_group(&corrupt, &blocks).is_err());
+    for tiny in [true, false] {
+        let scratch = if tiny {
+            128
+        } else {
+            appends[1].tenant = "other".into();
+            4 << 20
+        };
+        let original = write_tier_ingest_group(&appends, &payload, &ix, Some((work(), scratch)))
+            .expect("pass through");
+        let legacy = fs::read(&ix).expect("legacy index");
+        assert!(legacy.starts_with(QUERY_INDEX_MAGIC));
+        read_all(&legacy, &original).expect("legacy stream");
+        if tiny {
+            let before = fs::metadata(&payload).expect("payload size").len() + legacy.len() as u64;
+            let after = (bytes.len() + index.len()) as u64;
+            println!(
+                "payload and index for {next} rows, {before} bytes inline and {after} bytes shared"
+            );
+            assert!(after < before);
+        }
+    }
 }

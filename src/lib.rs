@@ -79,8 +79,9 @@ pub use dictionary::{
     DictionaryId, DictionaryInsert, DictionaryPublication,
 };
 pub use embedded::{
-    EmbeddedEvictionPolicy, EmbeddedMaintenanceWorker, EmbeddedStorageHealth,
-    EmbeddedTelemetryConfig, EmbeddedTelemetryRuntime, EmbeddedTelemetryState,
+    EmbeddedEvictionPolicy, EmbeddedMaintenanceWorker, EmbeddedMemoryPlan, EmbeddedMemoryProfile,
+    EmbeddedStorageHealth, EmbeddedTelemetryConfig, EmbeddedTelemetryRuntime,
+    EmbeddedTelemetryState,
 };
 pub use envelope::{MAX_TELEMETRY_ENVELOPE_BYTES, TelemetryEnvelope};
 pub use error::{TelemetryError, TelemetryResult};
@@ -202,7 +203,9 @@ pub use signal_ingest::{
     prepare_log_envelope_with_context, prepare_loki_log_envelope, prepare_metric_envelope,
     prepare_metric_envelope_with_protocol, prepare_trace_envelope,
 };
-pub use sink::{OtlpSinkConfig, SinkObjectTierConfig, TelemetryService, TelemetrySinkFactory};
+pub use sink::{
+    OtlpSinkConfig, PublicationStats, SinkObjectTierConfig, TelemetryService, TelemetrySinkFactory,
+};
 #[cfg(unix)]
 pub use sink::{
     OwnedLogApplyLimits, OwnedLogDecompressionLimits, OwnedLogFactoryLimits, OwnedLogReplayLimits,
@@ -238,13 +241,14 @@ pub use telemetry_store::{
 };
 pub use tempo_api::{TempoApiConfig, TempoService, tempo_router};
 pub use tier::{
-    CachedObjectRange, CatalogGroupEntry, CatalogLease, CatalogPage, CatalogPageRef,
-    CatalogPointer, CatalogRoot, LocalObjectStore, ObjectMetadata, ObjectStoreStats,
-    ObjectTierConfig, RetiredObject, SharedTelemetryObjectStore, SignalTierPayload, SsdCacheConfig,
-    SsdCacheStats, SsdObjectCache, TelemetryObjectStore, TelemetryObjectTier, TierArtifact,
-    TierArtifactKind, TierArtifactSource, TierBlockEntry, TierCheckpoint, TierGroupManifest,
-    TierGroupSource, TierQueryRange, TierRetentionReport, decode_signal_recovery_state,
-    mark_group_offloaded, stage_signal_group, write_staged_payload_pack,
+    CachedObjectRange, CachedRangeBatch, CatalogGroupEntry, CatalogLease, CatalogPage,
+    CatalogPageRef, CatalogPointer, CatalogRoot, LocalObjectStore, ObjectMetadata,
+    ObjectStoreStats, ObjectTierConfig, RetiredObject, SharedTelemetryObjectStore,
+    SignalTierPayload, SsdCacheConfig, SsdCacheStats, SsdObjectCache, TelemetryObjectStore,
+    TelemetryObjectTier, TierArtifact, TierArtifactKind, TierArtifactSource, TierBlockEntry,
+    TierCheckpoint, TierGroupManifest, TierGroupSource, TierQueryRange, TierRetentionReport,
+    decode_signal_recovery_state, mark_group_offloaded, stage_signal_group,
+    write_staged_payload_pack,
 };
 pub use trace::{
     DurableSpan, SpanEvent, SpanLink, SpanStatus, TraceApplyOutcome, TraceDirectory, TraceQuery,

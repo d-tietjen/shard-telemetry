@@ -307,7 +307,7 @@ fn tier_page_head_generates_candidates_only_through_equal_timestamp_boundary() {
             .expect("checkpointed frame append");
         checkpoint = next;
     }
-    assert_eq!(stripe.offload_indexed_groups(true).expect("tier flush"), 1);
+    assert_eq!(stripe.flush_log_partitions().expect("tier flush"), 1);
 
     let query = LogQuery::new(partition())
         .sort_by_timestamp()
@@ -380,8 +380,76 @@ fn tier_page_head_generates_candidates_only_through_equal_timestamp_boundary() {
         LogicalOffset::new(0)
     );
 
+    verify_eviction_during_tier_read(&stripe);
     drop(stripe);
     std::fs::remove_dir_all(directory).expect("tier cleanup");
+}
+
+fn verify_eviction_during_tier_read(stripe: &LogStripe) {
+    let state = stripe.tier.as_ref().expect("tier");
+    let tier = &state.tiers[&partition()];
+    let entry = tier
+        .latest_group_cached(&state.control_cache)
+        .expect("latest")
+        .expect("group");
+    let group = tier
+        .load_group_cached(&entry, &state.control_cache)
+        .expect("manifest");
+    let index = group.artifact(TierArtifactKind::QueryIndex).expect("index");
+    let frames = stripe
+        .read_tier_ingest_group_cached(tier, index, &group.blocks, &state.control_cache)
+        .expect("decode");
+    let cold = &frames[0].frames[0];
+    let body = group.artifact(TierArtifactKind::PayloadPack).expect("pack");
+    let meta = ObjectMetadata {
+        bytes: body.bytes,
+        version_token: body.checksum.clone(),
+        content_digest: body.checksum.clone(),
+    };
+    let mut payloads = state
+        .payload_cache
+        .payloads(tier.object_store(), &body.object_key, &meta);
+    let (frame, borrow) = stripe
+        .resolve_tier_frame(cold, &[], None, &mut payloads)
+        .expect("cached");
+    assert!(borrow.is_some());
+    {
+        let mut cache = stripe.indexed_frame_query_cache.lock().expect("lock");
+        cache.entries.remove(&cold.frame_id);
+        cache.remove_from_eviction_order(cold.frame_id);
+        cache.enforce_budget();
+    }
+    assert_eq!(
+        stripe
+            .cached_indexed_frame(&frame)
+            .expect("borrow survives")
+            .offsets
+            .len(),
+        1
+    );
+    drop(borrow);
+    assert!(
+        stripe
+            .cached_indexed_frame_if_present(cold.frame_id)
+            .is_none()
+    );
+    // A previous load evicted the frame since planning. No range was reserved.
+    let (frame, borrow) = stripe
+        .resolve_tier_frame(cold, &[], None, &mut payloads)
+        .expect("refetch");
+    assert!(borrow.is_none());
+    assert_eq!(
+        blake3::hash(&frame.compressed).to_hex().as_str(),
+        cold.payload_checksum
+    );
+    assert_eq!(
+        stripe
+            .cached_indexed_frame(&frame)
+            .expect("decode again")
+            .offsets
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -432,6 +500,14 @@ fn bounded_reader_queries_legacy_log_manifest_and_index_together() {
     };
     let fast_work_limit = {
         let mut writer = open(ObjectTierConfig::default());
+        writer
+            .tier
+            .as_mut()
+            .expect("attached tier")
+            .tiers
+            .get_mut(&partition)
+            .expect("attached partition")
+            .set_legacy_group_manifest_writes(true);
         let mut checkpoint = DurableSinkCheckpoint::initial(partition);
         for offset in 0..ROWS {
             let message: Arc<str> = Arc::from(format!("legacy log {offset}"));
@@ -464,7 +540,7 @@ fn bounded_reader_queries_legacy_log_manifest_and_index_together() {
         }
         assert_eq!(
             writer
-                .offload_indexed_groups(true)
+                .flush_log_partitions()
                 .expect("legacy group published"),
             1
         );
@@ -2833,4 +2909,105 @@ fn otlp_export_is_decoded_and_published_on_the_owning_stripe() {
                 .clone(),
         }]
     );
+}
+
+#[test]
+fn log_scan_cursor_merges_direct_and_framed_offsets_and_refuses_corrupt_input() {
+    let shard = ShardId::new(7);
+    let mut stripe = LogStripe::new(shard, StripeConfig::default()).expect("stripe");
+    let work = crate::NativeQueryWorkLimits::for_ram_budget(64 << 20, 1);
+    stripe.set_query_work_limits(Some(work));
+    stripe.apply_durable(record(1, "direct")).expect("first");
+    let events = [2, 3, 4, 5].map(|ordinal| OtlpLogEvent {
+        timestamp_unix_nanos: ordinal * 10,
+        message: Arc::from(format!("event {ordinal}")),
+        compression_cohort: CompressionCohortId::new(ordinal % 2),
+        ..OtlpLogEvent::default()
+    });
+    let pack = prepare_ingest_pack(&events).expect("pack");
+    stripe
+        .apply_indexed_ingest_pack(partition(), LogicalOffset::new(2), 4, pack.payload.into())
+        .expect("indexed");
+    stripe.apply_durable(record(6, "tail")).expect("last");
+    let mut query = LogQuery::new(partition());
+    query.start_offset = Some(LogicalOffset::new(2));
+    query.end_offset = Some(LogicalOffset::new(7));
+    let expected = stripe.query_checked(&query).expect("reference");
+    let stripe = std::rc::Rc::new(std::cell::RefCell::new(stripe));
+    let open = || {
+        let stripe = stripe.clone();
+        LogScan::open(partition(), shard, Some(work), move |request| {
+            stripe.borrow().scan_window(request)
+        })
+        .expect("snapshot")
+    };
+    let mut actual = Vec::new();
+    open()
+        .visit(&query, true, true, &mut |item| {
+            actual.push(item);
+            Ok(())
+        })
+        .expect("stream");
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 5);
+
+    stripe
+        .borrow_mut()
+        .indexed_frame_partitions
+        .get_mut(&partition())
+        .expect("partition")
+        .appends[0]
+        .frames[0]
+        .compressed = Bytes::from_static(b"invalid");
+    let error = open()
+        .visit(&query, true, true, &mut |_| panic!("unexpected data"))
+        .expect_err("corrupt data");
+    assert!(matches!(error, TelemetryError::CompressionFailed(_)));
+}
+
+#[test]
+fn shared_templates_query_retains_only_the_decoder_allocation() {
+    use crate::structural::pack::{FIXED_BYTES, Packer, Templates};
+    let events = (0..512_u64)
+        .map(|i| OtlpLogEvent {
+            timestamp_unix_nanos: 1_000 + i,
+            message: format!(
+                "parsed resource [{}] from channel [{i:020}] in shard [{}]",
+                9_000_000_000 + i,
+                200 + i % 8
+            )
+            .into(),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let prepared = prepare_ingest_pack(&events).expect("pack");
+    let mut frame =
+        decode_indexed_ingest_frames(Bytes::from(prepared.payload), None, events.len() as u32)
+            .expect("one frame")
+            .remove(0);
+    let original = decompress_indexed_ingest_frame(&frame).expect("structural");
+    let mut work = crate::NativeQueryWorkLimits::for_ram_budget(64 << 20, 1);
+    let mut packer = Packer::new(1 << 20, work);
+    let packed = packer
+        .pack(&frame, &original)
+        .expect("pack slots")
+        .expect("smaller");
+    frame.compressed = Bytes::copy_from_slice(packed);
+    frame.templates = Some(Templates::parse(packer.dictionary().to_vec()).expect("dictionary"));
+    let mut stripe = LogStripe::new(ShardId::new(7), StripeConfig::default()).expect("stripe");
+    work.max_decoded_sidecar_bytes = 2 * original.len() + FIXED_BYTES;
+    stripe.native_query_work = Some(work);
+    let cached = stripe.cached_indexed_frame(&frame).expect("fits exactly");
+    assert_eq!(&cached.structural, &original);
+    // The scratch for the large text column is part of this same Vec.
+    assert!(cached.structural.capacity() > original.len() + FIXED_BYTES);
+    assert!(cached.structural.capacity() + FIXED_BYTES <= work.max_decoded_sidecar_bytes);
+    assert!(cached.cache_bytes() >= cached.structural.capacity());
+    drop(cached);
+    work.max_decoded_sidecar_bytes -= 1;
+    stripe.native_query_work = Some(work);
+    assert!(matches!(
+        stripe.cached_indexed_frame(&frame),
+        Err(TelemetryError::InvalidQuery(_))
+    ));
 }

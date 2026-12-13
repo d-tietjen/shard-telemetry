@@ -151,6 +151,7 @@ fn legacy_manifest(
         .collect();
     source.checkpoint.next_offset = 128 * 10;
     write_test_file(&source.artifacts[0].path, &[0; 128 * 32]);
+    tier.set_legacy_group_manifest_writes(true);
     let mut manifest = tier.publish_group(source).expect("publish old V1 group");
     let mut work = crate::NativeQueryWorkLimits::for_ram_budget(8 * 1024 * 1024, 1);
     work.max_control_object_bytes = 48 * 1024;

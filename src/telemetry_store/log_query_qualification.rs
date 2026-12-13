@@ -90,21 +90,33 @@ fn refs(ack: &NativeTelemetryAppendAck) -> Vec<TelemetryRecordRef> {
 }
 
 fn query_index_lengths(directory: &Path) -> Vec<(usize, usize)> {
+    query_indexes(directory)
+        .into_iter()
+        .map(|(_, lengths)| lengths)
+        .collect()
+}
+
+fn query_indexes(directory: &Path) -> Vec<(u8, (usize, usize))> {
     let mut lengths = Vec::new();
     for entry in fs::read_dir(directory).expect("owned directory") {
         let entry = entry.expect("owned entry");
         let path = entry.path();
         if entry.file_type().expect("owned file type").is_dir() {
-            lengths.extend(query_index_lengths(&path));
+            lengths.extend(query_indexes(&path));
             continue;
         }
         let mut file = fs::File::open(path).expect("owned file");
         let mut header = [0; 16];
-        if file.read_exact(&mut header).is_ok() && &header[..8] == b"SLTQIX1\0" {
+        if file.read_exact(&mut header).is_ok()
+            && matches!(&header[..8], b"SLTQIX1\0" | b"SLTQIX2\0")
+        {
             lengths.push((
-                usize::try_from(file.metadata().expect("index size").len()).expect("size"),
-                usize::try_from(u64::from_le_bytes(header[8..].try_into().expect("length")))
-                    .expect("decoded size"),
+                header[6],
+                (
+                    usize::try_from(file.metadata().expect("index size").len()).expect("size"),
+                    usize::try_from(u64::from_le_bytes(header[8..].try_into().expect("length")))
+                        .expect("decoded size"),
+                ),
             ));
         }
     }
@@ -121,7 +133,7 @@ fn maximum_control_file_bytes(directory: &Path) -> usize {
                 maximum_control_file_bytes(&path)
             } else if path
                 .extension()
-                .is_some_and(|extension| extension == "json")
+                .is_some_and(|extension| extension == "json" || extension == "bin")
             {
                 usize::try_from(entry.metadata().expect("actual control size").len())
                     .expect("control size")
@@ -646,4 +658,715 @@ fn native_log_pages_discover_lazily_and_recheck_capacity_after_cold_reopen() {
     );
     drop(store);
     fs::remove_dir_all(config.store.data_directory).expect("remove owned fixture");
+}
+
+#[test]
+fn log_scan_cursor_visits_each_published_frame_once_across_arrow_pages() {
+    use crate::AnalyticsColumn::{Message, Offset, Timestamp};
+    const ROWS: u64 = 1024;
+    for groups in [1, 10] {
+        let mut config = fixture("scan-pages").with_max_ram_bytes(1024 * 1024 * 1024);
+        config.object_tier.target_group_payload_bytes = 1;
+        let store = open(&config);
+        let base = now() - 60_000_000_000;
+        for group in 0..groups {
+            let events = (0..ROWS)
+                .map(|i| OtlpLogEvent {
+                    timestamp_unix_nanos: base + (group * ROWS + i) * 37,
+                    message: Arc::from("read exactly once"),
+                    ..OtlpLogEvent::default()
+                })
+                .collect();
+            store
+                .append_log_events("scan", events, true)
+                .expect("append");
+        }
+        store.flush(Duration::from_secs(30)).expect("publish");
+        drop(store);
+        let store = open(&config);
+        let mut request = AnalyticsScanRequest::new("scan");
+        request.columns = vec![Timestamp, Offset, Message];
+        for temperature in ["cold", "warm"] {
+            crate::stripe::take_scan_counts();
+            let before = store.service.object_store_stats().expect("object store");
+            let mut position = 0;
+            let mut pages = Vec::new();
+            let mut first = None;
+            let start = Instant::now();
+            store
+                .scan_analytics(&request, &mut |rows| {
+                    first.get_or_insert_with(|| start.elapsed());
+                    pages.push(rows.len());
+                    for row in rows {
+                        assert_eq!(row.offset, position);
+                        assert_eq!(row.timestamp_unix_nanos as u64, base + position * 37);
+                        assert_eq!(row.message.as_deref(), Some("read exactly once"));
+                        position += 1;
+                    }
+                    Ok(())
+                })
+                .expect("continuous scan");
+            let after = store.service.object_store_stats().expect("object store");
+            let (frames, peak) = crate::stripe::take_scan_counts();
+            eprintln!(
+                "{temperature} rows={position} frames={frames} pages={pages:?} first={first:?} scratch={peak} gets={} ranges={} bytes={}",
+                after.get_requests - before.get_requests,
+                after.range_requests - before.range_requests,
+                after.get_bytes + after.range_bytes - before.get_bytes - before.range_bytes
+            );
+            assert_eq!(position, groups * ROWS);
+            assert_eq!(frames as u64, groups);
+            assert_eq!(pages[0], position.min(8192) as usize);
+        }
+        drop(store);
+        fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+    }
+}
+
+#[test]
+fn log_scan_cursor_freezes_watermarks_and_stops_on_disconnect() {
+    let mut config = fixture("scan-cancel");
+    config.object_tier.target_group_payload_bytes = 1024 * 1024;
+    let store = open(&config);
+    let base = now() - 60_000_000_000;
+    let append = |id| {
+        store
+            .append_log_events(
+                "scan",
+                vec![OtlpLogEvent {
+                    timestamp_unix_nanos: base + id,
+                    message: Arc::from(format!("log {id}")),
+                    ..OtlpLogEvent::default()
+                }],
+                true,
+            )
+            .expect("writer progresses");
+    };
+    for id in 0..6 {
+        append(id);
+    }
+    let mut request = AnalyticsScanRequest::new("scan");
+    request.start_timestamp_unix_nanos = Some(base + 1);
+    let mut seen = Vec::new();
+    store
+        .scan_analytics(&request, &mut |batch| {
+            assert!(batch.len() <= 2);
+            if seen.is_empty() {
+                append(6);
+                store
+                    .flush(Duration::from_secs(30))
+                    .expect("export while scan is paused");
+            }
+            seen.extend(batch.iter().map(|r| r.offset));
+            Ok(())
+        })
+        .expect("scan with a slow consumer");
+    assert_eq!(seen, [1, 2, 3, 4, 5]);
+    crate::stripe::take_scan_counts();
+    let error = store
+        .scan_analytics(&request, &mut |_| Err(LokiApiError::internal("disconnect")))
+        .expect_err("cancel");
+    assert!(error.to_string().contains("disconnect"));
+    assert_eq!(crate::stripe::take_scan_counts().0, 2);
+    // A delete selector forces residual filtering even for a small limit.
+    // The first match must end the scan without fetching subsequent frames.
+    store
+        .create_delete("scan", 1, 2, r#"{app="other"}"#.to_owned(), 3)
+        .expect("delete");
+    request.limit = Some(1);
+    let mut limited = Vec::new();
+    store
+        .scan_analytics(&request, &mut |batch| {
+            limited.extend(batch.iter().map(|row| row.offset));
+            Ok(())
+        })
+        .expect("early limit");
+    assert_eq!(limited, [1]);
+    assert_eq!(crate::stripe::take_scan_counts().0, 1);
+    append(7);
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
+
+#[test]
+fn log_scan_cursor_orders_mixed_cohorts_and_freezes_later_partitions() {
+    let mut config = fixture("scan-partitions");
+    config.store.tenant_partitions = 2;
+    config.store.shard_count = 2;
+    config = config.with_max_ram_bytes(256 * 1024 * 1024);
+    config
+        .local_limits
+        .native_query_work
+        .as_mut()
+        .expect("work")
+        .max_winner_records = 4;
+    config.object_tier.target_group_payload_bytes = 1;
+    let store = open(&config);
+    let base = now() - 60_000_000_000;
+    let mut traces = BTreeMap::new();
+    for tag in 1..=255 {
+        let id = TraceId::from_bytes([tag; 16]).expect("trace");
+        let partition = store.telemetry_router.log("scan", Some(id), &[]);
+        traces.entry(partition.partition_id.get()).or_insert(id);
+    }
+    assert_eq!(traces.len(), 2);
+    for (&partition, &id) in &traces {
+        let events = (0..4)
+            .map(|ordinal| OtlpLogEvent {
+                timestamp_unix_nanos: base + ordinal,
+                message: Arc::from(format!("{partition}-{ordinal}")),
+                trace_id: Some(id),
+                compression_cohort: crate::CompressionCohortId::new(ordinal % 2),
+                ..OtlpLogEvent::default()
+            })
+            .collect();
+        store
+            .append_log_events("scan", events, true)
+            .expect("append");
+    }
+    store.flush(Duration::from_secs(30)).expect("publish both");
+    let mut request = AnalyticsScanRequest::new("scan");
+    request.columns = vec![
+        crate::AnalyticsColumn::Offset,
+        crate::AnalyticsColumn::Message,
+    ];
+    let mut seen = Vec::new();
+    store
+        .scan_analytics(&request, &mut |batch| {
+            if seen.is_empty() {
+                let other = 1 - batch[0].partition;
+                store
+                    .append_log_events(
+                        "scan",
+                        vec![OtlpLogEvent {
+                            timestamp_unix_nanos: base + 4,
+                            message: Arc::from("later"),
+                            trace_id: Some(traces[&other]),
+                            ..OtlpLogEvent::default()
+                        }],
+                        true,
+                    )
+                    .expect("concurrent append");
+                store
+                    .flush(Duration::from_secs(30))
+                    .expect("other shard publishes");
+            }
+            for row in batch {
+                assert_eq!(
+                    row.message.as_deref(),
+                    Some(format!("{}-{}", row.partition, row.offset).as_str())
+                );
+                seen.push((row.partition, row.offset));
+            }
+            Ok(())
+        })
+        .expect("partition snapshot");
+    assert_eq!(
+        seen,
+        [
+            (0, 0),
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (1, 3)
+        ]
+    );
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
+
+#[test]
+fn seal_log_pack_at_frame_cap_before_flush_and_recover_exactly() {
+    let mut config = fixture("log-frame-cap");
+    config.object_tier.target_group_payload_bytes = 1024 * 1024;
+    config.object_tier.max_blocks_per_group = 3;
+    let store = open(&config);
+    let base = now() - 1_000_000;
+    let before = store.service.object_store_stats().expect("object store");
+    let started = Instant::now();
+    let mut counts = Vec::new();
+    for i in 0..7 {
+        let ack = store
+            .append_log_events(
+                "seal",
+                vec![OtlpLogEvent {
+                    timestamp_unix_nanos: base + i,
+                    message: Arc::from("tiny"),
+                    ..OtlpLogEvent::default()
+                }],
+                true,
+            )
+            .expect("indexed");
+        assert_eq!(ack.partitions[0].first_offset, i);
+        if i == 6 {
+            assert_eq!(store.reclaim_source_packs().expect("selected prefix"), 6);
+            let partition = ack.partitions[0].topic_partition;
+            let marks = store.engine.watermarks(partition).expect("WAL");
+            assert_eq!(marks.log_start, LogicalOffset::new(6));
+            assert_eq!(marks.last_stable_offset, LogicalOffset::new(7));
+        }
+        counts.push(
+            query_index_lengths(config.store.object_store_directory.as_ref().expect("tier")).len(),
+        );
+    }
+    let after = store.service.object_store_stats().expect("object store");
+    eprintln!(
+        "tiny groups {counts:?}, puts {}, bytes {}, elapsed {:?}",
+        after.put_requests - before.put_requests,
+        after.put_bytes - before.put_bytes,
+        started.elapsed()
+    );
+    store
+        .flush(Duration::from_secs(30))
+        .expect("tail publication");
+    drop(store);
+    let store = open(&config);
+    let mut request = AnalyticsScanRequest::new("seal");
+    request.columns = vec![
+        crate::AnalyticsColumn::Timestamp,
+        crate::AnalyticsColumn::Offset,
+    ];
+    let mut offsets = Vec::new();
+    store
+        .scan_analytics(&request, &mut |rows| {
+            for row in rows {
+                assert_eq!(row.timestamp_unix_nanos as u64, base + row.offset);
+                offsets.push(row.offset);
+            }
+            Ok(())
+        })
+        .expect("readback");
+    drop(store);
+    fs::remove_dir_all(&config.store.data_directory).expect("cleanup");
+    assert_eq!(offsets, (0..7).collect::<Vec<_>>());
+    assert_eq!(counts, [0, 0, 1, 1, 1, 2, 2]);
+}
+
+#[test]
+fn seal_log_pack_rejects_oversize_before_wal_and_seals_unsplittable_prefix() {
+    let mut config = fixture("log-mixed-caps");
+    config.object_tier.target_group_payload_bytes = 1024 * 1024;
+    config.object_tier.max_blocks_per_group = 3;
+    let store = open(&config);
+    let base = now() - 1_000_000;
+    let events = |n: u64| {
+        (0..n)
+            .map(|i| OtlpLogEvent {
+                timestamp_unix_nanos: base + i,
+                message: Arc::from("one frame per cohort"),
+                compression_cohort: crate::CompressionCohortId::new(i),
+                ..OtlpLogEvent::default()
+            })
+            .collect()
+    };
+    store
+        .append_log_events("mixed", events(4), true)
+        .expect_err("oversize");
+    let objects = config.store.object_store_directory.as_ref().expect("tier");
+    for (offset, groups, n) in [(0, 0, 2), (2, 1, 2), (4, 2, 1)] {
+        let ack = store
+            .append_log_events("mixed", events(n), true)
+            .expect("append");
+        assert_eq!(ack.partitions[0].first_offset, offset);
+        assert_eq!(query_index_lengths(objects).len(), groups);
+    }
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
+
+#[test]
+fn seal_log_pack_quiet_owner_retries_after_outage_without_new_traffic() {
+    let mut config = fixture("log-quiet");
+    config.object_tier.target_group_payload_bytes = 1024 * 1024;
+    config.object_tier.log_seal_interval = Duration::from_millis(100);
+    let store = open(&config);
+    let objects = config.store.object_store_directory.as_ref().expect("tier");
+    let saved = objects.with_extension("offline");
+    fs::rename(objects, &saved).expect("save object store");
+    fs::write(objects, b"outage").expect("interrupt publication");
+    let stats = || store.service.object_store_stats().expect("stats");
+    let before = stats();
+    let start = Instant::now();
+    let ack = store
+        .append_log_events(
+            "quiet",
+            vec![OtlpLogEvent {
+                timestamp_unix_nanos: now(),
+                message: Arc::from("quiet"),
+                ..OtlpLogEvent::default()
+            }],
+            true,
+        )
+        .expect("indexed before background publication");
+    assert_eq!(ack.partitions[0].first_offset, 0);
+    while stats().failures == before.failures {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(start.elapsed() >= config.object_tier.log_seal_interval);
+    assert_eq!(stats().compare_and_swaps, before.compare_and_swaps);
+    assert_eq!(store.reclaim_source_packs().expect("offline prefix"), 0);
+    fs::remove_file(objects).expect("end outage");
+    fs::rename(&saved, objects).expect("restore");
+    while stats().compare_and_swaps == before.compare_and_swaps {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    store.flush(Duration::from_secs(5)).expect("wait for owner");
+    eprintln!("quiet recovery {:?} {:?}", start.elapsed(), stats());
+    assert_eq!(query_index_lengths(objects).len(), 1);
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
+
+#[test]
+fn seal_log_pack_work_pressure_is_reusable_across_fill_and_drain_cycles() {
+    let mut config = fixture("log-work-pressure");
+    config.object_tier.target_group_payload_bytes = 1024 * 1024;
+    config.object_tier.log_pack_work_bytes = Some(16 * 1024);
+    let store = open(&config);
+    let base = now() - 10_000;
+    let event = |i| OtlpLogEvent {
+        timestamp_unix_nanos: base + i,
+        message: Arc::from("short"),
+        ..OtlpLogEvent::default()
+    };
+    let mut large = event(0);
+    large.message = Arc::from("long".repeat(8192));
+    store
+        .append_log_events("work", vec![large], true)
+        .expect_err("fits compressed but exceeds scratch");
+    let path = config
+        .store
+        .object_store_directory
+        .as_ref()
+        .expect("objects");
+    let mut previous = 0;
+    for cycle in 0..4 {
+        for index in 0..16 {
+            let i = cycle * 16 + index;
+            let ack = store
+                .append_log_events("work", vec![event(i)], true)
+                .expect("append after pressure");
+            assert_eq!(ack.partitions[0].first_offset, i);
+        }
+        assert!(
+            query_index_lengths(path).len() > previous,
+            "seal before manual flush"
+        );
+        store.flush(Duration::from_secs(5)).expect("tail");
+        previous = query_index_lengths(path).len();
+    }
+    drop(store);
+    let store = open(&config);
+    let mut request = AnalyticsScanRequest::new("work");
+    request.columns = vec![crate::AnalyticsColumn::Offset];
+    let mut count = 0;
+    store
+        .scan_analytics(&request, &mut |rows| {
+            for row in rows {
+                assert_eq!(row.offset, count);
+                count += 1;
+            }
+            Ok(())
+        })
+        .expect("exact replay");
+    assert_eq!(count, 64);
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
+
+#[test]
+fn seal_log_pack_journal_replay_checks_cumulative_work_before_decoding() {
+    let mut config = fixture("log-recovery-work");
+    config.store.recovery_journal = true;
+    config.object_tier.target_group_payload_bytes = 1024 * 1024;
+    let store = open(&config);
+    let time = now() - 100;
+    for i in 0..32 {
+        let ack = store
+            .append_log_events(
+                "recover",
+                vec![OtlpLogEvent {
+                    timestamp_unix_nanos: time + i,
+                    message: Arc::from("short"),
+                    ..OtlpLogEvent::default()
+                }],
+                true,
+            )
+            .expect("journal append");
+        assert_eq!(ack.partitions[0].first_offset, i);
+    }
+    assert_eq!(store.reclaim_source_packs().expect("no publication"), 0);
+    drop(store);
+
+    let mut small = config.object_tier;
+    small.log_pack_work_bytes = Some(16 * 1024);
+    let result = DurableTelemetryStore::open_with_object_tier_config_and_local_limits(
+        config.store.clone(),
+        small,
+        config.local_limits.clone(),
+    );
+    let error = result.expect_err("unpublished journal exceeds new head");
+    assert!(error.to_string().contains("log pack work"), "{error}");
+
+    // A refused recovery must leave the full acknowledged suffix intact.
+    let store = open(&config);
+    store
+        .flush(Duration::from_secs(10))
+        .expect("publish replay");
+    let mut request = AnalyticsScanRequest::new("recover");
+    request.columns = vec![crate::AnalyticsColumn::Offset];
+    let mut next = 0;
+    store
+        .scan_analytics(&request, &mut |rows| {
+            for row in rows {
+                assert_eq!(row.offset, next);
+                next += 1;
+            }
+            Ok(())
+        })
+        .expect("exact read");
+    assert_eq!(next, 32);
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
+
+#[test]
+fn compact_log_groups_preserve_offsets_scope_and_partial_flush() {
+    use crate::AnalyticsColumn::{Message, Offset, Timestamp};
+    let mut config =
+        fixture("compact-logs").with_memory_profile(crate::EmbeddedMemoryProfile::Writer, 64 << 20);
+    config.object_tier.target_group_payload_bytes = 1 << 20;
+    config.object_tier.max_blocks_per_group = 8;
+    let store = open(&config);
+    let base = now() - 1_000_000_000;
+    // Two scopes within one physical pack and one forced tail.
+    for append in 0..9u64 {
+        let scope = Arc::new(crate::ScopeContext {
+            name: Arc::from(if append < 4 { "api" } else { "worker" }),
+            ..crate::ScopeContext::default()
+        });
+        let events = (0..4)
+            .map(|i| {
+                let n = append * 4 + i;
+                OtlpLogEvent {
+                    timestamp_unix_nanos: base + (36 - n),
+                    message: Arc::from(format!("request {n} finished")),
+                    scope: Arc::clone(&scope),
+                    ..OtlpLogEvent::default()
+                }
+            })
+            .collect();
+        let ack = store
+            .append_log_events("small", events, true)
+            .expect("indexed");
+        assert_eq!(ack.partitions[0].first_offset, append * 4);
+    }
+    assert_eq!(store.reclaim_source_packs().expect("prefix only"), 32);
+    store
+        .flush(Duration::from_secs(10))
+        .expect("publish partial tail");
+    drop(store);
+    let store = open(&config);
+    let mut request = AnalyticsScanRequest::new("small");
+    request.columns = vec![Timestamp, Offset, Message];
+    let mut n = 0;
+    crate::stripe::take_scan_counts();
+    store
+        .scan_analytics(&request, &mut |rows| {
+            for row in rows {
+                assert_eq!(row.offset, n);
+                assert_eq!(row.timestamp_unix_nanos as u64, base + 36 - n);
+                assert_eq!(
+                    row.message.as_deref(),
+                    Some(format!("request {n} finished").as_str())
+                );
+                n += 1;
+            }
+            Ok(())
+        })
+        .expect("scan after reopen");
+    let frames = crate::stripe::take_scan_counts().0;
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+    assert_eq!(n, 36);
+    assert_eq!(
+        frames, 3,
+        "one compression frame per compatible run plus the tail"
+    );
+}
+
+#[test]
+fn shared_templates_query_both_schema_versions_and_legacy_after_restart() {
+    use crate::AnalyticsColumn::{Message, Offset, Timestamp};
+    let mut config = fixture("shared-log-columns")
+        .with_memory_profile(crate::EmbeddedMemoryProfile::Writer, 64 << 20);
+    config.object_tier.target_group_payload_bytes = 1 << 20;
+    config.object_tier.max_blocks_per_group = 4;
+    let base = now() - 1_000_000_000;
+    let trace = TraceId::from_bytes([47; 16]).expect("trace");
+    let span = crate::SpanId::from_bytes([81; 8]).expect("span");
+    let store = open(&config);
+    let first = event(base, trace, TelemetryValue::Integer(1));
+    let partition = refs(
+        &store
+            .append_log_events("scope", vec![first.clone()], true)
+            .expect("legacy append"),
+    )[0]
+    .topic_partition;
+    store.flush(Duration::from_secs(10)).expect("legacy flush");
+    let mut expected = vec![first];
+    for batch in 0..4 {
+        let scope = Arc::new(crate::ScopeContext {
+            name: "http".into(),
+            version: if batch < 2 { "v1" } else { "v2" }.into(),
+            ..Default::default()
+        });
+        let mut rows = Vec::new();
+        for _ in 0..128 {
+            let n = expected.len() as u64;
+            let mut row = event(base + n, trace, TelemetryValue::Integer(n as i64));
+            row.message = format!(
+                "parsed resource [{}] in zone [{:05}] from channel [{}]",
+                9_000_000_000 + n,
+                n,
+                200 + n % 8
+            )
+            .into();
+            row.span_id = Some(span);
+            row.scope = Arc::clone(&scope);
+            if batch >= 2 {
+                Arc::make_mut(&mut row.attributes).push(TelemetryAttribute::new(
+                    "region",
+                    TelemetryValue::String("east".into()),
+                ));
+            }
+            expected.push(row.clone());
+            rows.push(row);
+        }
+        store
+            .append_log_events("scope", rows, true)
+            .expect("typed append");
+    }
+    store.flush(Duration::from_secs(10)).expect("packed flush");
+    drop(store);
+    let indexes = query_indexes(config.store.object_store_directory.as_ref().expect("tier"));
+    assert!(indexes.iter().any(|(version, _)| *version == b'1'));
+    assert!(indexes.iter().any(|(version, _)| *version == b'2'));
+    let store = open(&config);
+    let mut request = AnalyticsScanRequest::new("scope");
+    request.columns = vec![Offset, Message, Timestamp];
+    let mut visited = 0;
+    store
+        .scan_analytics(&request, &mut |rows| {
+            for row in rows {
+                assert_eq!(row.offset, visited as u64);
+                assert_eq!(
+                    row.message.as_deref(),
+                    Some(expected[visited].message.as_ref())
+                );
+                assert_eq!(
+                    row.timestamp_unix_nanos as u64,
+                    expected[visited].timestamp_unix_nanos
+                );
+                visited += 1;
+            }
+            Ok(())
+        })
+        .expect("mixed scan");
+    assert_eq!(visited, expected.len());
+    let query = LogQuery::new(partition)
+        .with_field("resource.loki.tenant", "scope")
+        .with_term("parsed")
+        .with_limit(512);
+    let matches = store
+        .service
+        .query_all(&query)
+        .expect("query across schemas");
+    assert_eq!(matches.len(), 512);
+    for (i, m) in matches.iter().enumerate() {
+        let row = &expected[i + 1];
+        assert_eq!(m.record.record_ref.offset.get(), i as u64 + 1);
+        assert_eq!(m.record.message, row.message);
+        assert_eq!(m.record.trace_id, Some(trace));
+        assert_eq!(m.record.span_id, Some(span));
+        assert_eq!(m.record.attributes, row.attributes);
+        assert_eq!(m.record.scope, row.scope);
+    }
+    drop(store);
+    // A reader without a native work plan uses the parsed object cache.
+    config.local_limits.native_query_work = None;
+    let cached = open(&config);
+    for _ in 0..2 {
+        let rows = cached
+            .service
+            .query_all(&query)
+            .expect("parsed group cache");
+        assert_eq!(rows.len(), 512);
+        for (i, m) in rows.iter().enumerate() {
+            assert_eq!(m.record.message, expected[i + 1].message);
+            assert_eq!(m.record.scope, expected[i + 1].scope);
+        }
+    }
+    drop(cached);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
+
+#[test]
+fn shared_templates_replay_at_the_original_single_frame_work_boundary() {
+    use crate::ingest_pack::{IndexedIngestFrame, decode_indexed_ingest_frames, log_append_work};
+    use bytes::Bytes;
+    use std::mem::size_of;
+    // The 0.5.1 frame charge included a separate u32 record count. A
+    // dictionary reference cannot increase the WAL admission footprint.
+    type PreviousFrame = (
+        u64,
+        crate::CompressionCohortId,
+        u32,
+        usize,
+        u64,
+        u64,
+        Bytes,
+        Arc<crate::EmbeddedFrameIndex>,
+    );
+    assert_eq!(size_of::<IndexedIngestFrame>(), size_of::<PreviousFrame>());
+    let mut config = fixture("original-log-admission");
+    config.store.recovery_journal = true;
+    config.object_tier.target_group_payload_bytes = 1 << 20;
+    let tenant = "recover";
+    let row = OtlpLogEvent {
+        message: "legacy payload ".repeat(128).into(),
+        timestamp_unix_nanos: now() - 100,
+        ..Default::default()
+    };
+    let (envelope, _) =
+        crate::signal_ingest::prepare_log_envelope_owned_with_context(tenant, vec![row.clone()])
+            .expect("prepare");
+    let frames = decode_indexed_ingest_frames(Bytes::copy_from_slice(&envelope.payload), None, 1)
+        .expect("original WAL");
+    assert_eq!(frames.len(), 1);
+    let charge = log_append_work(
+        tenant.len(),
+        1,
+        frames[0].compressed.len(),
+        frames[0].structural_bytes,
+    );
+    config.object_tier.log_pack_work_bytes = Some(2 * (charge + 1));
+    let store = open(&config);
+    let ack = store
+        .append_log_events(tenant, vec![row.clone()], true)
+        .expect("admit");
+    assert_eq!(store.reclaim_source_packs().expect("pending"), 0);
+    drop(store);
+    let store = open(&config);
+    let request = LogQuery::new(ack.partitions[0].topic_partition).with_limit(1);
+    let rows = store.service.query_all(&request).expect("replayed");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].record.message, row.message);
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
 }

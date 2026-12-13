@@ -1,6 +1,12 @@
 use super::*;
 
 impl TelemetryService {
+    /// Returns shared S3 publication usage without dispatching work to stripes.
+    #[must_use]
+    pub fn publication_stats(&self) -> Option<PublicationStats> {
+        self.publisher.as_ref().map(|pool| pool.stats())
+    }
+
     /// Records the standalone engine's verified partition-affine topics.
     ///
     /// A rotating topic or an independently attached engine cannot infer

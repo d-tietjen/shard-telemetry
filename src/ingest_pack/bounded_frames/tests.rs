@@ -695,7 +695,7 @@ fn compare(actual: &PreparedIndexedIngestFrames, expected: &[IndexedIngestFrame]
     assert_eq!(actual.frames().len(), expected.len());
     for (i, (frame, original)) in actual.frames().iter().zip(expected).enumerate() {
         assert_eq!(frame.cohort, original.cohort);
-        assert_eq!(frame.record_count, original.record_count);
+        assert_eq!(frame.record_count, original.record_count());
         assert_eq!(frame.structural_bytes, original.structural_bytes);
         assert_eq!(
             frame.min_timestamp_unix_nanos,

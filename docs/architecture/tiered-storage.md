@@ -91,7 +91,7 @@ catalog/
           roots/root-<generation>-<checksum>.json
           pages/page-<sequence>-<checksum>.json
           groups/<group-sequence>/
-            manifest-<checksum>.json
+            manifest-<checksum>.bin    (or .json for an older group)
             payload-<name>-<checksum>
             query-index-<name>-<checksum>
             dictionary-<name>-<checksum>
@@ -117,6 +117,56 @@ A block-group manifest records:
 The query index is an independent artifact per group. This is the persistent
 query architecture's segmentation boundary: a cold lookup loads postings only
 for candidate groups instead of expanding the measured 15.90 GiB global index.
+
+### Compact group manifests
+
+Starting in 0.7.0 the default writer publishes one binary manifest per
+group. The existing JSON catalog page binds the full object key, byte
+length and BLAKE3 digest. A page can point to both formats. The version
+of the public `TierGroupManifest` data model stays at 1. The binary envelope
+has its own version.
+
+The eight-byte header starts with `STGM`, version byte 2 and three reserved
+zero bytes. Integers use little-endian order. The fixed header records the
+block and artifact counts, block section length, profile count, group and
+checkpoint, shard, partition, topic and digest of the transaction group path.
+
+- Artifact bindings store the role, name, size and 32-byte digest once. The
+  reader reconstructs each exact key from the verified path. Log templates
+  stay in the referenced query index.
+- At most 64 profiles hold repeated cohort, placement, dictionary, codec,
+  level and temperature fields. The writer stores additional shapes inline.
+  Noncanonical decimal dictionary names retain the JSON representation to
+  preserve their spelling.
+- An ordered block records its profile, identifier step, logical bounds,
+  record count, lengths, payload gap, time bounds and 32-byte digest.
+  Unsigned variable-length integers encode changes and lengths. Trace and
+  metric blocks also store the identity bounds and correlation filter.
+
+Readers verify section lengths and counts before reserving storage. Bounded
+queries and metric recovery validate the descriptors with one reusable record.
+They check the temporal, offset, payload and identity summaries against the
+catalog. An ordinary cold query uses the same cache request for the complete
+manifest. A manifest larger than the reader's allowance uses verified ranges.
+When the same manifest is already in the RAM cache, a repeat scan can
+retain validated scalar rows and shared profiles. It does so only if the
+projection fits both the parsed cache budget and the remaining query
+allowance. Smaller readers continue to stream. Hits recheck the catalog
+entry, owner and current limits. If an earlier full read populated the
+cache, a bounded scan borrows that immutable vector directly. Otherwise
+a visitor borrows scratch strings for one scan and returns them on exit. Nested scans can run without
+waiting for the first visitor. No cache is required for correctness.
+
+The public full-manifest API still returns the complete block vector, whose
+allocated capacity counts against the parsed cache budget.
+
+Upgrade readers and recovery hosts first. During a staged rollout, direct
+`TelemetryObjectTier` writers can call
+`set_legacy_group_manifest_writes(true)` on every open to retain JSON for
+future publications. This switch only controls the manifest. It does not
+change the [version of the log index](compression.md#pack-local-log-templates)
+or convert already published objects. A reader that predates 0.7.0 cannot
+open a binary manifest.
 
 ## Publication protocol
 
@@ -203,17 +253,44 @@ two roles:
 - an unpublished write spool for newly sealed groups; and
 - a recoverable range cache for already published objects.
 
-An S3-backed embedded writer admits each newly published payload and query
-index directly from its staging file. It also warms the corresponding catalog
-page and group manifest. The newest data is therefore locally queryable without
-an initial range download, while cache eviction leaves the immutable S3 object
-and catalog ownership unchanged.
+After catalog selection a publisher can write the exact manifest and page
+buffers to the control cache. It can also admit a verified staging file if
+the file fits unused worker scratch and is at most 4 MiB. A fill stops at
+a chunk boundary when an export is waiting. Optional fills skip objects
+larger than 16 chunks or the read budget, never evict a demand entry and
+never require a GET or HEAD. Writer mode disables these fills.
 
-`SsdObjectCache` is byte bounded and uses fixed-size chunks. Its cache identity
-is the BLAKE3 hash of object key, immutable version token, and chunk index. Each local
-chunk has its own length and BLAKE3 integrity header. A corrupt chunk is
-discarded and fetched again. Startup reconstructs the cache directory and
-evicts least-recently-used entries until it fits the configured budget.
+The cache keys an interval by the BLAKE3 digest of the key and immutable
+version token, plus its absolute start and end offsets. A local integrity
+header binds the payload to this identity. Invalid files are discarded and
+fetched on demand. Older cache keys count against the SSD budget until
+eviction but cannot satisfy reads. The durable catalog format is unchanged.
+
+To bound bookkeeping for small ranges, the directory retains one entry per
+2 KiB of configured raw RAM capacity, with a minimum of 64 slots and a
+maximum of 262,144. The separate SSD byte limit includes framing. RAM
+entries cost at least the smaller of 256 bytes and 1/64 of the raw budget.
+
+Batched read methods accept ranges in ascending start order, including
+overlaps. The total requested lengths, counting duplicates, must fit
+`max_read_bytes` and the current read admission if smaller. Divide that
+effective byte limit by 64 and clamp to 16 through 65,536 for the maximum
+number of ranges. Native log readers split larger selections automatically.
+
+Use `read_range_batch_with_metadata` to scan several results together. It
+returns a `CachedRangeBatch` whose `get` and `iter` methods borrow byte slices.
+The batch and the native frame cursor can share a response when the union
+of fully covered ranges uses at least half of its bytes. Duplicates count
+only once. Use `read_shared_ranges_with_metadata` to keep a range after
+dropping its siblings. That method copies short slices when retaining them
+would keep more than twice their length alive.
+
+A sparse read can reuse part of a resident interval. Cold requests may join
+across adjacent chunks up to the read limit, 64 chunks and 8 MiB (or one
+chunk when larger). Within a chunk the cache can include small gaps, capped
+at one eighth of the unique selected bytes and 64 KiB per GET. A full scan
+can reuse aligned chunks across successive blocks. Each block still passes
+its own checksum check before decoding.
 
 Production should create at least two cache instances:
 
