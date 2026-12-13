@@ -165,6 +165,7 @@ pub(crate) struct IndexedIngestFrame {
     pub(crate) min_timestamp_unix_nanos: u64,
     pub(crate) max_timestamp_unix_nanos: u64,
     pub(crate) compressed: Bytes,
+    pub(crate) templates: Option<Arc<crate::structural::pack::Templates>>,
     pub(crate) index: Arc<EmbeddedFrameIndex>,
 }
 
@@ -261,6 +262,21 @@ fn prepare_grouped_ingest_pack<R: StructuralRecordView>(
     Ok(PreparedIngestPack {
         payload: encoded,
         transient_context,
+    })
+}
+
+pub(crate) fn compress_structural_into(
+    structural: &[u8],
+    out: &mut Vec<u8>,
+) -> TelemetryResult<()> {
+    out.clear();
+    out.try_reserve_exact(zstd::zstd_safe::compress_bound(structural.len()))
+        .map_err(|_| TelemetryError::RecordTooLarge)?;
+    INGEST_COMPRESSOR.with_borrow_mut(|compressor| {
+        compressor
+            .compress_to_buffer(structural, out)
+            .map(|_| ())
+            .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))
     })
 }
 
@@ -562,6 +578,7 @@ fn decode_indexed_ingest_frames_inner(
             min_timestamp_unix_nanos: group.min_timestamp_unix_nanos,
             max_timestamp_unix_nanos: group.max_timestamp_unix_nanos,
             compressed: payload.slice(group.compressed_range),
+            templates: None,
             index: Arc::new(index),
         });
     }
@@ -595,6 +612,9 @@ pub(crate) fn decompress_scan_frame(
             .decompress_to_buffer(&frame.compressed, &mut *structural)
             .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))
     })?;
+    if frame.templates.is_some() {
+        crate::structural::pack::restore(frame, structural)?;
+    }
     if structural.len() != frame.structural_bytes {
         return Err(TelemetryError::InvalidBlockEncoding(
             "compressed ingest structural length mismatch",
@@ -606,16 +626,8 @@ pub(crate) fn decompress_scan_frame(
 pub(crate) fn decompress_indexed_ingest_frame(
     frame: &IndexedIngestFrame,
 ) -> TelemetryResult<Vec<u8>> {
-    let structural = INGEST_DECOMPRESSOR.with_borrow_mut(|decompressor| {
-        decompressor
-            .decompress(&frame.compressed, frame.structural_bytes)
-            .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))
-    })?;
-    if structural.len() != frame.structural_bytes {
-        return Err(TelemetryError::InvalidBlockEncoding(
-            "compressed ingest structural length mismatch",
-        ));
-    }
+    let mut structural = Vec::new();
+    decompress_scan_frame(frame, &mut structural)?;
     Ok(structural)
 }
 

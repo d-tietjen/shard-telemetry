@@ -723,6 +723,7 @@ impl<I: LogPublicationInput> Attempt<I> {
                 min_timestamp_unix_nanos: min,
                 max_timestamp_unix_nanos: max,
                 compressed: self.compressed.take().ok_or(Failure::State)?,
+                templates: None,
                 index: self.index_arc.take().ok_or(Failure::State)?,
             });
             self.observed("converted-frame")?;

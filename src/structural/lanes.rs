@@ -6,15 +6,24 @@ pub(super) fn encode_seekable_record_lane(
 ) -> TelemetryResult<Vec<u8>> {
     let mut encoded = Vec::with_capacity(payload.len().saturating_add(16 + checkpoints.len() * 3));
     encoded.extend_from_slice(payload);
+    append_seekable_directory(payload.len(), checkpoints, &mut encoded)?;
+    Ok(encoded)
+}
+
+pub(super) fn append_seekable_directory(
+    payload_bytes: usize,
+    checkpoints: &[usize],
+    encoded: &mut Vec<u8>,
+) -> TelemetryResult<()> {
     let directory_start =
-        u32::try_from(encoded.len()).map_err(|_| TelemetryError::RecordTooLarge)?;
+        u32::try_from(payload_bytes).map_err(|_| TelemetryError::RecordTooLarge)?;
     write_varint(
         u64::try_from(SEEK_CHECKPOINT_INTERVAL).map_err(|_| TelemetryError::RecordTooLarge)?,
-        &mut encoded,
+        encoded,
     );
     write_varint(
         u64::try_from(checkpoints.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
-        &mut encoded,
+        encoded,
     );
     let mut previous = 0usize;
     for (index, checkpoint) in checkpoints.iter().copied().enumerate() {
@@ -25,12 +34,12 @@ pub(super) fn encode_seekable_record_lane(
         }
         write_varint(
             u64::try_from(checkpoint - previous).map_err(|_| TelemetryError::RecordTooLarge)?,
-            &mut encoded,
+            encoded,
         );
         previous = checkpoint;
     }
     encoded.extend_from_slice(&directory_start.to_le_bytes());
-    Ok(encoded)
+    Ok(())
 }
 
 pub(super) fn decode_seekable_record_lane(

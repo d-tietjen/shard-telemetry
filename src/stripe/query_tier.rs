@@ -327,16 +327,7 @@ impl LogStripe {
                         cold_frame.frame_id
                     )));
                 }
-                let frame = IndexedIngestFrame {
-                    frame_id: cold_frame.frame_id,
-                    cohort: cold_frame.cohort,
-                    record_count: cold_frame.record_count,
-                    structural_bytes: cold_frame.structural_bytes,
-                    min_timestamp_unix_nanos: cold_frame.min_timestamp_unix_nanos,
-                    max_timestamp_unix_nanos: cold_frame.max_timestamp_unix_nanos,
-                    compressed,
-                    index: cold_frame.index.clone(),
-                };
+                let frame = cold_frame.with_payload(compressed);
                 let bounds = IndexedFrameAppend {
                     tenant,
                     first_offset,
@@ -544,16 +535,7 @@ impl LogStripe {
                         cold_frame.frame_id
                     )));
                 }
-                let frame = IndexedIngestFrame {
-                    frame_id: cold_frame.frame_id,
-                    cohort: cold_frame.cohort,
-                    record_count: cold_frame.record_count,
-                    structural_bytes: cold_frame.structural_bytes,
-                    min_timestamp_unix_nanos: cold_frame.min_timestamp_unix_nanos,
-                    max_timestamp_unix_nanos: cold_frame.max_timestamp_unix_nanos,
-                    compressed,
-                    index: cold_frame.index.clone(),
-                };
+                let frame = cold_frame.with_payload(compressed);
                 let bounds = IndexedFrameAppend {
                     tenant,
                     first_offset,
@@ -747,16 +729,7 @@ impl LogStripe {
                         cold_frame.frame_id
                     )));
                 }
-                let frame = IndexedIngestFrame {
-                    frame_id: cold_frame.frame_id,
-                    cohort: cold_frame.cohort,
-                    record_count: cold_frame.record_count,
-                    structural_bytes: cold_frame.structural_bytes,
-                    min_timestamp_unix_nanos: cold_frame.min_timestamp_unix_nanos,
-                    max_timestamp_unix_nanos: cold_frame.max_timestamp_unix_nanos,
-                    compressed,
-                    index: cold_frame.index.clone(),
-                };
+                let frame = cold_frame.with_payload(compressed);
                 let bounds = IndexedFrameAppend {
                     tenant,
                     first_offset,

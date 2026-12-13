@@ -160,7 +160,20 @@ a changed schema or a work limit. The maximum candidate has 256 rows and
 remain unchanged. The owner retains the source frames until publication
 succeeds and keeps the old representation if recompression cannot shrink
 the payload. This trades extra encoding work on fragmented writes for fewer
-stored frames. Large source frames follow the original path.
+stored frames. Large source frames keep their original boundaries.
+
+### Upgrading readers and writers
+
+Install 0.6.0 or later on every reader and recovery host before upgrading
+a bounded writer. New owners can share log template literals across frames
+in the existing query index. New readers handle both `SLTQIX1` and `SLTQIX2`,
+including a mix of packed and original frames after restart. The WAL,
+acknowledgement boundary and object count are unchanged.
+
+An older reader cannot open a pack that uses the new index. Keep a
+compatible reader for any prefix containing these packs. To roll back
+every component, restore a pre-upgrade snapshot into a separate prefix
+and reconcile subsequent writes first. See the [format and limits](../architecture/compression.md#pack-local-log-templates).
 
 ## Query work limits
 

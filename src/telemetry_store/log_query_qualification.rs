@@ -90,21 +90,33 @@ fn refs(ack: &NativeTelemetryAppendAck) -> Vec<TelemetryRecordRef> {
 }
 
 fn query_index_lengths(directory: &Path) -> Vec<(usize, usize)> {
+    query_indexes(directory)
+        .into_iter()
+        .map(|(_, lengths)| lengths)
+        .collect()
+}
+
+fn query_indexes(directory: &Path) -> Vec<(u8, (usize, usize))> {
     let mut lengths = Vec::new();
     for entry in fs::read_dir(directory).expect("owned directory") {
         let entry = entry.expect("owned entry");
         let path = entry.path();
         if entry.file_type().expect("owned file type").is_dir() {
-            lengths.extend(query_index_lengths(&path));
+            lengths.extend(query_indexes(&path));
             continue;
         }
         let mut file = fs::File::open(path).expect("owned file");
         let mut header = [0; 16];
-        if file.read_exact(&mut header).is_ok() && &header[..8] == b"SLTQIX1\0" {
+        if file.read_exact(&mut header).is_ok()
+            && matches!(&header[..8], b"SLTQIX1\0" | b"SLTQIX2\0")
+        {
             lengths.push((
-                usize::try_from(file.metadata().expect("index size").len()).expect("size"),
-                usize::try_from(u64::from_le_bytes(header[8..].try_into().expect("length")))
-                    .expect("decoded size"),
+                header[6],
+                (
+                    usize::try_from(file.metadata().expect("index size").len()).expect("size"),
+                    usize::try_from(u64::from_le_bytes(header[8..].try_into().expect("length")))
+                        .expect("decoded size"),
+                ),
             ));
         }
     }
@@ -1186,4 +1198,105 @@ fn compact_log_groups_preserve_offsets_scope_and_partial_flush() {
         frames, 3,
         "one compression frame per compatible run plus the tail"
     );
+}
+
+#[test]
+fn shared_templates_query_both_schema_versions_and_legacy_after_restart() {
+    use crate::AnalyticsColumn::{Message, Offset, Timestamp};
+    let mut config = fixture("shared-log-columns")
+        .with_memory_profile(crate::EmbeddedMemoryProfile::Writer, 64 << 20);
+    config.object_tier.target_group_payload_bytes = 1 << 20;
+    config.object_tier.max_blocks_per_group = 4;
+    let base = now() - 1_000_000_000;
+    let trace = TraceId::from_bytes([47; 16]).expect("trace");
+    let span = crate::SpanId::from_bytes([81; 8]).expect("span");
+    let store = open(&config);
+    let first = event(base, trace, TelemetryValue::Integer(1));
+    let partition = refs(
+        &store
+            .append_log_events("scope", vec![first.clone()], true)
+            .expect("legacy append"),
+    )[0]
+    .topic_partition;
+    store.flush(Duration::from_secs(10)).expect("legacy flush");
+    let mut expected = vec![first];
+    for batch in 0..4 {
+        let scope = Arc::new(crate::ScopeContext {
+            name: "http".into(),
+            version: if batch < 2 { "v1" } else { "v2" }.into(),
+            ..Default::default()
+        });
+        let mut rows = Vec::new();
+        for _ in 0..128 {
+            let n = expected.len() as u64;
+            let mut row = event(base + n, trace, TelemetryValue::Integer(n as i64));
+            row.message = format!(
+                "parsed resource [{}] in zone [{:05}] from channel [{}]",
+                9_000_000_000 + n,
+                n,
+                200 + n % 8
+            )
+            .into();
+            row.span_id = Some(span);
+            row.scope = Arc::clone(&scope);
+            if batch >= 2 {
+                Arc::make_mut(&mut row.attributes).push(TelemetryAttribute::new(
+                    "region",
+                    TelemetryValue::String("east".into()),
+                ));
+            }
+            expected.push(row.clone());
+            rows.push(row);
+        }
+        store
+            .append_log_events("scope", rows, true)
+            .expect("typed append");
+    }
+    store.flush(Duration::from_secs(10)).expect("packed flush");
+    drop(store);
+    let indexes = query_indexes(config.store.object_store_directory.as_ref().expect("tier"));
+    assert!(indexes.iter().any(|(version, _)| *version == b'1'));
+    assert!(indexes.iter().any(|(version, _)| *version == b'2'));
+    let store = open(&config);
+    let mut request = AnalyticsScanRequest::new("scope");
+    request.columns = vec![Offset, Message, Timestamp];
+    let mut visited = 0;
+    store
+        .scan_analytics(&request, &mut |rows| {
+            for row in rows {
+                assert_eq!(row.offset, visited as u64);
+                assert_eq!(
+                    row.message.as_deref(),
+                    Some(expected[visited].message.as_ref())
+                );
+                assert_eq!(
+                    row.timestamp_unix_nanos as u64,
+                    expected[visited].timestamp_unix_nanos
+                );
+                visited += 1;
+            }
+            Ok(())
+        })
+        .expect("mixed scan");
+    assert_eq!(visited, expected.len());
+    let query = LogQuery::new(partition)
+        .with_field("resource.loki.tenant", "scope")
+        .with_term("parsed")
+        .with_limit(512);
+    let matches = store
+        .service
+        .query_all(&query)
+        .expect("query across schemas");
+    assert_eq!(matches.len(), 512);
+    for (i, m) in matches.iter().enumerate() {
+        let row = &expected[i + 1];
+        assert_eq!(m.record.record_ref.offset.get(), i as u64 + 1);
+        assert_eq!(m.record.message, row.message);
+        assert_eq!(m.record.trace_id, Some(trace));
+        assert_eq!(m.record.span_id, Some(span));
+        assert_eq!(m.record.attributes, row.attributes);
+        assert_eq!(m.record.scope, row.scope);
+    }
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
 }

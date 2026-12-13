@@ -12,7 +12,7 @@ const MAX_INPUT_BYTES: usize = 64 * 1024;
 #[derive(Default)]
 pub(super) struct Groups {
     decoded: Vec<DecodedStructuralRecord>,
-    structural: Vec<u8>,
+    pub(super) structural: Vec<u8>,
     passthrough: usize,
 }
 
@@ -150,8 +150,10 @@ impl Groups {
                 .max()
                 .expect("nonempty run"),
             compressed: compressed.into(),
+            templates: None,
             index: Arc::new(indexed.index),
         };
+        self.structural = indexed.structural;
         self.passthrough = 0;
         Ok(Some((
             used,

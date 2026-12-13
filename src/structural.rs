@@ -17,6 +17,7 @@ pub(crate) use bounded_index::with_recovery_phase;
 #[cfg(unix)]
 pub(crate) use bounded_index::{EmbeddedIndexFailure, EmbeddedIndexState};
 mod decoder;
+pub(crate) mod pack;
 pub(crate) use bounded_index::{
     EmbeddedIndexDecodeLimits, PreparedEmbeddedFrameIndex, RetainedEmbeddedIndexError,
 };
