@@ -41,8 +41,9 @@ server process. The external Python client has its own memory usage.
 An OTLP response with no rejected rows records acceptance. The adapter
 reports p50, p95 and p99 upper bounds in nanoseconds from a fixed-size
 histogram. Each sample spans one batch's OTLP preparation through validated
-response, excluding queue time and final flush. The S3 run also waits for the
-server's flush and reports elapsed time through that point. The size hook
+response, excluding queue time and final flush. Both local and S3 runs wait
+for a successful server flush before starting queries. The loader reports
+elapsed time through that flush separately from acceptance. The size hook
 reports current S3 object bytes and separately prints the local allocated bytes.
 The caller should collect both sets of data before cleaning the benchmark
 prefix. Process-level object store metrics count logical requests.

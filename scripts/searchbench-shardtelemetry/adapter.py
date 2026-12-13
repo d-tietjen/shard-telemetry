@@ -152,13 +152,13 @@ def send_batch(batch: pa.RecordBatch) -> int:
     return batch.num_rows
 
 
-def flush_s3() -> None:
+def flush_store() -> None:
     timeout = int(os.environ.get("ST_FLUSH_TIMEOUT_SECONDS", "600")) + 5
     with closing(http.client.HTTPConnection(HOST, PORT, timeout=timeout)) as connection:
         connection.request("POST", "/flush", headers=request_headers())
         response = connection.getresponse()
         if response.status != 204:
-            raise RuntimeError(f"S3 flush failed: HTTP {response.status}: {response.read(1024)!r}")
+            raise RuntimeError(f"Store flush failed: HTTP {response.status}: {response.read(1024)!r}")
 
 
 def timed_send(batch: pa.RecordBatch) -> tuple[int, int]:
@@ -227,9 +227,10 @@ def load(data_dir: str) -> None:
     total = summary.rows
     if total != source_rows:
         raise RuntimeError(f"OTLP accepted {total} rows, expected {source_rows}")
-    if s3:
-        flush_s3()
-        print(f"S3 settlement elapsed seconds: {time.monotonic() - started:.6f}")
+    # Accepted batches can still be pending when a scan starts, even locally.
+    flush_store()
+    destination = "S3" if s3 else "Local"
+    print(f"{destination} settlement elapsed seconds: {time.monotonic() - started:.6f}")
     print(f"accepted batches: {sum(summary.buckets)}")
     for percent in (50, 95, 99):
         print(f"batch acceptance p{percent} upper ns: {summary.percentile_upper_ns(percent)}")

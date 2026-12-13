@@ -32,7 +32,6 @@ if [[ -n "${ST_S3_BUCKET:-}" ]]; then
         --max-ram-bytes "$ST_MAX_RAM_BYTES"
         --query-timeout-seconds "$server_deadline"
         --object-store-reader-grace-seconds "${ST_READER_GRACE_SECONDS:-600}"
-        --flush-timeout-seconds "${ST_FLUSH_TIMEOUT_SECONDS:-600}"
         --object-store-s3-bucket "$ST_S3_BUCKET"
         --object-store-s3-prefix "$ST_S3_PREFIX"
         --object-store-s3-region "$ST_S3_REGION"
@@ -49,6 +48,7 @@ taskset -c "${ST_CPU_SET:-0-31}" "$ST_BINARY" "${settings[@]}" \
     --shards "$ST_SHARDS" \
     --runtime-worker-threads "$ST_RUNTIME_WORKERS" \
     --tenant-partitions "${ST_TENANT_PARTITIONS:-256}" \
+    --flush-timeout-seconds "${ST_FLUSH_TIMEOUT_SECONDS:-600}" \
     --append-linger-micros "${ST_APPEND_LINGER_MICROS:-250}" \
     --clickhouse-token-file "$ST_TOKEN_FILE" \
     >"$ST_ENGINE_DATA_DIR/server.log" 2>&1 &

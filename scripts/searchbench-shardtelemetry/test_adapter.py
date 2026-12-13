@@ -125,7 +125,9 @@ class SearchBenchAdapterTest(unittest.TestCase):
             metadata.assert_not_called()
 
     @patch.dict(os.environ, {"ST_LOAD_WORKERS": "1", "ST_LOAD_BATCH_ROWS": "1"}, clear=True)
-    def test_reads_one_file_at_a_time_and_reports_per_batch_acceptance(self):
+    @patch("adapter.http.client.HTTPConnection")
+    def test_reads_one_file_at_a_time_and_reports_per_batch_acceptance(self, connect):
+        connect.return_value.getresponse.return_value.status = 204
         opened = []
         parquet_file = pq.ParquetFile
 
@@ -135,6 +137,7 @@ class SearchBenchAdapterTest(unittest.TestCase):
             return opened[-1]
 
         def accept(batch):
+            connect.assert_not_called()
             self.assertEqual(batch.num_rows, 1)
             self.assertTrue(adapter.make_otlp(batch))
             return batch.num_rows
@@ -148,9 +151,35 @@ class SearchBenchAdapterTest(unittest.TestCase):
                     adapter.load(directory)
         self.assertEqual(len(opened), 2)
         self.assertTrue(all(item.closed for item in opened))
+        connect.return_value.request.assert_called_once_with(
+            "POST", "/flush", headers=adapter.request_headers()
+        )
+        connect.return_value.close.assert_called_once()
+        self.assertIn("Local settlement elapsed seconds:", output.getvalue())
+        self.assertNotIn("S3 settlement", output.getvalue())
         self.assertIn("loaded rows: 4", output.getvalue())
         self.assertIn("accepted batches: 4", output.getvalue())
         self.assertIn("batch acceptance p99 upper ns:", output.getvalue())
+
+    @patch("adapter.S3_DATASET_ROWS", {"fixture": 2})
+    @patch("adapter.send_batch", return_value=2)
+    @patch("adapter.http.client.HTTPConnection")
+    def test_load_requires_a_successful_final_flush(self, connect, send):
+        response = connect.return_value.getresponse.return_value
+        response.status = 503
+        response.read.return_value = b"not ready"
+        with TemporaryDirectory() as directory:
+            pq.write_table(corpus(), Path(directory) / "part_000.parquet")
+            for bucket in ("", "benchmark"):
+                env = {"ST_S3_BUCKET": bucket, "SEARCHBENCH_DATASET": "fixture"}
+                output = io.StringIO()
+                with self.subTest(bucket=bucket), patch.dict(os.environ, env, clear=True):
+                    with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, "flush failed: HTTP 503"):
+                        adapter.load(directory)
+                    self.assertNotIn("settlement elapsed", output.getvalue())
+                    self.assertNotIn("loaded rows", output.getvalue())
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(connect.return_value.request.call_count, 2)
 
     def test_acceptance_histogram_is_per_batch_with_fixed_storage(self):
         timing = adapter.AcceptanceTimes()
