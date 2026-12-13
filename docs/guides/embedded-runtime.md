@@ -58,6 +58,22 @@ allocated directory bytes, rollup bytes and series, WAL payload bytes, index
 backlog, retention failures, quota headroom, and the last successful
 maintenance time.
 
+### Snapshot sizing
+
+Keep the exporter on a background thread. Applications still update their
+original fast-telemetry handles. The exporter refreshes its scope list when
+the registry grows and checks each descriptor against the current scope,
+label names and values, instrument kind, unit and help text before reuse.
+Concurrent export attempts return a report with `skipped_busy`.
+
+Set `with_max_points_per_export` to bound a single visit and `with_max_series` to
+bound distinct identities over the exporter's lifetime. A rejected series
+does not build its histogram buckets. The exporter keeps its typed vector
+capacity and descriptors for the next snapshot, and clears sampled values on
+success and error. A subsequent export reads fresh cumulative values. Use the
+same explicit timestamp only when retrying the same observation. Budget the
+host registry, exporter and labels separately from the embedded store.
+
 ## Retention and correlation
 
 The durable store preserves separate log, trace, and raw metric retention
@@ -132,6 +148,19 @@ can delay a seal. A failed timed publication retains the pending prefix and
 schedules a retry after one second. Explicit flush and runtime drain also
 seal partial packs. Indexed acknowledgement retains its original meaning.
 Use a successful drain to confirm publication of the tail before shutdown.
+
+### Small log appends
+
+An owner with bounded append and query work can combine consecutive small
+appends into one existing structural frame at publication. Each run stays in
+one partition and tenant and requires one cohort, matching resource, scope
+and field shape, and contiguous offsets. It stops at a gap, a mixed append,
+a changed schema or a work limit. The maximum candidate has 256 rows and
+64 KiB of structural input. Original WAL offsets and the selected checkpoint
+remain unchanged. The owner retains the source frames until publication
+succeeds and keeps the old representation if recompression cannot shrink
+the payload. This trades extra encoding work on fragmented writes for fewer
+stored frames. Large source frames follow the original path.
 
 ## Query work limits
 

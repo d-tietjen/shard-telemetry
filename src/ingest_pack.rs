@@ -276,6 +276,14 @@ fn prepare_grouped_ingest_pack<R: StructuralRecordView>(
     })
 }
 
+pub(crate) fn compress_structural(structural: &[u8]) -> TelemetryResult<Vec<u8>> {
+    INGEST_COMPRESSOR.with_borrow_mut(|compressor| {
+        compressor
+            .compress(structural)
+            .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))
+    })
+}
+
 fn append_ingest_group<R: StructuralRecordView>(
     encoded: &mut Vec<u8>,
     transient_context: &mut Vec<u8>,
@@ -288,11 +296,7 @@ fn append_ingest_group<R: StructuralRecordView>(
     if structural.len() > MAX_INGEST_STRUCTURAL_BYTES {
         return Err(TelemetryError::RecordTooLarge);
     }
-    let compressed = INGEST_COMPRESSOR.with_borrow_mut(|compressor| {
-        compressor
-            .compress(&structural)
-            .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))
-    })?;
+    let compressed = compress_structural(&structural)?;
     transient_context.extend_from_slice(&cohort.get().to_le_bytes());
     transient_context.extend_from_slice(
         &u32::try_from(records.len())

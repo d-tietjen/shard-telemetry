@@ -543,7 +543,17 @@ pub fn prepare_metric_envelope_with_protocol(
             ))
         })
         .collect::<TelemetryResult<Vec<_>>>()?;
-    let payload = encode_metric_chunk(&records)?;
+    metric_envelope_from_records(topic_partition, tenant, &records, protocol)
+}
+
+/// The caller supplies one validated series with offsets relative to this envelope.
+pub(crate) fn metric_envelope_from_records(
+    topic_partition: TopicPartition,
+    tenant: Arc<str>,
+    records: &[crate::DurableMetricPoint],
+    protocol: MetricIngestProtocol,
+) -> TelemetryResult<TelemetryEnvelope> {
+    let payload = encode_metric_chunk(records)?;
     let mut routing_metadata = [0_u8; 5];
     routing_metadata[..4].copy_from_slice(&topic_partition.partition_id.get().to_le_bytes());
     routing_metadata[4] = protocol.to_wire();

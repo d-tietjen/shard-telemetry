@@ -302,6 +302,17 @@ impl EmbeddedTelemetryRuntime {
         self.store.append_metric_points(points, wait_for_index)
     }
 
+    #[cfg(feature = "fast-telemetry")]
+    pub(crate) fn append_metric_snapshot(
+        &self,
+        partitions: Vec<crate::NativePartitionAppend>,
+        wait_for_index: bool,
+    ) -> Result<NativeTelemetryAppendAck, LokiApiError> {
+        let _lease = self.begin_ingest()?;
+        self.store
+            .append_prepared_telemetry_partitions(partitions, wait_for_index)
+    }
+
     /// Flushes pending local blocks and reclaims complete WAL/object groups
     /// older than the configured retention window.
     ///

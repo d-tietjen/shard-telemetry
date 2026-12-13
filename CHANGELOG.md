@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.5.1] - Unreleased
+
+### Changed
+
+- Bounded stores group compatible small log appends when that reduces the
+  encoded payload. The WAL and existing structural format are unchanged.
+- Reuse typed snapshot storage, scope discovery and stable metric descriptors
+  in the optional fast-telemetry exporter. (EDEN-4434)
+
 ## [0.5.0] - Unreleased
 
 ### Added

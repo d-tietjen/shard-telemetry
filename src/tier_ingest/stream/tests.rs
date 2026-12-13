@@ -87,7 +87,8 @@ fn fixture(extra_appends: u64) -> (Vec<u8>, Vec<TierBlockEntry>) {
             frames: vec![frame(60 + ordinal, offset, offset, "other archived frame")],
         });
     }
-    let blocks = write_tier_ingest_group(&appends, &packed, &index).expect("legacy index writer");
+    let blocks =
+        write_tier_ingest_group(&appends, &packed, &index, None).expect("legacy index writer");
     (fs::read(index).expect("read actual legacy index"), blocks)
 }
 

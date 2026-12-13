@@ -11,6 +11,7 @@ use crate::{
     CompressionCohortId, EmbeddedFrameIndex, TelemetryError, TelemetryResult, TierBlockEntry,
 };
 
+mod group;
 mod stream;
 pub(crate) use stream::TierIngestIndexReader;
 
@@ -46,6 +47,7 @@ pub(crate) fn write_tier_ingest_group(
     appends: &[IndexedFrameAppend],
     payload_path: &Path,
     query_index_path: &Path,
+    grouping: Option<(crate::NativeQueryWorkLimits, usize)>,
 ) -> TelemetryResult<Vec<TierBlockEntry>> {
     if appends.is_empty() || appends.iter().any(|append| append.frames.is_empty()) {
         return Err(TelemetryError::ObjectStore(
@@ -56,14 +58,27 @@ pub(crate) fn write_tier_ingest_group(
     create_parent(query_index_path)?;
     let mut payload = open_truncated(payload_path, "create ingest payload pack")?;
     let mut raw_index = Vec::new();
-    append_u32(
-        &mut raw_index,
-        u32::try_from(appends.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
-    );
-    let mut blocks = Vec::with_capacity(appends.iter().map(|append| append.frames.len()).sum());
+    // The stored count is known only after grouping complete append prefixes.
+    append_u32(&mut raw_index, 0);
+    let mut stored = 0_u32;
+    let mut groups = group::Groups::default();
+    let mut remaining = appends;
+    let mut blocks = Vec::new();
     let mut payload_offset = 0u64;
     let mut previous_frame_id = None;
-    for append in appends {
+    while let Some(first) = remaining.first() {
+        let grouped = match grouping {
+            Some((query, scratch)) => groups.next(remaining, query, scratch)?,
+            None => None,
+        };
+        let (consumed, append) = match &grouped {
+            Some((n, joined)) => (*n, joined),
+            None => (1, first),
+        };
+        remaining = &remaining[consumed..];
+        stored = stored
+            .checked_add(1)
+            .ok_or(TelemetryError::RecordTooLarge)?;
         if append.tenant.is_empty()
             || append.first_offset > append.last_offset
             || append.record_count == 0
@@ -149,6 +164,7 @@ pub(crate) fn write_tier_ingest_group(
                 .ok_or(TelemetryError::RecordTooLarge)?;
         }
     }
+    raw_index[..4].copy_from_slice(&stored.to_le_bytes());
     if raw_index.len() > MAX_QUERY_INDEX_BYTES {
         return Err(TelemetryError::RecordTooLarge);
     }
