@@ -48,9 +48,58 @@ reports current S3 object bytes and separately prints the local allocated bytes.
 The caller should collect both sets of data before cleaning the benchmark
 prefix. Process-level object store metrics count logical requests.
 
-The server query deadline is five seconds longer than the larger harness cutoff.
-The query socket timeout covers that deadline and is at least 180 seconds. Set
-`ST_READER_GRACE_SECONDS` above the server deadline for longer cuts.
+For S3, the server query deadline is five seconds longer than the larger harness
+cutoff. The query socket timeout covers that deadline and is at least 180 seconds.
+Set `ST_READER_GRACE_SECONDS` above the server deadline for longer cuts.
+The default local development router in 0.4.0 limits the pending writes wait
+during `/flush` to 30 seconds. A longer client timeout cannot extend that wait.
+
+## Check a settled corpus
+
+Use [verify_readback.py](verify_readback.py) to check a running reader before
+scoring. It reads local Parquet files and queries the reader's Arrow endpoint.
+For independent S3 evidence, stop the writer and open a reader with a fresh
+local directory, the same tenant, topology and S3 prefix. Keep the reader's
+`ST_HTTP_PORT`, `ST_TENANT` and `ST_TOKEN` in the verifier's environment.
+Collect the server's object-store counters before and after verification.
+Reopen on another empty directory for the first timed cold query.
+
+The following commands use the 100M slice and the dependencies used for
+the 0.4.0 verification. Run them from the adapter directory in a separate
+Python environment.
+
+```bash
+"$ST_PYTHON" -m pip install pyarrow==22.0.0 blake3==1.0.8
+"$ST_PYTHON" verify_readback.py "$SEARCHBENCH_DATA_DIR/otel_logs_100m" \
+  --expected-rows 100000000 --window-ns 200000000 \
+  --source-workers 4 --arrow-workers 4 > readback.json
+```
+
+Pass the exact Parquet file or the directory containing `part_*.parquet`.
+The verifier checks the row count, timestamp range and sum of BLAKE3-512
+row hashes modulo 2^512. Duplicates count and arrival order is ignored.
+It independently derives resource and scope IDs from the source fields,
+compares typed attributes and checks the displayed message against its
+typed body. A missing stream terminator, wrong schema or mismatched digest
+fails the command. Inspect the exit code as well as the JSON result.
+
+Only one time window is requested at a time. The first and last have open
+outer bounds to detect extra rows. Both worker counts default to one.
+Additional workers parallelize hashing and decoding on the client. Each
+Arrow read is limited to 16 MiB. The verifier queues up to one serialized
+batch of at most 8 MiB per worker and decodes larger batches inline.
+Allow additional client memory for Python objects, Arrow and Parquet buffers.
+The server cap excludes those processes. For the first 100,000 rows, use `--expected-rows 100000`
+and `--window-ns 20000000` to exercise ten windows.
+
+Run all adapter and verifier tests with the dependencies above plus
+`opentelemetry-proto` installed.
+
+```bash
+"$ST_PYTHON" -B -m unittest discover -v -p 'test_*.py'
+```
+
+## Compare results
 
 Keep server restarts, OS cache settings, and independent S3 readback evidence
 with the results. A fresh process can reuse local data. Record an S3 cold result
@@ -60,4 +109,7 @@ regular expressions at both token boundaries to match the
 [pinned ClickHouse queries](https://github.com/javisantana/searchbench/blob/1c980fe76da93132c3010d974e5746df7d276b10/clickhouse/queries.sql#L39-L46).
 For example, Q18 accepts `connection` and excludes `disconnect`. Keep results
 from unanchored adapters separate for Q16–Q19, Q46, Q58, Q74, Q82 and Q87.
-Relevance scoring and unspecified order or ties can differ between engines.
+Fuzzy predicates use Levenshtein distance. A transposition can cost two edits
+where a Damerau–Levenshtein implementation charges one. Native relevance
+scores omit corpus inverse document frequency. Compare top-K membership,
+sort keys and ties separately, and label differences in scoring or ordering.

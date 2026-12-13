@@ -1,0 +1,464 @@
+"""Compare a settled ShardTelemetry log reader with its SearchBench Parquet input.
+
+Requires pyarrow==22.0.0 and blake3==1.0.8. Uses a fixed-size BLAKE3
+multiset digest and exact row count. The digest preserves multiplicity and
+ignores row order. It does not compare raw Arrow bytes or recover output rows.
+"""
+
+import argparse
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import closing, nullcontext
+from functools import lru_cache
+import http.client
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import struct
+import time
+from urllib.parse import urlencode
+
+from blake3 import blake3
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+
+SOURCE_COLUMNS = (
+    "Timestamp", "TimestampTime", "TraceId", "SpanId", "TraceFlags",
+    "SeverityNumber", "SeverityText", "Body", "ServiceName", "ResourceSchemaUrl",
+    "ScopeSchemaUrl", "ScopeName", "ScopeVersion", "ResourceAttributes",
+    "ScopeAttributes", "LogAttributes",
+)
+ARROW_TYPES = {
+    "timestamp": pa.timestamp("ns", tz="UTC"),
+    "observed_timestamp": pa.timestamp("ns", tz="UTC"),
+    "trace_id": pa.string(),
+    "span_id": pa.string(),
+    "flags": pa.uint32(),
+    "severity_number": pa.int32(),
+    "severity_text": pa.string(),
+    "message": pa.string(),
+    "body_json": pa.string(),
+    "resource_id": pa.string(),
+    "scope_id": pa.string(),
+    "resource_attributes_json": pa.string(),
+    "scope_attributes_json": pa.string(),
+    "attributes_json": pa.string(),
+}
+MODULUS = 1 << 512
+ARROW_END = b"\xff\xff\xff\xff\x00\x00\x00\x00"
+ARROW_READ_LIMIT = 16 * 1024 * 1024
+ARROW_BATCH_IPC_LIMIT = 8 * 1024 * 1024
+ARROW_SCHEMA = pa.schema(list(ARROW_TYPES.items()))
+ENCODE_ROW = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False).encode
+ROW_DOMAIN = b"searchbench/shardtelemetry/typed-log-row/v1\x00"
+RESOURCE_DOMAIN = b"shard-telemetry/resource-context/v1"
+SCOPE_DOMAIN = b"shard-telemetry/scope-context/v1"
+
+
+def length_prefix(value):
+    return struct.pack("<Q", len(value)) + value
+
+
+def encode_attributes(attributes):
+    # src/telemetry/model.rs encodes and sorts literal attributes by
+    # their canonical bytes. The corpus has required UTF-8 keys and values.
+    encoded = sorted(
+        length_prefix(key.encode()) + b"\x00\x00\x00\x00\x01\x01"
+        + length_prefix(value.encode())
+        for key, value in attributes
+    )
+    return struct.pack("<Q", len(encoded)) + b"".join(map(length_prefix, encoded))
+
+
+def context_id(domain, canonical):
+    digest = blake3(domain + b"\x00" + length_prefix(canonical)).digest(length=16)
+    # The v0.4.0 display implementation prints the little-endian u128 as hex.
+    return digest[::-1].hex()
+
+
+@lru_cache(maxsize=1024)
+def resource_id(schema_url, attributes):
+    # The adapter's Resource sets zero dropped attributes and no entity refs.
+    canonical = (
+        length_prefix(schema_url.encode()) + bytes(4) + encode_attributes(attributes) + bytes(8)
+    )
+    return context_id(RESOURCE_DOMAIN, canonical)
+
+
+@lru_cache(maxsize=1024)
+def scope_id(name, version, schema_url, attributes):
+    canonical = (
+        length_prefix(name.encode()) + length_prefix(version.encode())
+        + length_prefix(schema_url.encode()) + bytes(4) + encode_attributes(attributes)
+    )
+    return context_id(SCOPE_DOMAIN, canonical)
+
+
+@lru_cache(maxsize=1024)
+def cached_map(serialized):
+    # Analytics emits a JSON string containing an ordered list of typed values.
+    entries = json.loads(serialized)
+    if type(entries) is not list:
+        raise ValueError("Expected an Arrow attribute list")
+    pairs = []
+    for entry in entries:
+        key = entry["key"]
+        index = entry["key_strindex"]
+        value = entry["value"]
+        if (
+            type(key) is not str or type(index) is not int or index != 0
+            or type(value) is not dict or set(value) != {"String"}
+            or type(value["String"]) is not str
+        ):
+            raise ValueError("Expected a literal string attribute in Arrow")
+        pairs.append((key, value["String"]))
+    return tuple(sorted(pairs))
+
+
+def typed_map(serialized):
+    if len(serialized) > 4096:
+        return cached_map.__wrapped__(serialized)
+    return cached_map(serialized)
+
+
+def batch_rows(batch, columns, timestamps):
+    arrays = []
+    for name in columns:
+        index = batch.schema.get_field_index(name)
+        if index < 0:
+            raise ValueError(f"Missing or ambiguous column {name}")
+        array = batch.column(index)
+        if name in timestamps:
+            array = array.cast(pa.int64())
+        arrays.append(array.to_pylist())
+    return zip(*arrays, strict=True)
+
+
+def context(identity, *parts):
+    # Repeated contexts are common. Avoid retaining large inputs in each worker.
+    attributes = parts[-1]
+    if (len(attributes) > 64 or sum(map(len, parts[:-1])) > 4096
+            or sum(len(key) + len(value) for key, value in attributes) > 4096):
+        return identity.__wrapped__(*parts)
+    return identity(*parts)
+
+
+def source_row(row):
+    (
+        timestamp, observed_ms, trace, span, flags, severity_number, severity_text, body,
+        service, resource_url, scope_url, scope_name, scope_version,
+        resource_attrs, scope_attrs, log_attrs,
+    ) = row
+    resource = tuple(sorted(resource_attrs))
+    scope = tuple(sorted(scope_attrs))
+    service_values = [value for key, value in resource if key == "service.name"]
+    if (service_values or service) and service_values != [service]:
+        raise ValueError("Source ServiceName differs from the resource service.name attribute")
+    return (
+        timestamp, observed_ms * 1_000_000, trace or None, span or None,
+        flags, severity_number, severity_text, body,
+        context(resource_id, resource_url, resource),
+        context(scope_id, scope_name, scope_version, scope_url, scope),
+        resource, scope, tuple(sorted(log_attrs)),
+    )
+
+
+def arrow_row(row):
+    (
+        timestamp, observed, trace, span, flags, severity_number, severity_text, message,
+        body_json, resource, scope, resource_attrs, scope_attrs, log_attrs,
+    ) = row
+    if type(message) is not str or json.loads(body_json) != {"String": message}:
+        raise ValueError("Arrow message differs from its typed string body")
+    return (
+        timestamp, observed, trace, span, flags, severity_number, severity_text, message,
+        resource, scope, typed_map(resource_attrs), typed_map(scope_attrs), typed_map(log_attrs),
+    )
+
+
+class MultisetDigest:
+    def __init__(self):
+        self.rows = 0
+        self.total = 0
+        self.min_timestamp = None
+        self.max_timestamp = None
+
+    def add(self, row):
+        if type(row[0]) is not int:
+            raise ValueError("Expected an integer nanosecond timestamp")
+        canonical = ENCODE_ROW(row).encode()
+        hashed = blake3(ROW_DOMAIN + canonical).digest(length=64)
+        self.total = (self.total + int.from_bytes(hashed, "little")) % MODULUS
+        self.rows += 1
+        timestamp = row[0]
+        if self.min_timestamp is None or timestamp < self.min_timestamp:
+            self.min_timestamp = timestamp
+        if self.max_timestamp is None or timestamp > self.max_timestamp:
+            self.max_timestamp = timestamp
+
+    def result(self):
+        return {
+            "rows": self.rows,
+            "multiset_digest": f"{self.total:0128x}",
+            "min_timestamp_ns": self.min_timestamp,
+            "max_timestamp_ns": self.max_timestamp,
+        }
+
+    def merge(self, other):
+        if other.rows == 0:
+            return
+        self.rows += other.rows
+        self.total = (self.total + other.total) % MODULUS
+        if self.min_timestamp is None or other.min_timestamp < self.min_timestamp:
+            self.min_timestamp = other.min_timestamp
+        if self.max_timestamp is None or other.max_timestamp > self.max_timestamp:
+            self.max_timestamp = other.max_timestamp
+
+
+def add_source_rows(reference, parquet, row_groups=None):
+    # Each spawned worker decodes one batch at a time on its own CPU.
+    for batch in parquet.iter_batches(
+        batch_size=4096, row_groups=row_groups, columns=SOURCE_COLUMNS, use_threads=row_groups is None
+    ):
+        for row in batch_rows(batch, SOURCE_COLUMNS, ("Timestamp", "TimestampTime")):
+            reference.add(source_row(row))
+
+
+def partition_source_groups(files, workers):
+    group_count = sum(groups for _, groups in files)
+    if group_count == 0:
+        return []
+    workers = min(workers, group_count)
+    groups_per_worker, extra = divmod(group_count, workers)
+    remaining_files = iter((path, groups) for path, groups in files if groups)
+    path, groups = next(remaining_files)
+    offset = 0
+    partitions = []
+    for worker in range(workers):
+        remaining = groups_per_worker + (worker < extra)
+        ranges = []
+        while remaining:
+            take = min(remaining, groups - offset)
+            ranges.append((path, offset, offset + take))
+            remaining -= take
+            offset += take
+            if offset == groups:
+                path, groups = next(remaining_files, (None, 0))
+                offset = 0
+        partitions.append(ranges)
+    return partitions
+
+
+def digest_source_groups(ranges):
+    reference = MultisetDigest()
+    for path, start, end in ranges:
+        with pq.ParquetFile(path) as parquet:
+            add_source_rows(reference, parquet, range(start, end))
+    return reference
+
+
+def parquet_reference(files, workers, expected_rows):
+    reference = MultisetDigest()
+    metadata_rows = 0
+    row_group_files = []
+    for path in files:
+        with pq.ParquetFile(path) as parquet:
+            schema = parquet.schema_arrow
+            if not all(schema.get_field_index(name) >= 0 for name in SOURCE_COLUMNS):
+                raise ValueError("Missing or ambiguous SearchBench source columns")
+            if schema.field("Timestamp").type != pa.timestamp("ns", tz="UTC") or (
+                schema.field("TimestampTime").type != pa.timestamp("ms", tz="UTC")
+            ):
+                raise ValueError("Unexpected SearchBench Parquet timestamp types")
+            metadata_rows += parquet.metadata.num_rows
+            row_group_files.append((path, parquet.num_row_groups))
+
+    if metadata_rows != expected_rows:
+        raise ValueError(f"Expected {expected_rows} source rows, Parquet declares {metadata_rows}")
+    partitions = partition_source_groups(row_group_files, workers)
+    if len(partitions) <= 1:
+        for path in files:
+            with pq.ParquetFile(path) as parquet:
+                add_source_rows(reference, parquet)
+    else:
+        with ProcessPoolExecutor(max_workers=len(partitions), mp_context=multiprocessing.get_context("spawn")) as pool:
+            for partial in pool.map(digest_source_groups, partitions):
+                reference.merge(partial)
+    if reference.rows != metadata_rows:
+        raise ValueError(
+            f"Parquet cardinality mismatch: streamed={reference.rows}, metadata={metadata_rows}, expected={expected_rows}"
+        )
+    return reference
+
+
+def windows(reference, width):
+    if width <= 0:
+        raise ValueError("Window width must be positive")
+    if reference.rows == 0:
+        yield {}
+        return
+    # Include both tails so unexpected timestamps outside the Parquet range also count.
+    start = {}
+    boundary = reference.min_timestamp + width
+    while boundary <= reference.max_timestamp:
+        yield {**start, "end_ns": boundary}
+        start = {"start_ns": boundary}
+        boundary += width
+    yield start
+
+
+class ArrowBody:
+    """Track the IPC terminator while PyArrow requests bounded reads."""
+
+    def __init__(self, response):
+        self.response = response
+        self.tail = b""
+        self.closed = False
+
+    def read(self, size=-1):
+        if not 0 <= size <= ARROW_READ_LIMIT:
+            raise ValueError(f"Arrow read limit exceeded by request for {size} bytes")
+        data = self.response.read(size)
+        self.tail = (self.tail + data[-len(ARROW_END):])[-len(ARROW_END):]
+        return data
+
+    def close(self):
+        self.closed = True
+
+
+def add_arrow_rows(batch, observed):
+    # Limit expansion into Python objects even when a server emits larger batches.
+    for offset in range(0, batch.num_rows, 4096):
+        for row in batch_rows(batch.slice(offset, 4096), ARROW_TYPES, ("timestamp", "observed_timestamp")):
+            observed.add(arrow_row(row))
+
+
+def digest_arrow_batch(serialized):
+    observed = MultisetDigest()
+    batch = pa.ipc.read_record_batch(pa.BufferReader(serialized), ARROW_SCHEMA)
+    add_arrow_rows(batch, observed)
+    return observed
+
+
+def scan_arrow(window, observed, idle_timeout, pool=None, workers=1):
+    parameters = {"relation": "logs", "wire": "arrow", "columns": ",".join(ARROW_TYPES)}
+    path = "/shardtelemetry/api/v1/clickhouse/scan?" + urlencode({**parameters, **window})
+    host = os.environ.get("ST_HTTP_HOST", "127.0.0.1")
+    port = int(os.environ.get("ST_HTTP_PORT", "32100"))
+    headers = {
+        "Authorization": f"Bearer {os.environ['ST_TOKEN']}",
+        "X-Scope-OrgID": os.environ.get("ST_TENANT", "benchmark"),
+    }
+    with closing(http.client.HTTPConnection(host, port, timeout=idle_timeout)) as connection:
+        connection.request("GET", path, headers=headers)
+        with closing(connection.getresponse()) as response:
+            if response.status != 200:
+                raise RuntimeError(f"Arrow readback {window} gave HTTP {response.status}")
+            if (
+                response.getheader("Content-Type") != "application/vnd.apache.arrow.stream"
+                or response.getheader("x-shardtelemetry-schema-version") != "1"
+                or response.getheader("x-shardtelemetry-relation") != "logs"
+            ):
+                raise ValueError("Unexpected Arrow readback content type or schema contract")
+            body = ArrowBody(response)
+            pending = deque()
+            with pa.ipc.open_stream(body) as reader:
+                if reader.schema.names != list(ARROW_TYPES) or reader.schema.types != list(ARROW_TYPES.values()):
+                    raise ValueError(f"Arrow readback schema mismatch: {reader.schema}")
+                for batch in reader:
+                    if pool is None or batch.nbytes > ARROW_BATCH_IPC_LIMIT:
+                        add_arrow_rows(batch, observed)
+                        continue
+                    if len(pending) == workers:
+                        observed.merge(pending.popleft().result())
+                    serialized = batch.serialize()
+                    if serialized.size > ARROW_BATCH_IPC_LIMIT:
+                        add_arrow_rows(batch, observed)
+                        continue
+                    pending.append(pool.submit(digest_arrow_batch, serialized.to_pybytes()))
+            if body.tail != ARROW_END:
+                raise ValueError(f"Arrow readback {window} has no explicit IPC end marker")
+            if response.read(1):
+                raise ValueError(f"Arrow readback {window} has trailing bytes")
+            if response.length not in (None, 0):
+                raise ValueError(f"Arrow readback {window} has an incomplete HTTP body")
+            for result in pending:
+                observed.merge(result.result())
+
+
+def merge_window(total, current, window):
+    # An order-independent sum cannot detect windows served in the wrong order.
+    if current.rows and (
+        ("start_ns" in window and current.min_timestamp < window["start_ns"])
+        or ("end_ns" in window and current.max_timestamp >= window["end_ns"])
+    ):
+        raise ValueError(f"Reader returned timestamps outside {window}")
+    total.merge(current)
+
+
+def positive_integer(value):
+    parsed = int(value)
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return parsed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("corpus", type=Path, help="Parquet file or directory of part_*.parquet files")
+    parser.add_argument("--expected-rows", type=positive_integer, required=True, help="scored input row count")
+    parser.add_argument("--source-workers", type=int, choices=range(1, 9), default=1,
+                        help="process budget for Parquet verification (default: 1)")
+    parser.add_argument("--arrow-workers", type=int, choices=range(1, 5), default=1,
+                        help="process budget for Arrow row checks (default: 1)")
+    parser.add_argument("--window-ns", type=positive_integer, default=200_000_000,
+                        help="Arrow query window in nanoseconds (default: 200 ms)")
+    parser.add_argument("--idle-timeout", type=positive_integer, default=600, help="socket idle timeout in seconds")
+    args = parser.parse_args()
+    files = sorted(args.corpus.glob("part_*.parquet")) if args.corpus.is_dir() else [args.corpus]
+    if not files:
+        parser.error("No part_*.parquet files")
+
+    source_started = time.monotonic()
+    reference = parquet_reference(files, args.source_workers, args.expected_rows)
+    source_elapsed = time.monotonic() - source_started
+
+    observed = MultisetDigest()
+    window_count = 0
+    arrow_started = time.monotonic()
+    worker_pool = nullcontext()
+    if args.arrow_workers > 1:
+        worker_pool = ProcessPoolExecutor(
+            max_workers=args.arrow_workers, mp_context=multiprocessing.get_context("spawn")
+        )
+    with worker_pool as pool:
+        for window in windows(reference, args.window_ns):
+            current = MultisetDigest()
+            scan_arrow(window, current, args.idle_timeout, pool, args.arrow_workers)
+            merge_window(observed, current, window)
+            window_count += 1
+    arrow_elapsed = time.monotonic() - arrow_started
+    expected = reference.result()
+    actual = observed.result()
+    report = {
+        "method": "sum of domain-separated BLAKE3-512 row hashes modulo 2^512 plus exact row count",
+        "row_order": "ignored",
+        "context_proof": "v0.4.0 BLAKE3-128 resource and scope IDs derived from Parquet fields",
+        "arrow_columns": list(ARROW_TYPES),
+        "window_ns": args.window_ns,
+        "arrow_streams": window_count,
+        "source_reference_elapsed_seconds": source_elapsed,
+        "arrow_readback_elapsed_seconds": arrow_elapsed,
+        "reference": expected,
+        "observed": actual,
+        "match": actual == expected,
+    }
+    print(json.dumps(report, sort_keys=True), flush=True)
+    if not report["match"]:
+        raise SystemExit("Typed Arrow readback differs from Parquet")
+
+
+if __name__ == "__main__":
+    main()

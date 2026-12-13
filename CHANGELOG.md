@@ -6,6 +6,11 @@ and protocol interfaces when called out in release notes.
 
 ## [0.9.1] - Unreleased
 
+### Added
+
+- Verify SearchBench Parquet input against streamed, typed log rows from a
+  separate reader. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+
 ### Fixed
 
 - Preserve typed log fields in the SearchBench adapter and report ingestion
