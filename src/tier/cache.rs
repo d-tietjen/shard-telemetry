@@ -405,11 +405,24 @@ impl SsdObjectCache {
         chunk_index: u64,
         range: Range<u64>,
     ) -> TelemetryResult<Arc<[u8]>> {
+        self.shared_chunk_status(store, object_key, metadata, chunk_index, range)
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// The second result is true only on reuse of an immutable RAM chunk.
+    pub(super) fn shared_chunk_status<S: TelemetryObjectStore>(
+        &self,
+        store: &S,
+        object_key: &str,
+        metadata: &ObjectMetadata,
+        chunk_index: u64,
+        range: Range<u64>,
+    ) -> TelemetryResult<(Arc<[u8]>, bool)> {
         let cache_key = checksum_bytes(
             format!("{object_key}\0{}\0{chunk_index}", metadata.version_token).as_bytes(),
         );
         if let Some(bytes) = self.memory_cache_hit(&cache_key)? {
-            return Ok(bytes);
+            return Ok((bytes, true));
         }
         if let Some(path) = self.cache_hit(&cache_key)? {
             match read_cache_chunk(&path) {
@@ -420,7 +433,7 @@ impl SsdObjectCache {
                     self.record_cache_hit()?;
                     let bytes = Arc::<[u8]>::from(bytes);
                     self.admit_memory_chunk(cache_key, Arc::clone(&bytes))?;
-                    return Ok(bytes);
+                    return Ok((bytes, false));
                 }
                 Ok(_) | Err(_) => self.remove_entry(&cache_key)?,
             }
@@ -430,7 +443,7 @@ impl SsdObjectCache {
         self.install_chunk(&cache_key, &bytes)?;
         let bytes = Arc::<[u8]>::from(bytes);
         self.admit_memory_chunk(cache_key, Arc::clone(&bytes))?;
-        Ok(bytes)
+        Ok((bytes, false))
     }
 
     pub(super) fn memory_cache_hit(&self, cache_key: &str) -> TelemetryResult<Option<Arc<[u8]>>> {
@@ -469,9 +482,7 @@ impl SsdObjectCache {
                     entry.stamp = stamp;
                     Some(Arc::clone(page))
                 }
-                ParsedControlObject::GroupManifest(_) | ParsedControlObject::TierIngestGroup(_) => {
-                    None
-                }
+                _ => None,
             });
         if page.is_some() {
             state.hits = state.hits.saturating_add(1);
@@ -480,28 +491,64 @@ impl SsdObjectCache {
         Ok(page)
     }
 
-    pub(super) fn parsed_manifest_hit(
+    pub(super) fn parsed_manifest_hit<S>(
         &self,
-        cache_key: &str,
+        group: &CatalogGroupEntry,
+        tier: &TelemetryObjectTier<S>,
     ) -> TelemetryResult<Option<Arc<TierGroupManifest>>> {
+        self.parsed_group_hit(group, |object| match object {
+            ParsedControlObject::GroupManifest(manifest, binding)
+                if binding
+                    .as_ref()
+                    .is_none_or(|b| b.matches(group, tier, manifest)) =>
+            {
+                Some(Arc::clone(manifest))
+            }
+            _ => None,
+        })
+    }
+
+    pub(super) fn compact_layout_hit<'a, S>(
+        &self,
+        group: &CatalogGroupEntry,
+        tier: &TelemetryObjectTier<S>,
+        limit: usize,
+    ) -> TelemetryResult<Option<QueryGroupLayout<'a, S>>> {
+        self.parsed_group_hit(group, |object| match object {
+            // A full read or a publisher may already have warmed this object.
+            // Borrow the existing immutable vector in place, without replacing
+            // it with a second representation on every alternating query.
+            ParsedControlObject::GroupManifest(manifest, Some(binding))
+                if binding.scan_work <= limit && binding.matches(group, tier, manifest) =>
+            {
+                Some(QueryGroupLayout::Cached(Arc::clone(manifest)))
+            }
+            ParsedControlObject::Prepared(prepared) if prepared.matches(group, tier, limit) => {
+                Some(QueryGroupLayout::Prepared(Arc::clone(prepared)))
+            }
+            _ => None,
+        })
+    }
+
+    fn parsed_group_hit<T>(
+        &self,
+        group: &CatalogGroupEntry,
+        select: impl FnOnce(&ParsedControlObject) -> Option<T>,
+    ) -> TelemetryResult<Option<T>> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| TelemetryError::StorageIo("SSD cache state is poisoned".into()))?;
         state.clock = state.clock.wrapping_add(1);
         let stamp = state.clock;
-        let manifest =
-            state
-                .parsed_entries
-                .get_mut(cache_key)
-                .and_then(|entry| match &entry.object {
-                    ParsedControlObject::GroupManifest(manifest) => {
-                        entry.stamp = stamp;
-                        Some(Arc::clone(manifest))
-                    }
-                    ParsedControlObject::CatalogPage(_)
-                    | ParsedControlObject::TierIngestGroup(_) => None,
-                });
+        let manifest = state
+            .parsed_entries
+            .get_mut(&group.manifest_key)
+            .and_then(|entry| {
+                let result = select(&entry.object)?;
+                entry.stamp = stamp;
+                Some(result)
+            });
         if manifest.is_some() {
             state.hits = state.hits.saturating_add(1);
             state.parsed_hits = state.parsed_hits.saturating_add(1);
@@ -528,9 +575,7 @@ impl SsdObjectCache {
                         entry.stamp = stamp;
                         Some(Arc::clone(appends))
                     }
-                    ParsedControlObject::CatalogPage(_) | ParsedControlObject::GroupManifest(_) => {
-                        None
-                    }
+                    _ => None,
                 });
         if appends.is_some() {
             state.hits = state.hits.saturating_add(1);
@@ -570,9 +615,54 @@ impl SsdObjectCache {
                 .map_or(0, |d| d.retained_bytes()),
             _ => 0,
         };
-        let accounted_bytes = source_bytes
-            .saturating_mul(4)
-            .saturating_add(templates as u64);
+        let accounted_bytes = match &object {
+            ParsedControlObject::Prepared(prepared) => prepared.charge(),
+            ParsedControlObject::GroupManifest(group, binding) => {
+                // The binary wire image can be much smaller than its owned
+                // expansion. Charge the actual capacities of every retained lane.
+                let mut bytes = size_of::<TierGroupManifest>()
+                    + 2 * size_of::<usize>()
+                    + group.topic_id.capacity();
+                if let Some(binding) = binding {
+                    bytes = bytes.saturating_add(
+                        size_of::<compact_manifest::Binding>()
+                            + binding.entry.manifest_key.capacity()
+                            + binding.entry.manifest_checksum.capacity(),
+                    );
+                }
+                bytes = bytes.saturating_add(
+                    group
+                        .blocks
+                        .capacity()
+                        .saturating_mul(size_of::<TierBlockEntry>()),
+                );
+                bytes = bytes.saturating_add(
+                    group
+                        .artifacts
+                        .capacity()
+                        .saturating_mul(size_of::<TierArtifact>()),
+                );
+                for b in &group.blocks {
+                    bytes = bytes.saturating_add(
+                        b.compression_codec.capacity()
+                            + b.payload_checksum.capacity()
+                            + b.dictionary_id.as_ref().map_or(0, String::capacity),
+                    );
+                }
+                for a in &group.artifacts {
+                    bytes = bytes.saturating_add(
+                        a.name.capacity()
+                            + a.object_key.capacity()
+                            + a.checksum_algorithm.capacity()
+                            + a.checksum.capacity(),
+                    );
+                }
+                (bytes as u64).saturating_add(cache_key.capacity() as u64)
+            }
+            _ => source_bytes
+                .saturating_mul(4)
+                .saturating_add(templates as u64),
+        };
         if self.config.parsed_memory_bytes == 0 || accounted_bytes > self.config.parsed_memory_bytes
         {
             return Ok(());

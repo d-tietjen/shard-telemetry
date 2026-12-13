@@ -35,6 +35,7 @@ impl RecoveryCharge {
 
     pub(super) fn metric(
         page: &[u8],
+        entry: &CatalogGroupEntry,
         manifest: &[u8],
         index_bytes: u64,
         state: &[u8],
@@ -49,7 +50,7 @@ impl RecoveryCharge {
                 .scratch
                 .max(index_scratch)
                 .max(encoded_json_scratch(page)?)
-                .max(encoded_json_scratch(manifest)?),
+                .max(compact_manifest::recovery_scratch(entry, manifest)?),
         })
     }
 }

@@ -51,6 +51,7 @@ pub(crate) fn require_message_payload_consumed(input: &[u8], cursor: usize) -> T
 }
 mod wire;
 use wire::*;
+pub(crate) use wire::{varint_length, write_varint};
 
 use crate::{
     DurableLog, MetadataField, ResourceContext, ScopeContext, SpanId, TelemetryAttribute,
