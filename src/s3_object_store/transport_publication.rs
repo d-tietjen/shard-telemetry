@@ -51,6 +51,8 @@ pub(super) enum PublicationRequest {
 
 #[derive(Default)]
 struct UsedPublicationCapacity {
+    #[cfg(test)]
+    peak_bytes: usize,
     bytes: usize,
     uploads: usize,
 }
@@ -81,6 +83,12 @@ impl PublicationBudget {
             released: Condvar::new(),
             wait_timeout,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn snapshot(&self) -> (usize, usize, usize) {
+        let used = self.used.lock().expect("publication capacity");
+        (used.bytes, used.uploads, used.peak_bytes)
     }
 
     pub(super) fn reserve(
@@ -124,6 +132,10 @@ impl PublicationBudget {
         };
         used.bytes += bytes;
         used.uploads += 1;
+        #[cfg(test)]
+        {
+            used.peak_bytes = used.peak_bytes.max(used.bytes);
+        }
         Ok(Arc::new(PublicationReservation {
             budget: Arc::clone(self),
             bytes,

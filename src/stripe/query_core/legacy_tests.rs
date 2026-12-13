@@ -72,9 +72,7 @@ impl Fixture {
             checkpoint = next;
         }
         assert_eq!(
-            writer
-                .offload_indexed_groups(true)
-                .expect("legacy publication"),
+            writer.flush_log_partitions().expect("legacy publication"),
             1
         );
         let group = writer.tier.as_ref().expect("attached tier").tiers[&fixture.partition]

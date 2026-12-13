@@ -361,39 +361,45 @@ impl EmbeddedFrameIndex {
 
     pub(super) fn encode(&self) -> TelemetryResult<Vec<u8>> {
         let mut encoded = Vec::new();
+        self.encode_into(&mut encoded)?;
+        Ok(encoded)
+    }
+
+    /// Append directly to the caller's buffer, including when writing a pack index.
+    pub(crate) fn encode_into(&self, encoded: &mut Vec<u8>) -> TelemetryResult<()> {
         encode_packed_column(
             &self.layout_ids,
             self.layout_count,
             self.record_count,
             self.timestamp_offset_ordinal_ordered,
-            &mut encoded,
+            encoded,
         )?;
-        encode_optional_sorted_ids(&self.residual_layout_ids, self.layout_count, &mut encoded)?;
-        encode_membership_filter(&self.term_membership, &mut encoded);
+        encode_optional_sorted_ids(&self.residual_layout_ids, self.layout_count, encoded)?;
+        encode_membership_filter(&self.term_membership, encoded);
         write_varint(
             u64::try_from(self.terms.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
-            &mut encoded,
+            encoded,
         );
         for locator in &self.terms {
-            encode_index_fingerprint(locator.fingerprint, &mut encoded);
-            encode_sorted_ids(&locator.layout_ids, self.layout_count, &mut encoded)?;
+            encode_index_fingerprint(locator.fingerprint, encoded);
+            encode_sorted_ids(&locator.layout_ids, self.layout_count, encoded)?;
         }
         encode_packed_column(
             &self.field_set_ids,
             self.field_set_count,
             self.record_count,
             false,
-            &mut encoded,
+            encoded,
         )?;
         write_varint(
             u64::try_from(self.fields.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
-            &mut encoded,
+            encoded,
         );
         for locator in &self.fields {
-            encode_index_fingerprint(locator.fingerprint, &mut encoded);
-            encode_sorted_ids(&locator.field_set_ids, self.field_set_count, &mut encoded)?;
+            encode_index_fingerprint(locator.fingerprint, encoded);
+            encode_sorted_ids(&locator.field_set_ids, self.field_set_count, encoded)?;
         }
-        Ok(encoded)
+        Ok(())
     }
 
     pub(super) fn decode(encoded: &[u8], record_count: u32) -> TelemetryResult<Self> {

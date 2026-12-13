@@ -1,5 +1,18 @@
 use super::*;
 
+pub(super) fn append_sizes(tenant: &str, frames: &[IndexedIngestFrame]) -> (u64, usize) {
+    let mut compressed = 0usize;
+    let mut structural = 0usize;
+    for frame in frames {
+        compressed = compressed.saturating_add(frame.compressed.len());
+        structural = structural.saturating_add(frame.structural_bytes);
+    }
+    (
+        compressed as u64,
+        crate::ingest_pack::log_append_work(tenant.len(), frames.len(), compressed, structural),
+    )
+}
+
 impl LogStripe {
     pub(crate) fn visit_published_checkpoints(
         &self,
@@ -25,23 +38,82 @@ impl LogStripe {
         Ok(sealed)
     }
 
-    /// Publishes complete indexed append boundaries to immutable object storage.
-    ///
-    /// When `force` is false, only groups at the configured target size are
-    /// published. A forced pass seals every remaining checkpointed append.
-    pub(crate) fn offload_indexed_groups(&mut self, force: bool) -> TelemetryResult<usize> {
-        let Some(state) = self.tier.as_ref() else {
+    /// Journal replay can rebuild an entire suffix before the first live seal.
+    /// Account for those earlier appends before decoding the next frame.
+    pub(crate) fn log_pack_admission(
+        &self,
+        partition: TopicPartition,
+    ) -> (Option<ObjectTierConfig>, usize) {
+        let Some(tier) = self
+            .tier
+            .as_ref()
+            .filter(|tier| tier.config.log_pack_work_bytes.is_some())
+        else {
+            return (None, 0);
+        };
+        let pending = self
+            .indexed_frame_partitions
+            .get(&partition)
+            .map_or(0, |resident| resident.pending_work);
+        (Some(tier.config), pending)
+    }
+
+    pub(crate) fn next_log_seal(&self) -> Option<(std::time::Instant, TopicPartition)> {
+        self.tier.as_ref()?.deadlines.first().copied()
+    }
+
+    pub(crate) fn defer_log_seal(&mut self, partition: TopicPartition) {
+        if let Some(tier) = &mut self.tier
+            && let Some(pending) = self.indexed_frame_partitions.get_mut(&partition)
+            && let Some(previous) = pending.seal_at
+        {
+            tier.deadlines.remove(&(previous, partition));
+            let at = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            tier.deadlines.insert((at, partition));
+            pending.seal_at = Some(at);
+        }
+    }
+
+    /// Explicit flush uses the same nonempty set as the owner timer.
+    pub(crate) fn flush_log_partitions(&mut self) -> TelemetryResult<usize> {
+        let mut published = 0usize;
+        while let Some((_, partition)) = self.next_log_seal() {
+            let count = self.offload_log_partition(partition, true)?;
+            if count == 0 {
+                return Err(TelemetryError::CorruptTier(
+                    "pending log partition has no publishable frames".into(),
+                ));
+            }
+            published = published.saturating_add(count);
+        }
+        Ok(published)
+    }
+
+    pub(crate) fn offload_log_partition(
+        &mut self,
+        partition: TopicPartition,
+        force: bool,
+    ) -> TelemetryResult<usize> {
+        let Some(config) = self.tier.as_ref().map(|tier| tier.config) else {
             return Ok(0);
         };
-        let partitions = state.tiers.keys().copied().collect::<Vec<_>>();
         let mut published = 0usize;
-        for partition in partitions {
-            loop {
-                if !self.offload_one_indexed_group(partition, force)? {
-                    break;
-                }
-                published = published.saturating_add(1);
+        while let Some(resident) = self.indexed_frame_partitions.get(&partition) {
+            // Constant work on the common path. Only walk the frame list when
+            // we have enough data to publish a complete append prefix.
+            let seal = force
+                || config
+                    .log_pack_work_bytes
+                    .is_some_and(|limit| resident.pending_work >= limit / 2);
+            if resident.pending_frames == 0
+                || (!seal
+                    && resident.pending_bytes < config.target_group_payload_bytes
+                    && resident.pending_frames < config.max_blocks_per_group)
+            {
+                break;
             }
+            self.offload_one_indexed_group(partition)?;
+            published = published.saturating_add(1);
         }
         Ok(published)
     }
@@ -94,89 +166,54 @@ impl LogStripe {
         Ok(total)
     }
 
-    pub(super) fn offload_one_indexed_group(
-        &mut self,
-        partition: TopicPartition,
-        force: bool,
-    ) -> TelemetryResult<bool> {
+    fn offload_one_indexed_group(&mut self, partition: TopicPartition) -> TelemetryResult<()> {
         let state = self
             .tier
             .as_ref()
             .ok_or(TelemetryError::InvalidConfig("object tier is not attached"))?;
         let config = state.config;
-        let Some(resident) = self.indexed_frame_partitions.get(&partition) else {
-            return Ok(false);
-        };
+        let resident = &self.indexed_frame_partitions[&partition];
         let mut selected_appends = 0usize;
         let mut selected_payload_bytes = 0u64;
         let mut selected_frames = 0usize;
+        let mut selected_work = 0usize;
         for append in &resident.appends {
             if append.next_checkpoint.is_none() {
                 break;
             }
-            let append_payload_bytes = append.frames.iter().try_fold(0u64, |total, frame| {
-                total
-                    .checked_add(
-                        u64::try_from(frame.compressed.len())
-                            .map_err(|_| TelemetryError::RecordTooLarge)?,
-                    )
-                    .ok_or(TelemetryError::RecordTooLarge)
-            })?;
+            let (append_payload_bytes, work) = append_sizes(&append.tenant, &append.frames);
             let append_frames = append.frames.len();
-            if append_payload_bytes > config.max_group_payload_bytes
-                || append_frames > config.max_blocks_per_group
+            if append_payload_bytes > config.max_group_payload_bytes - selected_payload_bytes
+                || append_frames > config.max_blocks_per_group - selected_frames
             {
-                return Err(TelemetryError::ObjectStore(
-                    "one durable append exceeds the object-tier group limit".into(),
-                ));
-            }
-            if selected_appends > 0
-                && (selected_payload_bytes.saturating_add(append_payload_bytes)
-                    > config.max_group_payload_bytes
-                    || selected_frames.saturating_add(append_frames) > config.max_blocks_per_group)
-            {
+                if selected_appends == 0 {
+                    return Err(TelemetryError::ObjectStore(
+                        "one durable append exceeds the object-tier group limit".into(),
+                    ));
+                }
                 break;
             }
             selected_appends += 1;
+            selected_work = selected_work.saturating_add(work);
             selected_payload_bytes = selected_payload_bytes
                 .checked_add(append_payload_bytes)
                 .ok_or(TelemetryError::RecordTooLarge)?;
             selected_frames = selected_frames
                 .checked_add(append_frames)
                 .ok_or(TelemetryError::RecordTooLarge)?;
-            if selected_payload_bytes >= config.target_group_payload_bytes {
+            if selected_payload_bytes >= config.target_group_payload_bytes
+                || selected_frames == config.max_blocks_per_group
+            {
                 break;
             }
         }
-        if selected_appends == 0
-            || (!force && selected_payload_bytes < config.target_group_payload_bytes)
-        {
-            return Ok(false);
+        if selected_appends == 0 {
+            return Err(TelemetryError::CorruptTier(
+                "pending log prefix lacks a checkpoint".into(),
+            ));
         }
 
-        let sources = resident.appends[..selected_appends]
-            .iter()
-            .map(|append| TierIngestAppendSource {
-                tenant: append.tenant.to_string(),
-                first_offset: append.first_offset,
-                last_offset: append.last_offset,
-                record_count: append.record_count,
-                frames: append
-                    .frames
-                    .iter()
-                    .map(|frame| TierIngestFrameSource {
-                        frame_id: frame.frame_id,
-                        cohort: frame.cohort,
-                        record_count: frame.record_count,
-                        structural_bytes: frame.structural_bytes,
-                        min_timestamp_unix_nanos: frame.min_timestamp_unix_nanos,
-                        max_timestamp_unix_nanos: frame.max_timestamp_unix_nanos,
-                        compressed: frame.compressed.clone(),
-                        index: frame.index.clone(),
-                    })
-                    .collect(),
-            })
-            .collect::<Vec<_>>();
+        let sources = &resident.appends[..selected_appends];
         let checkpoint = resident.appends[selected_appends - 1]
             .next_checkpoint
             .expect("selected checkpointed append has a next checkpoint");
@@ -200,7 +237,7 @@ impl LogStripe {
         ));
         let payload_path = group_directory.join("payload.pack");
         let query_index_path = group_directory.join("query-index.sltqix");
-        let blocks = write_tier_ingest_group(&sources, &payload_path, &query_index_path)?;
+        let blocks = write_tier_ingest_group(sources, &payload_path, &query_index_path)?;
         let manifest = tier.publish_group(TierGroupSource {
             group_sequence,
             checkpoint: TierCheckpoint {
@@ -252,18 +289,28 @@ impl LogStripe {
         {
             eprintln!("optional cache warming failed for a published log group: {error}");
         }
-        self.indexed_frame_partitions
+        // Keep both payload and deadline intact on every failed publication.
+        // A leftover suffix inherits the earlier deadline, never a later one.
+        let pending = self
+            .indexed_frame_partitions
             .get_mut(&partition)
-            .expect("resident partition remains present")
-            .appends
-            .drain(..selected_appends);
+            .expect("resident partition remains present");
+        pending.appends.drain(..selected_appends);
+        pending.pending_work -= selected_work;
+        pending.pending_bytes -= selected_payload_bytes;
+        pending.pending_frames -= selected_frames;
+        if pending.pending_frames == 0
+            && let Some(deadline) = pending.seal_at.take()
+        {
+            state.deadlines.remove(&(deadline, partition));
+        }
         remove_published_spool_file(&payload_path);
         remove_published_spool_file(&query_index_path);
         let _ = fs::remove_dir(&group_directory);
         if let Some(parent) = group_directory.parent() {
             let _ = fs::remove_dir(parent);
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Marks a sealed block as durably written to the object tier.

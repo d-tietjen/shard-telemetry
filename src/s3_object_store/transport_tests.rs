@@ -775,6 +775,10 @@ fn publication_failed_multipart_joins_reader_and_aborts_before_releasing() {
         .put_file_if_absent("payload", &source.0)
         .expect_err("provider rejects the first part");
     assert!(error.to_string().contains("upload multipart part"));
+    assert_eq!(
+        store.publication.as_ref().expect("budget").snapshot(),
+        (0, 0, publication_limits().max_upload_bytes)
+    );
     let requests = endpoint.requests.lock().expect("provider requests");
     assert_eq!(
         requests
@@ -893,4 +897,45 @@ fn explicit_transport_real_verified_final_manifest_success_remains_success_after
         format!("/bucket/writer/{}", batch.reference().manifest_key)
     );
     assert_eq!(requests[1].body, batch.manifest_bytes());
+}
+
+#[test]
+fn profiled_uploads_share_one_charge_until_the_last_body_drops() {
+    use crate::{EmbeddedEvictionPolicy, EmbeddedMemoryProfile, EmbeddedTelemetryConfig};
+    for profile in [EmbeddedMemoryProfile::Writer, EmbeddedMemoryProfile::Reader] {
+        let cfg = EmbeddedTelemetryConfig::bounded(
+            "unused",
+            Duration::from_secs(300),
+            EmbeddedEvictionPolicy::OffloadToS3(config()),
+        )
+        .with_memory_profile(profile, 256 << 20);
+        let limits = cfg
+            .s3_publication_limits()
+            .expect("plan")
+            .expect("publication");
+        let endpoint = Endpoint::new(Behavior::Immutable);
+        let store =
+            endpoint.store_with_publication(S3ObjectStoreTransportLimits::default(), Some(limits));
+        let budget = store.publication.as_ref().expect("budget");
+        for _ in 0..64 {
+            let permit = store
+                .reserve_publication(PublicationRequest::File)
+                .expect("permit")
+                .expect("budgeted");
+            let body = permit.retain_payload(vec![1; 1024], None);
+            let retry = body.clone();
+            drop(permit);
+            drop(body);
+            let (bytes, active, peak) = budget.snapshot();
+            assert_eq!(active, 1);
+            assert!(bytes > 0 && bytes == peak && peak <= limits.max_upload_bytes);
+            drop(retry);
+            assert_eq!(budget.snapshot(), (0, 0, peak));
+        }
+        eprintln!(
+            "{profile:?} publication: used, active, peak {:?} cap {}",
+            budget.snapshot(),
+            limits.max_upload_bytes
+        );
+    }
 }

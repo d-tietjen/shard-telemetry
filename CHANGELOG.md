@@ -4,6 +4,23 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.5.0] - Unreleased
+
+### Added
+
+- Choose Writer or Reader memory profiles for embedded stores. Inspect the
+  byte split with `memory_plan()` before opening the store. (EDEN-4433)
+
+### Changed
+
+- Seal log packs on frame, payload, memory and age limits. The writer borrows
+  the selected frames until publication succeeds. ShardStream 0.4.1 supplies
+  checkpoint-driven WAL reclamation for shared partitions.
+- Struct literal migration requires `memory_profile` on
+  `EmbeddedTelemetryConfig`, and `log_seal_interval` and `log_pack_work_bytes`
+  on `ObjectTierConfig`. Builders and tier defaults supply these fields.
+  Existing data and acknowledgement modes are unchanged.
+
 ## [0.4.1] - Unreleased
 
 ### Fixed

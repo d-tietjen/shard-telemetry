@@ -225,7 +225,7 @@ pub(super) fn flush_object_tiers(
     stripe: &mut TelemetryStripeState,
     checkpoints: &Mutex<HashMap<TopicPartition, DurableSinkCheckpoint>>,
 ) -> TelemetryResult<usize> {
-    let mut published = stripe.logs.offload_indexed_groups(true)?;
+    let mut published = stripe.logs.flush_log_partitions()?;
     let checkpoints = checkpoints
         .lock()
         .map_err(|_| TelemetryError::StorageIo("sink checkpoint lock is poisoned".into()))?

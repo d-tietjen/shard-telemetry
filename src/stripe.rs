@@ -17,8 +17,7 @@ use crate::ingest_pack::{
 };
 use crate::query::{bounded_levenshtein, scan_clickhouse_tokens, text_matches};
 use crate::tier_ingest::{
-    DecodedTierIngestAppend, TierIngestAppendSource, TierIngestFrameSource,
-    decode_tier_ingest_group, write_tier_ingest_group,
+    DecodedTierIngestAppend, decode_tier_ingest_group, write_tier_ingest_group,
 };
 use crate::{
     AnalyticsGroupKey, BlockCatalog, BlockDescriptor, BlockId, CaseSensitivity,
@@ -193,23 +192,30 @@ enum TimestampOrder {
 }
 
 #[derive(Debug)]
-struct IndexedFrameAppend {
-    tenant: Arc<str>,
-    first_offset: LogicalOffset,
-    last_offset: LogicalOffset,
-    record_count: u32,
-    frames: Vec<IndexedIngestFrame>,
-    next_checkpoint: Option<DurableSinkCheckpoint>,
+pub(crate) struct IndexedFrameAppend {
+    pub(crate) tenant: Arc<str>,
+    pub(crate) first_offset: LogicalOffset,
+    pub(crate) last_offset: LogicalOffset,
+    pub(crate) record_count: u32,
+    pub(crate) frames: Vec<IndexedIngestFrame>,
+    pub(crate) next_checkpoint: Option<DurableSinkCheckpoint>,
 }
 
 #[derive(Debug, Default)]
 struct IndexedFramePartition {
+    // Charged only while the resident append owns the compressed frames.
+    pending_work: usize,
+    pending_frames: usize,
+    pending_bytes: u64,
+    seal_at: Option<std::time::Instant>,
     appends: Vec<IndexedFrameAppend>,
     indexed_through: Option<LogicalOffset>,
 }
 
 #[derive(Debug)]
 struct StripeTierState {
+    // One entry per nonempty partition. No timer thread or periodic sweep.
+    deadlines: std::collections::BTreeSet<(std::time::Instant, TopicPartition)>,
     tiers: HashMap<TopicPartition, TelemetryObjectTier<SharedTelemetryObjectStore>>,
     spool_directory: PathBuf,
     control_cache: Arc<SsdObjectCache>,

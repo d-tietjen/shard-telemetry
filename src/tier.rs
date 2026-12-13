@@ -1257,6 +1257,11 @@ pub struct ObjectTierConfig {
     pub max_group_payload_bytes: u64,
     /// Hard limit for independently compressed blocks in one group.
     pub max_blocks_per_group: usize,
+    /// Maximum wait from the first pending log append to an owner-initiated seal.
+    pub log_seal_interval: std::time::Duration,
+    /// Optional per-partition allowance for pending log frames and index work.
+    /// Half is reserved for the incoming append before sealing the prefix.
+    pub log_pack_work_bytes: Option<usize>,
     /// Maximum group entries per immutable catalog page.
     pub groups_per_page: usize,
     /// Maximum bytes read for any root, page, or group manifest.
@@ -1275,6 +1280,8 @@ impl Default for ObjectTierConfig {
             target_group_payload_bytes: 1024 * 1024 * 1024,
             max_group_payload_bytes: 2 * 1024 * 1024 * 1024,
             max_blocks_per_group: 4_096,
+            log_seal_interval: std::time::Duration::from_secs(30),
+            log_pack_work_bytes: None,
             groups_per_page: 1_024,
             max_control_object_bytes: 64 * 1024 * 1024,
             max_retired_objects: 4_096,
@@ -1291,6 +1298,20 @@ impl ObjectTierConfig {
         {
             return Err(TelemetryError::InvalidConfig(
                 "object tier group payload limits are invalid",
+            ));
+        }
+        if self.log_pack_work_bytes.is_some_and(|bytes| bytes < 4096) {
+            return Err(TelemetryError::InvalidConfig(
+                "log pack work allowance must be at least 4 KiB",
+            ));
+        }
+        if self.log_seal_interval.is_zero()
+            || std::time::Instant::now()
+                .checked_add(self.log_seal_interval)
+                .is_none()
+        {
+            return Err(TelemetryError::InvalidConfig(
+                "object tier requires a finite nonzero log seal interval",
             ));
         }
         if self.max_blocks_per_group == 0 {

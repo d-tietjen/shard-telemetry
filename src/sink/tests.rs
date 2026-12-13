@@ -695,6 +695,8 @@ fn trace_and_metric_queries_survive_object_tier_restart() {
                 target_group_payload_bytes: 1,
                 max_group_payload_bytes: 8 * 1024 * 1024,
                 max_blocks_per_group: 64,
+                log_seal_interval: std::time::Duration::from_secs(30),
+                log_pack_work_bytes: None,
                 groups_per_page: 8,
                 max_control_object_bytes: 64 * 1024,
                 max_retired_objects: 64,

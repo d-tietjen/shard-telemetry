@@ -1,4 +1,5 @@
 use std::sync::Condvar;
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::Instant;
 
 use super::*;
@@ -80,10 +81,20 @@ impl SinkCommandSender {
 }
 
 impl SinkCommandReceiver {
+    #[cfg(test)]
     fn recv(&self) -> Option<OwnerCommand> {
+        self.recv_until(None).ok()
+    }
+
+    fn recv_until(&self, deadline: Option<Instant>) -> Result<OwnerCommand, RecvTimeoutError> {
+        let timeout = deadline.map(|at| at.saturating_duration_since(Instant::now()));
         match &self.0 {
-            CommandReceiver::Fifo(receiver) => receiver.recv().ok().map(OwnerCommand::unbudgeted),
-            CommandReceiver::Reserved(receiver) => receiver.0.recv(),
+            CommandReceiver::Fifo(receiver) => match timeout {
+                Some(wait) => receiver.recv_timeout(wait),
+                None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            }
+            .map(OwnerCommand::unbudgeted),
+            CommandReceiver::Reserved(receiver) => receiver.0.recv(timeout),
         }
     }
 }
@@ -249,24 +260,34 @@ impl ReservedCommands {
         Ok(())
     }
 
-    fn recv(&self) -> Option<OwnerCommand> {
-        let state = self.state.lock().ok()?;
-        let mut state = self
-            .ready
-            .wait_while(state, |state| {
-                !state.closed && state.writes.is_empty() && state.read.is_none()
-            })
-            .ok()?;
+    fn recv(&self, timeout: Option<std::time::Duration>) -> Result<OwnerCommand, RecvTimeoutError> {
+        let closed = RecvTimeoutError::Disconnected;
+        let state = self.state.lock().map_err(|_| closed)?;
+        let idle = |state: &mut ReservedState| {
+            !state.closed && state.writes.is_empty() && state.read.is_none()
+        };
+        let mut state = if let Some(wait) = timeout {
+            let (mut state, _) = self
+                .ready
+                .wait_timeout_while(state, wait, idle)
+                .map_err(|_| closed)?;
+            if idle(&mut state) {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            state
+        } else {
+            self.ready.wait_while(state, idle).map_err(|_| closed)?
+        };
         // The owner finishes its active command before selecting another one.
         // Settle expired reads even if the write queue remains busy.
         if state.read.as_ref().is_some_and(OwnerCommand::read_expired) {
-            return state.read.take();
+            return state.read.take().ok_or(closed);
         }
         if let Some(command) = state.writes.pop_front() {
             self.write_slot_available.notify_one();
-            return Some(OwnerCommand::unbudgeted(command));
+            return Ok(OwnerCommand::unbudgeted(command));
         }
-        state.read.take()
+        state.read.take().ok_or(closed)
     }
 }
 
@@ -284,7 +305,29 @@ pub(super) fn run_sink_worker(
     receiver: SinkCommandReceiver,
 ) {
     let mut apply_failure_reported = false;
-    while let Some(pending) = receiver.recv() {
+    loop {
+        let mut deadline = stripe.logs.next_log_seal();
+        // Check before dispatch too, so a hot partition cannot starve a quiet one.
+        if let Some((at, partition)) = deadline
+            && at <= Instant::now()
+        {
+            let result = stripe.logs.offload_log_partition(partition, true);
+            if let Err(error) = result {
+                stripe.logs.defer_log_seal(partition);
+                eprintln!("log deadline publication failed, retry scheduled: {error}");
+            } else if let Some(journal) = &journal
+                && let Err(error) = release_journal_publications(&stripe, journal)
+            {
+                eprintln!("log deadline journal release failed: {error}");
+            }
+            // Give queued work and disconnects a turn between timed seals.
+            deadline = stripe.logs.next_log_seal();
+        }
+        let pending = match receiver.recv_until(deadline.map(|(at, _)| at)) {
+            Ok(command) => command,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         if pending.read_expired() {
             pending.reject_expired_read(stripe.stream_shard_id);
             continue;

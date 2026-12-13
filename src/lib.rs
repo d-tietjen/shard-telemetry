@@ -79,8 +79,9 @@ pub use dictionary::{
     DictionaryId, DictionaryInsert, DictionaryPublication,
 };
 pub use embedded::{
-    EmbeddedEvictionPolicy, EmbeddedMaintenanceWorker, EmbeddedStorageHealth,
-    EmbeddedTelemetryConfig, EmbeddedTelemetryRuntime, EmbeddedTelemetryState,
+    EmbeddedEvictionPolicy, EmbeddedMaintenanceWorker, EmbeddedMemoryPlan, EmbeddedMemoryProfile,
+    EmbeddedStorageHealth, EmbeddedTelemetryConfig, EmbeddedTelemetryRuntime,
+    EmbeddedTelemetryState,
 };
 pub use envelope::{MAX_TELEMETRY_ENVELOPE_BYTES, TelemetryEnvelope};
 pub use error::{TelemetryError, TelemetryResult};

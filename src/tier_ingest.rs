@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use bytes::Bytes;
+use crate::stripe::IndexedFrameAppend;
 use shard_stream_core::LogicalOffset;
 
 use crate::structural::decode_embedded_frame_index_section;
@@ -18,27 +18,6 @@ const QUERY_INDEX_MAGIC: &[u8; 8] = b"SLTQIX1\0";
 const QUERY_INDEX_HEADER_BYTES: usize = QUERY_INDEX_MAGIC.len() + 8;
 const QUERY_INDEX_LEVEL: i32 = 1;
 const MAX_QUERY_INDEX_BYTES: usize = 2 * 1024 * 1024 * 1024;
-
-#[derive(Debug, Clone)]
-pub(crate) struct TierIngestFrameSource {
-    pub(crate) frame_id: u64,
-    pub(crate) cohort: CompressionCohortId,
-    pub(crate) record_count: u32,
-    pub(crate) structural_bytes: usize,
-    pub(crate) min_timestamp_unix_nanos: u64,
-    pub(crate) max_timestamp_unix_nanos: u64,
-    pub(crate) compressed: Bytes,
-    pub(crate) index: Arc<EmbeddedFrameIndex>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct TierIngestAppendSource {
-    pub(crate) tenant: String,
-    pub(crate) first_offset: LogicalOffset,
-    pub(crate) last_offset: LogicalOffset,
-    pub(crate) record_count: u32,
-    pub(crate) frames: Vec<TierIngestFrameSource>,
-}
 
 #[derive(Debug, Clone)]
 pub(crate) struct DecodedTierIngestFrame {
@@ -64,7 +43,7 @@ pub(crate) struct DecodedTierIngestAppend {
 }
 
 pub(crate) fn write_tier_ingest_group(
-    appends: &[TierIngestAppendSource],
+    appends: &[IndexedFrameAppend],
     payload_path: &Path,
     query_index_path: &Path,
 ) -> TelemetryResult<Vec<TierBlockEntry>> {
@@ -81,7 +60,7 @@ pub(crate) fn write_tier_ingest_group(
         &mut raw_index,
         u32::try_from(appends.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
     );
-    let mut blocks = Vec::new();
+    let mut blocks = Vec::with_capacity(appends.iter().map(|append| append.frames.len()).sum());
     let mut payload_offset = 0u64;
     let mut previous_frame_id = None;
     for append in appends {
@@ -118,7 +97,6 @@ pub(crate) fn write_tier_ingest_group(
             payload
                 .write_all(&frame.compressed)
                 .map_err(|error| storage_io("write ingest payload pack", error))?;
-            let index = frame.index.encoded_bytes()?;
             append_u64(&mut raw_index, frame.frame_id);
             append_u64(&mut raw_index, frame.cohort.get());
             append_u32(&mut raw_index, frame.record_count);
@@ -131,7 +109,13 @@ pub(crate) fn write_tier_ingest_group(
             append_u64(&mut raw_index, frame.max_timestamp_unix_nanos);
             append_u64(&mut raw_index, payload_offset);
             append_u64(&mut raw_index, payload_bytes);
-            append_bytes(&mut raw_index, &index)?;
+            let length_offset = raw_index.len();
+            append_u32(&mut raw_index, 0);
+            let start = raw_index.len();
+            frame.index.encode_into(&mut raw_index)?;
+            let len = u32::try_from(raw_index.len() - start)
+                .map_err(|_| TelemetryError::RecordTooLarge)?;
+            raw_index[length_offset..start].copy_from_slice(&len.to_le_bytes());
             blocks.push(TierBlockEntry {
                 block_id: frame.frame_id,
                 source_compression_cohort: frame.cohort.get(),
