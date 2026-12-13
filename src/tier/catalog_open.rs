@@ -469,6 +469,29 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         Ok(())
     }
 
+    /// Share just the selected immutable generation with a reader. Do not
+    /// transfer publication state, retirement queues or recovery reservations.
+    pub(crate) fn read_snapshot(&self) -> Self
+    where
+        S: Clone,
+    {
+        Self {
+            store: self.store.clone(),
+            shard_id: self.shard_id,
+            partition: self.partition,
+            namespace: self.namespace.clone(),
+            config: self.config,
+            max_published_page_bytes: self.max_published_page_bytes,
+            root: Arc::clone(&self.root),
+            current_root_key: None,
+            current_version: None,
+            checkpoint_override: None,
+            retired_leases: HashMap::new(),
+            deferred_selection: None,
+            recovery_reservation: None,
+        }
+    }
+
     /// Acquires an immutable generation lease for a query or background read.
     #[must_use]
     pub fn catalog_lease(&self) -> CatalogLease {

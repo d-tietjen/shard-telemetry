@@ -121,6 +121,9 @@ impl OwnerCommand {
             | SinkCommand::QueryProjectedSingle { response, .. } => {
                 let _ = response.send((shard_id, expired()));
             }
+            SinkCommand::ScanLogs { response, .. } => {
+                let _ = response.send(expired());
+            }
             SinkCommand::QueryProjectedEach { response, .. } => {
                 let _ = response.send((shard_id, expired()));
             }
@@ -339,6 +342,9 @@ pub(super) fn run_sink_worker(
                     include_fields,
                 );
                 let _ = response.send((stripe.stream_shard_id, result));
+            }
+            SinkCommand::ScanLogs { request, response } => {
+                let _ = response.send(stripe.logs.scan_window(request));
             }
             SinkCommand::QueryProjectedSingle {
                 query,

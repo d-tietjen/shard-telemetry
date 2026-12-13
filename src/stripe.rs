@@ -778,7 +778,11 @@ mod query_core;
 use query_bounded::check_log_decoded_bytes;
 mod query_frame;
 mod query_hot;
+mod query_scan;
 mod query_tier;
+#[cfg(test)]
+pub(crate) use query_scan::take_scan_counts;
+pub(crate) use query_scan::{LogScan, ScanRequest, ScanWindow};
 
 impl ShardStreamDurableSink for LogStripe {
     fn on_durable_append(&mut self, record: DurableLog) -> TelemetryResult<IndexReceipt> {

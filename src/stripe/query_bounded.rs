@@ -382,67 +382,16 @@ impl LogStripe {
         let Some(tier) = state.tiers.get(&query.topic_partition) else {
             return Ok(());
         };
-        for_each_admitted_tier_log_frame(
+        visit_cold_frames(
             tier,
             &state.control_cache,
-            TierQueryRange {
-                first_offset: query.start_offset.map(LogicalOffset::get),
-                last_offset: query.end_offset.map(LogicalOffset::get),
-                min_timestamp_unix_nanos: query.start_timestamp_unix_nanos,
-                max_timestamp_unix_nanos: query.end_timestamp_unix_nanos,
-                signal_identity: None,
-            },
+            &state.payload_cache,
+            query,
             work,
-            |bounds, cold, _, payload_key, metadata| {
-                if !append_matches_query_bounds(query, bounds)
-                    || !log_append_tenant_matches(query, &bounds.tenant)
-                    || !timestamp_bounds_overlap(
-                        query,
-                        cold.min_timestamp_unix_nanos,
-                        cold.max_timestamp_unix_nanos,
-                    )
-                {
-                    return Ok(());
+            |bounds, frame, _| {
+                if let Some(frame) = frame {
+                    self.visit_bounded_log_frame(&row_query, bounds, &frame, typed, fields, emit)?;
                 }
-                work.encoded(
-                    usize::try_from(cold.payload_bytes)
-                        .map_err(|_| TelemetryError::RecordTooLarge)?,
-                )?;
-                work.rows(cold.record_count as usize)?;
-                check_log_decoded_bytes(work, cold.structural_bytes, "decoded log frame bytes")?;
-                let end = cold
-                    .payload_offset
-                    .checked_add(cold.payload_bytes)
-                    .ok_or(TelemetryError::RecordTooLarge)?;
-                let bytes = state
-                    .payload_cache
-                    .read_ranges_with_metadata(
-                        tier.object_store(),
-                        payload_key,
-                        metadata,
-                        std::slice::from_ref(&(cold.payload_offset..end)),
-                    )?
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| {
-                        TelemetryError::CorruptTier("tiered frame payload is missing".into())
-                    })?;
-                if blake3::hash(&bytes).to_hex().as_str() != cold.payload_checksum {
-                    return Err(TelemetryError::CorruptTier(
-                        "tiered frame payload checksum failed".into(),
-                    ));
-                }
-                let frame = IndexedIngestFrame {
-                    frame_id: cold.frame_id,
-                    cohort: cold.cohort,
-                    record_count: cold.record_count,
-                    structural_bytes: cold.structural_bytes,
-                    min_timestamp_unix_nanos: cold.min_timestamp_unix_nanos,
-                    max_timestamp_unix_nanos: cold.max_timestamp_unix_nanos,
-                    compressed: Bytes::from(bytes),
-                    index: cold.index,
-                };
-                self.visit_bounded_log_frame(&row_query, bounds, &frame, typed, fields, emit)?;
                 Ok(())
             },
         )
@@ -521,7 +470,78 @@ impl LogStripe {
     }
 }
 
-fn log_append_tenant_matches(query: &LogQuery, tenant: &str) -> bool {
+pub(super) fn visit_cold_frames(
+    tier: &TelemetryObjectTier<SharedTelemetryObjectStore>,
+    control_cache: &SsdObjectCache,
+    payload_cache: &SsdObjectCache,
+    query: &LogQuery,
+    work: NativeQueryWorkLimits,
+    mut visit: impl FnMut(&IndexedFrameAppend, Option<IndexedIngestFrame>, bool) -> TelemetryResult<()>,
+) -> TelemetryResult<()> {
+    for_each_admitted_tier_log_frame(
+        tier,
+        control_cache,
+        TierQueryRange {
+            first_offset: query.start_offset.map(LogicalOffset::get),
+            last_offset: query.end_offset.map(LogicalOffset::get),
+            min_timestamp_unix_nanos: query.start_timestamp_unix_nanos,
+            max_timestamp_unix_nanos: query.end_timestamp_unix_nanos,
+            signal_identity: None,
+        },
+        work,
+        |bounds, cold, last, payload_key, metadata| {
+            if !append_matches_query_bounds(query, bounds)
+                || !log_append_tenant_matches(query, &bounds.tenant)
+                || !timestamp_bounds_overlap(
+                    query,
+                    cold.min_timestamp_unix_nanos,
+                    cold.max_timestamp_unix_nanos,
+                )
+            {
+                return visit(bounds, None, last);
+            }
+            work.encoded(
+                usize::try_from(cold.payload_bytes).map_err(|_| TelemetryError::RecordTooLarge)?,
+            )?;
+            work.rows(cold.record_count as usize)?;
+            check_log_decoded_bytes(work, cold.structural_bytes, "decoded log frame bytes")?;
+            let end = cold
+                .payload_offset
+                .checked_add(cold.payload_bytes)
+                .ok_or(TelemetryError::RecordTooLarge)?;
+            let bytes = payload_cache
+                .read_ranges_with_metadata(
+                    tier.object_store(),
+                    payload_key,
+                    metadata,
+                    std::slice::from_ref(&(cold.payload_offset..end)),
+                )?
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    TelemetryError::CorruptTier("tiered frame payload is missing".into())
+                })?;
+            if blake3::hash(&bytes).to_hex().as_str() != cold.payload_checksum {
+                return Err(TelemetryError::CorruptTier(
+                    "tiered frame payload checksum failed".into(),
+                ));
+            }
+            let frame = IndexedIngestFrame {
+                frame_id: cold.frame_id,
+                cohort: cold.cohort,
+                record_count: cold.record_count,
+                structural_bytes: cold.structural_bytes,
+                min_timestamp_unix_nanos: cold.min_timestamp_unix_nanos,
+                max_timestamp_unix_nanos: cold.max_timestamp_unix_nanos,
+                compressed: Bytes::from(bytes),
+                index: cold.index,
+            };
+            visit(bounds, Some(frame), last)
+        },
+    )
+}
+
+pub(super) fn log_append_tenant_matches(query: &LogQuery, tenant: &str) -> bool {
     query
         .exact_fields
         .iter()

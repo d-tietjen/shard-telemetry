@@ -540,6 +540,28 @@ pub(crate) fn decode_indexed_ingest_records(
     decode_structural_records(&structural, record_ordinals)
 }
 
+/// Reuse the scan's single structural scratch allocation across object ranges.
+pub(crate) fn decompress_scan_frame(
+    frame: &IndexedIngestFrame,
+    structural: &mut Vec<u8>,
+) -> TelemetryResult<()> {
+    structural.clear();
+    structural
+        .try_reserve_exact(frame.structural_bytes)
+        .map_err(|_| TelemetryError::RecordTooLarge)?;
+    INGEST_DECOMPRESSOR.with_borrow_mut(|decompressor| {
+        decompressor
+            .decompress_to_buffer(&frame.compressed, &mut *structural)
+            .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))
+    })?;
+    if structural.len() != frame.structural_bytes {
+        return Err(TelemetryError::InvalidBlockEncoding(
+            "compressed ingest structural length mismatch",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn decompress_indexed_ingest_frame(
     frame: &IndexedIngestFrame,
 ) -> TelemetryResult<Vec<u8>> {

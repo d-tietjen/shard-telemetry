@@ -29,6 +29,29 @@ Queries are scoped to one `TopicPartition`. Cross-partition query language,
 aggregations, grouping, and faceting are coordinator/analytics features rather
 than record-lookup semantics and are outside this API.
 
+## Continuous analytical log scans
+
+A streaming scan captures each selected partition's upper offset and published
+catalog generation before it emits its first batch. The cut is per partition.
+It does not impose a transaction across shards. An append made during delivery
+appears on a subsequent scan. Deletes and the retention cutoff are selected
+once for the request.
+
+The reader owns the immutable catalog references and decodes a published
+frame once across output pages. A stripe supplies bounded windows of resident
+records or shared compressed frame handles. If publication overtakes the
+resident cursor, the reader resumes on the new generation at the next
+unconsumed offset, up to the original watermark. Delivery never waits for a
+client on an ingest worker. Each scan reuses structural scratch, ordinal and
+row vectors. Cancellation drops these buffers and the generation references.
+The response keeps its read reservation while encoded bytes are in flight.
+
+Output pages contain at most 8,192 rows and can be smaller under a read
+budget. Multiple compression cohorts in one append may require a bounded
+sort by source offset. If a single row or the reorder buffer exceeds the
+configured allowance, the scan returns an error. Timestamp top-K and relevance
+lookups retain their separate ordering paths.
+
 ## Hot stripe
 
 Each stripe owns ordered postings per partition. A hot lookup:
