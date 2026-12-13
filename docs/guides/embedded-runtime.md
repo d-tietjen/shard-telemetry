@@ -343,7 +343,9 @@ queries only. You can mark it ready, query published records and drain it.
 Appends, Fast Telemetry exporter creation and retention maintenance return a
 recovery error. Lifetime rollup queries use only the saved local summary, which
 can be older than the archive or empty. This applies to all memory profiles. The Reader profile can
-still write when the original source is intact.
+still write when the original source is intact. The standalone server also
+keeps detached readers available with retention enabled. Queries respect the
+time window while scheduled flush and physical retention tasks stay off.
 
 Restore the matching local directory and reopen to resume writes. If it is
 lost, keep the old archive for reads and start a separate writer with a new
