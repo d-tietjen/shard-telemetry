@@ -187,7 +187,7 @@ fn dense_batch_borrows_one_buffer_without_pinning_it_for_sparse_or_detached_resu
     let dir = TestDirectory::new("cache-batch");
     let original: Vec<u8> = (0..=255).collect();
     let (source, meta) = store(&dir, &original);
-    let cache = SsdObjectCache::open(dir.path.join("cache"), config(256, 1024)).expect("cache");
+    let cache = SsdObjectCache::open(dir.path.join("cache"), config(256, 4096)).expect("cache");
     let ranges = (0..64).map(|i| i * 4..i * 4 + 4).collect::<Vec<_>>();
     let read = |ranges: &[Range<u64>]| {
         cache
