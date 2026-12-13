@@ -50,11 +50,7 @@ pub(super) fn for_each_admitted_tier_log_frame(
         let mut deliver = |bounds: &IndexedFrameAppend, frame, last| {
             visit(bounds, frame, last, &payload.object_key, &metadata)
         };
-        if matches!(
-            layout,
-            QueryGroupLayout::Compact(_) | QueryGroupLayout::Prepared(_)
-        ) && work.control(index.bytes).is_ok()
-        {
+        if group.has_compact_manifest() && work.control(index.bytes).is_ok() {
             // A small query index still takes a single cache read. Pull one
             // frame per descriptor without materializing both whole vectors.
             let encoded =
@@ -73,6 +69,7 @@ pub(super) fn for_each_admitted_tier_log_frame(
             return reader.finish();
         }
         if let QueryGroupLayout::Cached(manifest) = &layout
+            && !group.has_compact_manifest()
             && (deadline.is_none() || work.control(index.bytes).is_ok())
         {
             work.control(index.bytes)?;

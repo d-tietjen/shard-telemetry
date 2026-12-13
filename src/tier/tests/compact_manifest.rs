@@ -349,8 +349,30 @@ fn compact_manifest_cached_hits_obey_current_summary_and_budgets() {
         &warm,
         &tier.load_group_cached(&entry, &cache).expect("hit")
     ));
+    let mut work = crate::NativeQueryWorkLimits::for_ram_budget(64 << 20, 1);
+    work.max_control_object_bytes = entry.manifest_bytes as usize;
+    let stats = cache.stats();
+    for _ in 0..3 {
+        let QueryGroupLayout::Cached(again) = tier
+            .query_group_layout(&entry, &cache, Some(work), None, None)
+            .expect("bounded scan of full hit")
+        else {
+            panic!("full projection was replaced");
+        };
+        assert!(Arc::ptr_eq(&again, &warm));
+        assert!(Arc::ptr_eq(
+            &warm,
+            &tier.load_group_cached(&entry, &cache).expect("public hit")
+        ));
+    }
+    assert_eq!(cache.stats().parsed_used_bytes, stats.parsed_used_bytes);
+    assert_eq!(cache.stats().memory_hits, stats.memory_hits);
     let mut changed = entry.clone();
     changed.max_timestamp_unix_nanos += 10;
+    assert!(
+        tier.query_group_layout(&changed, &cache, Some(work), None, None)
+            .is_err()
+    );
     assert!(tier.load_group_cached(&changed, &cache).is_err());
     tier.config.max_control_object_bytes = entry.manifest_bytes;
     assert!(tier.load_group_cached(&entry, &cache).is_err());

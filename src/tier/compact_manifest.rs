@@ -21,8 +21,10 @@ const MIN_ARTIFACT: usize = 1 + 1 + 8 + 32 + 1;
 // Profile reference, nine varints, minimum timestamp and BLAKE3.
 const MIN_BLOCK: usize = 1 + 9 + 8 + 32;
 
-pub(super) fn compact(entry: &CatalogGroupEntry) -> bool {
-    entry.manifest_key.ends_with(".bin")
+impl CatalogGroupEntry {
+    pub(crate) fn has_compact_manifest(&self) -> bool {
+        self.manifest_key.ends_with(".bin")
+    }
 }
 
 fn invalid() -> TelemetryError {
@@ -109,6 +111,7 @@ fn prefix(entry: &CatalogGroupEntry) -> TelemetryResult<&str> {
 pub(super) struct Binding {
     pub(super) entry: CatalogGroupEntry,
     work: usize,
+    pub(super) scan_work: usize,
 }
 
 impl Binding {
@@ -117,6 +120,7 @@ impl Binding {
         Ok(Self {
             entry: entry.clone(),
             work: shape.work(prefix(entry)?.len(), true),
+            scan_work: shape.work(prefix(entry)?.len(), false),
         })
     }
     pub(super) fn matches<S>(
@@ -139,7 +143,7 @@ impl Binding {
 
 /// Recovery only needs the metric index binding and one descriptor at a time.
 pub(super) fn recovery_scratch(entry: &CatalogGroupEntry, bytes: &[u8]) -> TelemetryResult<usize> {
-    if !compact(entry) {
+    if !entry.has_compact_manifest() {
         return super::catalog_startup_budget::encoded_json_scratch(bytes);
     }
     let shape = Input::new(bytes, entry.manifest_bytes).shape(entry)?;

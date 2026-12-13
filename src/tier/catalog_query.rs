@@ -103,7 +103,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if let Some(work) = work {
             work.control(group.manifest_bytes)?;
         }
-        if compact_manifest::compact(group) {
+        if group.has_compact_manifest() {
             group.validate()?;
             let limit = usize::try_from(self.config.max_control_object_bytes).unwrap_or(usize::MAX);
             let limit = work.map_or(limit, |w| limit.min(w.max_control_object_bytes));
@@ -113,9 +113,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 ));
             }
             if cache.config.parsed_memory_bytes > 0
-                && let Some(group) = cache.prepared_hit(group, self, limit)?
+                && let Some(layout) = cache.compact_layout_hit(group, self, limit)?
             {
-                return Ok(QueryGroupLayout::Prepared(group));
+                return Ok(layout);
             }
             let (body, reused) = if group.manifest_bytes > cache.max_read_bytes() {
                 (
@@ -440,7 +440,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let (bytes, _) = self.manifest_range(entry, cache)?;
         let manifest = Arc::new(self.decode_group(entry, bytes.local()?)?);
         if cache.config.parsed_memory_bytes > 0 {
-            let binding = if compact_manifest::compact(entry) {
+            let binding = if entry.has_compact_manifest() {
                 Some(Box::new(compact_manifest::Binding::checked(
                     entry,
                     bytes.local()?,
@@ -600,7 +600,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             &entry.manifest_checksum,
             "group manifest",
         )?;
-        if compact_manifest::compact(entry) {
+        if entry.has_compact_manifest() {
             return compact_manifest::load(self, entry, bytes, true);
         }
         let manifest: TierGroupManifest = decode_json(bytes, "group manifest")?;

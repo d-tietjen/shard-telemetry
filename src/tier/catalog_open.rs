@@ -186,7 +186,7 @@ impl CatalogStartup {
                 tier.config.max_control_object_bytes,
                 "group manifest",
             )?;
-            let manifest = if compact_manifest::compact(&entry) {
+            let manifest = if entry.has_compact_manifest() {
                 verify_expected_object(
                     &bytes,
                     entry.manifest_bytes,

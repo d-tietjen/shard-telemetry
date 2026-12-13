@@ -508,15 +508,23 @@ impl SsdObjectCache {
         })
     }
 
-    pub(super) fn prepared_hit<S>(
+    pub(super) fn compact_layout_hit<'a, S>(
         &self,
         group: &CatalogGroupEntry,
         tier: &TelemetryObjectTier<S>,
         limit: usize,
-    ) -> TelemetryResult<Option<Arc<compact_manifest::Prepared>>> {
+    ) -> TelemetryResult<Option<QueryGroupLayout<'a, S>>> {
         self.parsed_group_hit(group, |object| match object {
+            // A full read or a publisher may already have warmed this object.
+            // Borrow the existing immutable vector in place, without replacing
+            // it with a second representation on every alternating query.
+            ParsedControlObject::GroupManifest(manifest, Some(binding))
+                if binding.scan_work <= limit && binding.matches(group, tier, manifest) =>
+            {
+                Some(QueryGroupLayout::Cached(Arc::clone(manifest)))
+            }
             ParsedControlObject::Prepared(prepared) if prepared.matches(group, tier, limit) => {
-                Some(Arc::clone(prepared))
+                Some(QueryGroupLayout::Prepared(Arc::clone(prepared)))
             }
             _ => None,
         })

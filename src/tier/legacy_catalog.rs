@@ -53,7 +53,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             &entry.manifest_checksum,
             plan.range,
         )?;
-        if compact_manifest::compact(entry) {
+        if entry.has_compact_manifest() {
             return compact_manifest::CompactGroup::open(
                 self,
                 entry,

@@ -152,8 +152,9 @@ When the same manifest is already in the RAM cache, a repeat scan can
 retain validated scalar rows and shared profiles. It does so only if the
 projection fits both the parsed cache budget and the remaining query
 allowance. Smaller readers continue to stream. Hits recheck the catalog
-entry, owner and current limits. A visitor borrows scratch strings for a
-scan and releases them before the next scan. Nested scans can run without
+entry, owner and current limits. If an earlier full read populated the
+cache, a bounded scan borrows that immutable vector directly. Otherwise
+a visitor borrows scratch strings for one scan and returns them on exit. Nested scans can run without
 waiting for the first visitor. No cache is required for correctness.
 
 The public full-manifest API still returns the complete block vector, whose
