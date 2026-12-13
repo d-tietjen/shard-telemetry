@@ -489,6 +489,7 @@ mod tests {
         assert!(exporter.export_once().is_err());
         registered.in_flight.set(7);
         registered.latency.record(50);
+        registered.latency.record(200);
         embedded.mark_ready().expect("ready");
         let report = exporter.export_once().expect("snapshot export");
         assert_eq!(report.observed_points, 4);
@@ -530,11 +531,22 @@ mod tests {
         let MetricValue::ExplicitHistogram(value) = &histogram.value else {
             panic!("expected explicit histogram");
         };
-        assert_eq!(value.count, HistogramCount::Integer(2));
-        assert_eq!(value.sum_bits, Some(55.0_f64.to_bits()));
+        assert_eq!(value.count, HistogramCount::Integer(3));
+        assert_eq!(value.sum_bits, Some(255.0_f64.to_bits()));
+        // The visitor exposes its final u64::MAX bucket. The stored layout
+        // keeps that bound and the extra open-ended OTLP bucket for rollups.
+        assert_eq!(
+            value.explicit_bounds_bits.as_slice(),
+            &[
+                10.0_f64.to_bits(),
+                100.0_f64.to_bits(),
+                (u64::MAX as f64).to_bits()
+            ]
+        );
         assert_eq!(
             value.bucket_counts.as_slice(),
             &[
+                HistogramCount::Integer(1),
                 HistogramCount::Integer(1),
                 HistogramCount::Integer(1),
                 HistogramCount::Integer(0)
@@ -561,6 +573,12 @@ mod tests {
             .query_lifetime_metric_rollups("tenant-a", None)
             .expect("lifetime outcomes");
         assert_eq!(rollups.len(), 4);
+        let latency = rollups
+            .iter()
+            .find(|rollup| rollup.identity.name.as_ref() == "latency_us")
+            .expect("latency rollup");
+        assert_eq!(latency.observed_points, 2);
+        assert_eq!(latency.outcome, histogram.value);
         let requests = rollups
             .iter()
             .find(|rollup| rollup.identity.name.as_ref() == "requests_total")
