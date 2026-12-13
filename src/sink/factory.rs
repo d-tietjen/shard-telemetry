@@ -388,7 +388,24 @@ impl TelemetrySinkFactory {
             journal_max_append_bytes: journal_recovery.map(|plan| plan.max_append_bytes),
             tier_caches,
             object_store,
+            publisher: None,
         })
+    }
+
+    pub(crate) fn with_background_publication(
+        mut self,
+        workers: usize,
+        budget: usize,
+        payload_limit: u64,
+        lease: Option<Arc<crate::storage_format::DataDirectoryLease>>,
+    ) -> TelemetryResult<Self> {
+        self.publisher = Some(Arc::new(Publisher::new(
+            workers,
+            budget,
+            payload_limit,
+            lease,
+        )?));
+        Ok(self)
     }
 
     /// Returns a cloneable coordinator for querying the owner-only stripe
@@ -413,6 +430,7 @@ impl TelemetrySinkFactory {
             checkpoint_affinity: Arc::clone(&self.checkpoint_affinity),
             tier_caches: self.tier_caches.clone(),
             object_store: self.object_store.clone(),
+            publisher: self.publisher.clone(),
             router: TelemetryRouter::from_config(&self.config.signals),
         }
     }
@@ -581,7 +599,9 @@ impl DurableAppendSinkFactory for TelemetrySinkFactory {
             .ok_or(EngineError::UnknownShard(shard_id))?;
         let (sender, receiver) = sink_command_channel(
             self.config.queue_slots,
-            self.config.native_query_work.is_some() || self.config.native_resident.is_some(),
+            self.publisher.is_some()
+                || self.config.native_query_work.is_some()
+                || self.config.native_resident.is_some(),
         );
         let checkpoints = Arc::clone(&self.checkpoints);
         let journal = self
@@ -591,6 +611,7 @@ impl DurableAppendSinkFactory for TelemetrySinkFactory {
             .remove(&shard_id);
         let active_log_partition_cache = Arc::clone(&self.active_log_partition_cache);
         let validated_signal_cache = Arc::clone(&self.validated_signal_cache);
+        let publisher = self.publisher.clone();
         let worker = thread::Builder::new()
             .name(format!("shard-telemetry-index-{shard_id}"))
             .spawn(move || {
@@ -601,6 +622,7 @@ impl DurableAppendSinkFactory for TelemetrySinkFactory {
                     active_log_partition_cache,
                     validated_signal_cache,
                     receiver,
+                    publisher,
                 )
             })
             .map_err(|error| {

@@ -81,6 +81,7 @@ fn embedded_budget_builder_bounds_local_and_s3_managed_storage() {
     )
     .with_storage_budgets(256 * 1024 * 1024, 1024 * 1024 * 1024);
     archived.validate().expect("S3 budgets validate");
+    assert_eq!(archived.local_limits.durable_sink_threads, Some(3));
     let publication = archived
         .s3_publication_limits()
         .expect("publication plan is valid")

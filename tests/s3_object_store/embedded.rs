@@ -1,0 +1,198 @@
+//! Real embedded runtime, fresh reader and an isolated disposable S3 prefix.
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::TryStreamExt;
+use object_store::aws::AmazonS3Builder;
+use object_store::{ObjectStore, ObjectStoreExt};
+use opentelemetry_proto::tonic::{
+    collector::trace::v1::ExportTraceServiceRequest,
+    trace::v1::{ResourceSpans, ScopeSpans, Span},
+};
+use prost::Message;
+use shard_stream_core::{LogicalOffset, LogicalPartitionId, ShardId, TopicPartition};
+use shard_telemetry::{
+    DurableMetricPoint, EmbeddedEvictionPolicy, EmbeddedMemoryProfile, EmbeddedTelemetryConfig,
+    EmbeddedTelemetryRuntime, MetricIdentity, MetricKind, MetricQuery, MetricValue, NativeQuery,
+    NativeQueryDirection, NumberValue, OtlpLogEvent, OtlpTelemetryDecoder, ResourceContext,
+    S3ObjectStoreConfig, ScopeContext, TelemetryRecordRef, TelemetrySignal, TraceId, TraceQuery,
+};
+
+struct Fixture {
+    directory: std::path::PathBuf,
+    s3: S3ObjectStoreConfig,
+}
+
+impl Fixture {
+    fn open(&self, name: &str, profile: EmbeddedMemoryProfile) -> EmbeddedTelemetryRuntime {
+        let mut config = EmbeddedTelemetryConfig::bounded(
+            self.directory.join(name),
+            Duration::from_secs(3600),
+            EmbeddedEvictionPolicy::OffloadToS3(self.s3.clone()),
+        )
+        .with_memory_profile(profile, 256 << 20);
+        config.object_tier.target_group_payload_bytes = 1;
+        let runtime = EmbeddedTelemetryRuntime::open(config).expect("open");
+        runtime.mark_ready().expect("ready");
+        runtime
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+        // Listing is confined to test teardown. The reader uses only catalogs.
+        let mut builder = AmazonS3Builder::from_env()
+            .with_bucket_name(&self.s3.bucket)
+            .with_allow_http(self.s3.allow_http)
+            .with_virtual_hosted_style_request(self.s3.virtual_hosted_style);
+        if let Some(endpoint) = &self.s3.endpoint {
+            builder = builder.with_endpoint(endpoint);
+        }
+        if let Some(region) = &self.s3.region {
+            builder = builder.with_region(region);
+        }
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test cleanup runtime")
+            .block_on(async {
+                let store = builder.build()?;
+                let prefix = object_store::path::Path::from(self.s3.prefix.clone());
+                let files: Vec<_> = store.list(Some(&prefix)).try_collect().await?;
+                for file in files {
+                    store.delete(&file.location).await?;
+                }
+                Ok::<_, object_store::Error>(())
+            });
+        if !std::thread::panicking() {
+            result.expect("clean up the disposable embedded prefix");
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a disposable S3/MinIO prefix with listing for cleanup"]
+fn all_three_signals_are_exact_after_background_upload_and_cold_open() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos() as u64;
+    let fixture = Fixture {
+        directory: std::env::temp_dir().join(format!("embedded-s3-{}-{now}", std::process::id())),
+        s3: super::contract_config(),
+    };
+    std::fs::create_dir(&fixture.directory).expect("own test directory");
+    let trace_id = TraceId::from_bytes([7; 16]).expect("trace id");
+    {
+        let writer = fixture.open("writer", EmbeddedMemoryProfile::Writer);
+        let trace = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![Span {
+                        trace_id: trace_id.as_bytes().to_vec(),
+                        span_id: vec![8; 8],
+                        name: "embedded span".into(),
+                        start_time_unix_nano: now,
+                        end_time_unix_nano: now + 1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let signal = TelemetrySignal::Metrics;
+        let point = DurableMetricPoint {
+            stream_shard_id: ShardId::new(0),
+            record_ref: TelemetryRecordRef::for_signal(
+                signal,
+                TopicPartition::new(signal.topic_id(), LogicalPartitionId::new(0)),
+                LogicalOffset::new(0),
+            ),
+            identity: Arc::new(MetricIdentity {
+                tenant: Arc::from("demo"),
+                resource: Arc::new(ResourceContext::default()),
+                scope: Arc::new(ScopeContext::default()),
+                name: Arc::from("queued"),
+                unit: Arc::from("items"),
+                kind: MetricKind::Gauge,
+                point_attributes: Arc::default(),
+            }),
+            description: Arc::from("queue depth"),
+            metadata: Arc::default(),
+            start_time_unix_nanos: 0,
+            timestamp_unix_nanos: now,
+            flags: 0,
+            value: MetricValue::Gauge(NumberValue::Integer(42)),
+            exemplars: Arc::default(),
+        };
+        let spans = OtlpTelemetryDecoder
+            .decode_traces("demo", &trace.encode_to_vec())
+            .expect("decode");
+        let logs = (0..8)
+            .map(|i| OtlpLogEvent {
+                timestamp_unix_nanos: now + i,
+                message: Arc::from(format!("line {i}")),
+                ..Default::default()
+            })
+            .collect();
+        writer.append_log_events("demo", logs, true).expect("logs");
+        writer.append_trace_events(spans, true).expect("trace");
+        writer.append_metric_point(point, true).expect("metric");
+        writer.drain().expect("publish");
+        let stats = writer.publication_stats().expect("publisher");
+        assert!(stats.published_groups >= 3);
+        assert_eq!(
+            (
+                stats.jobs,
+                stats.payload_bytes,
+                stats.handoff_bytes,
+                stats.failures
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+    // No writer WAL, local journal, spill file or cache in this directory.
+    let reader = fixture.open("reader", EmbeddedMemoryProfile::Reader);
+    let logs = reader
+        .query_native(&NativeQuery {
+            tenant: "demo".into(),
+            labels: Default::default(),
+            terms: vec![],
+            start_timestamp_unix_nanos: None,
+            end_timestamp_unix_nanos: None,
+            limit: 20,
+            direction: NativeQueryDirection::OldestFirst,
+        })
+        .expect("logs");
+    assert_eq!(logs.len(), 8);
+    for (i, row) in logs.iter().enumerate() {
+        assert_eq!(row.line, format!("line {i}"));
+    }
+    let spans = reader
+        .query_traces(&TraceQuery {
+            tenant: Arc::from("demo"),
+            trace_id: Some(trace_id),
+            limit: 10,
+            ..Default::default()
+        })
+        .expect("trace");
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].record_ref.offset.get(), 0);
+    assert_eq!(spans[0].name.as_ref(), "embedded span");
+    let points = reader
+        .query_metrics(&MetricQuery {
+            tenant: Arc::from("demo"),
+            limit: 10,
+            ..Default::default()
+        })
+        .expect("metrics");
+    assert_eq!(points.len(), 1);
+    assert_eq!(
+        points[0].value,
+        MetricValue::Gauge(NumberValue::Integer(42))
+    );
+    assert_eq!(points[0].record_ref.offset.get(), 0);
+    reader.drain().expect("close");
+}

@@ -23,15 +23,19 @@ impl EmbeddedTelemetryConfig {
         // Embedded mode still owns one append-submission and durable-sink
         // dispatcher pool. Size both from the physical shard topology so a
         // multi-shard embedded store retains the same owner parallelism as a
-        // standalone server. A one-shard store keeps the existing one-thread
-        // footprint.
+        // standalone server. A remote sink also needs independent delivery
+        // lanes so an indexed wait on logs cannot stop both other signals.
         let worker_count = usize::try_from(store.shard_count)
             .unwrap_or(64)
             .clamp(1, 64);
         let local_limits = DurableTelemetryLimits {
             max_lifetime_rollup_series: Some(100_000),
             append_submission_threads: Some(worker_count),
-            durable_sink_threads: Some(worker_count),
+            durable_sink_threads: Some(if store.s3_object_store.is_some() {
+                worker_count.max(3)
+            } else {
+                worker_count
+            }),
             queue_slots_per_shard: 64,
             queue_bytes_per_shard: 2 * 1024 * 1024,
             target_pack_bytes: 512 * 1024,

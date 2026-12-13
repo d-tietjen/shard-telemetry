@@ -76,7 +76,7 @@ impl LogStripe {
             let Some(partition) = self.indexed_frame_partitions.get(&query.topic_partition) else {
                 continue;
             };
-            for append in &partition.appends {
+            for append in partition.visible() {
                 if !append_matches_query_bounds(query, append) {
                     continue;
                 }
@@ -480,7 +480,7 @@ impl LogStripe {
             None => 0,
         };
         if let Some(partition) = self.indexed_frame_partitions.get(&query.topic_partition) {
-            for append in &partition.appends {
+            for append in partition.visible() {
                 if !append_matches_query_bounds(query, append) {
                     continue;
                 }
@@ -1026,7 +1026,7 @@ impl LogStripe {
                     .ok_or(TelemetryError::RecordTooLarge)?;
             }
             if let Some(partition) = self.indexed_frame_partitions.get(topic_partition) {
-                for append in &partition.appends {
+                for append in partition.visible() {
                     if append.tenant.as_ref() == tenant {
                         total = total
                             .checked_add(u64::from(append.record_count))

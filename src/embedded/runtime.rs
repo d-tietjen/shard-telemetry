@@ -1,6 +1,12 @@
 use super::*;
 
 impl EmbeddedTelemetryRuntime {
+    /// Returns S3 queue occupancy and high-water marks across every shard.
+    #[must_use]
+    pub fn publication_stats(&self) -> Option<crate::PublicationStats> {
+        self.store.publication_stats()
+    }
+
     /// Returns the common logical signal partition count used for local routing.
     #[must_use]
     pub fn telemetry_partition_count(&self) -> u32 {

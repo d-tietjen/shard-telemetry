@@ -313,6 +313,11 @@ impl LogStripe {
             .indexed_frame_partitions
             .entry(topic_partition)
             .or_default();
+        if partition.sealed.is_some() {
+            return Err(TelemetryError::ObjectStoreUnavailable(
+                "partition publication in progress".into(),
+            ));
+        }
         if let Some(tier) = &mut self.tier
             && next_checkpoint.is_some()
             && tier.tiers.contains_key(&topic_partition)

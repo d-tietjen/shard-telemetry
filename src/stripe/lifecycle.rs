@@ -164,7 +164,7 @@ impl LogStripe {
     pub(crate) fn retained_payload_bytes(&self) -> u64 {
         self.indexed_frame_partitions
             .values()
-            .flat_map(|partition| &partition.appends)
+            .flat_map(|partition| partition.visible())
             .flat_map(|append| &append.frames)
             .map(|frame| u64::try_from(frame.compressed.len()).unwrap_or(u64::MAX))
             .sum()

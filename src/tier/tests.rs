@@ -404,6 +404,7 @@ struct StoreFaults {
     lose_current_ack: AtomicBool,
     fail_current_get_after_compare: AtomicBool,
     fail_current_get: AtomicBool,
+    fail_pending_head: AtomicBool,
 }
 
 impl FaultingStore {
@@ -443,6 +444,12 @@ impl TelemetryObjectStore for FaultingStore {
     }
 
     fn head(&self, key: &str) -> TelemetryResult<Option<ObjectMetadata>> {
+        if key.ends_with("/PENDING") && self.faults.fail_pending_head.swap(false, Ordering::Relaxed)
+        {
+            return Err(TelemetryError::ObjectStoreUnavailable(
+                "injected pending lookup failure".into(),
+            ));
+        }
         self.inner.head(key)
     }
 
@@ -487,6 +494,77 @@ impl TelemetryObjectStore for FaultingStore {
         }
         Ok(metadata)
     }
+}
+
+#[test]
+fn publication_keeps_reader_identity_while_clearing_previous_retirements() {
+    let directory = TestDirectory::new("shared-reader-retirement");
+    let paths = directory.path.join("sources");
+    fs::create_dir_all(&paths).expect("sources");
+    let store = LocalObjectStore::open(directory.path.join("objects")).expect("objects");
+    let config = ObjectTierConfig {
+        retirement_grace: std::time::Duration::ZERO,
+        max_retired_objects: 2,
+        ..tier_config(8)
+    };
+    let mut owner = TelemetryObjectTier::open(store.clone(), ShardId::new(4), partition(), config)
+        .expect("open");
+    owner
+        .publish_group(group_source(&paths, 0, 0, 1_000))
+        .expect("seed");
+    let mut writer = owner.take_writer();
+    writer
+        .publish_sealed_group(group_source(&paths, 1, 10, 2_000), None)
+        .expect("second");
+    assert_eq!(writer.pending_retired_objects(), 2);
+    owner = writer;
+    let page = owner.root().pages[0].page_key.clone();
+    let mut writer = owner.take_writer();
+    writer
+        .publish_sealed_group(group_source(&paths, 2, 20, 3_000), None)
+        .expect("third with retirement bound");
+    assert_eq!(
+        owner
+            .candidate_groups(TierQueryRange::default())
+            .expect("reader still sees its page")
+            .len(),
+        2
+    );
+    assert!(store.head(&page).expect("leased").is_some());
+    drop(owner);
+    writer
+        .reclaim_retired_objects()
+        .expect("reclaim after release");
+    assert!(store.head(&page).expect("retired").is_none());
+}
+
+#[test]
+fn publication_cleanup_failure_does_not_retry_a_committed_prefix() {
+    let directory = TestDirectory::new("sealed-cleanup");
+    let paths = directory.path.join("sources");
+    fs::create_dir_all(&paths).expect("sources");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let config = ObjectTierConfig {
+        retirement_grace: std::time::Duration::ZERO,
+        ..tier_config(4)
+    };
+    let mut tier = TelemetryObjectTier::open(store.clone(), ShardId::new(4), partition(), config)
+        .expect("open");
+    tier.publish_sealed_group(group_source(&paths, 0, 0, 1_000), None)
+        .expect("seed");
+    store.faults.fail_delete.store(true, Ordering::Relaxed);
+    tier.publish_sealed_group(group_source(&paths, 1, 10, 2_000), None)
+        .expect("CURRENT committed");
+    assert_eq!(tier.pending_retired_objects(), 1);
+    tier.reclaim_retired_objects().expect("retry only cleanup");
+    assert_eq!(tier.pending_retired_objects(), 0);
+    assert_eq!(
+        tier.candidate_groups(TierQueryRange::default())
+            .expect("exact")
+            .len(),
+        2
+    );
+    assert_eq!(tier.root().generation, 2);
 }
 
 #[test]
@@ -624,6 +702,123 @@ fn unconfirmed_current_preserves_candidate_objects_for_reopen() {
             .group_sequence,
         0
     );
+}
+
+#[test]
+fn sealed_publication_reconciles_before_any_new_pending_lookup() {
+    let directory = TestDirectory::new("sealed-publication-confirmed");
+    let paths = directory.path.join("sources");
+    fs::create_dir_all(&paths).expect("artifacts");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let mut tier =
+        TelemetryObjectTier::open(store.clone(), ShardId::new(4), partition(), tier_config(2))
+            .expect("tier");
+    let first = group_source(&paths, 0, 0, 1_000);
+    store.faults.lose_current_ack.store(true, Ordering::Relaxed);
+    store
+        .faults
+        .fail_current_get_after_compare
+        .store(true, Ordering::Relaxed);
+    assert!(tier.publish_sealed_group(first.clone(), None).is_err());
+    assert_eq!(tier.root().generation, 0);
+    store
+        .faults
+        .fail_current_get
+        .store(false, Ordering::Relaxed);
+    store
+        .faults
+        .fail_pending_head
+        .store(true, Ordering::Relaxed);
+    assert!(tier.retain_since_timestamp(0).is_err());
+    assert_eq!(tier.root().generation, 0);
+    assert!(
+        tier.publish_sealed_group(first, None)
+            .expect("confirm exact first")
+            .is_none()
+    );
+    assert_eq!(tier.root().generation, 1);
+    assert!(store.faults.fail_pending_head.load(Ordering::Relaxed));
+    let next = group_source(&paths, 1, 10, 2_000);
+    assert!(tier.publish_sealed_group(next.clone(), None).is_err());
+    assert_eq!(tier.root().generation, 1);
+    tier.publish_sealed_group(next, None).expect("second");
+    assert_eq!(tier.root().generation, 2);
+}
+
+#[test]
+fn sealed_publication_replaces_expired_unselected_transaction() {
+    for cleaned in [false, true] {
+        let directory = TestDirectory::new("sealed-publication-expired");
+        let paths = directory.path.join("sources");
+        fs::create_dir_all(&paths).expect("artifacts");
+        let store = FaultingStore::open(&directory.path.join("objects"));
+        let config = ObjectTierConfig {
+            transaction_lease: std::time::Duration::from_nanos(1),
+            ..tier_config(2)
+        };
+        let mut tier =
+            TelemetryObjectTier::open(store.clone(), ShardId::new(4), partition(), config)
+                .expect("tier");
+        let first = group_source(&paths, 0, 0, 1_000);
+        store
+            .faults
+            .reject_current_compare
+            .store(true, Ordering::Relaxed);
+        assert!(tier.publish_sealed_group(first.clone(), None).is_err());
+        let abandoned = tier
+            .deferred_selection
+            .as_ref()
+            .expect("candidate")
+            .pointer
+            .root_key
+            .clone();
+        if cleaned {
+            let _ = TelemetryObjectTier::open(store.clone(), ShardId::new(4), partition(), config)
+                .expect("recover expired");
+        }
+        assert!(
+            tier.publish_sealed_group(first, None)
+                .expect("restage")
+                .is_some()
+        );
+        assert_eq!(tier.root().generation, 1);
+        assert!(store.head(&abandoned).expect("unchosen root").is_none());
+        assert!(tier.sealed_retry.is_none());
+    }
+}
+
+#[test]
+fn sealed_publication_retries_only_the_original_unselected_candidate() {
+    let directory = TestDirectory::new("sealed-publication-before-selection");
+    let paths = directory.path.join("sources");
+    fs::create_dir_all(&paths).expect("artifacts");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let mut tier = TelemetryObjectTier::open(
+        store.clone(),
+        ShardId::new(4),
+        partition(),
+        ObjectTierConfig {
+            transaction_lease: std::time::Duration::from_secs(120),
+            ..tier_config(2)
+        },
+    )
+    .expect("tier");
+    let first = group_source(&paths, 0, 0, 1_000);
+    store
+        .faults
+        .reject_current_compare
+        .store(true, Ordering::Relaxed);
+    assert!(tier.publish_sealed_group(first.clone(), None).is_err());
+    let mut expanded = first.clone();
+    expanded.checkpoint.next_offset += 1;
+    assert!(tier.publish_sealed_group(expanded, None).is_err());
+    assert_eq!(tier.root().generation, 0);
+    assert!(
+        tier.publish_sealed_group(first, None)
+            .expect("retry same transaction")
+            .is_none()
+    );
+    assert_eq!(tier.root().generation, 1);
 }
 
 #[test]

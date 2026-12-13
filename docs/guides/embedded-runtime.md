@@ -131,7 +131,7 @@ sizing to the host.
 
 ## Log publication
 
-The shard owner publishes a complete append prefix at the byte target, at
+The shard owner seals a complete append prefix at the byte target, at
 the frame limit, or when the next append would exceed either hard limit.
 An append that cannot fit by itself fails before the WAL write. Profiled
 stores also reserve half of each partition's log work allowance for incoming
@@ -220,9 +220,57 @@ storage. Configurations that omit the RAM budget preserve their existing
 journal-only or memory-only choices.
 
 With an S3 tier, `with_max_ram_bytes` first reserves publication capacity for
-at least one multipart window. The remaining allowance determines the store's
+at least one 24 MiB worker window. The remaining allowance determines the store's
 resident, append, and query limits. An embedded runtime refuses a budget that
 cannot fund both publication and local storage before opening the store.
+
+## Background S3 publication
+
+An embedded S3 writer sends sealed groups to one pool shared by every shard.
+The uploader builds log packs and stages immutable files. While a file is
+in flight the stripe can answer queries from the previous catalog and the
+same resident bytes. Other partitions can make progress. The stripe installs
+each new catalog root before releasing its resident prefix. Only one job
+per partition can be outstanding on that stripe. Embedded S3 writers default
+to at least three durable sink dispatchers so a single shard can serve
+independent signals. Partitions routed through the same dispatcher still
+serialize. An explicit dispatcher count takes precedence.
+
+With a RAM limit, the pool uses the existing S3 reservation. Half pays for
+request bodies, one quarter for handoff bookkeeping and metric checkpoints,
+and one quarter for packing scratch. Each worker gets one transfer lane and
+one share of the scratch space. The worker count is limited by 24 MiB per
+worker, the partition count across signals and a ceiling of 16. Without a
+RAM limit the runtime defaults to 64 MiB per physical shard for up to four
+workers. The host must still budget for the rest of the process.
+
+- The shared queue admits up to two jobs per worker, including running jobs
+  and completions waiting for their owner. Payloads stay charged to resident
+  storage. A second cap limits the bytes referenced by those jobs to the
+  larger of the maximum group size and half the S3 reservation.
+- A file fitting its transfer lane (up to 56 MiB) uses one create-only PUT.
+  Larger files use 8 MiB parts and a short final part. A worker waits for
+  the provider to release the part, including retry handles, before reusing
+  its buffer. A partially failed attempt retains the indexed boundary.
+- When capacity runs out the sink returns backpressure. The durable source
+  retains the pending transaction. Once storage recovers the sink retries
+  the same boundary without indexing it twice. A quiet log partition retries
+  its timed seal after one second. If a response is lost after catalog
+  selection, the retry confirms the original group before retiring its
+  rows. Later appends stay separate. Cleanup failures after selection
+  leave exact object keys for the next cleanup pass.
+- The owner snapshots metric accumulators as part of sealing. Beyond
+  1,024 series per partition it uses a spool file and sorts at most
+  16,384 series keys at a time. The extra scans and local file I/O trade
+  CPU time for bounded snapshot memory. The restart budget and index
+  size limits still apply.
+
+A successful local WAL append can precede remote visibility. A caller using
+`wait_for_index` also waits for any publication triggered by that boundary.
+Small partial groups can still be resident. Use `drain()` for a confirmed
+flush of the tail. `runtime.publication_stats()` returns the current and peak
+job count, referenced payload bytes, handoff charges, backpressure count,
+published groups and failed attempts. A local-only store returns `None`.
 
 ## S3 request limits
 

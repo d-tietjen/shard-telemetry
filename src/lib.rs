@@ -203,7 +203,9 @@ pub use signal_ingest::{
     prepare_log_envelope_with_context, prepare_loki_log_envelope, prepare_metric_envelope,
     prepare_metric_envelope_with_protocol, prepare_trace_envelope,
 };
-pub use sink::{OtlpSinkConfig, SinkObjectTierConfig, TelemetryService, TelemetrySinkFactory};
+pub use sink::{
+    OtlpSinkConfig, PublicationStats, SinkObjectTierConfig, TelemetryService, TelemetrySinkFactory,
+};
 #[cfg(unix)]
 pub use sink::{
     OwnedLogApplyLimits, OwnedLogDecompressionLimits, OwnedLogFactoryLimits, OwnedLogReplayLimits,

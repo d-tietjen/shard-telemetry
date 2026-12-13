@@ -1,3 +1,4 @@
+use crate::stage_signal_group;
 use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -308,7 +309,7 @@ impl Drop for TempDir {
     }
 }
 
-fn engine_config(path: &Path) -> EngineConfig {
+pub(super) fn engine_config(path: &Path) -> EngineConfig {
     EngineConfig {
         data_dir: path.to_path_buf(),
         object_store_dir: None,
@@ -326,7 +327,7 @@ fn engine_config(path: &Path) -> EngineConfig {
     }
 }
 
-fn payload() -> Vec<u8> {
+pub(super) fn payload() -> Vec<u8> {
     let protobuf = ExportLogsServiceRequest {
         resource_logs: vec![ResourceLogs {
             resource: None,

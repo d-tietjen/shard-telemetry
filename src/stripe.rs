@@ -209,7 +209,29 @@ struct IndexedFramePartition {
     pending_bytes: u64,
     seal_at: Option<std::time::Instant>,
     appends: Vec<IndexedFrameAppend>,
+    // Populated only during an upload. Readers and the publisher share the
+    // same frames, including every variable-length field and packed body.
+    sealed: Option<Arc<Vec<IndexedFrameAppend>>>,
     indexed_through: Option<LogicalOffset>,
+}
+
+impl IndexedFramePartition {
+    fn visible(&self) -> impl DoubleEndedIterator<Item = &IndexedFrameAppend> {
+        self.sealed
+            .iter()
+            .flat_map(|v| v.iter())
+            .chain(&self.appends)
+    }
+
+    fn visible_from(&self, start: u64) -> impl Iterator<Item = &IndexedFrameAppend> {
+        let prefix = self.sealed.as_ref().map_or(&[][..], |v| v.as_slice());
+        [prefix, self.appends.as_slice()]
+            .into_iter()
+            .flat_map(move |entries| {
+                let from = entries.partition_point(|a| a.last_offset.get() < start);
+                entries[from..].iter()
+            })
+    }
 }
 
 #[derive(Debug)]
@@ -779,6 +801,7 @@ mod cache;
 pub(crate) use cache::*;
 mod lifecycle;
 mod object_tier;
+pub(crate) use object_tier::LogPublication;
 mod query_aggregate;
 mod query_bounded;
 mod query_cache;

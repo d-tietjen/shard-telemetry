@@ -400,6 +400,52 @@ fn timestamp_delta_of_delta_round_trips_wide_changes() {
 }
 
 #[test]
+fn publication_metric_checkpoint_streams_restored_and_live_series_in_exact_order() {
+    let mut stripe = MetricStripe::new(1024 * 1024).expect("stripe");
+    let active = point(1, 100, NumberValue::Integer(5));
+    let partition = active.record_ref.topic_partition;
+    let restored = (1..=16_385_u128)
+        .rev()
+        .map(|id| SeriesAccumulatorCheckpoint {
+            series: SeriesFingerprint::from_raw(id),
+            topic_partition: partition,
+            reset_generation: 0,
+            latest_timestamp_unix_nanos: 100,
+            cumulative: Some(NumberValue::Integer(5)),
+        })
+        .collect::<Vec<_>>();
+    stripe
+        .restore_accumulator_checkpoints(&rmp_serde::to_vec(&restored).expect("encode"))
+        .expect("restore");
+    stripe
+        .apply(active, MetricIngestProtocol::Otlp)
+        .expect("new series");
+    let plan = stripe.checkpoint_plan(partition);
+    assert!(plan.work_bytes() < 512 * 1024);
+    let directory = std::env::temp_dir().join(format!("metric-index-{}", std::process::id()));
+    std::fs::create_dir(&directory).expect("fresh spool");
+    let result = plan.prepare(&stripe, partition, &directory);
+    let index = std::fs::read(directory.join("signal.index"));
+    std::fs::remove_dir_all(&directory).expect("remove spool");
+    assert!(matches!(
+        result.expect("stage"),
+        crate::tier::SignalRecovery::Staged {
+            entries: 16_386,
+            ..
+        }
+    ));
+    let state =
+        crate::decode_signal_recovery_state(&index.expect("index"), TelemetrySignal::Metrics)
+            .expect("validate");
+    assert_eq!(
+        state,
+        stripe
+            .accumulator_checkpoints_for_partition(partition)
+            .expect("reference")
+    );
+}
+
+#[test]
 fn delta_accumulator_restarts_before_accepting_the_next_point() {
     let mut first = point(1, 100, NumberValue::Integer(5));
     first.identity = Arc::new(MetricIdentity {

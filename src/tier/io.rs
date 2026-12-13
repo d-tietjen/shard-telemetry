@@ -391,6 +391,13 @@ pub(super) fn metadata_for_path_if_present(path: &Path) -> TelemetryResult<Optio
 }
 
 pub(super) fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> TelemetryResult<()> {
+    write_atomically(path, |file| file.write_all(bytes))
+}
+
+pub(super) fn write_atomically(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> TelemetryResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| storage_io("create object parent directory", error))?;
@@ -398,12 +405,12 @@ pub(super) fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> TelemetryResu
     let temporary = temporary_path(path);
     let mut file = OpenOptions::new()
         .create_new(true)
+        .read(true)
         .write(true)
         .open(&temporary)
         .map_err(|error| storage_io("create temporary object", error))?;
     let result = (|| {
-        file.write_all(bytes)
-            .map_err(|error| storage_io("write temporary object", error))?;
+        write(&mut file).map_err(|error| storage_io("write temporary object", error))?;
         file.sync_data()
             .map_err(|error| storage_io("sync temporary object", error))?;
         fs::rename(&temporary, path)
