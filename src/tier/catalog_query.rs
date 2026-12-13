@@ -470,7 +470,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let range = 0..entry.manifest_bytes;
         if entry.manifest_bytes <= cache.config.chunk_bytes {
             let (bytes, reused) =
-                cache.shared_chunk_status(&self.store, &entry.manifest_key, &metadata, 0, range)?;
+                cache.shared_chunk_status(&self.store, &entry.manifest_key, &metadata, range)?;
             return Ok((Body::Cached(bytes), reused));
         }
         cache

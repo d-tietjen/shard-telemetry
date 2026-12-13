@@ -12,6 +12,7 @@ use crate::{
 mod compact_manifest_tests;
 #[path = "tests/legacy_catalog.rs"]
 mod legacy_catalog;
+mod range_cache;
 
 static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -1805,6 +1806,7 @@ fn invalid_group_offload_is_atomic() {
 struct CountingStore {
     inner: LocalObjectStore,
     range_reads: AtomicUsize,
+    truncate_once: AtomicBool,
 }
 
 impl CountingStore {
@@ -1812,6 +1814,7 @@ impl CountingStore {
         Self {
             inner,
             range_reads: AtomicUsize::new(0),
+            truncate_once: AtomicBool::new(false),
         }
     }
 }
@@ -1831,7 +1834,11 @@ impl TelemetryObjectStore for CountingStore {
 
     fn get_range(&self, key: &str, range: Range<u64>) -> TelemetryResult<Vec<u8>> {
         self.range_reads.fetch_add(1, Ordering::Relaxed);
-        self.inner.get_range(key, range)
+        let mut bytes = self.inner.get_range(key, range)?;
+        if self.truncate_once.swap(false, Ordering::Relaxed) {
+            bytes.pop();
+        }
+        Ok(bytes)
     }
 
     fn head(&self, key: &str) -> TelemetryResult<Option<ObjectMetadata>> {
@@ -1878,14 +1885,14 @@ fn ssd_cache_reuses_ranges_and_stays_byte_bounded() {
             .expect("first range reads"),
         b"efghijkl"
     );
-    assert_eq!(store.range_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(store.range_reads.load(Ordering::Relaxed), 1);
     assert_eq!(
         cache
             .read_range(&store, "payload/object", 4..12)
             .expect("second range reads from SSD"),
         b"efghijkl"
     );
-    assert_eq!(store.range_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(store.range_reads.load(Ordering::Relaxed), 1);
 
     cache
         .read_range(&store, "payload/object", 12..16)
@@ -1894,7 +1901,7 @@ fn ssd_cache_reuses_ranges_and_stays_byte_bounded() {
     cache
         .read_range(&store, "payload/object", 4..8)
         .expect("evicted chunk can be fetched again");
-    assert_eq!(store.range_reads.load(Ordering::Relaxed), 4);
+    assert_eq!(store.range_reads.load(Ordering::Relaxed), 3);
 }
 
 #[test]
@@ -1986,7 +1993,10 @@ fn batched_ssd_ranges_load_a_shared_chunk_once() {
         .expect("shared ranges remain readable");
     assert_eq!(shared[0].as_ref(), b"ef");
     assert_eq!(shared[1].as_ref(), b"gh");
-    assert!(Arc::ptr_eq(&shared[0].bytes, &shared[1].bytes));
+    assert_eq!(
+        shared[0].as_ref().as_ptr().wrapping_add(2),
+        shared[1].as_ref().as_ptr()
+    );
 }
 
 #[test]

@@ -380,8 +380,76 @@ fn tier_page_head_generates_candidates_only_through_equal_timestamp_boundary() {
         LogicalOffset::new(0)
     );
 
+    verify_eviction_during_tier_read(&stripe);
     drop(stripe);
     std::fs::remove_dir_all(directory).expect("tier cleanup");
+}
+
+fn verify_eviction_during_tier_read(stripe: &LogStripe) {
+    let state = stripe.tier.as_ref().expect("tier");
+    let tier = &state.tiers[&partition()];
+    let entry = tier
+        .latest_group_cached(&state.control_cache)
+        .expect("latest")
+        .expect("group");
+    let group = tier
+        .load_group_cached(&entry, &state.control_cache)
+        .expect("manifest");
+    let index = group.artifact(TierArtifactKind::QueryIndex).expect("index");
+    let frames = stripe
+        .read_tier_ingest_group_cached(tier, index, &group.blocks, &state.control_cache)
+        .expect("decode");
+    let cold = &frames[0].frames[0];
+    let body = group.artifact(TierArtifactKind::PayloadPack).expect("pack");
+    let meta = ObjectMetadata {
+        bytes: body.bytes,
+        version_token: body.checksum.clone(),
+        content_digest: body.checksum.clone(),
+    };
+    let mut payloads = state
+        .payload_cache
+        .payloads(tier.object_store(), &body.object_key, &meta);
+    let (frame, borrow) = stripe
+        .resolve_tier_frame(cold, &[], None, &mut payloads)
+        .expect("cached");
+    assert!(borrow.is_some());
+    {
+        let mut cache = stripe.indexed_frame_query_cache.lock().expect("lock");
+        cache.entries.remove(&cold.frame_id);
+        cache.remove_from_eviction_order(cold.frame_id);
+        cache.enforce_budget();
+    }
+    assert_eq!(
+        stripe
+            .cached_indexed_frame(&frame)
+            .expect("borrow survives")
+            .offsets
+            .len(),
+        1
+    );
+    drop(borrow);
+    assert!(
+        stripe
+            .cached_indexed_frame_if_present(cold.frame_id)
+            .is_none()
+    );
+    // A previous load evicted the frame since planning. No range was reserved.
+    let (frame, borrow) = stripe
+        .resolve_tier_frame(cold, &[], None, &mut payloads)
+        .expect("refetch");
+    assert!(borrow.is_none());
+    assert_eq!(
+        blake3::hash(&frame.compressed).to_hex().as_str(),
+        cold.payload_checksum
+    );
+    assert_eq!(
+        stripe
+            .cached_indexed_frame(&frame)
+            .expect("decode again")
+            .offsets
+            .len(),
+        1
+    );
 }
 
 #[test]

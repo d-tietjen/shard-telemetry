@@ -26,7 +26,7 @@ pub(super) fn offload_signal_partition(
         return Ok(0);
     };
     let mut job = plan.prepare(stripe)?;
-    let result = job.publish();
+    let result = job.publish(|| usize::MAX);
     job.install(stripe);
     result
 }
@@ -255,7 +255,7 @@ pub(super) struct SignalPublication {
 }
 
 impl SignalPublication {
-    pub(super) fn publish(&mut self) -> TelemetryResult<usize> {
+    pub(super) fn publish(&mut self, spare: impl Fn() -> usize) -> TelemetryResult<usize> {
         let tier = &mut self.tier;
         let signal = self.signal;
         let checkpoint = self.checkpoint;
@@ -282,35 +282,14 @@ impl SignalPublication {
             .iter()
             .map(|artifact| artifact.path.clone())
             .collect::<Vec<_>>();
-        let manifest = tier.publish_sealed_group(
+        let selected = tier.publish_sealed_group(
             source,
             (signal == TelemetrySignal::Metrics).then_some(&self.recovery_state),
         )?;
         self.committed = true;
         if self.warm_local_cache_on_publish
-            && let Some(manifest) = manifest
-            && let Err(error) = (|| -> TelemetryResult<()> {
-                let entry = tier
-                    .latest_group_cached(&self.control_cache)?
-                    .ok_or_else(|| {
-                        TelemetryError::CorruptTier(
-                            "published signal group is missing from its catalog".into(),
-                        )
-                    })?;
-                let _ = tier.load_group_cached(&entry, &self.control_cache)?;
-                for (artifact, source_path) in manifest.artifacts.iter().zip(&staged_paths) {
-                    match artifact.kind {
-                        TierArtifactKind::PayloadPack => {
-                            self.payload_cache.admit_file(artifact, source_path)?;
-                        }
-                        TierArtifactKind::QueryIndex => {
-                            self.control_cache.admit_file(artifact, source_path)?;
-                        }
-                        TierArtifactKind::Dictionary | TierArtifactKind::DictionaryCatalog => {}
-                    }
-                }
-                Ok(())
-            })()
+            && let Some(selected) = selected
+            && let Err(error) = selected.warm(&self.control_cache, &self.payload_cache, spare)
         {
             eprintln!("optional cache warming failed for a published signal group: {error}");
         }
@@ -563,21 +542,20 @@ pub(super) fn for_each_signal_tier_payload(
                     .payload_offset
                     .checked_add(block.payload_bytes)
                     .ok_or(TelemetryError::RecordTooLarge)?;
-                let encoded = state.payload_cache.read_shared_ranges_with_metadata(
+                let payload = state.payload_cache.read_block(
                     tier.object_store(),
                     object_key,
                     metadata,
-                    std::slice::from_ref(&(block.payload_offset..end)),
+                    block.payload_offset..end,
+                    range == TierQueryRange::default() && correlation.is_none(),
                 )?;
-                for payload in encoded {
-                    if blake3::hash(payload.as_ref()).to_hex().as_str() != block.payload_checksum {
-                        return Err(TelemetryError::CorruptTier(format!(
-                            "signal block {} payload checksum failed",
-                            block.block_id
-                        )));
-                    }
-                    visit(payload.as_ref())?;
+                if blake3::hash(&payload).to_hex().as_str() != block.payload_checksum {
+                    return Err(TelemetryError::CorruptTier(format!(
+                        "signal block {} payload checksum failed",
+                        block.block_id
+                    )));
                 }
+                visit(&payload)?;
                 Ok(())
             },
         )?;

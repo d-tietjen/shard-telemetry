@@ -684,7 +684,7 @@ fn trace_and_metric_queries_survive_object_tier_restart() {
         LocalObjectStore::open(directory.0.join("objects")).expect("object store opens");
     let mut partitions = vec![trace_partition, metric_partition];
     partitions.sort_unstable();
-    let config = OtlpSinkConfig {
+    let mut config = OtlpSinkConfig {
         signals,
         object_tier: Some(SinkObjectTierConfig {
             store: SharedTelemetryObjectStore::from(object_store),
@@ -718,7 +718,7 @@ fn trace_and_metric_queries_survive_object_tier_restart() {
                 memory_bytes: 4 * 1024 * 1024,
                 parsed_memory_bytes: 0,
             },
-            warm_local_cache_on_publish: false,
+            warm_local_cache_on_publish: true,
         }),
         ..OtlpSinkConfig::default()
     };
@@ -744,8 +744,20 @@ fn trace_and_metric_queries_survive_object_tier_restart() {
         );
         assert_eq!(service.flush_object_tier().expect("signals flush"), 2);
         assert_eq!(service.retained_payload_bytes().expect("resident bytes"), 0);
+        assert_eq!(
+            service.object_store_stats().expect("store").range_requests,
+            0
+        );
+        let cache = service.object_tier_cache_stats().expect("cache");
+        assert_eq!((cache.control.entries, cache.payload.entries), (6, 2));
     }
 
+    // Reopen independently. A successful writer cache fill proves nothing
+    // about what a fresh reader can recover from the published objects.
+    let reader = config.object_tier.as_mut().expect("tier");
+    reader.control_cache_directory = directory.0.join("cold-control");
+    reader.payload_cache_directory = directory.0.join("cold-payload");
+    reader.warm_local_cache_on_publish = false;
     let recovered = TelemetrySinkFactory::new([ShardId::new(0)], config)
         .expect("factory reopens cold catalogs");
     assert_eq!(

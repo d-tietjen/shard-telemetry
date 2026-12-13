@@ -278,9 +278,56 @@ fn background_publication_keeps_reads_live_and_commits_independent_partitions_ou
 }
 
 #[test]
+fn cache_fill_never_adds_store_operations_to_publication() {
+    let mut calls = None;
+    for (warm, full) in [(false, false), (true, false), (true, true)] {
+        let directory = TempDir::new("publisher-write-through");
+        let (mut config, files) = fixture(&directory, 1);
+        let tier = config.object_tier.as_mut().expect("tier");
+        tier.warm_local_cache_on_publish = warm;
+        if full {
+            tier.control_cache.max_bytes = 1;
+            tier.payload_cache.max_bytes = 1;
+        }
+        let factory = factory(config, 1);
+        let service = factory.service();
+        let sink = factory.open_shard(ShardId::new(0)).expect("owner");
+        let done = submit(&sink, 0, 0);
+        let held = files.recv_timeout(LIMIT).expect("upload");
+        let pending = service.object_tier_cache_stats().expect("cache");
+        assert_eq!((pending.control.entries, pending.payload.entries), (0, 0));
+        held.release.send(true).expect("resume");
+        applied(done);
+        let stats = service.object_store_stats().expect("store");
+        let reads = (
+            stats.head_requests,
+            stats.get_requests,
+            stats.range_requests,
+        );
+        assert_eq!(stats.range_requests, 0);
+        assert_eq!(*calls.get_or_insert(reads), reads, "only required reads");
+        let filled = service.object_tier_cache_stats().expect("cache");
+        let expected = if warm && !full { (3, 1) } else { (0, 0) };
+        assert_eq!((filled.control.entries, filled.payload.entries), expected);
+        assert_eq!(
+            filled.control.memory_used_bytes + filled.payload.memory_used_bytes,
+            0
+        );
+        exact(&service, 0);
+        let after = service.object_store_stats().expect("store");
+        assert_eq!(after.range_requests == 0, warm && !full);
+    }
+}
+
+#[test]
 fn background_publication_caps_pending_work_across_shards_and_drains() {
     let directory = TempDir::new("publisher-capacity");
-    let (config, files) = fixture(&directory, 1);
+    let (mut config, files) = fixture(&directory, 1);
+    config
+        .object_tier
+        .as_mut()
+        .expect("tier")
+        .warm_local_cache_on_publish = true;
     let factory = factory(config, 1);
     let a = factory.open_shard(ShardId::new(0)).expect("first owner");
     let b = factory.open_shard(ShardId::new(1)).expect("second owner");
@@ -309,6 +356,8 @@ fn background_publication_caps_pending_work_across_shards_and_drains() {
     assert!(second.try_recv().is_err());
     held.release.send(true).expect("restart remote writes");
     applied(first);
+    let skipped = service.object_tier_cache_stats().expect("cache");
+    assert_eq!((skipped.control.entries, skipped.payload.entries), (0, 0));
     files
         .recv_timeout(LIMIT)
         .expect("queued upload")

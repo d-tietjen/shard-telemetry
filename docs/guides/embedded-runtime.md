@@ -323,10 +323,16 @@ transport adapters must also enforce their own complete encoded-frame ceiling.
 
 ## Offload and rollups
 
-Use `EmbeddedEvictionPolicy::OffloadToS3` instead of `Delete` to preserve full
-raw history. Publication is write-through: a group becomes authoritative in a
-dedicated S3 prefix before its payload and index are admitted to the bounded
-local SSD cache. Do not reuse the central server's catalog prefix.
+Use `EmbeddedEvictionPolicy::OffloadToS3` to preserve full raw history.
+Give each writer its own S3 catalog prefix. A group becomes authoritative
+when the writer confirms its catalog selection. Cache fills never trigger a
+remote read or change the outcome of that commit.
+
+The Writer memory profile skips optional SSD warming. Reader and Balanced
+profiles can reuse the encoded page, manifest and verified local staging
+files when space and uploader time permit. A queued export takes precedence.
+A skipped fill means the first query may read S3. See the
+[SSD cache guide](../architecture/tiered-storage.md#ssd-tier) for limits.
 
 `query_lifetime_metric_rollups` returns a crash-safe, bounded-cardinality local
 summary without reading S3 or expired raw records. Monotonic cumulative

@@ -497,16 +497,34 @@ pub(super) fn visit_cold_frames(
     work: NativeQueryWorkLimits,
     mut visit: impl FnMut(&IndexedFrameAppend, Option<IndexedIngestFrame>, bool) -> TelemetryResult<()>,
 ) -> TelemetryResult<()> {
+    let range = TierQueryRange {
+        first_offset: query.start_offset.map(LogicalOffset::get),
+        last_offset: query.end_offset.map(LogicalOffset::get),
+        min_timestamp_unix_nanos: query.start_timestamp_unix_nanos,
+        max_timestamp_unix_nanos: query.end_timestamp_unix_nanos,
+        signal_identity: None,
+    };
+    // A leased scan pins offsets to its published watermark even when the
+    // caller asked for the full partition.
+    let pages = &tier.root().pages;
+    let scan = range
+        .first_offset
+        .is_none_or(|start| pages.first().is_some_and(|page| start <= page.first_offset))
+        && range
+            .last_offset
+            .is_none_or(|end| pages.last().is_some_and(|page| end > page.last_offset))
+        && range.min_timestamp_unix_nanos.is_none()
+        && range.max_timestamp_unix_nanos.is_none()
+        && query.limit.is_none()
+        && query.after.is_none()
+        && query
+            .exact_fields
+            .iter()
+            .all(|field| field.key.as_ref() != "resource.loki.tenant");
     for_each_admitted_tier_log_frame(
         tier,
         control_cache,
-        TierQueryRange {
-            first_offset: query.start_offset.map(LogicalOffset::get),
-            last_offset: query.end_offset.map(LogicalOffset::get),
-            min_timestamp_unix_nanos: query.start_timestamp_unix_nanos,
-            max_timestamp_unix_nanos: query.end_timestamp_unix_nanos,
-            signal_identity: None,
-        },
+        range,
         work,
         |bounds, cold, last, payload_key, metadata| {
             if !append_matches_query_bounds(query, bounds)
@@ -528,24 +546,19 @@ pub(super) fn visit_cold_frames(
                 .payload_offset
                 .checked_add(cold.payload_bytes)
                 .ok_or(TelemetryError::RecordTooLarge)?;
-            let bytes = payload_cache
-                .read_ranges_with_metadata(
-                    tier.object_store(),
-                    payload_key,
-                    metadata,
-                    std::slice::from_ref(&(cold.payload_offset..end)),
-                )?
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    TelemetryError::CorruptTier("tiered frame payload is missing".into())
-                })?;
+            let bytes = payload_cache.read_block(
+                tier.object_store(),
+                payload_key,
+                metadata,
+                cold.payload_offset..end,
+                scan,
+            )?;
             if blake3::hash(&bytes).to_hex().as_str() != cold.payload_checksum {
                 return Err(TelemetryError::CorruptTier(
                     "tiered frame payload checksum failed".into(),
                 ));
             }
-            let frame = cold.with_payload(Bytes::from(bytes));
+            let frame = cold.with_payload(bytes);
             visit(bounds, Some(frame), last)
         },
     )

@@ -71,13 +71,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let legacy_cold = legacy_cold?;
     let (batched_cold_elapsed, batched_cold) = time(|| {
-        batched.read_shared_ranges_with_metadata(&store, "payload/pack", &metadata, &selected)
+        batched.read_range_batch_with_metadata(&store, "payload/pack", &metadata, &selected)
     });
     let batched_cold = batched_cold?;
     let legacy_expected = legacy_cold.iter().flatten().copied().collect::<Vec<_>>();
     let batched_expected = batched_cold
         .iter()
-        .flat_map(|range| range.as_ref().iter().copied())
+        .flat_map(|range| range.iter().copied())
         .collect::<Vec<_>>();
     if legacy_expected != batched_expected || legacy_expected != payload[..selected_bytes as usize]
     {
@@ -98,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let legacy_warm = legacy_start.elapsed();
     let batched_start = Instant::now();
     for _ in 0..iterations {
-        black_box(batched.read_shared_ranges_with_metadata(
+        black_box(batched.read_range_batch_with_metadata(
             &store,
             "payload/pack",
             &metadata,

@@ -224,22 +224,17 @@ impl LogStripe {
                         bounds.first_offset,
                         bounds.last_offset,
                         bounds.record_count,
-                        cold_frame.clone(),
+                        cold_frame,
                         candidates,
                         range_index,
                     ));
                 }
             }
-            let mut payloads = if ranges.is_empty() {
-                Vec::new()
-            } else {
-                state.payload_cache.read_ranges_with_metadata(
-                    tier.object_store(),
-                    &payload_artifact.object_key,
-                    &payload_metadata,
-                    &ranges,
-                )?
-            };
+            let mut payloads = state.payload_cache.payloads(
+                tier.object_store(),
+                &payload_artifact.object_key,
+                &payload_metadata,
+            );
             for (
                 tenant,
                 first_offset,
@@ -250,18 +245,8 @@ impl LogStripe {
                 range_index,
             ) in selected
             {
-                let compressed = range_index
-                    .map(|index| Bytes::from(std::mem::take(&mut payloads[index])))
-                    .unwrap_or_default();
-                if range_index.is_some()
-                    && blake3::hash(&compressed).to_hex().as_str() != cold_frame.payload_checksum
-                {
-                    return Err(TelemetryError::CorruptTier(format!(
-                        "tiered frame {} payload checksum failed",
-                        cold_frame.frame_id
-                    )));
-                }
-                let frame = cold_frame.with_payload(compressed);
+                let (frame, _borrow) =
+                    self.resolve_tier_frame(cold_frame, &ranges, range_index, &mut payloads)?;
                 let append = IndexedFrameAppend {
                     tenant,
                     first_offset,
@@ -1334,22 +1319,17 @@ impl LogStripe {
                         bounds.first_offset,
                         bounds.last_offset,
                         bounds.record_count,
-                        cold_frame.clone(),
+                        cold_frame,
                         candidates,
                         range_index,
                     ));
                 }
             }
-            let mut payloads = if ranges.is_empty() {
-                Vec::new()
-            } else {
-                state.payload_cache.read_ranges_with_metadata(
-                    tier.object_store(),
-                    &payload_artifact.object_key,
-                    &payload_metadata,
-                    &ranges,
-                )?
-            };
+            let mut payloads = state.payload_cache.payloads(
+                tier.object_store(),
+                &payload_artifact.object_key,
+                &payload_metadata,
+            );
             for (
                 tenant,
                 first_offset,
@@ -1360,18 +1340,8 @@ impl LogStripe {
                 range_index,
             ) in selected
             {
-                let compressed = range_index
-                    .map(|index| Bytes::from(std::mem::take(&mut payloads[index])))
-                    .unwrap_or_default();
-                if range_index.is_some()
-                    && blake3::hash(&compressed).to_hex().as_str() != cold_frame.payload_checksum
-                {
-                    return Err(TelemetryError::CorruptTier(format!(
-                        "tiered frame {} payload checksum failed",
-                        cold_frame.frame_id
-                    )));
-                }
-                let frame = cold_frame.with_payload(compressed);
+                let (frame, _borrow) =
+                    self.resolve_tier_frame(cold_frame, &ranges, range_index, &mut payloads)?;
                 let bounds = IndexedFrameAppend {
                     tenant,
                     first_offset,

@@ -241,13 +241,14 @@ pub use telemetry_store::{
 };
 pub use tempo_api::{TempoApiConfig, TempoService, tempo_router};
 pub use tier::{
-    CachedObjectRange, CatalogGroupEntry, CatalogLease, CatalogPage, CatalogPageRef,
-    CatalogPointer, CatalogRoot, LocalObjectStore, ObjectMetadata, ObjectStoreStats,
-    ObjectTierConfig, RetiredObject, SharedTelemetryObjectStore, SignalTierPayload, SsdCacheConfig,
-    SsdCacheStats, SsdObjectCache, TelemetryObjectStore, TelemetryObjectTier, TierArtifact,
-    TierArtifactKind, TierArtifactSource, TierBlockEntry, TierCheckpoint, TierGroupManifest,
-    TierGroupSource, TierQueryRange, TierRetentionReport, decode_signal_recovery_state,
-    mark_group_offloaded, stage_signal_group, write_staged_payload_pack,
+    CachedObjectRange, CachedRangeBatch, CatalogGroupEntry, CatalogLease, CatalogPage,
+    CatalogPageRef, CatalogPointer, CatalogRoot, LocalObjectStore, ObjectMetadata,
+    ObjectStoreStats, ObjectTierConfig, RetiredObject, SharedTelemetryObjectStore,
+    SignalTierPayload, SsdCacheConfig, SsdCacheStats, SsdObjectCache, TelemetryObjectStore,
+    TelemetryObjectTier, TierArtifact, TierArtifactKind, TierArtifactSource, TierBlockEntry,
+    TierCheckpoint, TierGroupManifest, TierGroupSource, TierQueryRange, TierRetentionReport,
+    decode_signal_recovery_state, mark_group_offloaded, stage_signal_group,
+    write_staged_payload_pack,
 };
 pub use trace::{
     DurableSpan, SpanEvent, SpanLink, SpanStatus, TraceApplyOutcome, TraceDirectory, TraceQuery,

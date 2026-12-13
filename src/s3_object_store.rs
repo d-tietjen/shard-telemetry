@@ -291,6 +291,12 @@ impl S3ObjectStore {
     }
 }
 
+// Reclaim an exclusively owned provider allocation. Keep only the selected
+// bytes when a small response is a view into a larger network buffer.
+fn exact_response(bytes: Bytes) -> Vec<u8> {
+    Vec::from(bytes).into_boxed_slice().into_vec()
+}
+
 fn read_deadline_error() -> TelemetryError {
     TelemetryError::QueryWorkerUnavailable("S3 query read deadline exceeded".into())
 }
@@ -450,7 +456,7 @@ impl TelemetryObjectStore for S3ObjectStore {
                 result
                     .bytes()
                     .await
-                    .map(|bytes| bytes.to_vec())
+                    .map(exact_response)
                     .map_err(|error| cloud_error("read body", &key, error))
             })
         })
@@ -469,7 +475,7 @@ impl TelemetryObjectStore for S3ObjectStore {
                 store
                     .get_range(&path, range)
                     .await
-                    .map(|bytes| bytes.to_vec())
+                    .map(exact_response)
                     .map_err(|error| cloud_error("read range", &key, error))
             })
         })

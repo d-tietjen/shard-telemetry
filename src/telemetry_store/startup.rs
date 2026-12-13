@@ -94,6 +94,7 @@ impl DurableTelemetryStore {
             limits,
             s3_publication_limits,
             None,
+            true,
         )
     }
 
@@ -114,15 +115,17 @@ impl DurableTelemetryStore {
             limits,
             s3_publication_limits,
             Some(catalog_recovery_bytes),
+            true,
         )
     }
 
-    fn open_configured(
+    pub(crate) fn open_configured(
         config: DurableTelemetryConfig,
         object_tier_config: ObjectTierConfig,
         limits: DurableTelemetryLimits,
         s3_publication_limits: Option<crate::S3ObjectStorePublicationLimits>,
         catalog_recovery_bytes: Option<usize>,
+        warm_on_publish: bool,
     ) -> Result<Self, LokiApiError> {
         config.validate()?;
         if catalog_recovery_bytes == Some(0)
@@ -316,7 +319,7 @@ impl DurableTelemetryStore {
                     tier: object_tier_config,
                     control_cache: limits.control_cache,
                     payload_cache: limits.payload_cache,
-                    warm_local_cache_on_publish: archive_object_tier,
+                    warm_local_cache_on_publish: archive_object_tier && warm_on_publish,
                 })
             })
             .transpose()

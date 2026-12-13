@@ -1,6 +1,58 @@
 use super::catalog_recovery_publication::{RecoveryCharge, published_root_charge};
 use super::*;
 
+/// Only freshly selected groups have buffers eligible for write-through.
+/// A replay keeps the original binding and performs no optional readback.
+pub(crate) struct SelectedGroup {
+    manifest: TierGroupManifest,
+    fresh: Option<FreshObjects>,
+}
+
+struct FreshObjects {
+    entry: CatalogGroupEntry,
+    manifest_bytes: Vec<u8>,
+    page: CatalogPageRef,
+    page_bytes: Vec<u8>,
+    artifacts: Vec<(String, PathBuf, ObjectMetadata)>,
+}
+
+impl SelectedGroup {
+    pub(crate) fn warm(
+        self,
+        control: &SsdObjectCache,
+        payload: &SsdObjectCache,
+        spare: impl Fn() -> usize,
+    ) -> TelemetryResult<()> {
+        let Some(fresh) = self.fresh else {
+            return Ok(());
+        };
+        // Consume the exact serializations whose checksums CURRENT selected.
+        control.warm_bytes(
+            &fresh.page.page_key,
+            &fresh.page.page_checksum,
+            &fresh.page_bytes,
+            &spare,
+        )?;
+        control.warm_bytes(
+            &fresh.entry.manifest_key,
+            &fresh.entry.manifest_checksum,
+            &fresh.manifest_bytes,
+            &spare,
+        )?;
+        drop((fresh.page_bytes, fresh.manifest_bytes));
+        let mut scratch = Vec::new();
+        for (artifact, (_, path, _)) in self.manifest.artifacts.iter().zip(fresh.artifacts) {
+            let cache = match artifact.kind {
+                TierArtifactKind::PayloadPack => payload,
+                TierArtifactKind::QueryIndex => control,
+                TierArtifactKind::Dictionary | TierArtifactKind::DictionaryCatalog => continue,
+            };
+            cache.warm_file(artifact, &path, &mut scratch, &spare)?;
+        }
+        Ok(())
+    }
+}
+
 impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// Write the original JSON group manifest while older readers remain.
     ///
@@ -17,7 +69,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// object is created. A crash or stale writer can therefore relinquish
     /// every exact transaction key without object listing or tracing GC.
     pub fn publish_group(&mut self, source: TierGroupSource) -> TelemetryResult<TierGroupManifest> {
-        let manifest = self.publish_transaction(source, None, false)?;
+        let manifest = self.publish_transaction(source, None, false)?.manifest;
         self.reclaim_retired_objects()?;
         Ok(manifest)
     }
@@ -29,7 +81,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         &mut self,
         source: TierGroupSource,
         metric_state: Option<&SignalRecovery>,
-    ) -> TelemetryResult<Option<TierGroupManifest>> {
+    ) -> TelemetryResult<Option<SelectedGroup>> {
         if let Some(retry) = self.sealed_retry
             && self.resume_sealed_selection(retry, source.group_sequence, source.checkpoint)?
         {
@@ -49,7 +101,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         source: TierGroupSource,
         metric_state: Option<&SignalRecovery>,
         sealed: bool,
-    ) -> TelemetryResult<TierGroupManifest> {
+    ) -> TelemetryResult<SelectedGroup> {
         self.reclaim_retired_objects()?;
         let _ = self.recover_pending_transaction()?;
         self.verify_current_pointer()?;
@@ -117,7 +169,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                         "group sequence was retried with different contents".into(),
                     ));
                 }
-                return Ok(existing);
+                return Ok(SelectedGroup {
+                    manifest: existing,
+                    fresh: None,
+                });
             }
             if source.group_sequence < last_group.group_sequence {
                 return Err(TelemetryError::ObjectStore(
@@ -384,7 +439,16 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         }
         drop(retired_root);
         self.complete_transaction();
-        Ok(manifest)
+        Ok(SelectedGroup {
+            manifest,
+            fresh: Some(FreshObjects {
+                entry,
+                manifest_bytes,
+                page: page_ref,
+                page_bytes,
+                artifacts: artifact_objects,
+            }),
+        })
     }
 
     fn prepare_catalog_page(
