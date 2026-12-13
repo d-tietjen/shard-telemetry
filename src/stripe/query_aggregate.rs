@@ -94,7 +94,7 @@ impl LogStripe {
                             indexed_frame_candidates_for_append_with_phrase_mode(
                                 query,
                                 &frame.index,
-                                frame.record_count,
+                                frame.record_count(),
                                 append.tenant.as_ref(),
                                 true,
                             )
@@ -261,16 +261,7 @@ impl LogStripe {
                         cold_frame.frame_id
                     )));
                 }
-                let frame = IndexedIngestFrame {
-                    frame_id: cold_frame.frame_id,
-                    cohort: cold_frame.cohort,
-                    record_count: cold_frame.record_count,
-                    structural_bytes: cold_frame.structural_bytes,
-                    min_timestamp_unix_nanos: cold_frame.min_timestamp_unix_nanos,
-                    max_timestamp_unix_nanos: cold_frame.max_timestamp_unix_nanos,
-                    compressed,
-                    index: cold_frame.index,
-                };
+                let frame = cold_frame.with_payload(compressed);
                 let append = IndexedFrameAppend {
                     tenant,
                     first_offset,
@@ -365,12 +356,12 @@ impl LogStripe {
             let posting = match group {
                 AnalyticsGroupKey::SeverityText => self.cached_field_postings(
                     &cached,
-                    frame.record_count,
+                    frame.record_count(),
                     "attr.loki.metadata.severity_text",
                 )?,
                 AnalyticsGroupKey::ScopeName => self.cached_field_postings(
                     &cached,
-                    frame.record_count,
+                    frame.record_count(),
                     "attr.loki.metadata.scope_name",
                 )?,
                 AnalyticsGroupKey::Minute => None,
@@ -862,7 +853,7 @@ impl LogStripe {
                     indexed_frame_candidates_for_append(
                         query,
                         &frame.index,
-                        frame.record_count,
+                        frame.record_count(),
                         append.tenant.as_ref(),
                     )
                 },
@@ -872,7 +863,7 @@ impl LogStripe {
             indexed_frame_candidates_for_append(
                 query,
                 &frame.index,
-                frame.record_count,
+                frame.record_count(),
                 append.tenant.as_ref(),
             )
         };
@@ -1380,16 +1371,7 @@ impl LogStripe {
                         cold_frame.frame_id
                     )));
                 }
-                let frame = IndexedIngestFrame {
-                    frame_id: cold_frame.frame_id,
-                    cohort: cold_frame.cohort,
-                    record_count: cold_frame.record_count,
-                    structural_bytes: cold_frame.structural_bytes,
-                    min_timestamp_unix_nanos: cold_frame.min_timestamp_unix_nanos,
-                    max_timestamp_unix_nanos: cold_frame.max_timestamp_unix_nanos,
-                    compressed,
-                    index: cold_frame.index,
-                };
+                let frame = cold_frame.with_payload(compressed);
                 let bounds = IndexedFrameAppend {
                     tenant,
                     first_offset,
@@ -1482,19 +1464,10 @@ impl LogStripe {
                         "tiered frame payload checksum failed".into(),
                     ));
                 }
-                let frame = IndexedIngestFrame {
-                    frame_id: cold.frame_id,
-                    cohort: cold.cohort,
-                    record_count: cold.record_count,
-                    structural_bytes: cold.structural_bytes,
-                    min_timestamp_unix_nanos: cold.min_timestamp_unix_nanos,
-                    max_timestamp_unix_nanos: cold.max_timestamp_unix_nanos,
-                    compressed: Bytes::from(compressed),
-                    index: cold.index,
-                };
+                let frame = cold.with_payload(Bytes::from(compressed));
                 let cached = self.cached_indexed_frame(&frame)?;
                 let metadata = typed
-                    .then(|| self.cached_typed_metadata(&cached, frame.record_count))
+                    .then(|| self.cached_typed_metadata(&cached, frame.record_count()))
                     .transpose()?;
                 for ordinal in candidates {
                     for record in decode_structural_records_with_cached_frame_data(

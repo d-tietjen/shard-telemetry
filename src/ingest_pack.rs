@@ -160,12 +160,20 @@ pub(crate) struct PreparedIngestPack {
 pub(crate) struct IndexedIngestFrame {
     pub(crate) frame_id: u64,
     pub(crate) cohort: CompressionCohortId,
-    pub(crate) record_count: u32,
     pub(crate) structural_bytes: usize,
     pub(crate) min_timestamp_unix_nanos: u64,
     pub(crate) max_timestamp_unix_nanos: u64,
     pub(crate) compressed: Bytes,
+    pub(crate) templates: Option<Arc<crate::structural::pack::Templates>>,
     pub(crate) index: Arc<EmbeddedFrameIndex>,
+}
+
+impl IndexedIngestFrame {
+    // The verified index owns the count. Keeping a second copy would grow
+    // the WAL admission charge even when no pack dictionary is attached.
+    pub(crate) fn record_count(&self) -> u32 {
+        self.index.record_count()
+    }
 }
 
 #[cfg(test)]
@@ -261,6 +269,21 @@ fn prepare_grouped_ingest_pack<R: StructuralRecordView>(
     Ok(PreparedIngestPack {
         payload: encoded,
         transient_context,
+    })
+}
+
+pub(crate) fn compress_structural_into(
+    structural: &[u8],
+    out: &mut Vec<u8>,
+) -> TelemetryResult<()> {
+    out.clear();
+    out.try_reserve_exact(zstd::zstd_safe::compress_bound(structural.len()))
+        .map_err(|_| TelemetryError::RecordTooLarge)?;
+    INGEST_COMPRESSOR.with_borrow_mut(|compressor| {
+        compressor
+            .compress_to_buffer(structural, out)
+            .map(|_| ())
+            .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))
     })
 }
 
@@ -557,11 +580,11 @@ fn decode_indexed_ingest_frames_inner(
         frames.push(IndexedIngestFrame {
             frame_id: 0,
             cohort: group.cohort,
-            record_count: index.record_count(),
             structural_bytes: group.structural_bytes,
             min_timestamp_unix_nanos: group.min_timestamp_unix_nanos,
             max_timestamp_unix_nanos: group.max_timestamp_unix_nanos,
             compressed: payload.slice(group.compressed_range),
+            templates: None,
             index: Arc::new(index),
         });
     }
@@ -595,6 +618,9 @@ pub(crate) fn decompress_scan_frame(
             .decompress_to_buffer(&frame.compressed, &mut *structural)
             .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))
     })?;
+    if frame.templates.is_some() {
+        crate::structural::pack::restore(frame, structural)?;
+    }
     if structural.len() != frame.structural_bytes {
         return Err(TelemetryError::InvalidBlockEncoding(
             "compressed ingest structural length mismatch",
@@ -606,16 +632,8 @@ pub(crate) fn decompress_scan_frame(
 pub(crate) fn decompress_indexed_ingest_frame(
     frame: &IndexedIngestFrame,
 ) -> TelemetryResult<Vec<u8>> {
-    let structural = INGEST_DECOMPRESSOR.with_borrow_mut(|decompressor| {
-        decompressor
-            .decompress(&frame.compressed, frame.structural_bytes)
-            .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))
-    })?;
-    if structural.len() != frame.structural_bytes {
-        return Err(TelemetryError::InvalidBlockEncoding(
-            "compressed ingest structural length mismatch",
-        ));
-    }
+    let mut structural = Vec::new();
+    decompress_scan_frame(frame, &mut structural)?;
     Ok(structural)
 }
 
@@ -920,7 +938,7 @@ mod tests {
         for (validated, fast) in live.iter().zip(&live_after_validation) {
             assert_eq!(validated.frame_id, fast.frame_id);
             assert_eq!(validated.cohort, fast.cohort);
-            assert_eq!(validated.record_count, fast.record_count);
+            assert_eq!(validated.record_count(), fast.record_count());
             assert_eq!(validated.structural_bytes, fast.structural_bytes);
             assert_eq!(
                 validated.min_timestamp_unix_nanos,
@@ -943,7 +961,7 @@ mod tests {
             let candidates = live.index.term_candidate_ordinals("completed");
             let decoded = decode_indexed_ingest_records(live, &candidates)
                 .expect("static term candidates selectively decode");
-            assert_eq!(decoded.len(), live.record_count as usize);
+            assert_eq!(decoded.len(), live.record_count() as usize);
             let api_candidates = live.index.field_candidate_ordinals("service", "api");
             let api = decode_indexed_ingest_records(live, &api_candidates)
                 .expect("field candidates selectively decode");

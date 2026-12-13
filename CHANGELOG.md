@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.6.0] - Unreleased
+
+### Changed
+
+- Bounded writers share immutable log templates within a pack and store
+  ordered message variables in typed columns when this saves space.
+  Upgrade all readers before writing new packs. Existing packs remain
+  readable. ([#94](https://github.com/d-tietjen/shard-telemetry/pull/94))
+
 ## [0.5.1] - Unreleased
 
 ### Changed

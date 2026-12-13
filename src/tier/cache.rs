@@ -561,7 +561,18 @@ impl SsdObjectCache {
         // JSON control objects expand into strings and vectors. Four times the
         // immutable source length is a conservative charge that keeps parsed
         // state under the same hard RAM budget as verified raw chunks.
-        let accounted_bytes = source_bytes.saturating_mul(4);
+        // Frames in one parsed group share one dictionary allocation.
+        let templates = match &object {
+            ParsedControlObject::TierIngestGroup(appends) => appends
+                .iter()
+                .flat_map(|a| &a.frames)
+                .find_map(|f| f.templates.as_ref())
+                .map_or(0, |d| d.retained_bytes()),
+            _ => 0,
+        };
+        let accounted_bytes = source_bytes
+            .saturating_mul(4)
+            .saturating_add(templates as u64);
         if self.config.parsed_memory_bytes == 0 || accounted_bytes > self.config.parsed_memory_bytes
         {
             return Ok(());

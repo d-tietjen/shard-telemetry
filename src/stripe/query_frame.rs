@@ -43,7 +43,7 @@ impl LogStripe {
                     indexed_frame_candidates_for_append(
                         query,
                         &frame.index,
-                        frame.record_count,
+                        frame.record_count(),
                         append.tenant.as_ref(),
                     )
                 })
@@ -51,7 +51,7 @@ impl LogStripe {
             indexed_frame_candidates_for_append(
                 query,
                 &frame.index,
-                frame.record_count,
+                frame.record_count(),
                 append.tenant.as_ref(),
             )
         };
@@ -301,7 +301,7 @@ impl LogStripe {
         }
         let cached = self.cached_indexed_frame(frame)?;
         let typed_metadata = include_typed_metadata
-            .then(|| self.cached_typed_metadata(&cached, frame.record_count))
+            .then(|| self.cached_typed_metadata(&cached, frame.record_count()))
             .transpose()?;
         let message_filterable = query.message_candidate_matches("").is_some();
         let message_only_query = message_filterable
@@ -324,7 +324,7 @@ impl LogStripe {
             // filters accept one; never build a frame-sized match batch.
             let offsets = cached.offsets.as_ref();
             let timestamps = cached.timestamps.as_ref();
-            let structural = cached.structural.as_ref();
+            let structural = cached.structural.as_slice();
             for ordinal in &candidates {
                 let ordinal = usize::try_from(*ordinal).map_err(|_| {
                     TelemetryError::InvalidBlockEncoding("record ordinal does not fit usize")
@@ -378,7 +378,7 @@ impl LogStripe {
             && let Some(limit) = query.limit
             && candidates.len() > limit.saturating_mul(2).max(256)
         {
-            let structural = cached.structural.as_ref();
+            let structural = cached.structural.as_slice();
             if frame.index.timestamp_offset_ordinal_ordered() {
                 let filter_messages_first = query.has_residual_predicate() && message_filterable;
                 let batch_len = if filter_messages_first {

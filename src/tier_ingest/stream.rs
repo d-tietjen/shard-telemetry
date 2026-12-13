@@ -28,6 +28,7 @@ type ZstdInput<R> = Chain<Cursor<[u8; ZSTD_PREFIX_BYTES]>, Take<R>>;
 /// one decoded index at a time. Discard the reader after the first error.
 pub(crate) struct TierIngestIndexReader<R: BufRead> {
     decoder: zstd::stream::read::Decoder<'static, ZstdInput<R>>,
+    dictionary: Option<Arc<Templates>>,
     decoder_bytes: usize,
     work: NativeQueryWorkLimits,
     decoded_remaining: usize,
@@ -75,7 +76,7 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         encoded
             .read_exact(&mut magic)
             .map_err(|error| stream_error("read header", error))?;
-        if &magic != QUERY_INDEX_MAGIC {
+        if &magic != QUERY_INDEX_MAGIC && &magic != PACK_INDEX_MAGIC {
             return Err(corrupt("header is invalid"));
         }
         let mut length = [0; size_of::<u64>()];
@@ -130,6 +131,7 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         let mut reader = Self {
             decoder,
             decoder_bytes,
+            dictionary: None,
             work,
             decoded_remaining: decoded_bytes,
             appends_remaining: 0,
@@ -138,6 +140,12 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             next_payload_offset: 0,
             failed: false,
         };
+        if &magic == PACK_INDEX_MAGIC {
+            let length = reader.read_u32()? as usize;
+            reader.decoder_bytes += Templates::charge(length)?;
+            work.control(reader.decoder_bytes as u64)?;
+            reader.dictionary = Some(Templates::parse(reader.read_field(length)?)?);
+        }
         let append_count = reader.read_u32()? as usize;
         if append_count == 0 || append_count > reader.decoded_remaining / MIN_APPEND_BYTES {
             return Err(corrupt("append count exceeds the decoded extent"));
@@ -169,7 +177,8 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         let max_timestamp_unix_nanos = self.read_u64()?;
         let payload_offset = self.read_u64()?;
         let payload_bytes = self.read_u64()?;
-        let index_bytes = self.read_u32()? as usize;
+        let length = self.read_u32()?;
+        let index_bytes = (length & !PACK_FLAG) as usize;
         let append = self
             .append
             .as_ref()
@@ -213,6 +222,13 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             usize::try_from(structural_bytes).map_err(|_| TelemetryError::RecordTooLarge)?;
         let rows = record_count as usize;
         self.work.rows(rows)?;
+        let templates = frame_templates(
+            length,
+            &self.dictionary,
+            structural_bytes,
+            record_count,
+            Some(self.work),
+        )?;
         self.check_frame_bytes(append.tenant.len(), index_bytes, rows)?;
         let index = self.read_field(index_bytes)?;
         let index = decode_embedded_frame_index_section(&index, rows)?;
@@ -241,6 +257,7 @@ impl<R: BufRead> TierIngestIndexReader<R> {
                 payload_offset,
                 payload_bytes,
                 payload_checksum: block.payload_checksum.clone(),
+                templates,
                 index: Arc::new(index),
             },
             last_in_append,

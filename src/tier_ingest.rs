@@ -7,6 +7,7 @@ use crate::stripe::IndexedFrameAppend;
 use shard_stream_core::LogicalOffset;
 
 use crate::structural::decode_embedded_frame_index_section;
+use crate::structural::pack::{Packer, Templates, validate_expansion};
 use crate::{
     CompressionCohortId, EmbeddedFrameIndex, TelemetryError, TelemetryResult, TierBlockEntry,
 };
@@ -16,6 +17,9 @@ mod stream;
 pub(crate) use stream::TierIngestIndexReader;
 
 const QUERY_INDEX_MAGIC: &[u8; 8] = b"SLTQIX1\0";
+const PACK_INDEX_MAGIC: &[u8; 8] = b"SLTQIX2\0";
+// The bounded raw index never has room for a 2 GiB field.
+const PACK_FLAG: u32 = 1 << 31;
 const QUERY_INDEX_HEADER_BYTES: usize = QUERY_INDEX_MAGIC.len() + 8;
 const QUERY_INDEX_LEVEL: i32 = 1;
 const MAX_QUERY_INDEX_BYTES: usize = 2 * 1024 * 1024 * 1024;
@@ -32,6 +36,42 @@ pub(crate) struct DecodedTierIngestFrame {
     pub(crate) payload_bytes: u64,
     pub(crate) payload_checksum: String,
     pub(crate) index: Arc<EmbeddedFrameIndex>,
+    pub(crate) templates: Option<Arc<Templates>>,
+}
+
+impl DecodedTierIngestFrame {
+    pub(crate) fn with_payload(
+        &self,
+        compressed: bytes::Bytes,
+    ) -> crate::ingest_pack::IndexedIngestFrame {
+        crate::ingest_pack::IndexedIngestFrame {
+            frame_id: self.frame_id,
+            cohort: self.cohort,
+            structural_bytes: self.structural_bytes,
+            min_timestamp_unix_nanos: self.min_timestamp_unix_nanos,
+            max_timestamp_unix_nanos: self.max_timestamp_unix_nanos,
+            compressed,
+            index: Arc::clone(&self.index),
+            templates: self.templates.clone(),
+        }
+    }
+}
+
+fn frame_templates(
+    length: u32,
+    dictionary: &Option<Arc<Templates>>,
+    structural_bytes: usize,
+    rows: u32,
+    work: Option<crate::NativeQueryWorkLimits>,
+) -> TelemetryResult<Option<Arc<Templates>>> {
+    if length & PACK_FLAG == 0 {
+        return Ok(None);
+    }
+    let dictionary = dictionary.as_ref().ok_or_else(|| {
+        TelemetryError::CorruptTier("packed frame has no template dictionary".into())
+    })?;
+    validate_expansion(structural_bytes, rows, work)?;
+    Ok(Some(Arc::clone(dictionary)))
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +96,36 @@ pub(crate) fn write_tier_ingest_group(
     }
     create_parent(payload_path)?;
     create_parent(query_index_path)?;
+    let pack = grouping.filter(|_| appends.iter().all(|a| a.tenant == appends[0].tenant));
+    if let Some(blocks) = write_group(
+        appends,
+        payload_path,
+        query_index_path,
+        grouping,
+        pack.is_some(),
+    )? {
+        return Ok(blocks);
+    }
+    // A small final pack can save less than its dictionary costs. Rebuild
+    // only the private spool after all temporary buffers have been dropped.
+    write_group(appends, payload_path, query_index_path, grouping, false)?
+        .ok_or(TelemetryError::RecordTooLarge)
+}
+
+fn write_group(
+    appends: &[IndexedFrameAppend],
+    payload_path: &Path,
+    query_index_path: &Path,
+    grouping: Option<(crate::NativeQueryWorkLimits, usize)>,
+    pack: bool,
+) -> TelemetryResult<Option<Vec<TierBlockEntry>>> {
+    let budget = grouping
+        .filter(|_| pack)
+        .map_or(0, |(_, scratch)| scratch / 4);
+    let mut packer = grouping
+        .filter(|_| pack)
+        .map(|(work, _)| Packer::new(budget, work))
+        .unwrap_or_default();
     let mut payload = open_truncated(payload_path, "create ingest payload pack")?;
     let mut raw_index = Vec::new();
     // The stored count is known only after grouping complete append prefixes.
@@ -68,7 +138,7 @@ pub(crate) fn write_tier_ingest_group(
     let mut previous_frame_id = None;
     while let Some(first) = remaining.first() {
         let grouped = match grouping {
-            Some((query, scratch)) => groups.next(remaining, query, scratch)?,
+            Some((query, scratch)) => groups.next(remaining, query, scratch - budget)?,
             None => None,
         };
         let (consumed, append) = match &grouped {
@@ -97,7 +167,7 @@ pub(crate) fn write_tier_ingest_group(
         );
         for frame in &append.frames {
             if previous_frame_id.is_some_and(|previous| previous >= frame.frame_id)
-                || frame.record_count == 0
+                || frame.record_count() == 0
                 || frame.compressed.is_empty()
                 || frame.min_timestamp_unix_nanos > frame.max_timestamp_unix_nanos
             {
@@ -106,15 +176,24 @@ pub(crate) fn write_tier_ingest_group(
                 ));
             }
             previous_frame_id = Some(frame.frame_id);
-            let payload_bytes = u64::try_from(frame.compressed.len())
-                .map_err(|_| TelemetryError::RecordTooLarge)?;
-            let payload_checksum = checksum_bytes(&frame.compressed);
+            let compact = if packer.eligible(frame) {
+                if grouped.is_none() {
+                    crate::ingest_pack::decompress_scan_frame(frame, &mut groups.structural)?;
+                }
+                packer.pack(frame, &groups.structural)?
+            } else {
+                None
+            };
+            let bytes = compact.unwrap_or(&frame.compressed);
+            let payload_bytes =
+                u64::try_from(bytes.len()).map_err(|_| TelemetryError::RecordTooLarge)?;
+            let payload_checksum = checksum_bytes(bytes);
             payload
-                .write_all(&frame.compressed)
+                .write_all(bytes)
                 .map_err(|error| storage_io("write ingest payload pack", error))?;
             append_u64(&mut raw_index, frame.frame_id);
             append_u64(&mut raw_index, frame.cohort.get());
-            append_u32(&mut raw_index, frame.record_count);
+            append_u32(&mut raw_index, frame.record_count());
             append_u64(
                 &mut raw_index,
                 u64::try_from(frame.structural_bytes)
@@ -130,7 +209,15 @@ pub(crate) fn write_tier_ingest_group(
             frame.index.encode_into(&mut raw_index)?;
             let len = u32::try_from(raw_index.len() - start)
                 .map_err(|_| TelemetryError::RecordTooLarge)?;
-            raw_index[length_offset..start].copy_from_slice(&len.to_le_bytes());
+            if len >= PACK_FLAG {
+                return Err(TelemetryError::RecordTooLarge);
+            }
+            let tagged = if compact.is_some() {
+                len | PACK_FLAG
+            } else {
+                len
+            };
+            raw_index[length_offset..start].copy_from_slice(&tagged.to_le_bytes());
             blocks.push(TierBlockEntry {
                 block_id: frame.frame_id,
                 source_compression_cohort: frame.cohort.get(),
@@ -140,7 +227,7 @@ pub(crate) fn write_tier_ingest_group(
                 compression_level: 1,
                 first_offset: append.first_offset.get(),
                 last_offset: append.last_offset.get(),
-                record_count: frame.record_count,
+                record_count: frame.record_count(),
                 source_bytes: u64::try_from(frame.structural_bytes)
                     .map_err(|_| TelemetryError::RecordTooLarge)?,
                 structural_bytes: u64::try_from(frame.structural_bytes)
@@ -165,6 +252,29 @@ pub(crate) fn write_tier_ingest_group(
         }
     }
     raw_index[..4].copy_from_slice(&stored.to_le_bytes());
+    let dictionary = packer.dictionary();
+    let magic = if dictionary.is_empty() {
+        QUERY_INDEX_MAGIC
+    } else {
+        let extra = 4 + dictionary.len();
+        let original = raw_index.len();
+        let charge = Templates::charge(dictionary.len())?;
+        if !packer.profitable()
+            || original.saturating_add(extra) > MAX_QUERY_INDEX_BYTES
+            || grouping
+                .is_none_or(|(work, _)| original + extra + charge > work.max_control_object_bytes)
+        {
+            return Ok(None);
+        }
+        raw_index
+            .try_reserve_exact(extra)
+            .map_err(|_| TelemetryError::RecordTooLarge)?;
+        raw_index.resize(original + extra, 0);
+        raw_index.copy_within(..original, extra);
+        raw_index[..4].copy_from_slice(&(dictionary.len() as u32).to_le_bytes());
+        raw_index[4..extra].copy_from_slice(dictionary);
+        PACK_INDEX_MAGIC
+    };
     if raw_index.len() > MAX_QUERY_INDEX_BYTES {
         return Err(TelemetryError::RecordTooLarge);
     }
@@ -175,7 +285,7 @@ pub(crate) fn write_tier_ingest_group(
         .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))?;
     let mut index_file = open_truncated(query_index_path, "create ingest query index")?;
     index_file
-        .write_all(QUERY_INDEX_MAGIC)
+        .write_all(magic)
         .and_then(|()| index_file.write_all(&(raw_index.len() as u64).to_le_bytes()))
         .and_then(|()| index_file.write_all(&compressed_index))
         .and_then(|()| index_file.sync_data())
@@ -184,7 +294,7 @@ pub(crate) fn write_tier_ingest_group(
     if payload_path.parent() != query_index_path.parent() {
         sync_parent(query_index_path)?;
     }
-    Ok(blocks)
+    Ok(Some(blocks))
 }
 
 pub(crate) fn decode_tier_ingest_group(
@@ -200,8 +310,9 @@ pub(crate) fn decode_tier_ingest_group_with_work_limits(
     blocks: &[TierBlockEntry],
     work: Option<crate::NativeQueryWorkLimits>,
 ) -> TelemetryResult<Vec<DecodedTierIngestAppend>> {
+    let packed = encoded.starts_with(PACK_INDEX_MAGIC);
     if encoded.len() < QUERY_INDEX_HEADER_BYTES
-        || encoded.get(..QUERY_INDEX_MAGIC.len()) != Some(QUERY_INDEX_MAGIC)
+        || !(packed || encoded.starts_with(QUERY_INDEX_MAGIC))
     {
         return Err(TelemetryError::CorruptTier(
             "ingest query-index header is invalid".into(),
@@ -232,6 +343,16 @@ pub(crate) fn decode_tier_ingest_group_with_work_limits(
         ));
     }
     let mut cursor = 0usize;
+    let dictionary = if packed {
+        let bytes = read_bytes(&raw, &mut cursor)?;
+        let charge = Templates::charge(bytes.len())?;
+        if let Some(work) = work {
+            work.control(uncompressed_bytes.saturating_add(charge) as u64)?;
+        }
+        Some(Templates::parse(bytes.to_vec())?)
+    } else {
+        None
+    };
     let append_count = read_u32(&raw, &mut cursor)? as usize;
     ensure_count(append_count, raw.len().saturating_sub(cursor))?;
     let mut appends = Vec::with_capacity(append_count);
@@ -264,7 +385,15 @@ pub(crate) fn decode_tier_ingest_group_with_work_limits(
             let max_timestamp_unix_nanos = read_u64(&raw, &mut cursor)?;
             let payload_offset = read_u64(&raw, &mut cursor)?;
             let payload_bytes = read_u64(&raw, &mut cursor)?;
-            let index_bytes = read_bytes(&raw, &mut cursor)?;
+            let length = read_u32(&raw, &mut cursor)?;
+            let templates = frame_templates(
+                length,
+                &dictionary,
+                structural_bytes,
+                frame_record_count,
+                work,
+            )?;
+            let index_bytes = read_extent(&raw, &mut cursor, (length & !PACK_FLAG) as usize)?;
             let index = decode_embedded_frame_index_section(
                 index_bytes,
                 usize::try_from(frame_record_count).map_err(|_| TelemetryError::RecordTooLarge)?,
@@ -299,6 +428,7 @@ pub(crate) fn decode_tier_ingest_group_with_work_limits(
                 payload_offset,
                 payload_bytes,
                 payload_checksum: block.payload_checksum.clone(),
+                templates,
                 index: Arc::new(index),
             });
             block_index += 1;
@@ -377,6 +507,14 @@ fn read_u64(bytes: &[u8], cursor: &mut usize) -> TelemetryResult<u64> {
 
 fn read_bytes<'a>(bytes: &'a [u8], cursor: &mut usize) -> TelemetryResult<&'a [u8]> {
     let length = read_u32(bytes, cursor)? as usize;
+    read_extent(bytes, cursor, length)
+}
+
+fn read_extent<'a>(
+    bytes: &'a [u8],
+    cursor: &mut usize,
+    length: usize,
+) -> TelemetryResult<&'a [u8]> {
     let end = cursor
         .checked_add(length)
         .ok_or(TelemetryError::RecordTooLarge)?;

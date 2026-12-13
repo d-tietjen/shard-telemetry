@@ -12,7 +12,7 @@ const MAX_INPUT_BYTES: usize = 64 * 1024;
 #[derive(Default)]
 pub(super) struct Groups {
     decoded: Vec<DecodedStructuralRecord>,
-    structural: Vec<u8>,
+    pub(super) structural: Vec<u8>,
     passthrough: usize,
 }
 
@@ -42,13 +42,13 @@ impl Groups {
             let [frame] = append.frames.as_slice() else {
                 break;
             };
-            let n = frame.record_count as usize;
+            let n = frame.record_count() as usize;
             if n == 0
                 || frame.cohort != head.cohort
                 || append.tenant != first.tenant
                 || append.first_offset.get() != expected
                 || append.next_checkpoint.is_none()
-                || frame.record_count != append.record_count
+                || frame.record_count() != append.record_count
                 || n > MAX_ROWS
                     .min(query.max_decoded_records)
                     .min(query.max_winner_records)
@@ -98,7 +98,7 @@ impl Groups {
             let start = self.decoded.len();
             crate::structural::decode_structural_block_into(&self.structural, &mut self.decoded)?;
             let batch = &self.decoded[start..];
-            if batch.len() != frame.record_count as usize
+            if batch.len() != frame.record_count() as usize
                 || !batch.iter().enumerate().all(|(i, row)| {
                     row.offset.get() == i as u64 && same_schema(&self.decoded[0], row)
                 })
@@ -135,7 +135,6 @@ impl Groups {
         let frame = IndexedIngestFrame {
             frame_id: last.frames[0].frame_id,
             cohort: head.cohort,
-            record_count,
             structural_bytes: indexed.structural.len(),
             min_timestamp_unix_nanos: self
                 .decoded
@@ -150,8 +149,10 @@ impl Groups {
                 .max()
                 .expect("nonempty run"),
             compressed: compressed.into(),
+            templates: None,
             index: Arc::new(indexed.index),
         };
+        self.structural = indexed.structural;
         self.passthrough = 0;
         Ok(Some((
             used,

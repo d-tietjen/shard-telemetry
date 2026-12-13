@@ -408,7 +408,7 @@ impl LogStripe {
     ) -> TelemetryResult<()> {
         let cached = self.cached_indexed_frame(frame)?;
         let metadata = typed
-            .then(|| self.cached_typed_metadata(&cached, frame.record_count))
+            .then(|| self.cached_typed_metadata(&cached, frame.record_count()))
             .transpose()?;
         for (ordinal, relative) in cached.offsets.iter().enumerate() {
             if relative.get() >= u64::from(append.record_count) {
@@ -526,16 +526,7 @@ pub(super) fn visit_cold_frames(
                     "tiered frame payload checksum failed".into(),
                 ));
             }
-            let frame = IndexedIngestFrame {
-                frame_id: cold.frame_id,
-                cohort: cold.cohort,
-                record_count: cold.record_count,
-                structural_bytes: cold.structural_bytes,
-                min_timestamp_unix_nanos: cold.min_timestamp_unix_nanos,
-                max_timestamp_unix_nanos: cold.max_timestamp_unix_nanos,
-                compressed: Bytes::from(bytes),
-                index: cold.index,
-            };
+            let frame = cold.with_payload(Bytes::from(bytes));
             visit(bounds, Some(frame), last)
         },
     )
