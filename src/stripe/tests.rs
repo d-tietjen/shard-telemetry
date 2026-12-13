@@ -432,6 +432,14 @@ fn bounded_reader_queries_legacy_log_manifest_and_index_together() {
     };
     let fast_work_limit = {
         let mut writer = open(ObjectTierConfig::default());
+        writer
+            .tier
+            .as_mut()
+            .expect("attached tier")
+            .tiers
+            .get_mut(&partition)
+            .expect("attached partition")
+            .set_legacy_group_manifest_writes(true);
         let mut checkpoint = DurableSinkCheckpoint::initial(partition);
         for offset in 0..ROWS {
             let message: Arc<str> = Arc::from(format!("legacy log {offset}"));

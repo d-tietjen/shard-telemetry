@@ -1,6 +1,14 @@
 use super::*;
 
 impl CorrelationBlockFilter {
+    pub(crate) fn words(&self) -> &[u64; 16] {
+        &self.bits
+    }
+
+    pub(crate) fn from_words(bits: [u64; 16]) -> Self {
+        Self { bits }
+    }
+
     #[cfg(test)]
     pub(crate) fn from_query(query: &CorrelationQuery) -> Self {
         let mut filter = Self::default();

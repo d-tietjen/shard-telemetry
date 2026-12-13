@@ -8,6 +8,8 @@ use crate::{
     CompressionCohortId, CompressionPlacementId, CompressionTemperature, DictionaryId, TraceId,
 };
 
+#[path = "tests/compact_manifest.rs"]
+mod compact_manifest_tests;
 #[path = "tests/legacy_catalog.rs"]
 mod legacy_catalog;
 

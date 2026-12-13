@@ -186,8 +186,22 @@ impl CatalogStartup {
                 tier.config.max_control_object_bytes,
                 "group manifest",
             )?;
-            recovery.check_json(&bytes, "group manifest")?;
-            tier.decode_group(&entry, &bytes)?
+            let manifest = if compact_manifest::compact(&entry) {
+                verify_expected_object(
+                    &bytes,
+                    entry.manifest_bytes,
+                    &entry.manifest_checksum,
+                    "group manifest",
+                )?;
+                let charge = compact_manifest::recovery_scratch(&entry, &bytes)?
+                    .saturating_add(bytes.capacity().saturating_sub(bytes.len()));
+                recovery.check(charge, "group manifest")?;
+                compact_manifest::load(tier, &entry, &bytes, false)?
+            } else {
+                recovery.check_json(&bytes, "group manifest")?;
+                tier.decode_group(&entry, &bytes)?
+            };
+            manifest
                 .artifacts
                 .into_iter()
                 .find(|artifact| artifact.kind == TierArtifactKind::QueryIndex)
@@ -270,6 +284,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     namespace,
                     config,
                     max_published_page_bytes: None,
+                    legacy_manifest_writes: false,
                     root: Arc::new(CatalogRoot::empty(shard_id, partition)),
                     current_root_key: None,
                     current_version: None,
@@ -318,6 +333,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             namespace,
             config,
             max_published_page_bytes: None,
+            legacy_manifest_writes: false,
             root: Arc::new(root),
             current_root_key: Some(current_root_key),
             current_version: Some(current_metadata.version_token),
@@ -482,6 +498,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             namespace: self.namespace.clone(),
             config: self.config,
             max_published_page_bytes: self.max_published_page_bytes,
+            legacy_manifest_writes: self.legacy_manifest_writes,
             root: Arc::clone(&self.root),
             current_root_key: None,
             current_version: None,

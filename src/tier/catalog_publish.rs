@@ -2,6 +2,15 @@ use super::catalog_recovery_publication::{RecoveryCharge, published_root_charge}
 use super::*;
 
 impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
+    /// Write the original JSON group manifest while older readers remain.
+    ///
+    /// This affects future publications on this handle only. Reapply on open
+    /// during a rolling upgrade. Existing immutable groups are never rewritten.
+    /// The default is the compact format. Other objects retain their own versions.
+    pub fn set_legacy_group_manifest_writes(&mut self, enabled: bool) {
+        self.legacy_manifest_writes = enabled;
+    }
+
     /// Publishes a complete immutable group and conditionally advances `CURRENT`.
     ///
     /// A fixed `PENDING` ownership record is selected before any immutable
@@ -25,28 +34,29 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 TelemetryError::ObjectStore("catalog generation exhausted".into())
             })?;
         let transaction_id = self.transaction_id(next_generation);
+        let path = format!(
+            "{}/transactions/{}/groups/{:020}",
+            self.namespace, transaction_id, source.group_sequence
+        );
         let mut artifacts = Vec::with_capacity(source.artifacts.len());
         let mut artifact_objects = Vec::with_capacity(source.artifacts.len());
-        for artifact_source in &source.artifacts {
+        for artifact_source in source.artifacts {
             let source_metadata = hash_file(&artifact_source.path)?;
             let object_key = format!(
-                "{}/transactions/{}/groups/{:020}/{}-{}-{}",
-                self.namespace,
-                transaction_id,
-                source.group_sequence,
+                "{path}/{}-{}-{}",
                 artifact_source.kind.key_name(),
                 artifact_source.name,
                 source_metadata.content_digest
             );
             artifacts.push(TierArtifact {
                 kind: artifact_source.kind,
-                name: artifact_source.name.clone(),
+                name: artifact_source.name,
                 object_key: object_key.clone(),
                 bytes: source_metadata.bytes,
                 checksum_algorithm: CHECKSUM_ALGORITHM.into(),
                 checksum: source_metadata.content_digest.clone(),
             });
-            artifact_objects.push((object_key, artifact_source.path.clone(), source_metadata));
+            artifact_objects.push((object_key, artifact_source.path, source_metadata));
         }
         let manifest = TierGroupManifest {
             format_version: TIER_FORMAT_VERSION,
@@ -55,7 +65,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             shard_id: self.shard_id.get(),
             topic_id: self.partition.topic_id.get().to_string(),
             partition_id: self.partition.partition_id.get(),
-            blocks: source.blocks.clone(),
+            blocks: source.blocks,
             artifacts,
         };
         manifest.validate(
@@ -64,17 +74,22 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             self.config.max_blocks_per_group,
             self.config.max_group_payload_bytes,
         )?;
-        let manifest_bytes = encode_json(&manifest, "group manifest")?;
+        let compact = if self.legacy_manifest_writes {
+            None
+        } else {
+            compact_manifest::encode(&manifest, &path, self.config.max_control_object_bytes)?
+        };
+        let (manifest_bytes, extension) = match compact {
+            Some(bytes) => (bytes, "bin"),
+            None => (encode_json(&manifest, "group manifest")?, "json"),
+        };
         ensure_control_size(
             manifest_bytes.len(),
             self.config.max_control_object_bytes,
             "group manifest",
         )?;
         let manifest_checksum = checksum_bytes(&manifest_bytes);
-        let manifest_key = format!(
-            "{}/transactions/{}/groups/{:020}/manifest-{}.json",
-            self.namespace, transaction_id, manifest.group_sequence, manifest_checksum
-        );
+        let manifest_key = format!("{path}/manifest-{manifest_checksum}.{extension}");
         let manifest_metadata = ObjectMetadata {
             bytes: u64::try_from(manifest_bytes.len()).unwrap_or(u64::MAX),
             version_token: String::new(),
@@ -270,6 +285,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 }
                 Some(RecoveryCharge::metric(
                     &page_bytes,
+                    &entry,
                     &manifest_bytes,
                     index.bytes,
                     state,

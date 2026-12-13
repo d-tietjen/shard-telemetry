@@ -38,12 +38,12 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         check.visit(verified.reader(), plan.value_bytes, visit)
     }
 
-    pub(super) fn open_legacy_query_manifest<'a>(
+    pub(super) fn open_large_query_manifest<'a>(
         &'a self,
         entry: &'a CatalogGroupEntry,
         work: crate::NativeQueryWorkLimits,
         deadline: Instant,
-    ) -> TelemetryResult<LegacyQueryManifest<'a, S>> {
+    ) -> TelemetryResult<QueryGroupLayout<'a, S>> {
         entry.validate()?;
         let plan = LegacyCatalogPlan::new(self.config, work, deadline);
         let mut verified = VerifiedLegacyControl::verify(
@@ -53,6 +53,15 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             &entry.manifest_checksum,
             plan.range,
         )?;
+        if compact_manifest::compact(entry) {
+            return compact_manifest::CompactGroup::open(
+                self,
+                entry,
+                compact_manifest::Body::Ranges(verified),
+                plan.artifact_bytes.saturating_mul(2),
+            )
+            .map(QueryGroupLayout::Compact);
+        }
         let artifacts = validate_manifest(
             self,
             entry,
@@ -60,11 +69,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             plan.artifact_bytes,
         )?;
 
-        Ok(LegacyQueryManifest {
+        Ok(QueryGroupLayout::Legacy(LegacyQueryManifest {
             verified,
             artifacts,
             value_bytes: plan.value_bytes,
-        })
+        }))
     }
 }
 

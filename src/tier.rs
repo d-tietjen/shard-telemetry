@@ -27,6 +27,7 @@ mod catalog_query;
 mod catalog_recovery_publication;
 mod catalog_retention;
 mod catalog_startup_budget;
+mod compact_manifest;
 mod io;
 mod legacy_catalog;
 mod legacy_control;
@@ -1359,6 +1360,7 @@ pub struct TelemetryObjectTier<S> {
     namespace: String,
     config: ObjectTierConfig,
     max_published_page_bytes: Option<u64>,
+    legacy_manifest_writes: bool,
     root: Arc<CatalogRoot>,
     current_root_key: Option<String>,
     current_version: Option<String>,

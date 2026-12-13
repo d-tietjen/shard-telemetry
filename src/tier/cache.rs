@@ -570,9 +570,46 @@ impl SsdObjectCache {
                 .map_or(0, |d| d.retained_bytes()),
             _ => 0,
         };
-        let accounted_bytes = source_bytes
-            .saturating_mul(4)
-            .saturating_add(templates as u64);
+        let accounted_bytes = match &object {
+            ParsedControlObject::GroupManifest(group) => {
+                // The binary wire image can be much smaller than its owned
+                // expansion. Charge the actual capacities of every retained lane.
+                let mut bytes = size_of::<TierGroupManifest>()
+                    + 2 * size_of::<usize>()
+                    + group.topic_id.capacity();
+                bytes = bytes.saturating_add(
+                    group
+                        .blocks
+                        .capacity()
+                        .saturating_mul(size_of::<TierBlockEntry>()),
+                );
+                bytes = bytes.saturating_add(
+                    group
+                        .artifacts
+                        .capacity()
+                        .saturating_mul(size_of::<TierArtifact>()),
+                );
+                for b in &group.blocks {
+                    bytes = bytes.saturating_add(
+                        b.compression_codec.capacity()
+                            + b.payload_checksum.capacity()
+                            + b.dictionary_id.as_ref().map_or(0, String::capacity),
+                    );
+                }
+                for a in &group.artifacts {
+                    bytes = bytes.saturating_add(
+                        a.name.capacity()
+                            + a.object_key.capacity()
+                            + a.checksum_algorithm.capacity()
+                            + a.checksum.capacity(),
+                    );
+                }
+                (bytes as u64).saturating_add(cache_key.capacity() as u64)
+            }
+            _ => source_bytes
+                .saturating_mul(4)
+                .saturating_add(templates as u64),
+        };
         if self.config.parsed_memory_bytes == 0 || accounted_bytes > self.config.parsed_memory_bytes
         {
             return Ok(());

@@ -45,6 +45,7 @@ impl Fixture {
             ObjectTierConfig::default(),
         )
         .expect("open the original V1 catalog writer");
+        tier.set_legacy_group_manifest_writes(true);
         let payload = directory.join("payload");
         let index = directory.join("index");
         let count = 128_u64;

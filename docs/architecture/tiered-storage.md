@@ -91,7 +91,7 @@ catalog/
           roots/root-<generation>-<checksum>.json
           pages/page-<sequence>-<checksum>.json
           groups/<group-sequence>/
-            manifest-<checksum>.json
+            manifest-<checksum>.bin    (or .json for an older group)
             payload-<name>-<checksum>
             query-index-<name>-<checksum>
             dictionary-<name>-<checksum>
@@ -117,6 +117,47 @@ A block-group manifest records:
 The query index is an independent artifact per group. This is the persistent
 query architecture's segmentation boundary: a cold lookup loads postings only
 for candidate groups instead of expanding the measured 15.90 GiB global index.
+
+### Compact group manifests
+
+Starting in 0.7.0 the default writer publishes one binary manifest per
+group. The existing JSON catalog page binds the full object key, byte
+length and BLAKE3 digest. A page can point to both formats. The version
+of the public `TierGroupManifest` data model stays at 1. The binary envelope
+has its own version.
+
+The eight-byte header starts with `STGM`, version byte 2 and three reserved
+zero bytes. Integers use little-endian order. The fixed header records the
+block and artifact counts, block section length, profile count, group and
+checkpoint, shard, partition, topic and digest of the transaction group path.
+
+- Artifact bindings store the role, name, size and 32-byte digest once. The
+  reader reconstructs each exact key from the verified path. Log templates
+  stay in the referenced query index.
+- At most 64 profiles hold repeated cohort, placement, dictionary, codec,
+  level and temperature fields. The writer stores additional shapes inline.
+  Noncanonical decimal dictionary names retain the JSON representation to
+  preserve their spelling.
+- An ordered block records its profile, identifier step, logical bounds,
+  record count, lengths, payload gap, time bounds and 32-byte digest.
+  Unsigned variable-length integers encode changes and lengths. Trace and
+  metric blocks also store the identity bounds and correlation filter.
+
+Readers verify section lengths and counts before reserving storage. Bounded
+queries and metric recovery validate the descriptors with one reusable record.
+They check the temporal, offset, payload and identity summaries against the
+catalog. An ordinary cold query uses the same cache request for the complete
+manifest. A manifest larger than the reader's allowance uses verified ranges.
+The public full-manifest API still returns the complete block vector, whose
+allocated capacity counts against the parsed cache budget.
+
+Upgrade readers and recovery hosts first. During a staged rollout, direct
+`TelemetryObjectTier` writers can call
+`set_legacy_group_manifest_writes(true)` on every open to retain JSON for
+future publications. This switch only controls the manifest. It does not
+change the [version of the log index](compression.md#pack-local-log-templates)
+or convert already published objects. A reader that predates 0.7.0 cannot
+open a binary manifest.
 
 ## Publication protocol
 

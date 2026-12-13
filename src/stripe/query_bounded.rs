@@ -50,6 +50,24 @@ pub(super) fn for_each_admitted_tier_log_frame(
         let mut deliver = |bounds: &IndexedFrameAppend, frame, last| {
             visit(bounds, frame, last, &payload.object_key, &metadata)
         };
+        if matches!(layout, QueryGroupLayout::Compact(_)) && work.control(index.bytes).is_ok() {
+            // A small query index still takes a single cache read. Pull one
+            // frame per descriptor without materializing both whole vectors.
+            let encoded =
+                tier.read_artifact_cached(&index, work.max_control_object_bytes as u64, cache)?;
+            let mut reader = TierIngestIndexReader::open(encoded.as_slice(), index.bytes, work)?;
+            layout.visit_blocks(|_, block| {
+                let decoded = reader.read_frame(block)?;
+                let bounds = tier_log_append_bounds(
+                    Arc::from(decoded.tenant),
+                    decoded.first_offset,
+                    decoded.last_offset,
+                    decoded.record_count,
+                );
+                deliver(&bounds, decoded.frame, decoded.last_in_append)
+            })?;
+            return reader.finish();
+        }
         if let QueryGroupLayout::Cached(manifest) = &layout
             && (deadline.is_none() || work.control(index.bytes).is_ok())
         {

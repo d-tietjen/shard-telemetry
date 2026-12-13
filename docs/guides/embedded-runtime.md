@@ -164,13 +164,16 @@ stored frames. Large source frames keep their original boundaries.
 
 ### Upgrading readers and writers
 
-Install 0.6.0 or later on every reader and recovery host before upgrading
-a bounded writer. New owners can share log template literals across frames
+Install 0.7.0 or later on every reader and recovery host before upgrading
+an embedded writer to 0.7.0. The writer publishes [compact group manifests](../architecture/tiered-storage.md#compact-group-manifests)
+for all signals. Readers can open earlier JSON groups in the same catalog.
+
+Since 0.6.0, bounded owners can share log template literals across frames
 in the existing query index. New readers handle both `SLTQIX1` and `SLTQIX2`,
 including a mix of packed and original frames after restart. The WAL,
 acknowledgement boundary and object count are unchanged.
 
-An older reader cannot open a pack that uses the new index. Keep a
+A pre-0.6.0 reader cannot open a pack that uses the new index. Keep a
 compatible reader for any prefix containing these packs. To roll back
 every component, restore a pre-upgrade snapshot into a separate prefix
 and reconcile subsequent writes first. See the [format and limits](../architecture/compression.md#pack-local-log-templates).

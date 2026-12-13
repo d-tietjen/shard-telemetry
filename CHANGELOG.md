@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.7.0] - Unreleased
+
+### Changed
+
+- Store group metadata in a single compact binary manifest. Bounded readers
+  can scan one block descriptor at a time. Upgrade readers first. JSON
+  groups remain readable alongside new groups.
+  ([#95](https://github.com/d-tietjen/shard-telemetry/pull/95))
+
 ## [0.6.0] - Unreleased
 
 ### Changed

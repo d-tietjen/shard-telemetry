@@ -15,9 +15,10 @@ impl Drop for ExactCleanup {
     }
 }
 
-#[test]
-#[ignore = "requires SHARD_TELEMETRY_S3_TEST_BUCKET and disposable S3/MinIO credentials"]
-fn real_s3_backend_preserves_immutable_conditional_and_exact_delete_contract() {
+#[path = "s3_object_store/manifest.rs"]
+mod manifest;
+
+fn contract_store() -> S3ObjectStore {
     let bucket = std::env::var("SHARD_TELEMETRY_S3_TEST_BUCKET")
         .expect("SHARD_TELEMETRY_S3_TEST_BUCKET must name a disposable test bucket");
     let base_prefix = std::env::var("SHARD_TELEMETRY_S3_TEST_PREFIX")
@@ -31,7 +32,7 @@ fn real_s3_backend_preserves_immutable_conditional_and_exact_delete_contract() {
     let allow_http = endpoint
         .as_deref()
         .is_some_and(|endpoint| endpoint.starts_with("http://"));
-    let store = S3ObjectStore::open(S3ObjectStoreConfig {
+    S3ObjectStore::open(S3ObjectStoreConfig {
         bucket,
         prefix,
         region: std::env::var("SHARD_TELEMETRY_S3_TEST_REGION").ok(),
@@ -39,7 +40,13 @@ fn real_s3_backend_preserves_immutable_conditional_and_exact_delete_contract() {
         allow_http,
         virtual_hosted_style: false,
     })
-    .expect("S3 test backend opens");
+    .expect("S3 test backend opens")
+}
+
+#[test]
+#[ignore = "requires SHARD_TELEMETRY_S3_TEST_BUCKET and disposable S3/MinIO credentials"]
+fn real_s3_backend_preserves_immutable_conditional_and_exact_delete_contract() {
+    let store = contract_store();
     let _cleanup = ExactCleanup {
         store: store.clone(),
         keys: vec!["immutable/payload", "catalog/CURRENT"],
