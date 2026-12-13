@@ -63,7 +63,7 @@ impl LogStripe {
                 .collect::<Vec<_>>();
             let postings = self.cached_exact_message_terms(&cached, &requested)?;
             let candidates =
-                exact_message_token_min_match_candidates(&postings, frame.record_count, minimum);
+                exact_message_token_min_match_candidates(&postings, frame.record_count(), minimum);
             if let Some(key) = message_predicate_key {
                 cached
                     .message_predicate_candidates
@@ -170,7 +170,7 @@ impl LogStripe {
                 )
             })
             .collect::<HashMap<_, _>>();
-        let candidates = evaluate(&query.predicate, &postings, frame.record_count);
+        let candidates = evaluate(&query.predicate, &postings, frame.record_count());
         if let (Some(key), Some(candidates)) = (message_predicate_key, candidates.as_ref()) {
             cached
                 .message_predicate_candidates
@@ -215,7 +215,7 @@ impl LogStripe {
     ) -> TelemetryResult<Arc<CachedIndexedFrame>> {
         if let Some(work) = self.native_query_work {
             work.encoded(frame.compressed.len())?;
-            work.rows(frame.record_count as usize)?;
+            work.rows(frame.record_count() as usize)?;
             check_log_decoded_bytes(work, frame.structural_bytes, "decoded log frame bytes")?;
         } else {
             let mut cache = self
@@ -1085,7 +1085,7 @@ impl LogStripe {
             case_sensitivity,
         } = &query.predicate
         {
-            let stats = self.cached_message_token_stats(&cached, frame.record_count)?;
+            let stats = self.cached_message_token_stats(&cached, frame.record_count())?;
             let postings = &stats.postings;
             let mut ordinals = None;
             for term in terms {
@@ -1129,7 +1129,7 @@ impl LogStripe {
         }
         let token_stats_candidate = match &query.predicate {
             LogPredicate::MessageTokenRegex(_) | LogPredicate::MessageTokenPrefix { .. } => {
-                let stats = self.cached_message_token_stats(&cached, frame.record_count)?;
+                let stats = self.cached_message_token_stats(&cached, frame.record_count())?;
                 stats.candidate_ordinals_for_predicate(&query.predicate)
             }
             _ => None,
@@ -1149,7 +1149,7 @@ impl LogStripe {
             && query.terms.is_empty()
             && message_predicate_is_message_only(&query.predicate)
         {
-            let ordinals = (0..frame.record_count).collect::<Vec<_>>();
+            let ordinals = (0..frame.record_count()).collect::<Vec<_>>();
             let messages = decode_structural_messages_with_embedded_index_and_templates(
                 &cached.structural,
                 &ordinals,
@@ -1176,12 +1176,12 @@ impl LogStripe {
                 );
             return Ok(Some(candidates));
         }
-        let stats = self.cached_message_token_stats(&cached, frame.record_count)?;
+        let stats = self.cached_message_token_stats(&cached, frame.record_count())?;
         let postings = &stats.postings;
         if let Some((tokens, minimum)) = message_token_min_match_shape(&query.predicate) {
             let candidates = cached_message_token_min_match_candidates(
                 postings,
-                frame.record_count,
+                frame.record_count(),
                 &tokens,
                 minimum,
             );
@@ -1343,7 +1343,7 @@ impl LogStripe {
                 | LogPredicate::FieldNumeric { .. } => None,
             }
         }
-        let candidates = candidates_for(&query.predicate, postings, frame.record_count);
+        let candidates = candidates_for(&query.predicate, postings, frame.record_count());
         if let (Some(key), Some(candidates)) = (cache_key, candidates.as_ref()) {
             cached
                 .message_predicate_candidates
@@ -1600,7 +1600,7 @@ impl LogStripe {
         let mut current = Some(candidates);
         for key in &required.field_exists {
             let Some(field_postings) =
-                self.cached_field_postings(&cached, frame.record_count, key)?
+                self.cached_field_postings(&cached, frame.record_count(), key)?
             else {
                 let current_candidates = current.as_deref().unwrap_or(&[]);
                 return self.scan_indexed_frame_field_predicates(
@@ -1650,7 +1650,7 @@ impl LogStripe {
         }
         for (key, matcher) in &required.field_text {
             let Some(postings) =
-                self.cached_field_value_candidates(&cached, frame.record_count, key, |value| {
+                self.cached_field_value_candidates(&cached, frame.record_count(), key, |value| {
                     text_matches(value, matcher)
                 })?
             else {
@@ -1665,7 +1665,7 @@ impl LogStripe {
         }
         for (key, regex) in &required.field_regex {
             let Some(postings) =
-                self.cached_field_value_candidates(&cached, frame.record_count, key, |value| {
+                self.cached_field_value_candidates(&cached, frame.record_count(), key, |value| {
                     regex.is_match(value)
                 })?
             else {
@@ -1680,7 +1680,7 @@ impl LogStripe {
         }
         for (key, comparison, target) in &required.field_numeric {
             let Some(postings) =
-                self.cached_field_value_candidates(&cached, frame.record_count, key, |value| {
+                self.cached_field_value_candidates(&cached, frame.record_count(), key, |value| {
                     value
                         .parse::<i128>()
                         .is_ok_and(|observed| match *comparison {

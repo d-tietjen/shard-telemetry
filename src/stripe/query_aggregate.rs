@@ -94,7 +94,7 @@ impl LogStripe {
                             indexed_frame_candidates_for_append_with_phrase_mode(
                                 query,
                                 &frame.index,
-                                frame.record_count,
+                                frame.record_count(),
                                 append.tenant.as_ref(),
                                 true,
                             )
@@ -356,12 +356,12 @@ impl LogStripe {
             let posting = match group {
                 AnalyticsGroupKey::SeverityText => self.cached_field_postings(
                     &cached,
-                    frame.record_count,
+                    frame.record_count(),
                     "attr.loki.metadata.severity_text",
                 )?,
                 AnalyticsGroupKey::ScopeName => self.cached_field_postings(
                     &cached,
-                    frame.record_count,
+                    frame.record_count(),
                     "attr.loki.metadata.scope_name",
                 )?,
                 AnalyticsGroupKey::Minute => None,
@@ -853,7 +853,7 @@ impl LogStripe {
                     indexed_frame_candidates_for_append(
                         query,
                         &frame.index,
-                        frame.record_count,
+                        frame.record_count(),
                         append.tenant.as_ref(),
                     )
                 },
@@ -863,7 +863,7 @@ impl LogStripe {
             indexed_frame_candidates_for_append(
                 query,
                 &frame.index,
-                frame.record_count,
+                frame.record_count(),
                 append.tenant.as_ref(),
             )
         };
@@ -1467,7 +1467,7 @@ impl LogStripe {
                 let frame = cold.with_payload(Bytes::from(compressed));
                 let cached = self.cached_indexed_frame(&frame)?;
                 let metadata = typed
-                    .then(|| self.cached_typed_metadata(&cached, frame.record_count))
+                    .then(|| self.cached_typed_metadata(&cached, frame.record_count()))
                     .transpose()?;
                 for ordinal in candidates {
                     for record in decode_structural_records_with_cached_frame_data(

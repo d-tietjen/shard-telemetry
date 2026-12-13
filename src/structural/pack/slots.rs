@@ -103,43 +103,32 @@ impl Column {
     fn write(&mut self, payload: &[u8], input: &mut usize, out: &mut [u8]) -> TelemetryResult<()> {
         let start = *input;
         let raw = read_bytes(payload, input)?;
+        let mut output = Output {
+            bytes: &mut out[..self.end],
+            cursor: self.cursor,
+        };
         if self.kind == Kind::Bytes {
-            let bytes = &payload[start..*input];
-            let end = self.cursor + bytes.len();
-            out.get_mut(self.cursor..end)
-                .ok_or_else(invalid)?
-                .copy_from_slice(bytes);
-            self.cursor = end;
+            output.append(&payload[start..*input])?;
         } else {
             let (n, _) = number(raw).ok_or_else(invalid)?;
-            let mut word = match self.kind {
+            let word = match self.kind {
                 Kind::Delta => zigzag(n.wrapping_sub(self.last) as i64),
                 Kind::Signed => zigzag(n as i64),
                 _ => n,
             };
             self.last = n;
-            loop {
-                let b = out.get_mut(self.cursor).ok_or_else(invalid)?;
-                self.cursor += 1;
-                *b = (word as u8 & 127) | if word >= 128 { 128 } else { 0 };
-                word >>= 7;
-                if word == 0 {
-                    break;
-                }
-            }
+            output.varint(word)?;
         }
-        if self.cursor > self.end {
-            return Err(invalid());
-        }
+        self.cursor = output.cursor;
         Ok(())
     }
 
-    fn read(&mut self, bytes: &[u8], out: &mut Vec<u8>, limit: usize) -> TelemetryResult<()> {
+    fn read(&mut self, bytes: &[u8], out: &mut Output<'_>) -> TelemetryResult<()> {
         let input = &bytes[..self.end];
         if self.kind == Kind::Bytes {
             let start = self.cursor;
             read_bytes(input, &mut self.cursor)?;
-            return append_bounded(out, &bytes[start..self.cursor], limit);
+            return out.append(&bytes[start..self.cursor]);
         }
         let word = read_varint(input, &mut self.cursor)?;
         let (mut value, negative) = match self.kind {
@@ -169,7 +158,7 @@ impl Column {
             buffer[at] = b'-';
         }
         buffer[at - 1] = (buffer.len() - at) as u8;
-        append_bounded(out, &buffer[at - 1..], limit)
+        out.append(&buffer[at - 1..])
     }
 }
 
@@ -277,8 +266,7 @@ impl Plan {
         packed: &[u8],
         at: &mut usize,
         index: &EmbeddedFrameIndex,
-        out: &mut Vec<u8>,
-        limit: usize,
+        out: &mut Output<'_>,
     ) -> TelemetryResult<()> {
         for (i, col) in self.columns().iter_mut().enumerate() {
             col.kind = match read_byte(packed, at)? {
@@ -292,30 +280,21 @@ impl Plan {
             col.cursor = *at - len;
             col.end = *at;
         }
-        let start = out.len();
+        let start = out.cursor;
         let mut checkpoints = [0; MAX_ROWS.div_ceil(SEEK_CHECKPOINT_INTERVAL)];
         let rows = index.record_count as usize;
         for ordinal in 0..rows {
             if ordinal.is_multiple_of(SEEK_CHECKPOINT_INTERVAL) {
-                checkpoints[ordinal / SEEK_CHECKPOINT_INTERVAL] = out.len() - start;
+                checkpoints[ordinal / SEEK_CHECKPOINT_INTERVAL] = out.cursor - start;
             }
             for col in self.row(index, ordinal)? {
-                col.read(packed, out, limit)?;
+                col.read(packed, out)?;
             }
         }
         self.finish()?;
         let points = &checkpoints[..rows.div_ceil(SEEK_CHECKPOINT_INTERVAL)];
-        let mut previous = 0;
-        let mut directory_bytes =
-            4 + varint_length(SEEK_CHECKPOINT_INTERVAL as u64) + varint_length(points.len() as u64);
-        for &offset in points {
-            directory_bytes += varint_length((offset - previous) as u64);
-            previous = offset;
-        }
-        if out.len() + directory_bytes != limit {
-            return Err(invalid());
-        }
-        append_seekable_directory(out.len() - start, points, out)
+        let tail = seekable_directory(out.cursor - start, points, |word| out.varint(word))?;
+        out.append(&tail)
     }
 
     fn finish(&mut self) -> TelemetryResult<()> {

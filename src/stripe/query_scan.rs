@@ -412,13 +412,14 @@ impl<'a> Decoder<'a> {
     ) -> TelemetryResult<()> {
         self.check_deadline()?;
         self.work.encoded(frame.compressed.len())?;
-        self.work.rows(frame.record_count as usize)?;
+        self.work.rows(frame.record_count() as usize)?;
         check_log_decoded_bytes(self.work, frame.structural_bytes, "decoded log frame bytes")?;
+        crate::structural::pack::prepare_scan_buffer(&mut self.structural, frame, self.work)?;
         crate::ingest_pack::decompress_scan_frame(frame, &mut self.structural)?;
         let structural = self.structural.as_slice();
         crate::structural::validate_structural_query_work_limits(structural, self.work)?;
         let (offsets, timestamps) = decode_structural_positions(structural)?;
-        if offsets.len() != frame.record_count as usize
+        if offsets.len() != frame.record_count() as usize
             || timestamps.len() != offsets.len()
             || offsets
                 .iter()
@@ -428,7 +429,7 @@ impl<'a> Decoder<'a> {
                 "invalid scan frame positions",
             ));
         }
-        let reorder = frame.record_count != append.record_count || !offsets.is_sorted();
+        let reorder = frame.record_count() != append.record_count || !offsets.is_sorted();
         let templates = decode_structural_templates(structural)?;
         let tables = self
             .fields

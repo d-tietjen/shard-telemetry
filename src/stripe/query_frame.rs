@@ -43,7 +43,7 @@ impl LogStripe {
                     indexed_frame_candidates_for_append(
                         query,
                         &frame.index,
-                        frame.record_count,
+                        frame.record_count(),
                         append.tenant.as_ref(),
                     )
                 })
@@ -51,7 +51,7 @@ impl LogStripe {
             indexed_frame_candidates_for_append(
                 query,
                 &frame.index,
-                frame.record_count,
+                frame.record_count(),
                 append.tenant.as_ref(),
             )
         };
@@ -301,7 +301,7 @@ impl LogStripe {
         }
         let cached = self.cached_indexed_frame(frame)?;
         let typed_metadata = include_typed_metadata
-            .then(|| self.cached_typed_metadata(&cached, frame.record_count))
+            .then(|| self.cached_typed_metadata(&cached, frame.record_count()))
             .transpose()?;
         let message_filterable = query.message_candidate_matches("").is_some();
         let message_only_query = message_filterable

@@ -187,7 +187,7 @@ impl Packer {
     pub(crate) fn eligible(&self, frame: &IndexedIngestFrame) -> bool {
         frame.index.layout_count > 1
             && frame.index.layout_count as usize <= MAX_LOCAL + 1
-            && frame.record_count as usize <= MAX_ROWS
+            && frame.record_count() as usize <= MAX_ROWS
             && frame.structural_bytes.saturating_add(64) <= self.scratch
     }
 
@@ -280,12 +280,50 @@ fn prefix(input: &[u8], magic: &[u8; 4], index: &EmbeddedFrameIndex) -> Telemetr
     Ok(cursor)
 }
 
-fn append_bounded(out: &mut Vec<u8>, bytes: &[u8], limit: usize) -> TelemetryResult<()> {
-    if bytes.len() > limit.saturating_sub(out.len()) {
-        return Err(invalid());
+// The caller owns this allocation throughout the scan. Reuse its capacity
+// across frames, but release a previous legacy frame that leaves no space
+// for the fixed packed-column plan under this reader's ceiling.
+pub(crate) fn prepare_scan_buffer(
+    buffer: &mut Vec<u8>,
+    frame: &IndexedIngestFrame,
+    work: crate::NativeQueryWorkLimits,
+) -> TelemetryResult<()> {
+    if frame.templates.is_some() {
+        validate_expansion(frame.structural_bytes, frame.record_count(), Some(work))?;
+        if buffer.capacity() > work.max_decoded_sidecar_bytes.saturating_sub(FIXED_BYTES) {
+            *buffer = Vec::new();
+        }
     }
-    out.extend_from_slice(bytes);
     Ok(())
+}
+
+struct Output<'a> {
+    bytes: &'a mut [u8],
+    cursor: usize,
+}
+
+impl Output<'_> {
+    fn append(&mut self, bytes: &[u8]) -> TelemetryResult<()> {
+        let end = self.cursor + bytes.len();
+        self.bytes
+            .get_mut(self.cursor..end)
+            .ok_or_else(invalid)?
+            .copy_from_slice(bytes);
+        self.cursor = end;
+        Ok(())
+    }
+
+    fn varint(&mut self, mut word: u64) -> TelemetryResult<()> {
+        loop {
+            let b = self.bytes.get_mut(self.cursor).ok_or_else(invalid)?;
+            self.cursor += 1;
+            *b = (word as u8 & 127) | if word >= 128 { 128 } else { 0 };
+            word >>= 7;
+            if word == 0 {
+                return Ok(());
+            }
+        }
+    }
 }
 
 /// Restore only the template and body sections for the existing selective
@@ -334,26 +372,34 @@ pub(crate) fn restore(frame: &IndexedIngestFrame, data: &mut Vec<u8>) -> Telemet
     {
         return Err(invalid());
     }
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(limit)
+    // Stage the compact section at the tail of the same allocation. There
+    // is no second heap buffer on top of a previously retained large frame.
+    let old_len = data.len();
+    let size = packed.len();
+    let staged = expected + size;
+    data.try_reserve_exact(staged - old_len)
         .map_err(|_| TelemetryError::RecordTooLarge)?;
-    write_varint(defs_bytes as u64, &mut output);
-    write_varint(count as u64, &mut output);
-    for &id in ids {
+    data.resize(staged, 0);
+    data.copy_within(cursor - size..cursor, expected);
+    data.copy_within(cursor..old_len, end);
+    let (restored, packed) = data.split_at_mut(expected);
+    let mut output = Output {
+        bytes: &mut restored[start..end],
+        cursor: 0,
+    };
+    output.varint(defs_bytes as u64)?;
+    output.varint(count as u64)?;
+    for &id in &packed[..count] {
         let entry = &dict.entries[id as usize];
-        output.extend_from_slice(&dict.bytes[entry.start as usize..entry.end as usize]);
+        output.append(&dict.bytes[entry.start as usize..entry.end as usize])?;
     }
-    write_varint(body_bytes as u64, &mut output);
-    plan.restore(packed, &mut at, index, &mut output, limit)?;
+    output.varint(body_bytes as u64)?;
+    plan.restore(packed, &mut at, index, &mut output)?;
     require_consumed(packed, at)?;
-    if output.len() != limit {
+    if output.cursor != limit {
         return Err(invalid());
     }
-    let old_len = data.len();
-    data.resize(expected, 0);
-    data.copy_within(cursor..old_len, end);
     data[..4].copy_from_slice(STRUCTURAL_BLOCK_MAGIC);
-    data[start..end].copy_from_slice(&output);
+    data.truncate(expected);
     Ok(())
 }

@@ -408,7 +408,7 @@ impl LogStripe {
     ) -> TelemetryResult<()> {
         let cached = self.cached_indexed_frame(frame)?;
         let metadata = typed
-            .then(|| self.cached_typed_metadata(&cached, frame.record_count))
+            .then(|| self.cached_typed_metadata(&cached, frame.record_count()))
             .transpose()?;
         for (ordinal, relative) in cached.offsets.iter().enumerate() {
             if relative.get() >= u64::from(append.record_count) {

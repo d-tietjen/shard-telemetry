@@ -21,7 +21,6 @@ fn sample() -> (IndexedIngestFrame, Vec<u8>) {
     let frame = IndexedIngestFrame {
         frame_id: 5,
         cohort,
-        record_count: records.len() as u32,
         structural_bytes: indexed.structural.len(),
         min_timestamp_unix_nanos: 464,
         max_timestamp_unix_nanos: 1000,
@@ -115,4 +114,46 @@ fn tag_collisions_and_full_tables_never_alias_or_grow() {
     let mut over = dict.bytes;
     over.extend_from_slice(&[1, 0]);
     assert!(Templates::parse(over).is_err());
+}
+
+#[test]
+fn packed_scan_reuses_one_bounded_buffer_after_a_larger_legacy_frame() {
+    let (mut frame, bytes) = sample();
+    let mut work = NativeQueryWorkLimits::for_ram_budget(64 << 20, 1);
+    let mut scan = Vec::new();
+    let mut old = frame.clone();
+    let row = DurableLog::new(
+        ShardId::new(0),
+        TopicPartition::new(LOGS_TOPIC_ID, LogicalPartitionId::new(0)),
+        LogicalOffset::new(0),
+        500,
+        "a".repeat(2 * bytes.len() + FIXED_BYTES),
+        frame.cohort,
+    );
+    let legacy = encode_indexed_structural_records(&[row]).expect("original layout");
+    let legacy_len = legacy.structural.len();
+    work.max_decoded_sidecar_bytes = legacy_len;
+    old.index = Arc::new(legacy.index);
+    old.compressed = crate::ingest_pack::compress_structural(&legacy.structural)
+        .expect("legacy")
+        .into();
+    old.structural_bytes = legacy_len;
+    crate::ingest_pack::decompress_scan_frame(&old, &mut scan).expect("larger frame");
+    assert_eq!(scan, legacy.structural);
+    let mut packer = Packer::new(1 << 20, NativeQueryWorkLimits::for_ram_budget(64 << 20, 1));
+    let packed = packer.pack(&frame, &bytes).expect("pack").expect("smaller");
+    frame.compressed = bytes::Bytes::copy_from_slice(packed);
+    frame.templates = Some(Templates::parse(packer.dictionary().to_vec()).expect("templates"));
+    prepare_scan_buffer(&mut scan, &frame, work).expect("admitted");
+    assert_eq!(scan.capacity(), 0);
+    crate::ingest_pack::decompress_scan_frame(&frame, &mut scan).expect("restore");
+    assert_eq!(scan, bytes);
+    let capacity = scan.capacity();
+    assert!(capacity + FIXED_BYTES <= work.max_decoded_sidecar_bytes);
+    prepare_scan_buffer(&mut scan, &frame, work).expect("reuse");
+    crate::ingest_pack::decompress_scan_frame(&frame, &mut scan).expect("again");
+    assert_eq!(scan.capacity(), capacity);
+    assert_eq!(scan, bytes);
+    work.max_decoded_sidecar_bytes = 2 * bytes.len() + FIXED_BYTES - 1;
+    assert!(prepare_scan_buffer(&mut scan, &frame, work).is_err());
 }

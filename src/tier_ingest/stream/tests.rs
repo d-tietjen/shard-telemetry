@@ -43,7 +43,6 @@ fn fixture(extra_appends: u64) -> (Vec<u8>, Vec<TierBlockEntry>) {
         IndexedIngestFrame {
             frame_id,
             cohort,
-            record_count: 1,
             structural_bytes: indexed.structural.len(),
             min_timestamp_unix_nanos: timestamp,
             max_timestamp_unix_nanos: timestamp,
@@ -296,7 +295,6 @@ fn shared_templates_mix_legacy_frames_and_bound_both_readers() {
         let frame = IndexedIngestFrame {
             frame_id: id,
             cohort,
-            record_count: n as u32,
             structural_bytes: indexed.structural.len(),
             min_timestamp_unix_nanos: next + 1,
             max_timestamp_unix_nanos: next + n,

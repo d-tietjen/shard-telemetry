@@ -47,7 +47,6 @@ impl DecodedTierIngestFrame {
         crate::ingest_pack::IndexedIngestFrame {
             frame_id: self.frame_id,
             cohort: self.cohort,
-            record_count: self.record_count,
             structural_bytes: self.structural_bytes,
             min_timestamp_unix_nanos: self.min_timestamp_unix_nanos,
             max_timestamp_unix_nanos: self.max_timestamp_unix_nanos,
@@ -168,7 +167,7 @@ fn write_group(
         );
         for frame in &append.frames {
             if previous_frame_id.is_some_and(|previous| previous >= frame.frame_id)
-                || frame.record_count == 0
+                || frame.record_count() == 0
                 || frame.compressed.is_empty()
                 || frame.min_timestamp_unix_nanos > frame.max_timestamp_unix_nanos
             {
@@ -194,7 +193,7 @@ fn write_group(
                 .map_err(|error| storage_io("write ingest payload pack", error))?;
             append_u64(&mut raw_index, frame.frame_id);
             append_u64(&mut raw_index, frame.cohort.get());
-            append_u32(&mut raw_index, frame.record_count);
+            append_u32(&mut raw_index, frame.record_count());
             append_u64(
                 &mut raw_index,
                 u64::try_from(frame.structural_bytes)
@@ -228,7 +227,7 @@ fn write_group(
                 compression_level: 1,
                 first_offset: append.first_offset.get(),
                 last_offset: append.last_offset.get(),
-                record_count: frame.record_count,
+                record_count: frame.record_count(),
                 source_bytes: u64::try_from(frame.structural_bytes)
                     .map_err(|_| TelemetryError::RecordTooLarge)?,
                 structural_bytes: u64::try_from(frame.structural_bytes)

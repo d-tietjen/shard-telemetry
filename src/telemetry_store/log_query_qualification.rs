@@ -1298,5 +1298,75 @@ fn shared_templates_query_both_schema_versions_and_legacy_after_restart() {
         assert_eq!(m.record.scope, row.scope);
     }
     drop(store);
+    // A reader without a native work plan uses the parsed object cache.
+    config.local_limits.native_query_work = None;
+    let cached = open(&config);
+    for _ in 0..2 {
+        let rows = cached
+            .service
+            .query_all(&query)
+            .expect("parsed group cache");
+        assert_eq!(rows.len(), 512);
+        for (i, m) in rows.iter().enumerate() {
+            assert_eq!(m.record.message, expected[i + 1].message);
+            assert_eq!(m.record.scope, expected[i + 1].scope);
+        }
+    }
+    drop(cached);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
+
+#[test]
+fn shared_templates_replay_at_the_original_single_frame_work_boundary() {
+    use crate::ingest_pack::{IndexedIngestFrame, decode_indexed_ingest_frames, log_append_work};
+    use bytes::Bytes;
+    use std::mem::size_of;
+    // The 0.5.1 frame charge included a separate u32 record count. A
+    // dictionary reference cannot increase the WAL admission footprint.
+    type PreviousFrame = (
+        u64,
+        crate::CompressionCohortId,
+        u32,
+        usize,
+        u64,
+        u64,
+        Bytes,
+        Arc<crate::EmbeddedFrameIndex>,
+    );
+    assert_eq!(size_of::<IndexedIngestFrame>(), size_of::<PreviousFrame>());
+    let mut config = fixture("original-log-admission");
+    config.store.recovery_journal = true;
+    config.object_tier.target_group_payload_bytes = 1 << 20;
+    let tenant = "recover";
+    let row = OtlpLogEvent {
+        message: "legacy payload ".repeat(128).into(),
+        timestamp_unix_nanos: now() - 100,
+        ..Default::default()
+    };
+    let (envelope, _) =
+        crate::signal_ingest::prepare_log_envelope_owned_with_context(tenant, vec![row.clone()])
+            .expect("prepare");
+    let frames = decode_indexed_ingest_frames(Bytes::copy_from_slice(&envelope.payload), None, 1)
+        .expect("original WAL");
+    assert_eq!(frames.len(), 1);
+    let charge = log_append_work(
+        tenant.len(),
+        1,
+        frames[0].compressed.len(),
+        frames[0].structural_bytes,
+    );
+    config.object_tier.log_pack_work_bytes = Some(2 * (charge + 1));
+    let store = open(&config);
+    let ack = store
+        .append_log_events(tenant, vec![row.clone()], true)
+        .expect("admit");
+    assert_eq!(store.reclaim_source_packs().expect("pending"), 0);
+    drop(store);
+    let store = open(&config);
+    let request = LogQuery::new(ack.partitions[0].topic_partition).with_limit(1);
+    let rows = store.service.query_all(&request).expect("replayed");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].record.message, row.message);
+    drop(store);
     fs::remove_dir_all(config.store.data_directory).expect("cleanup");
 }

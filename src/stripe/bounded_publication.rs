@@ -708,9 +708,8 @@ impl<I: LogPublicationInput> Attempt<I> {
             self.observed("compressed-owner")?;
             self.pay(0, 0, size_of::<IndexedIngestFrame>())?;
             let f = self.prepared()?.frames().get(i).ok_or(Failure::State)?;
-            let (cohort, record_count, structural_bytes, min, max) = (
+            let (cohort, structural_bytes, min, max) = (
                 f.cohort,
-                f.record_count,
                 f.structural_bytes,
                 f.min_timestamp_unix_nanos,
                 f.max_timestamp_unix_nanos,
@@ -718,7 +717,6 @@ impl<I: LogPublicationInput> Attempt<I> {
             self.frames.push(IndexedIngestFrame {
                 frame_id: self.stripe.next_frame_id + i as u64,
                 cohort,
-                record_count,
                 structural_bytes,
                 min_timestamp_unix_nanos: min,
                 max_timestamp_unix_nanos: max,
