@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.9.1] - Unreleased
+
+### Fixed
+
+- Prevent a missing or stale local source from acknowledging offsets already
+  present in an archive. Check `is_read_only()` before attaching a writer.
+  [Recovery instructions](docs/guides/embedded-runtime.md#resuming-an-archived-writer).
+
 ## [0.9.0] - Unreleased
 
 ### Changed

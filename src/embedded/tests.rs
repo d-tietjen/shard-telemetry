@@ -492,3 +492,104 @@ fn profiled_writer_drains_partial_tail_and_reader_can_resume_writes() {
     }
     std::fs::remove_dir_all(dir).expect("cleanup");
 }
+
+#[test]
+fn detached_archive_requires_the_original_source_before_writing() {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("archive-{}-{nonce}", std::process::id()));
+    let open = |local: &str, profile| {
+        let mut config =
+            EmbeddedTelemetryConfig::bounded_local(root.join(local), Duration::from_secs(600));
+        config.store.object_store_directory = Some(root.join("archive"));
+        let runtime = EmbeddedTelemetryRuntime::open(config.with_memory_profile(profile, 64 << 20))
+            .expect("open");
+        runtime.mark_ready().expect("ready");
+        runtime
+    };
+    let write = |db: &EmbeddedTelemetryRuntime, body: &'static str, indexed| {
+        db.append_log_events(
+            "demo",
+            vec![OtlpLogEvent {
+                message: Arc::from(body),
+                timestamp_unix_nanos: nonce as u64 + u64::from(body != "first"),
+                ..Default::default()
+            }],
+            indexed,
+        )
+    };
+    let read = |db: &EmbeddedTelemetryRuntime| {
+        db.query_native(&NativeQuery {
+            tenant: "demo".into(),
+            labels: BTreeMap::new(),
+            terms: vec![],
+            start_timestamp_unix_nanos: None,
+            end_timestamp_unix_nanos: None,
+            limit: 4,
+            direction: NativeQueryDirection::OldestFirst,
+        })
+        .expect("query")
+        .into_iter()
+        .map(|entry| entry.line.to_string())
+        .collect::<Vec<_>>()
+    };
+    {
+        let original = open("source", EmbeddedMemoryProfile::Writer);
+        assert!(!original.is_read_only());
+        let ack = write(&original, "first", true).expect("initial write");
+        assert_eq!(ack.partitions[0].first_offset, 0);
+        original.drain().expect("publish");
+    }
+    for profile in [
+        EmbeddedMemoryProfile::Writer,
+        EmbeddedMemoryProfile::Reader,
+        EmbeddedMemoryProfile::Balanced,
+    ] {
+        let detached = open("empty", profile);
+        assert!(detached.is_read_only());
+        assert_eq!(read(&detached), ["first"]);
+        assert!(detached.compact_retention().is_err());
+        let rollups = root.join("empty/lifetime-metric-rollups-v1.msgpack");
+        assert!(!rollups.exists());
+        assert!(
+            detached
+                .query_lifetime_metric_rollups("demo", None)
+                .expect("local rollups")
+                .is_empty()
+        );
+        assert!(!rollups.exists());
+        #[cfg(feature = "fast-telemetry")]
+        let detached = {
+            let detached = Arc::new(detached);
+            let metrics =
+                ::fast_telemetry::Runtime::new(::fast_telemetry::RuntimeConfig::default());
+            let result = crate::FastTelemetryExporter::new(
+                metrics,
+                Arc::clone(&detached),
+                crate::FastTelemetryConfig::new("demo", "archive"),
+            );
+            assert!(matches!(result, Err(error) if error.to_string().contains("read-only")));
+            detached
+        };
+        for indexed in [true, false] {
+            let error = write(&detached, "lost", indexed).expect_err("cannot reuse offset 0");
+            assert!(error.to_string().contains("read-only"), "{error}");
+        }
+        detached.drain().expect("close reader");
+    }
+    {
+        let original = open("source", EmbeddedMemoryProfile::Reader);
+        assert!(!original.is_read_only());
+        let ack = write(&original, "second", false).expect("resume");
+        assert_eq!(ack.partitions[0].first_offset, 1);
+        original.drain().expect("publish");
+    }
+    {
+        let observer = open("observer", EmbeddedMemoryProfile::Reader);
+        assert_eq!(read(&observer), ["first", "second"]);
+        observer.drain().expect("close reader");
+    }
+    std::fs::remove_dir_all(root).expect("cleanup");
+}

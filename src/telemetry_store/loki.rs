@@ -116,6 +116,7 @@ impl LokiStore for DurableTelemetryStore {
     }
 
     fn push(&self, tenant: &str, entries: Vec<LokiEntry>) -> Result<(), LokiApiError> {
+        self.require_writable_source()?;
         if entries.is_empty() {
             return Ok(());
         }
@@ -1241,6 +1242,10 @@ impl LokiStore for DurableTelemetryStore {
     }
 
     fn flush(&self, timeout: Duration) -> Result<(), LokiApiError> {
+        if self.is_read_only() {
+            // No admitted writes. Closing a reader must not publish or reclaim.
+            return Ok(());
+        }
         self.engine.sync().map_err(engine_error)?;
         let deadline = Instant::now()
             .checked_add(timeout)
@@ -1310,6 +1315,7 @@ impl LokiStore for DurableTelemetryStore {
         query: String,
         created_at: i64,
     ) -> Result<String, LokiApiError> {
+        self.require_writable_source()?;
         self.deletes
             .create(tenant, start_time, end_time, query, created_at)
     }
@@ -1319,6 +1325,7 @@ impl LokiStore for DurableTelemetryStore {
     }
 
     fn cancel_delete(&self, tenant: &str, request_id: &str) -> Result<bool, LokiApiError> {
+        self.require_writable_source()?;
         self.deletes.cancel(tenant, request_id)
     }
 }

@@ -1,6 +1,105 @@
 use super::*;
+use shard_stream_engine::{DurableAppendSinkFactory, PartitionWatermarks};
+
+#[derive(Debug, PartialEq, Eq)]
+enum SourcePosition {
+    Aligned,
+    Replay,
+    Detached,
+}
+
+// One placement can contain many records. The standalone sequencer reserves
+// one batch ID per placement, so both cursors must agree independently.
+fn source_position(
+    checkpoint: DurableSinkCheckpoint,
+    watermarks: PartitionWatermarks,
+    next_batch: u128,
+) -> SourcePosition {
+    let end = watermarks.allocated_end;
+    let offset = checkpoint.next_offset;
+    let placement = u128::from(checkpoint.next_placement_sequence.get());
+    if end != watermarks.contiguous_log_end
+        || end != watermarks.last_stable_offset
+        || offset < watermarks.log_start
+        || offset > end
+        || placement > next_batch
+    {
+        return SourcePosition::Detached;
+    }
+    match (end.get() - offset.get(), next_batch - placement) {
+        (0, 0) => SourcePosition::Aligned,
+        (rows, batches) if batches > 0 && batches <= u128::from(rows) => SourcePosition::Replay,
+        _ => SourcePosition::Detached,
+    }
+}
+
+fn resume_local_source(
+    engine: &StreamEngine,
+    factory: &TelemetrySinkFactory,
+    partition_count: u32,
+) -> Result<bool, LokiApiError> {
+    let position = |checkpoint: DurableSinkCheckpoint| {
+        let tp = checkpoint.topic_partition;
+        Ok::<_, LokiApiError>(source_position(
+            checkpoint,
+            engine.watermarks(tp).map_err(engine_error)?,
+            engine.replica_next_batch(tp).map_err(engine_error)?.get(),
+        ))
+    };
+    let recovered = engine.recovered_partition_sources();
+    let mut aligned = 0;
+    // A cold reader may have no recovered WAL partitions at all. Inspect the
+    // already loaded sink checkpoints before replaying any local partition.
+    for tp in configured_partitions(partition_count) {
+        let Some(checkpoint) = factory.load_checkpoint(tp).map_err(engine_error)? else {
+            continue;
+        };
+        let has_source = recovered.binary_search(&tp).is_ok();
+        match position(checkpoint)? {
+            SourcePosition::Aligned => aligned += usize::from(has_source),
+            SourcePosition::Replay if has_source => {}
+            _ => return Ok(false),
+        }
+    }
+    // Blocking replay validates the first retained batch and applies the tail.
+    // A source with no previous checkpoint must also be caught up before use.
+    engine
+        .resume_durable_sink(recovered)
+        .map_err(engine_error)?;
+    // A fully drained restart has no replay work. Avoid a second coordinator
+    // round trip per recovered partition when all cursors already matched.
+    if aligned == recovered.len() {
+        return Ok(true);
+    }
+    for &tp in recovered {
+        let checkpoint = factory
+            .load_checkpoint(tp)
+            .map_err(engine_error)?
+            .unwrap_or_else(|| DurableSinkCheckpoint::initial(tp));
+        if position(checkpoint)? != SourcePosition::Aligned {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 impl DurableTelemetryStore {
+    /// True when the local source cannot safely continue the recovered catalog.
+    /// Host-attached engines have their own admission policy.
+    #[must_use]
+    pub const fn is_read_only(&self) -> bool {
+        self.detached_source
+    }
+
+    pub(crate) fn require_writable_source(&self) -> Result<(), LokiApiError> {
+        if self.detached_source {
+            return Err(LokiApiError::configuration(
+                "telemetry archive is read-only: restore the matching local source directory and reopen, or use a new empty archive",
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns background S3 publisher usage, or None for a local-only store.
     #[must_use]
     pub fn publication_stats(&self) -> Option<crate::PublicationStats> {
@@ -378,7 +477,7 @@ impl DurableTelemetryStore {
                 None,
                 None,
                 None,
-                Some(DurableSinkConfig::new(factory).with_options(sink_options)),
+                Some(DurableSinkConfig::new(factory.clone()).with_options(sink_options)),
             )
             .map_err(engine_error)?,
         );
@@ -409,15 +508,14 @@ impl DurableTelemetryStore {
             .map_err(|error| LokiApiError::internal(error.to_string()))?;
         // Recovering a duplicate-only tail can fill the index journal. Its
         // checkpoint-only publication requires the source ownership proof above.
-        engine
-            .resume_durable_sink(engine.recovered_partition_sources())
-            .map_err(engine_error)?;
+        let detached_source = !resume_local_source(&engine, &factory, config.tenant_partitions)?;
         Ok(Self {
             _data_directory_lease: data_directory_lease,
             engine: engine.into(),
             service,
             append_durability: Durability::Leader,
             append_gate: None,
+            detached_source,
             tenant_partitions: config.tenant_partitions,
             physical_shard_count: Some(config.shard_count),
             telemetry_router,
@@ -558,6 +656,7 @@ impl DurableTelemetryStore {
             service,
             append_durability: append_durability.into(),
             append_gate,
+            detached_source: false,
             tenant_partitions,
             physical_shard_count: None,
             telemetry_router: crate::TelemetryRouter::new(logical_partitions),
@@ -597,6 +696,7 @@ impl DurableTelemetryStore {
         tenant: &str,
         requests: Vec<DeleteRequest>,
     ) -> Result<(), LokiApiError> {
+        self.require_writable_source()?;
         self.deletes.replace_tenant(tenant, requests)
     }
 
@@ -697,4 +797,35 @@ impl DurableTelemetryStore {
         })?;
         self.standalone_owner_shard(partition)
     }
+}
+
+#[test]
+fn source_position_requires_both_cursors_and_a_complete_local_prefix() {
+    use SourcePosition::{Aligned, Detached, Replay};
+
+    let checkpoint = DurableSinkCheckpoint {
+        topic_partition: TopicPartition::new(LOKI_TOPIC_ID, LogicalPartitionId::new(0)),
+        next_placement_sequence: PlacementSequence::new(2),
+        next_offset: LogicalOffset::new(9),
+    };
+    let at = |end| PartitionWatermarks {
+        log_start: LogicalOffset::new(0),
+        allocated_end: LogicalOffset::new(end),
+        contiguous_log_end: LogicalOffset::new(end),
+        replicated_high_watermark: LogicalOffset::new(end),
+        last_stable_offset: LogicalOffset::new(end),
+    };
+    assert_eq!(source_position(checkpoint, at(9), 2), Aligned);
+    assert_eq!(source_position(checkpoint, at(9), 1), Detached);
+    assert_eq!(source_position(checkpoint, at(9), 3), Detached);
+    assert_eq!(source_position(checkpoint, at(8), 2), Detached);
+    assert_eq!(source_position(checkpoint, at(10), 2), Detached);
+    assert_eq!(source_position(checkpoint, at(10), 4), Detached);
+    assert_eq!(source_position(checkpoint, at(12), 3), Replay);
+    let mut unstable = at(12);
+    unstable.last_stable_offset = LogicalOffset::new(9);
+    assert_eq!(source_position(checkpoint, unstable, 3), Detached);
+    let mut truncated = at(12);
+    truncated.log_start = LogicalOffset::new(10);
+    assert_eq!(source_position(checkpoint, truncated, 3), Detached);
 }

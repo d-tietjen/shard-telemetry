@@ -2173,3 +2173,96 @@ fn durable_analytics_ordered_scan_with_resource_filter_ranks_across_partitions()
     drop(store);
     fs::remove_dir_all(directory).expect("cleanup");
 }
+
+#[test]
+fn stale_archive_source_refuses_mixed_batches_and_cached_receipts_before_allocation() {
+    let now = unix_nanos_now();
+    let root = std::env::temp_dir().join(format!("stale-source-{}-{now}", std::process::id()));
+    let open = |local: &str, archive: &str| {
+        let mut config = crate::EmbeddedTelemetryConfig::bounded_local(
+            root.join(local),
+            Duration::from_secs(600),
+        )
+        .store;
+        config.tenant_partitions = 2;
+        config.object_store_directory = Some(root.join(archive));
+        DurableTelemetryStore::open(config).expect("open store")
+    };
+    let partition = |id| TopicPartition::new(LOKI_TOPIC_ID, LogicalPartitionId::new(id));
+    let append = |id, timestamp, line: &'static str| crate::NativePartitionAppend {
+        topic_partition: partition(id),
+        envelope: crate::prepare_log_envelope(
+            "demo",
+            &[crate::OtlpLogEvent {
+                message: Arc::from(line),
+                timestamp_unix_nanos: timestamp,
+                ..Default::default()
+            }],
+        )
+        .expect("log envelope"),
+        transient_context: None,
+    };
+    let first = crate::NativeTelemetryBatch {
+        partitions: vec![append(1, now, "first")],
+    };
+    let mixed = crate::NativeTelemetryBatch {
+        partitions: vec![append(0, now + 1, "other"), append(1, now + 2, "second")],
+    };
+    // Keep a source at the first commit while the original advances.
+    for (local, archive) in [("old", "snapshot"), ("current", "archive")] {
+        let store = open(local, archive);
+        store
+            .append_telemetry_batch_with_retry_id(&first, true, 17)
+            .expect("first");
+        if local == "current" {
+            let second = crate::NativeTelemetryBatch {
+                partitions: vec![mixed.partitions[1].clone()],
+            };
+            store.append_telemetry_batch(&second, true).expect("second");
+        }
+        store.flush(Duration::from_secs(30)).expect("publish");
+    }
+    {
+        let stale = open("old", "archive");
+        assert!(stale.is_read_only());
+        let cursors = || {
+            [0, 1].map(|id| {
+                let tp = partition(id);
+                (
+                    stale
+                        .engine
+                        .watermarks(tp)
+                        .expect("watermarks")
+                        .allocated_end
+                        .get(),
+                    stale.engine.replica_next_batch(tp).expect("batch").get(),
+                )
+            })
+        };
+        assert_eq!(cursors(), [(0, 0), (1, 1)]);
+        for indexed in [false, true] {
+            let mixed_error = stale
+                .append_telemetry_batch(&mixed, indexed)
+                .expect_err("whole batch");
+            let retry_error = stale
+                .append_telemetry_batch_with_retry_id(&first, indexed, 17)
+                .expect_err("cached receipt");
+            for error in [mixed_error, retry_error] {
+                assert!(error.to_string().contains("read-only"), "{error}");
+            }
+            assert_eq!(cursors(), [(0, 0), (1, 1)]);
+        }
+        assert!(stale.compact_retention().is_err());
+        assert!(stale.checkpoint_lifetime_rollups().is_err());
+        stale.flush(Duration::from_secs(30)).expect("close reader");
+    }
+    {
+        let observer = open("observer", "archive");
+        let entries = observer.entries("demo").expect("cold read");
+        assert_eq!(
+            entries.iter().map(|e| e.line.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+    }
+    fs::remove_dir_all(root).expect("cleanup");
+}

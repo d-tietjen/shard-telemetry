@@ -328,6 +328,33 @@ Give each writer its own S3 catalog prefix. A group becomes authoritative
 when the writer confirms its catalog selection. Cache fills never trigger a
 remote read or change the outcome of that commit.
 
+### Resuming an archived writer
+
+Keep the writer's local data directory and its archive together. Stop the old
+writer before restarting with the same directory, prefix and partition layout.
+Opening a store compares the local next offset and batch number with the selected
+checkpoints for logs, spans and metrics. A valid local tail replays before the
+store accepts new data. These checks use recovered metadata and add no S3
+requests to ingestion.
+
+Call `runtime.is_read_only()` after opening and before attaching exporters.
+If even one partition is ahead of the local source, the entire store opens for
+queries only. You can mark it ready, query published records and drain it.
+Appends, Fast Telemetry exporter creation and retention maintenance return a
+recovery error. Lifetime rollup queries use only the saved local summary, which
+can be older than the archive or empty. This applies to all memory profiles. The Reader profile can
+still write when the original source is intact. The standalone server also
+keeps detached readers available with retention enabled. Queries respect the
+time window while scheduled flush and physical retention tasks stay off.
+
+Restore the matching local directory and reopen to resume writes. If it is
+lost, keep the old archive for reads and start a separate writer with a new
+directory and unused prefix. Never reuse an unrelated directory with matching
+offsets. These counters cannot identify the original writer or coordinate
+multiple writers on one prefix.
+
+### Cache warming and local rollups
+
 The Writer memory profile skips optional SSD warming. Reader and Balanced
 profiles can reuse the encoded page, manifest and verified local staging
 files when space and uploader time permit. A queued export takes precedence.
