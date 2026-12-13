@@ -38,6 +38,26 @@ impl LogStripe {
         Ok(sealed)
     }
 
+    /// Journal replay can rebuild an entire suffix before the first live seal.
+    /// Account for those earlier appends before decoding the next frame.
+    pub(crate) fn log_pack_admission(
+        &self,
+        partition: TopicPartition,
+    ) -> (Option<ObjectTierConfig>, usize) {
+        let Some(tier) = self
+            .tier
+            .as_ref()
+            .filter(|tier| tier.config.log_pack_work_bytes.is_some())
+        else {
+            return (None, 0);
+        };
+        let pending = self
+            .indexed_frame_partitions
+            .get(&partition)
+            .map_or(0, |resident| resident.pending_work);
+        (Some(tier.config), pending)
+    }
+
     pub(crate) fn next_log_seal(&self) -> Option<(std::time::Instant, TopicPartition)> {
         self.tier.as_ref()?.deadlines.first().copied()
     }

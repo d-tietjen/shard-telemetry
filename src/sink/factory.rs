@@ -468,6 +468,7 @@ impl DurableAppendSinkFactory for TelemetrySinkFactory {
                         self.config.native_resident.map(|r| r.append_work),
                         self.config.object_tier.as_ref().map(|tier| tier.tier),
                         envelope.tenant.len(),
+                        0,
                     )
                 } else {
                     validate_ingest_pack(envelope.payload, envelope.item_count)

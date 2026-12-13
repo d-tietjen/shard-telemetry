@@ -121,6 +121,9 @@ An append that cannot fit by itself fails before the WAL write. Profiled
 stores also reserve half of each partition's log work allowance for incoming
 data. The charge covers encoded bytes, structural data, index work and
 descriptors. The other half triggers publication as it fills.
+If the unpublished recovery journal exceeds a newly reduced work limit,
+opening the store fails before decoding the next frame. Reopen with the
+previous allowance and drain the store before reducing the limit.
 
 `ObjectTierConfig::log_seal_interval` defaults to 30 seconds. The first pending
 append sets a deadline. Later traffic cannot extend it. The owner checks

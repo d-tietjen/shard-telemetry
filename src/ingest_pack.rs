@@ -347,15 +347,7 @@ pub(crate) fn validate_ingest_pack(
     payload: &[u8],
     expected_record_count: u32,
 ) -> TelemetryResult<()> {
-    validate_ingest_pack_with_work_limits(payload, expected_record_count, None)
-}
-
-pub(crate) fn validate_ingest_pack_with_work_limits(
-    payload: &[u8],
-    expected_record_count: u32,
-    limits: Option<crate::NativeQueryWorkLimits>,
-) -> TelemetryResult<()> {
-    validate_publishable_ingest_pack(payload, expected_record_count, limits, None, 0)
+    validate_publishable_ingest_pack(payload, expected_record_count, None, None, 0, 0)
 }
 
 /// Declared charge for the input, the decoded index, seal scratch and
@@ -387,6 +379,7 @@ pub(crate) fn validate_publishable_ingest_pack(
     limits: Option<crate::NativeQueryWorkLimits>,
     tier: Option<crate::ObjectTierConfig>,
     tenant_bytes: usize,
+    pending_work: usize,
 ) -> TelemetryResult<()> {
     if let Some(limits) = limits {
         limits.encoded(payload.len())?;
@@ -412,17 +405,18 @@ pub(crate) fn validate_publishable_ingest_pack(
         }
         validate_group(&group)?;
     }
-    if let Some(cap) = tier.and_then(|tier| tier.log_pack_work_bytes)
-        && log_append_work(
+    if let Some(cap) = tier.and_then(|tier| tier.log_pack_work_bytes) {
+        let work = log_append_work(
             tenant_bytes,
             cursor.group_count,
             compressed,
             structural_bytes,
-        ) > cap / 2
-    {
-        return Err(TelemetryError::InvalidConfig(
-            "log append exceeds the reserved pack work allowance",
-        ));
+        );
+        if work > cap / 2 || work > cap.saturating_sub(pending_work) {
+            return Err(TelemetryError::InvalidConfig(
+                "pending appends exceed the log pack work allowance",
+            ));
+        }
     }
     cursor.finish()
 }

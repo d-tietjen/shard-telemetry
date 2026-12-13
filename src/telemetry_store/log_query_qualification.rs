@@ -1066,3 +1066,59 @@ fn seal_log_pack_work_pressure_is_reusable_across_fill_and_drain_cycles() {
     drop(store);
     fs::remove_dir_all(config.store.data_directory).expect("cleanup");
 }
+
+#[test]
+fn seal_log_pack_journal_replay_checks_cumulative_work_before_decoding() {
+    let mut config = fixture("log-recovery-work");
+    config.store.recovery_journal = true;
+    config.object_tier.target_group_payload_bytes = 1024 * 1024;
+    let store = open(&config);
+    let time = now() - 100;
+    for i in 0..32 {
+        let ack = store
+            .append_log_events(
+                "recover",
+                vec![OtlpLogEvent {
+                    timestamp_unix_nanos: time + i,
+                    message: Arc::from("short"),
+                    ..OtlpLogEvent::default()
+                }],
+                true,
+            )
+            .expect("journal append");
+        assert_eq!(ack.partitions[0].first_offset, i);
+    }
+    assert_eq!(store.reclaim_source_packs().expect("no publication"), 0);
+    drop(store);
+
+    let mut small = config.object_tier;
+    small.log_pack_work_bytes = Some(16 * 1024);
+    let result = DurableTelemetryStore::open_with_object_tier_config_and_local_limits(
+        config.store.clone(),
+        small,
+        config.local_limits.clone(),
+    );
+    let error = result.err().expect("unpublished journal exceeds new head");
+    assert!(error.to_string().contains("log pack work"), "{error}");
+
+    // A refused recovery must leave the full acknowledged suffix intact.
+    let store = open(&config);
+    store
+        .flush(Duration::from_secs(10))
+        .expect("publish replay");
+    let mut request = AnalyticsScanRequest::new("recover");
+    request.columns = vec![crate::AnalyticsColumn::Offset];
+    let mut next = 0;
+    store
+        .scan_analytics(&request, &mut |rows| {
+            for row in rows {
+                assert_eq!(row.offset, next);
+                next += 1;
+            }
+            Ok(())
+        })
+        .expect("exact read");
+    assert_eq!(next, 32);
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
