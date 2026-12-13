@@ -304,12 +304,12 @@ pub(crate) fn decode_tier_ingest_group(
     decode_tier_ingest_group_with_work_limits(encoded, blocks, None)
 }
 
-/// Checks control expansion and per-frame rows before parsing a bounded query index.
-pub(crate) fn decode_tier_ingest_group_with_work_limits(
+// Shared admission for bulk decoding and incremental reads over a small
+// verified index. Check the declared size before allocating the output.
+fn decode_index_bytes(
     encoded: &[u8],
-    blocks: &[TierBlockEntry],
     work: Option<crate::NativeQueryWorkLimits>,
-) -> TelemetryResult<Vec<DecodedTierIngestAppend>> {
+) -> TelemetryResult<(Vec<u8>, bool)> {
     let packed = encoded.starts_with(PACK_INDEX_MAGIC);
     if encoded.len() < QUERY_INDEX_HEADER_BYTES
         || !(packed || encoded.starts_with(QUERY_INDEX_MAGIC))
@@ -342,6 +342,17 @@ pub(crate) fn decode_tier_ingest_group_with_work_limits(
             "ingest query-index decoded length changed".into(),
         ));
     }
+    Ok((raw, packed))
+}
+
+/// Checks control expansion and per-frame rows before parsing a bounded query index.
+pub(crate) fn decode_tier_ingest_group_with_work_limits(
+    encoded: &[u8],
+    blocks: &[TierBlockEntry],
+    work: Option<crate::NativeQueryWorkLimits>,
+) -> TelemetryResult<Vec<DecodedTierIngestAppend>> {
+    let (raw, packed) = decode_index_bytes(encoded, work)?;
+    let uncompressed_bytes = raw.len();
     let mut cursor = 0usize;
     let dictionary = if packed {
         let bytes = read_bytes(&raw, &mut cursor)?;

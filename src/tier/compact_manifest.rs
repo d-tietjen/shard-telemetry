@@ -101,6 +101,40 @@ fn prefix(entry: &CatalogGroupEntry) -> TelemetryResult<&str> {
     Ok(path)
 }
 
+// Carry the exact catalog selection and decoded allowance with a parsed hit.
+// A cache may be shared by readers with different control and payload limits.
+#[derive(Clone, Debug)]
+pub(super) struct Binding {
+    pub(super) entry: CatalogGroupEntry,
+    work: usize,
+}
+
+impl Binding {
+    pub(super) fn checked(entry: &CatalogGroupEntry, bytes: &[u8]) -> TelemetryResult<Self> {
+        let shape = Input::new(bytes, entry.manifest_bytes).shape(entry)?;
+        Ok(Self {
+            entry: entry.clone(),
+            work: shape.work(prefix(entry)?.len(), true),
+        })
+    }
+    pub(super) fn matches<S>(
+        &self,
+        entry: &CatalogGroupEntry,
+        tier: &TelemetryObjectTier<S>,
+        manifest: &TierGroupManifest,
+    ) -> bool {
+        self.entry == *entry
+            && self.work as u64 <= tier.config.max_control_object_bytes
+            && manifest.shard_id == tier.shard_id.get()
+            && manifest.partition_id == tier.partition.partition_id.get()
+            && manifest.topic_id.parse::<u128>().ok() == Some(tier.partition.topic_id.get())
+            && manifest.blocks.len() <= tier.config.max_blocks_per_group
+            && manifest
+                .artifact(TierArtifactKind::PayloadPack)
+                .is_some_and(|p| p.bytes <= tier.config.max_group_payload_bytes)
+    }
+}
+
 /// Recovery only needs the metric index binding and one descriptor at a time.
 pub(super) fn recovery_scratch(entry: &CatalogGroupEntry, bytes: &[u8]) -> TelemetryResult<usize> {
     if !compact(entry) {

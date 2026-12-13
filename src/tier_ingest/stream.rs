@@ -21,13 +21,18 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
 type ZstdInput<R> = Chain<Cursor<[u8; ZSTD_PREFIX_BYTES]>, Take<R>>;
 
+enum Source<R: BufRead> {
+    Stream(zstd::stream::read::Decoder<'static, ZstdInput<R>>),
+    Decoded(Cursor<Vec<u8>>),
+}
+
 /// A reusable pull reader driven by the manifest's ordered block stream.
 ///
 /// The input reader owns its range buffer and object verification. The codec
 /// only reads the declared encoded extent and retains one append header and
 /// one decoded index at a time. Discard the reader after the first error.
 pub(crate) struct TierIngestIndexReader<R: BufRead> {
-    decoder: zstd::stream::read::Decoder<'static, ZstdInput<R>>,
+    decoder: Source<R>,
     dictionary: Option<Arc<Templates>>,
     decoder_bytes: usize,
     work: NativeQueryWorkLimits,
@@ -128,6 +133,22 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         decoder
             .window_log_max(window_log)
             .map_err(|error| stream_error("set zstd window", error))?;
+        Self::start(
+            Source::Stream(decoder),
+            decoder_bytes,
+            decoded_bytes,
+            &magic == PACK_INDEX_MAGIC,
+            work,
+        )
+    }
+
+    fn start(
+        decoder: Source<R>,
+        decoder_bytes: usize,
+        decoded_bytes: usize,
+        packed: bool,
+        work: NativeQueryWorkLimits,
+    ) -> TelemetryResult<Self> {
         let mut reader = Self {
             decoder,
             decoder_bytes,
@@ -140,7 +161,7 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             next_payload_offset: 0,
             failed: false,
         };
-        if &magic == PACK_INDEX_MAGIC {
+        if packed {
             let length = reader.read_u32()? as usize;
             reader.decoder_bytes += Templates::charge(length)?;
             work.control(reader.decoder_bytes as u64)?;
@@ -229,9 +250,26 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             record_count,
             Some(self.work),
         )?;
-        self.check_frame_bytes(append.tenant.len(), index_bytes, rows)?;
-        let index = self.read_field(index_bytes)?;
-        let index = decode_embedded_frame_index_section(&index, rows)?;
+        let index = if let Source::Decoded(cursor) = &mut self.decoder {
+            // Reuse the already admitted image. No window or second field copy
+            // is required to decode the embedded index from a borrowed slice.
+            let at = cursor.position() as usize;
+            let end = at
+                .checked_add(index_bytes)
+                .ok_or_else(|| corrupt("index length overflows"))?;
+            let bytes = cursor
+                .get_ref()
+                .get(at..end)
+                .ok_or_else(|| corrupt("index extends beyond decoded extent"))?;
+            let index = decode_embedded_frame_index_section(bytes, rows)?;
+            cursor.set_position(end as u64);
+            self.decoded_remaining -= index_bytes;
+            index
+        } else {
+            self.check_frame_bytes(append.tenant.len(), index_bytes, rows)?;
+            let index = self.read_field(index_bytes)?;
+            decode_embedded_frame_index_section(&index, rows)?
+        };
 
         self.previous_block_id = Some(frame_id);
         self.next_payload_offset = next_payload_offset;
@@ -265,7 +303,7 @@ impl<R: BufRead> TierIngestIndexReader<R> {
     }
 
     /// Checks that both streams finished at their exact declared boundaries.
-    pub(crate) fn finish(mut self) -> TelemetryResult<()> {
+    pub(crate) fn finish(self) -> TelemetryResult<()> {
         if self.failed
             || self.appends_remaining != 0
             || self
@@ -280,13 +318,15 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         }
         // zstd may return the last decoded byte before examining the frame
         // checksum. Read to its actual end without allocating another buffer.
+        let Source::Stream(mut decoder) = self.decoder else {
+            return Ok(());
+        };
         let mut extra = [0; 1];
-        if self
-            .decoder
+        if decoder
             .read(&mut extra)
             .map_err(|error| stream_error("finish zstd stream", error))?
             != 0
-            || self.decoder.into_inner().into_inner().1.limit() != 0
+            || decoder.into_inner().into_inner().1.limit() != 0
         {
             return Err(corrupt(
                 "zstd stream has trailing bytes or a different decoded length",
@@ -301,8 +341,10 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             return Err(corrupt("manifest has more blocks than the index"));
         }
         let tenant_bytes = self.read_u32()? as usize;
-        self.work
-            .control(self.decoder_bytes.saturating_add(tenant_bytes) as u64)?;
+        if matches!(self.decoder, Source::Stream(_)) {
+            self.work
+                .control(self.decoder_bytes.saturating_add(tenant_bytes) as u64)?;
+        }
         let tenant = String::from_utf8(self.read_field(tenant_bytes)?)
             .map_err(|_| corrupt("append tenant is not UTF-8"))?;
         let first_offset = LogicalOffset::new(self.read_u64()?);
@@ -393,11 +435,36 @@ impl<R: BufRead> TierIngestIndexReader<R> {
 
     fn read_exact(&mut self, bytes: &mut [u8]) -> TelemetryResult<()> {
         self.require_decoded_bytes(bytes.len())?;
-        self.decoder
-            .read_exact(bytes)
-            .map_err(|error| stream_error("decode zstd stream", error))?;
+        match &mut self.decoder {
+            Source::Stream(stream) => stream.read_exact(bytes),
+            Source::Decoded(cursor) => cursor.read_exact(bytes),
+        }
+        .map_err(|error| stream_error("decode query index", error))?;
         self.decoded_remaining -= bytes.len();
         Ok(())
+    }
+}
+
+impl<'a> TierIngestIndexReader<&'a [u8]> {
+    /// Keep the original admission contract for an index that fits in memory.
+    /// Large histories may opt into the window-bounded streaming path while
+    /// reusing the same verified bytes, without a second object-store request.
+    pub(crate) fn cached(
+        encoded: &'a [u8],
+        work: NativeQueryWorkLimits,
+        allow_stream: bool,
+    ) -> TelemetryResult<Self> {
+        let open = || {
+            let (raw, packed) = decode_index_bytes(encoded, Some(work))?;
+            let len = raw.len();
+            TierIngestIndexReader::start(Source::Decoded(Cursor::new(raw)), len, len, packed, work)
+        };
+        match open() {
+            Err(TelemetryError::InvalidQuery(_)) if allow_stream => {
+                TierIngestIndexReader::open(encoded, encoded.len() as u64, work)
+            }
+            result => result,
+        }
     }
 }
 

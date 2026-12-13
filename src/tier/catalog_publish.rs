@@ -74,29 +74,6 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             self.config.max_blocks_per_group,
             self.config.max_group_payload_bytes,
         )?;
-        let compact = if self.legacy_manifest_writes {
-            None
-        } else {
-            compact_manifest::encode(&manifest, &path, self.config.max_control_object_bytes)?
-        };
-        let (manifest_bytes, extension) = match compact {
-            Some(bytes) => (bytes, "bin"),
-            None => (encode_json(&manifest, "group manifest")?, "json"),
-        };
-        ensure_control_size(
-            manifest_bytes.len(),
-            self.config.max_control_object_bytes,
-            "group manifest",
-        )?;
-        let manifest_checksum = checksum_bytes(&manifest_bytes);
-        let manifest_key = format!("{path}/manifest-{manifest_checksum}.{extension}");
-        let manifest_metadata = ObjectMetadata {
-            bytes: u64::try_from(manifest_bytes.len()).unwrap_or(u64::MAX),
-            version_token: String::new(),
-            content_digest: manifest_checksum,
-        };
-        let entry = CatalogGroupEntry::from_manifest(&manifest, manifest_key, &manifest_metadata)?;
-
         let last_page = self
             .root
             .pages
@@ -140,6 +117,31 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 "new group overlaps the durable checkpoint-only prefix".into(),
             ));
         }
+
+        // Retries bind the selected object, including during a rolling upgrade.
+        // Only a new group needs to fit the writer's current encoding.
+        let compact = if self.legacy_manifest_writes {
+            None
+        } else {
+            compact_manifest::encode(&manifest, &path, self.config.max_control_object_bytes)?
+        };
+        let (manifest_bytes, extension) = match compact {
+            Some(bytes) => (bytes, "bin"),
+            None => (encode_json(&manifest, "group manifest")?, "json"),
+        };
+        ensure_control_size(
+            manifest_bytes.len(),
+            self.config.max_control_object_bytes,
+            "group manifest",
+        )?;
+        let manifest_checksum = checksum_bytes(&manifest_bytes);
+        let manifest_key = format!("{path}/manifest-{manifest_checksum}.{extension}");
+        let manifest_metadata = ObjectMetadata {
+            bytes: u64::try_from(manifest_bytes.len()).unwrap_or(u64::MAX),
+            version_token: String::new(),
+            content_digest: manifest_checksum,
+        };
+        let entry = CatalogGroupEntry::from_manifest(&manifest, manifest_key, &manifest_metadata)?;
 
         let (page, page_bytes, replace_last) = self.prepare_catalog_page(last_page, &entry)?;
         let page_checksum = checksum_bytes(&page_bytes);

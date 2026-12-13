@@ -133,7 +133,7 @@ fn maximum_control_file_bytes(directory: &Path) -> usize {
                 maximum_control_file_bytes(&path)
             } else if path
                 .extension()
-                .is_some_and(|extension| extension == "json")
+                .is_some_and(|extension| extension == "json" || extension == "bin")
             {
                 usize::try_from(entry.metadata().expect("actual control size").len())
                     .expect("control size")

@@ -396,19 +396,34 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         cache: &SsdObjectCache,
     ) -> TelemetryResult<Arc<TierGroupManifest>> {
         entry.validate()?;
+        if entry.manifest_bytes > self.config.max_control_object_bytes {
+            return Err(TelemetryError::InvalidQuery(
+                "manifest exceeds tier control allowance".into(),
+            ));
+        }
         if entry.manifest_bytes > cache.max_read_bytes() {
             return self.load_group(entry).map(Arc::new);
         }
-        if let Some(manifest) = cache.parsed_manifest_hit(&entry.manifest_key)? {
+        if let Some(manifest) = cache.parsed_manifest_hit(entry, self)? {
             return Ok(manifest);
         }
         let bytes = self.manifest_range(entry, cache)?;
         let manifest = Arc::new(self.decode_group(entry, bytes.local()?)?);
-        cache.admit_parsed_control(
-            entry.manifest_key.clone(),
-            ParsedControlObject::GroupManifest(Arc::clone(&manifest)),
-            entry.manifest_bytes,
-        )?;
+        if cache.config.parsed_memory_bytes > 0 {
+            let binding = if compact_manifest::compact(entry) {
+                Some(Box::new(compact_manifest::Binding::checked(
+                    entry,
+                    bytes.local()?,
+                )?))
+            } else {
+                None
+            };
+            cache.admit_parsed_control(
+                entry.manifest_key.clone(),
+                ParsedControlObject::GroupManifest(Arc::clone(&manifest), binding),
+                entry.manifest_bytes,
+            )?;
+        }
         Ok(manifest)
     }
 

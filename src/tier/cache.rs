@@ -469,9 +469,8 @@ impl SsdObjectCache {
                     entry.stamp = stamp;
                     Some(Arc::clone(page))
                 }
-                ParsedControlObject::GroupManifest(_) | ParsedControlObject::TierIngestGroup(_) => {
-                    None
-                }
+                ParsedControlObject::GroupManifest(..)
+                | ParsedControlObject::TierIngestGroup(_) => None,
             });
         if page.is_some() {
             state.hits = state.hits.saturating_add(1);
@@ -480,9 +479,10 @@ impl SsdObjectCache {
         Ok(page)
     }
 
-    pub(super) fn parsed_manifest_hit(
+    pub(super) fn parsed_manifest_hit<S>(
         &self,
-        cache_key: &str,
+        group: &CatalogGroupEntry,
+        tier: &TelemetryObjectTier<S>,
     ) -> TelemetryResult<Option<Arc<TierGroupManifest>>> {
         let mut state = self
             .state
@@ -490,18 +490,24 @@ impl SsdObjectCache {
             .map_err(|_| TelemetryError::StorageIo("SSD cache state is poisoned".into()))?;
         state.clock = state.clock.wrapping_add(1);
         let stamp = state.clock;
-        let manifest =
-            state
-                .parsed_entries
-                .get_mut(cache_key)
-                .and_then(|entry| match &entry.object {
-                    ParsedControlObject::GroupManifest(manifest) => {
-                        entry.stamp = stamp;
-                        Some(Arc::clone(manifest))
+        let manifest = state
+            .parsed_entries
+            .get_mut(&group.manifest_key)
+            .and_then(|entry| match &entry.object {
+                ParsedControlObject::GroupManifest(manifest, binding) => {
+                    if binding
+                        .as_ref()
+                        .is_some_and(|b| !b.matches(group, tier, manifest))
+                    {
+                        return None;
                     }
-                    ParsedControlObject::CatalogPage(_)
-                    | ParsedControlObject::TierIngestGroup(_) => None,
-                });
+                    entry.stamp = stamp;
+                    Some(Arc::clone(manifest))
+                }
+                ParsedControlObject::CatalogPage(_) | ParsedControlObject::TierIngestGroup(_) => {
+                    None
+                }
+            });
         if manifest.is_some() {
             state.hits = state.hits.saturating_add(1);
             state.parsed_hits = state.parsed_hits.saturating_add(1);
@@ -528,9 +534,8 @@ impl SsdObjectCache {
                         entry.stamp = stamp;
                         Some(Arc::clone(appends))
                     }
-                    ParsedControlObject::CatalogPage(_) | ParsedControlObject::GroupManifest(_) => {
-                        None
-                    }
+                    ParsedControlObject::CatalogPage(_)
+                    | ParsedControlObject::GroupManifest(..) => None,
                 });
         if appends.is_some() {
             state.hits = state.hits.saturating_add(1);
@@ -571,12 +576,19 @@ impl SsdObjectCache {
             _ => 0,
         };
         let accounted_bytes = match &object {
-            ParsedControlObject::GroupManifest(group) => {
+            ParsedControlObject::GroupManifest(group, binding) => {
                 // The binary wire image can be much smaller than its owned
                 // expansion. Charge the actual capacities of every retained lane.
                 let mut bytes = size_of::<TierGroupManifest>()
                     + 2 * size_of::<usize>()
                     + group.topic_id.capacity();
+                if let Some(binding) = binding {
+                    bytes = bytes.saturating_add(
+                        size_of::<compact_manifest::Binding>()
+                            + binding.entry.manifest_key.capacity()
+                            + binding.entry.manifest_checksum.capacity(),
+                    );
+                }
                 bytes = bytes.saturating_add(
                     group
                         .blocks

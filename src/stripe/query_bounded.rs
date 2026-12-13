@@ -55,7 +55,7 @@ pub(super) fn for_each_admitted_tier_log_frame(
             // frame per descriptor without materializing both whole vectors.
             let encoded =
                 tier.read_artifact_cached(&index, work.max_control_object_bytes as u64, cache)?;
-            let mut reader = TierIngestIndexReader::open(encoded.as_slice(), index.bytes, work)?;
+            let mut reader = TierIngestIndexReader::cached(&encoded, work, deadline.is_some())?;
             layout.visit_blocks(|_, block| {
                 let decoded = reader.read_frame(block)?;
                 let bounds = tier_log_append_bounds(

@@ -283,7 +283,7 @@ fn compact_manifest_recovery_and_cache_charge_expanded_storage_before_growth() {
     );
     assert!(
         cache
-            .parsed_manifest_hit(&entry.manifest_key)
+            .parsed_manifest_hit(&entry, &tier)
             .expect("check")
             .is_none()
     );
@@ -301,4 +301,63 @@ fn compact_manifest_recovery_and_cache_charge_expanded_storage_before_growth() {
             .artifacts,
         manifest.artifacts
     );
+}
+
+#[test]
+fn compact_manifest_retry_is_independent_of_the_new_writers_encoding_limit() {
+    let dir = TestDirectory::new("compact-retry-limit");
+    let mut tier = open(&dir);
+    tier.config.max_control_object_bytes = 64 << 10;
+    let manifest = tier
+        .publish_group(group(&dir, 110, 1))
+        .expect("compact within limit");
+    assert!(
+        encode_json(&manifest, "legacy manifest")
+            .expect("json")
+            .len()
+            > 64 << 10
+    );
+    tier.set_legacy_group_manifest_writes(true);
+    let before = tier.object_store().stats();
+    assert_eq!(
+        tier.publish_group(group(&dir, 110, 1))
+            .expect("already published"),
+        manifest
+    );
+    let after = tier.object_store().stats();
+    assert_eq!(before.put_requests, after.put_requests);
+    assert_eq!(before.compare_and_swaps, after.compare_and_swaps);
+    let mut altered = group(&dir, 110, 1);
+    altered.blocks[80].compression_level = 9;
+    assert!(matches!(
+        tier.publish_group(altered),
+        Err(TelemetryError::CorruptTier(_))
+    ));
+}
+
+#[test]
+fn compact_manifest_cached_hits_obey_current_summary_and_budgets() {
+    let dir = TestDirectory::new("compact-cache");
+    let mut tier = open(&dir);
+    let manifest = tier.publish_group(group(&dir, 192, 8)).expect("publish");
+    let entry = tier.latest_group().expect("catalog").expect("entry");
+    let cache =
+        SsdObjectCache::open(dir.path.join("cache"), SsdCacheConfig::default()).expect("cache");
+    let warm = tier.load_group_cached(&entry, &cache).expect("admit");
+    assert_eq!(*warm, manifest);
+    assert!(Arc::ptr_eq(
+        &warm,
+        &tier.load_group_cached(&entry, &cache).expect("hit")
+    ));
+    let mut changed = entry.clone();
+    changed.max_timestamp_unix_nanos += 10;
+    assert!(tier.load_group_cached(&changed, &cache).is_err());
+    tier.config.max_control_object_bytes = entry.manifest_bytes;
+    assert!(tier.load_group_cached(&entry, &cache).is_err());
+    let empty =
+        SsdObjectCache::open(dir.path.join("empty"), SsdCacheConfig::default()).expect("empty");
+    let before = tier.object_store().stats();
+    tier.config.max_control_object_bytes = entry.manifest_bytes - 1;
+    assert!(tier.load_group_cached(&entry, &empty).is_err());
+    assert_eq!(before, tier.object_store().stats());
 }
