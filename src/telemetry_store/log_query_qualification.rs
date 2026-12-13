@@ -1122,3 +1122,68 @@ fn seal_log_pack_journal_replay_checks_cumulative_work_before_decoding() {
     drop(store);
     fs::remove_dir_all(config.store.data_directory).expect("cleanup");
 }
+
+#[test]
+fn compact_log_groups_preserve_offsets_scope_and_partial_flush() {
+    use crate::AnalyticsColumn::{Message, Offset, Timestamp};
+    let mut config =
+        fixture("compact-logs").with_memory_profile(crate::EmbeddedMemoryProfile::Writer, 64 << 20);
+    config.object_tier.target_group_payload_bytes = 1 << 20;
+    config.object_tier.max_blocks_per_group = 8;
+    let store = open(&config);
+    let base = now() - 1_000_000_000;
+    // Two scopes within one physical pack and one forced tail.
+    for append in 0..9u64 {
+        let scope = Arc::new(crate::ScopeContext {
+            name: Arc::from(if append < 4 { "api" } else { "worker" }),
+            ..crate::ScopeContext::default()
+        });
+        let events = (0..4)
+            .map(|i| {
+                let n = append * 4 + i;
+                OtlpLogEvent {
+                    timestamp_unix_nanos: base + (36 - n),
+                    message: Arc::from(format!("request {n} finished")),
+                    scope: Arc::clone(&scope),
+                    ..OtlpLogEvent::default()
+                }
+            })
+            .collect();
+        let ack = store
+            .append_log_events("small", events, true)
+            .expect("indexed");
+        assert_eq!(ack.partitions[0].first_offset, append * 4);
+    }
+    assert_eq!(store.reclaim_source_packs().expect("prefix only"), 32);
+    store
+        .flush(Duration::from_secs(10))
+        .expect("publish partial tail");
+    drop(store);
+    let store = open(&config);
+    let mut request = AnalyticsScanRequest::new("small");
+    request.columns = vec![Timestamp, Offset, Message];
+    let mut n = 0;
+    crate::stripe::take_scan_counts();
+    store
+        .scan_analytics(&request, &mut |rows| {
+            for row in rows {
+                assert_eq!(row.offset, n);
+                assert_eq!(row.timestamp_unix_nanos as u64, base + 36 - n);
+                assert_eq!(
+                    row.message.as_deref(),
+                    Some(format!("request {n} finished").as_str())
+                );
+                n += 1;
+            }
+            Ok(())
+        })
+        .expect("scan after reopen");
+    let frames = crate::stripe::take_scan_counts().0;
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+    assert_eq!(n, 36);
+    assert_eq!(
+        frames, 3,
+        "one compression frame per compatible run plus the tail"
+    );
+}

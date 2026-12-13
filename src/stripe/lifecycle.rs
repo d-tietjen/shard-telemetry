@@ -147,6 +147,7 @@ impl LogStripe {
         self.next_frame_id = next_frame_id;
         let (control_cache, payload_cache) = caches;
         self.tier = Some(StripeTierState {
+            group_scratch_bytes: 0,
             deadlines: Default::default(),
             tiers,
             spool_directory,

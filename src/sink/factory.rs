@@ -197,6 +197,9 @@ impl TelemetrySinkFactory {
                     )? {
                         merge_recovered_checkpoint(&mut recovered_checkpoints, checkpoint)?;
                     }
+                    if let Some(resident) = config.native_resident {
+                        logs.set_group_scratch_bytes(resident.append_work.max_winner_bytes);
+                    }
                 }
             }
             if let Some(directory) = &config.state_directory {

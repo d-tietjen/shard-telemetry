@@ -214,6 +214,7 @@ struct IndexedFramePartition {
 
 #[derive(Debug)]
 struct StripeTierState {
+    group_scratch_bytes: usize,
     // One entry per nonempty partition. No timer thread or periodic sweep.
     deadlines: std::collections::BTreeSet<(std::time::Instant, TopicPartition)>,
     tiers: HashMap<TopicPartition, TelemetryObjectTier<SharedTelemetryObjectStore>>,

@@ -14,6 +14,14 @@ pub(super) fn append_sizes(tenant: &str, frames: &[IndexedIngestFrame]) -> (u64,
 }
 
 impl LogStripe {
+    /// Publication runs on the same owner after append materialization ends.
+    /// Reuse that allowance without borrowing from concurrent readers.
+    pub(crate) fn set_group_scratch_bytes(&mut self, bytes: usize) {
+        if let Some(tier) = self.tier.as_mut() {
+            tier.group_scratch_bytes = bytes;
+        }
+    }
+
     pub(crate) fn visit_published_checkpoints(
         &self,
         mut visit: impl FnMut(TopicPartition, TierCheckpoint) -> TelemetryResult<()>,
@@ -237,7 +245,12 @@ impl LogStripe {
         ));
         let payload_path = group_directory.join("payload.pack");
         let query_index_path = group_directory.join("query-index.sltqix");
-        let blocks = write_tier_ingest_group(sources, &payload_path, &query_index_path)?;
+        // Only bounded readers bypass hot caches keyed by the original frame ID.
+        let grouping = self
+            .native_query_work
+            .filter(|_| state.group_scratch_bytes > 0)
+            .map(|work| (work, state.group_scratch_bytes));
+        let blocks = write_tier_ingest_group(sources, &payload_path, &query_index_path, grouping)?;
         let manifest = tier.publish_group(TierGroupSource {
             group_sequence,
             checkpoint: TierCheckpoint {
