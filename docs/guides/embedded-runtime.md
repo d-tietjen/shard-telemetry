@@ -87,12 +87,55 @@ and decoding work for lower retained memory. Stores without a RAM budget keep
 the default navigation policy; `DurableTelemetryLimits.correlations` can select
 an explicit policy or disable navigation independently.
 
+## Embedded memory profiles
+
+Choose the eviction destination and partition counts first. For an embedded
+device sending data to S3, use `config.with_memory_profile(EmbeddedMemoryProfile::Writer, 256 << 20)`.
+For a service that primarily reads the archive, choose `EmbeddedMemoryProfile::Reader`.
+Call `config.memory_plan()?` before opening to inspect the aggregate byte limits.
+Both profiles keep separate write capacity when queries reach their limits.
+
+| Component | Writer | Reader |
+| --- | ---: | ---: |
+| S3 buffers, when enabled | 1/5 of total | 1/12 of total |
+| Catalog recovery and publication | 1/8 after S3 | 1/4 after S3 |
+| Write queues | 1/12 of store | 1/24 of store |
+| Three query work areas together | 1/8 of store | 1/4 of store |
+| Signal heads | 3/4 of remaining component budget | 1/2 of remaining component budget |
+
+S3 requires at least one 24 MiB window. A retry that shares a request body
+keeps its original charge until the final owner drops the bytes. The store
+allowance is what remains after publication and catalog reservations. The
+component budget also excludes the queues, native resident data, append
+scratch and query work. Dictionaries and caches use the remaining space.
+The plan measures declared engine charges. Keep separate process headroom
+for the allocator, thread stacks, transport internals and caller-owned data.
+The default `Balanced` profile retains the prior split and leaves startup
+sizing to the host.
+
+## Log publication
+
+The shard owner publishes a complete append prefix at the byte target, at
+the frame limit, or when the next append would exceed either hard limit.
+An append that cannot fit by itself fails before the WAL write. Profiled
+stores also reserve half of each partition's log work allowance for incoming
+data. The charge covers encoded bytes, structural data, index work and
+descriptors. The other half triggers publication as it fills.
+
+`ObjectTierConfig::log_seal_interval` defaults to 30 seconds. The first pending
+append sets a deadline. Later traffic cannot extend it. The owner checks
+deadlines between commands and wakes when idle. An active storage operation
+can delay a seal. A failed timed publication retains the pending prefix and
+schedules a retry after one second. Explicit flush and runtime drain also
+seal partial packs. Indexed acknowledgement retains its original meaning.
+Use a successful drain to confirm publication of the tail before shutdown.
+
 ## Query work limits
 
 RAM-budget mode also supplies `DurableTelemetryLimits.native_query_work`.
 Its `NativeQueryWorkLimits` declare per-owner ceilings for encoded blocks,
 decoded sidecar/variable-value bytes and rows, control objects, distinct winners, and cumulative
-winner materialization. Each byte fragment is derived from one sixteenth of
+winner materialization. By default each byte fragment is derived from one sixteenth of
 the store's RAM allowance divided across configured physical owner stripes; adding
 logical partitions does not multiply that allowance. Cache chunks/read bounds
 follow these ceilings. Cold native queries visit one catalog page, manifest and

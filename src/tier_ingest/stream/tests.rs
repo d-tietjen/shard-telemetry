@@ -2,6 +2,8 @@ use std::io::{BufReader, Cursor};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::ingest_pack::IndexedIngestFrame;
+use bytes::Bytes;
 use shard_stream_core::{LogicalPartitionId, ShardId, TopicPartition};
 
 use super::*;
@@ -38,7 +40,7 @@ fn fixture(extra_appends: u64) -> (Vec<u8>, Vec<TierBlockEntry>) {
             cohort,
         );
         let indexed = encode_indexed_structural_records(&[record]).expect("real structural frame");
-        TierIngestFrameSource {
+        IndexedIngestFrame {
             frame_id,
             cohort,
             record_count: 1,
@@ -53,7 +55,8 @@ fn fixture(extra_appends: u64) -> (Vec<u8>, Vec<TierBlockEntry>) {
         }
     };
     let mut appends = vec![
-        TierIngestAppendSource {
+        IndexedFrameAppend {
+            next_checkpoint: None,
             tenant: "tenant-a".into(),
             first_offset: LogicalOffset::new(5),
             last_offset: LogicalOffset::new(6),
@@ -63,7 +66,8 @@ fn fixture(extra_appends: u64) -> (Vec<u8>, Vec<TierBlockEntry>) {
                 frame(42, 6, 12, "second frame"),
             ],
         },
-        TierIngestAppendSource {
+        IndexedFrameAppend {
+            next_checkpoint: None,
             tenant: "tenant-b".into(),
             first_offset: LogicalOffset::new(8),
             last_offset: LogicalOffset::new(8),
@@ -71,10 +75,11 @@ fn fixture(extra_appends: u64) -> (Vec<u8>, Vec<TierBlockEntry>) {
             frames: vec![frame(50, 8, 16, "third frame")],
         },
     ];
-    let repeated_tenant = "legacy-tenant".repeat(5 * 1024);
+    let repeated_tenant: Arc<str> = "legacy-tenant".repeat(5 * 1024).into();
     for ordinal in 0..extra_appends {
         let offset = 20 + ordinal;
-        appends.push(TierIngestAppendSource {
+        appends.push(IndexedFrameAppend {
+            next_checkpoint: None,
             tenant: repeated_tenant.clone(),
             first_offset: LogicalOffset::new(offset),
             last_offset: LogicalOffset::new(offset),

@@ -355,19 +355,74 @@ pub(crate) fn validate_ingest_pack_with_work_limits(
     expected_record_count: u32,
     limits: Option<crate::NativeQueryWorkLimits>,
 ) -> TelemetryResult<()> {
+    validate_publishable_ingest_pack(payload, expected_record_count, limits, None, 0)
+}
+
+/// Declared charge for the input, the decoded index, seal scratch and
+/// descriptors. Compute it from durable lengths, including on replay, before
+/// materializing a second representation. Structural bytes include the index.
+pub(crate) fn log_append_work(
+    tenant: usize,
+    frames: usize,
+    payload: usize,
+    structural: usize,
+) -> usize {
+    tenant
+        .saturating_mul(2)
+        .saturating_add(std::mem::size_of::<crate::stripe::IndexedFrameAppend>() * 2)
+        .saturating_add(frames.saturating_mul(
+            INGEST_GROUP_HEADER_BYTES
+                + std::mem::size_of::<IndexedIngestFrame>()
+                + std::mem::size_of::<crate::TierBlockEntry>()
+                + std::mem::size_of::<EmbeddedFrameIndex>(),
+        ))
+        .saturating_add(payload)
+        .saturating_add(structural.saturating_mul(3))
+}
+
+/// The WAL cannot split a single append at a frame boundary after admission.
+pub(crate) fn validate_publishable_ingest_pack(
+    payload: &[u8],
+    expected_record_count: u32,
+    limits: Option<crate::NativeQueryWorkLimits>,
+    tier: Option<crate::ObjectTierConfig>,
+    tenant_bytes: usize,
+) -> TelemetryResult<()> {
     if let Some(limits) = limits {
         limits.encoded(payload.len())?;
         limits.rows(expected_record_count as usize)?;
     }
     let mut cursor = IngestPackCursor::new(payload, expected_record_count)?;
+    let headers = INGEST_PACK_HEADER_BYTES + cursor.group_count * INGEST_GROUP_HEADER_BYTES;
+    let compressed = payload.len().saturating_sub(headers);
+    if let Some(tier) = tier
+        && (cursor.group_count > tier.max_blocks_per_group
+            || compressed as u64 > tier.max_group_payload_bytes)
+    {
+        return Err(TelemetryError::InvalidConfig(
+            "one log append exceeds the object-tier group limit",
+        ));
+    }
     let mut structural_bytes = 0_usize;
     for _ in 0..cursor.group_count {
         let group = cursor.next_group()?;
+        structural_bytes = structural_bytes.saturating_add(group.structural_bytes);
         if let Some(limits) = limits {
-            structural_bytes = structural_bytes.saturating_add(group.structural_bytes);
             limits.metric_values(structural_bytes)?;
         }
         validate_group(&group)?;
+    }
+    if let Some(cap) = tier.and_then(|tier| tier.log_pack_work_bytes)
+        && log_append_work(
+            tenant_bytes,
+            cursor.group_count,
+            compressed,
+            structural_bytes,
+        ) > cap / 2
+    {
+        return Err(TelemetryError::InvalidConfig(
+            "log append exceeds the reserved pack work allowance",
+        ));
     }
     cursor.finish()
 }

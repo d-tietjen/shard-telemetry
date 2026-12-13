@@ -38,6 +38,62 @@ pub enum EmbeddedEvictionPolicy {
     OffloadToS3(S3ObjectStoreConfig),
 }
 
+/// Selects the split of the configured embedded memory allowance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EmbeddedMemoryProfile {
+    /// Preserve the original limits, including the separate host startup budget.
+    #[default]
+    Balanced,
+    /// Protect queue slots, sealing and S3 transfers ahead of reads.
+    Writer,
+    /// Favor catalog retention, scans and caches with space reserved for writes.
+    Reader,
+}
+
+/// Planned upper bounds for engine-managed state, in bytes across all shards.
+/// Excludes host allocations, caller-owned results and allocator overhead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddedMemoryPlan {
+    /// Multipart windows and copied request bodies, including retries.
+    pub publication: u64,
+    /// Recovery buffers and retained catalog state.
+    pub catalog: u64,
+    /// Write queue capacity.
+    pub queues: u64,
+    /// Encoded native signal partitions.
+    pub resident: u64,
+    /// Validation, owner decoding and decoded validation cache.
+    pub append_work: u64,
+    /// Query input, decode scratch and result materialization.
+    pub query_work: u64,
+    /// Log, span and metric heads.
+    pub heads: u64,
+    /// Compression dictionaries.
+    pub dictionaries: u64,
+    /// Parsed and encoded control and payload caches.
+    pub caches: u64,
+}
+
+impl EmbeddedMemoryPlan {
+    /// Sum of charged components, excluding unused rounding slack.
+    #[must_use]
+    pub fn charged_bytes(self) -> u64 {
+        [
+            self.publication,
+            self.catalog,
+            self.queues,
+            self.resident,
+            self.append_work,
+            self.query_work,
+            self.heads,
+            self.dictionaries,
+            self.caches,
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+    }
+}
+
 /// Lifecycle configuration for a one-process embedded ShardTelemetry runtime.
 #[derive(Debug, Clone)]
 pub struct EmbeddedTelemetryConfig {
@@ -52,6 +108,8 @@ pub struct EmbeddedTelemetryConfig {
     /// An S3 configuration reserves publication buffers before sizing the
     /// store. Caller-owned results and host process memory have separate owners.
     pub max_ram_bytes: Option<u64>,
+    /// Policy used to derive limits from the RAM allowance.
+    pub memory_profile: EmbeddedMemoryProfile,
     /// Optional bound for local immutable payload and SSD-cache bytes.
     ///
     /// Filesystem metadata and one in-flight WAL/spool group may temporarily

@@ -307,7 +307,7 @@ fn tier_page_head_generates_candidates_only_through_equal_timestamp_boundary() {
             .expect("checkpointed frame append");
         checkpoint = next;
     }
-    assert_eq!(stripe.offload_indexed_groups(true).expect("tier flush"), 1);
+    assert_eq!(stripe.flush_log_partitions().expect("tier flush"), 1);
 
     let query = LogQuery::new(partition())
         .sort_by_timestamp()
@@ -464,7 +464,7 @@ fn bounded_reader_queries_legacy_log_manifest_and_index_together() {
         }
         assert_eq!(
             writer
-                .offload_indexed_groups(true)
+                .flush_log_partitions()
                 .expect("legacy group published"),
             1
         );

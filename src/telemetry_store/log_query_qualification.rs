@@ -865,3 +865,204 @@ fn log_scan_cursor_orders_mixed_cohorts_and_freezes_later_partitions() {
     drop(store);
     fs::remove_dir_all(config.store.data_directory).expect("cleanup");
 }
+
+#[test]
+fn seal_log_pack_at_frame_cap_before_flush_and_recover_exactly() {
+    let mut config = fixture("log-frame-cap");
+    config.object_tier.target_group_payload_bytes = 1024 * 1024;
+    config.object_tier.max_blocks_per_group = 3;
+    let store = open(&config);
+    let base = now() - 1_000_000;
+    let before = store.service.object_store_stats().expect("object store");
+    let started = Instant::now();
+    let mut counts = Vec::new();
+    for i in 0..7 {
+        let ack = store
+            .append_log_events(
+                "seal",
+                vec![OtlpLogEvent {
+                    timestamp_unix_nanos: base + i,
+                    message: Arc::from("tiny"),
+                    ..OtlpLogEvent::default()
+                }],
+                true,
+            )
+            .expect("indexed");
+        assert_eq!(ack.partitions[0].first_offset, i);
+        if i == 6 {
+            assert_eq!(store.reclaim_source_packs().expect("selected prefix"), 6);
+            let partition = ack.partitions[0].topic_partition;
+            let marks = store.engine.watermarks(partition).expect("WAL");
+            assert_eq!(marks.log_start, LogicalOffset::new(6));
+            assert_eq!(marks.last_stable_offset, LogicalOffset::new(7));
+        }
+        counts.push(
+            query_index_lengths(config.store.object_store_directory.as_ref().expect("tier")).len(),
+        );
+    }
+    let after = store.service.object_store_stats().expect("object store");
+    eprintln!(
+        "tiny groups {counts:?}, puts {}, bytes {}, elapsed {:?}",
+        after.put_requests - before.put_requests,
+        after.put_bytes - before.put_bytes,
+        started.elapsed()
+    );
+    store
+        .flush(Duration::from_secs(30))
+        .expect("tail publication");
+    drop(store);
+    let store = open(&config);
+    let mut request = AnalyticsScanRequest::new("seal");
+    request.columns = vec![
+        crate::AnalyticsColumn::Timestamp,
+        crate::AnalyticsColumn::Offset,
+    ];
+    let mut offsets = Vec::new();
+    store
+        .scan_analytics(&request, &mut |rows| {
+            for row in rows {
+                assert_eq!(row.timestamp_unix_nanos as u64, base + row.offset);
+                offsets.push(row.offset);
+            }
+            Ok(())
+        })
+        .expect("readback");
+    drop(store);
+    fs::remove_dir_all(&config.store.data_directory).expect("cleanup");
+    assert_eq!(offsets, (0..7).collect::<Vec<_>>());
+    assert_eq!(counts, [0, 0, 1, 1, 1, 2, 2]);
+}
+
+#[test]
+fn seal_log_pack_rejects_oversize_before_wal_and_seals_unsplittable_prefix() {
+    let mut config = fixture("log-mixed-caps");
+    config.object_tier.target_group_payload_bytes = 1024 * 1024;
+    config.object_tier.max_blocks_per_group = 3;
+    let store = open(&config);
+    let base = now() - 1_000_000;
+    let events = |n: u64| {
+        (0..n)
+            .map(|i| OtlpLogEvent {
+                timestamp_unix_nanos: base + i,
+                message: Arc::from("one frame per cohort"),
+                compression_cohort: crate::CompressionCohortId::new(i),
+                ..OtlpLogEvent::default()
+            })
+            .collect()
+    };
+    store
+        .append_log_events("mixed", events(4), true)
+        .expect_err("oversize");
+    let objects = config.store.object_store_directory.as_ref().expect("tier");
+    for (offset, groups, n) in [(0, 0, 2), (2, 1, 2), (4, 2, 1)] {
+        let ack = store
+            .append_log_events("mixed", events(n), true)
+            .expect("append");
+        assert_eq!(ack.partitions[0].first_offset, offset);
+        assert_eq!(query_index_lengths(objects).len(), groups);
+    }
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
+
+#[test]
+fn seal_log_pack_quiet_owner_retries_after_outage_without_new_traffic() {
+    let mut config = fixture("log-quiet");
+    config.object_tier.target_group_payload_bytes = 1024 * 1024;
+    config.object_tier.log_seal_interval = Duration::from_millis(100);
+    let store = open(&config);
+    let objects = config.store.object_store_directory.as_ref().expect("tier");
+    let saved = objects.with_extension("offline");
+    fs::rename(objects, &saved).expect("save object store");
+    fs::write(objects, b"outage").expect("interrupt publication");
+    let stats = || store.service.object_store_stats().expect("stats");
+    let before = stats();
+    let start = Instant::now();
+    let ack = store
+        .append_log_events(
+            "quiet",
+            vec![OtlpLogEvent {
+                timestamp_unix_nanos: now(),
+                message: Arc::from("quiet"),
+                ..OtlpLogEvent::default()
+            }],
+            true,
+        )
+        .expect("indexed before background publication");
+    assert_eq!(ack.partitions[0].first_offset, 0);
+    while stats().failures == before.failures {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(start.elapsed() >= config.object_tier.log_seal_interval);
+    assert_eq!(stats().compare_and_swaps, before.compare_and_swaps);
+    assert_eq!(store.reclaim_source_packs().expect("offline prefix"), 0);
+    fs::remove_file(objects).expect("end outage");
+    fs::rename(&saved, objects).expect("restore");
+    while stats().compare_and_swaps == before.compare_and_swaps {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    store.flush(Duration::from_secs(5)).expect("wait for owner");
+    eprintln!("quiet recovery {:?} {:?}", start.elapsed(), stats());
+    assert_eq!(query_index_lengths(objects).len(), 1);
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
+
+#[test]
+fn seal_log_pack_work_pressure_is_reusable_across_fill_and_drain_cycles() {
+    let mut config = fixture("log-work-pressure");
+    config.object_tier.target_group_payload_bytes = 1024 * 1024;
+    config.object_tier.log_pack_work_bytes = Some(16 * 1024);
+    let store = open(&config);
+    let base = now() - 10_000;
+    let event = |i| OtlpLogEvent {
+        timestamp_unix_nanos: base + i,
+        message: Arc::from("short"),
+        ..OtlpLogEvent::default()
+    };
+    let mut large = event(0);
+    large.message = Arc::from("long".repeat(8192));
+    store
+        .append_log_events("work", vec![large], true)
+        .expect_err("fits compressed but exceeds scratch");
+    let path = config
+        .store
+        .object_store_directory
+        .as_ref()
+        .expect("objects");
+    let mut previous = 0;
+    for cycle in 0..4 {
+        for index in 0..16 {
+            let i = cycle * 16 + index;
+            let ack = store
+                .append_log_events("work", vec![event(i)], true)
+                .expect("append after pressure");
+            assert_eq!(ack.partitions[0].first_offset, i);
+        }
+        assert!(
+            query_index_lengths(path).len() > previous,
+            "seal before manual flush"
+        );
+        store.flush(Duration::from_secs(5)).expect("tail");
+        previous = query_index_lengths(path).len();
+    }
+    drop(store);
+    let store = open(&config);
+    let mut request = AnalyticsScanRequest::new("work");
+    request.columns = vec![crate::AnalyticsColumn::Offset];
+    let mut count = 0;
+    store
+        .scan_analytics(&request, &mut |rows| {
+            for row in rows {
+                assert_eq!(row.offset, count);
+                count += 1;
+            }
+            Ok(())
+        })
+        .expect("exact replay");
+    assert_eq!(count, 64);
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}

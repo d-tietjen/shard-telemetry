@@ -275,6 +275,7 @@ impl StandaloneRamPlan {
             local_limits,
             object_tier,
             max_ram_bytes: None,
+            memory_profile: Default::default(),
             max_ssd_bytes: None,
             shutdown_flush_timeout: std::time::Duration::from_secs(30),
         }

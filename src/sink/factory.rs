@@ -461,11 +461,13 @@ impl DurableAppendSinkFactory for TelemetrySinkFactory {
         }
         let decoded_count = match envelope.signal {
             TelemetrySignal::Logs => {
-                if let Some(resident) = self.config.native_resident {
-                    crate::ingest_pack::validate_ingest_pack_with_work_limits(
+                if self.config.object_tier.is_some() || self.config.native_resident.is_some() {
+                    crate::ingest_pack::validate_publishable_ingest_pack(
                         envelope.payload,
                         envelope.item_count,
-                        Some(resident.append_work),
+                        self.config.native_resident.map(|r| r.append_work),
+                        self.config.object_tier.as_ref().map(|tier| tier.tier),
+                        envelope.tenant.len(),
                     )
                 } else {
                     validate_ingest_pack(envelope.payload, envelope.item_count)

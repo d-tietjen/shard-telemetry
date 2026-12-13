@@ -80,7 +80,7 @@ pub(super) fn apply_durable_appends(
     }
     let published_logs = stripe
         .logs
-        .offload_indexed_groups(false)
+        .offload_log_partition(next.topic_partition, false)
         .map_err(log_error_to_engine)?;
     let published_signals = if matches!(
         next.topic_partition.topic_id,
