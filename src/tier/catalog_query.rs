@@ -10,6 +10,7 @@ use super::*;
 
 pub(crate) enum QueryGroupLayout<'a, S> {
     Cached(Arc<TierGroupManifest>),
+    Prepared(Arc<compact_manifest::Prepared>),
     Legacy(LegacyQueryManifest<'a, S>),
     Compact(CompactGroup<'a, S>),
 }
@@ -20,6 +21,7 @@ impl<S: TelemetryObjectStore> QueryGroupLayout<'_, S> {
             Self::Cached(manifest) => &manifest.artifacts,
             Self::Legacy(manifest) => &manifest.artifacts,
             Self::Compact(group) => group.artifacts(),
+            Self::Prepared(group) => group.artifacts(),
         }
     }
 
@@ -34,6 +36,7 @@ impl<S: TelemetryObjectStore> QueryGroupLayout<'_, S> {
                 .try_for_each(|block| visit(&manifest.artifacts, block)),
             Self::Legacy(manifest) => manifest.visit_blocks(visit),
             Self::Compact(group) => group.visit(visit),
+            Self::Prepared(group) => group.visit(visit),
         }
     }
 }
@@ -109,11 +112,38 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     "compact group exceeds control limit".into(),
                 ));
             }
-            let body = if group.manifest_bytes > cache.max_read_bytes() {
-                Body::Owned(self.store.get(&group.manifest_key, group.manifest_bytes)?)
+            if cache.config.parsed_memory_bytes > 0
+                && let Some(group) = cache.prepared_hit(group, self, limit)?
+            {
+                return Ok(QueryGroupLayout::Prepared(group));
+            }
+            let (body, reused) = if group.manifest_bytes > cache.max_read_bytes() {
+                (
+                    Body::Owned(self.store.get(&group.manifest_key, group.manifest_bytes)?),
+                    false,
+                )
             } else {
                 self.manifest_range(group, cache)?
             };
+            // Only a repeat scan of a RAM-resident manifest may promote it.
+            // Neither a streaming scan nor an SSD miss should pollute this cache.
+            if reused
+                && cache.config.parsed_memory_bytes > 0
+                && let Some(prepared) = compact_manifest::Prepared::build(
+                    self,
+                    group,
+                    body.local()?,
+                    limit,
+                    cache.config.parsed_memory_bytes,
+                )?
+            {
+                cache.admit_parsed_control(
+                    group.manifest_key.clone(),
+                    ParsedControlObject::Prepared(Arc::clone(&prepared)),
+                    group.manifest_bytes,
+                )?;
+                return Ok(QueryGroupLayout::Prepared(prepared));
+            }
             return CompactGroup::open(self, group, body, limit).map(QueryGroupLayout::Compact);
         }
         self.load_group_cached(group, cache)
@@ -407,7 +437,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if let Some(manifest) = cache.parsed_manifest_hit(entry, self)? {
             return Ok(manifest);
         }
-        let bytes = self.manifest_range(entry, cache)?;
+        let (bytes, _) = self.manifest_range(entry, cache)?;
         let manifest = Arc::new(self.decode_group(entry, bytes.local()?)?);
         if cache.config.parsed_memory_bytes > 0 {
             let binding = if compact_manifest::compact(entry) {
@@ -431,7 +461,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         &self,
         entry: &CatalogGroupEntry,
         cache: &SsdObjectCache,
-    ) -> TelemetryResult<Body<'_, S>> {
+    ) -> TelemetryResult<(Body<'_, S>, bool)> {
         let metadata = ObjectMetadata {
             bytes: entry.manifest_bytes,
             version_token: entry.manifest_checksum.clone(),
@@ -439,18 +469,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         };
         let range = 0..entry.manifest_bytes;
         if entry.manifest_bytes <= cache.config.chunk_bytes {
-            let bytes = cache.load_or_fetch_shared_chunk(
-                &self.store,
-                &entry.manifest_key,
-                &metadata,
-                0,
-                range,
-            )?;
-            return Ok(Body::Cached(bytes));
+            let (bytes, reused) =
+                cache.shared_chunk_status(&self.store, &entry.manifest_key, &metadata, 0, range)?;
+            return Ok((Body::Cached(bytes), reused));
         }
         cache
             .read_range_with_metadata(&self.store, &entry.manifest_key, &metadata, range)
-            .map(Body::Owned)
+            .map(|bytes| (Body::Owned(bytes), false))
     }
 
     /// Reads and verifies a complete immutable artifact on demand.

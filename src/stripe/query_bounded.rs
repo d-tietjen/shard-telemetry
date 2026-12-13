@@ -50,7 +50,11 @@ pub(super) fn for_each_admitted_tier_log_frame(
         let mut deliver = |bounds: &IndexedFrameAppend, frame, last| {
             visit(bounds, frame, last, &payload.object_key, &metadata)
         };
-        if matches!(layout, QueryGroupLayout::Compact(_)) && work.control(index.bytes).is_ok() {
+        if matches!(
+            layout,
+            QueryGroupLayout::Compact(_) | QueryGroupLayout::Prepared(_)
+        ) && work.control(index.bytes).is_ok()
+        {
             // A small query index still takes a single cache read. Pull one
             // frame per descriptor without materializing both whole vectors.
             let encoded =

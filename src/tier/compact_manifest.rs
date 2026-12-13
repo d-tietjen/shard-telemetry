@@ -7,6 +7,8 @@ use super::*;
 
 mod decode;
 mod encode;
+mod prepared;
+pub(crate) use prepared::Prepared;
 
 use decode::{Directory, Input};
 pub(super) use encode::encode;
@@ -157,7 +159,7 @@ pub(super) fn load<S>(
     let limit = usize::try_from(tier.config.max_control_object_bytes).unwrap_or(usize::MAX);
     let dir = input.directory(tier, entry, full, limit, false)?;
     let mut blocks = bounded_vec(if full { entry.block_count as usize } else { 0 })?;
-    input.blocks(&dir, entry, full.then_some(&mut blocks), |_| Ok(()))?;
+    input.blocks(&dir, entry, full.then_some(&mut blocks), None, |_| Ok(()))?;
     Ok(TierGroupManifest {
         format_version: TIER_FORMAT_VERSION,
         group_sequence: entry.group_sequence,
@@ -241,7 +243,7 @@ impl<'a, S: TelemetryObjectStore> CompactGroup<'a, S> {
                 let result = (|| {
                     let mut input = Input::new(&mut reader, entry.manifest_bytes);
                     input.advance(offset)?;
-                    input.blocks(dir, entry, None, callback)
+                    input.blocks(dir, entry, None, None, callback)
                 })();
                 return match reader.take_failure() {
                     Some(err) => Err(err),
@@ -252,7 +254,7 @@ impl<'a, S: TelemetryObjectStore> CompactGroup<'a, S> {
         let slice = local
             .get(usize::try_from(offset).map_err(|_| invalid())?..)
             .ok_or_else(invalid)?;
-        Input::new(slice, dir.block_bytes).blocks(dir, entry, None, callback)
+        Input::new(slice, dir.block_bytes).blocks(dir, entry, None, None, callback)
     }
 }
 

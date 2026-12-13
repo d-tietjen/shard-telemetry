@@ -148,6 +148,14 @@ queries and metric recovery validate the descriptors with one reusable record.
 They check the temporal, offset, payload and identity summaries against the
 catalog. An ordinary cold query uses the same cache request for the complete
 manifest. A manifest larger than the reader's allowance uses verified ranges.
+When the same manifest is already in the RAM cache, a repeat scan can
+retain validated scalar rows and shared profiles. It does so only if the
+projection fits both the parsed cache budget and the remaining query
+allowance. Smaller readers continue to stream. Hits recheck the catalog
+entry, owner and current limits. A visitor borrows scratch strings for a
+scan and releases them before the next scan. Nested scans can run without
+waiting for the first visitor. No cache is required for correctness.
+
 The public full-manifest API still returns the complete block vector, whose
 allocated capacity counts against the parsed cache budget.
 

@@ -4,11 +4,12 @@
 use super::*;
 use std::io::Take;
 
+#[derive(Debug)]
 pub(super) struct Directory {
     pub(super) artifacts: Vec<TierArtifact>,
     pub(super) block_bytes: u64,
-    profiles: Vec<Profile>,
-    payload_bytes: u64,
+    pub(super) profiles: Vec<Profile>,
+    pub(super) payload_bytes: u64,
 }
 
 pub(super) struct Input<R>(Take<R>);
@@ -234,7 +235,7 @@ impl<R: Read> Input<R> {
         history: bool,
     ) -> TelemetryResult<Directory> {
         let dir = self.directory(tier, entry, false, limit, history)?;
-        self.blocks(&dir, entry, None, |_| Ok(()))?;
+        self.blocks(&dir, entry, None, None, |_| Ok(()))?;
         Ok(dir)
     }
 
@@ -243,10 +244,11 @@ impl<R: Read> Input<R> {
         dir: &Directory,
         entry: &CatalogGroupEntry,
         mut retain: Option<&mut Vec<TierBlockEntry>>,
+        mut prepared: Option<&mut prepared::Columns>,
         mut visit: impl FnMut(&TierBlockEntry) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         let mut totals = Totals::default();
-        let mut strings = Strings::default();
+        let mut strings = prepared::Strings::default();
         for i in 0..entry.block_count {
             let code = self.byte()?;
             let p = if code == INLINE && dir.profiles.len() == MAX_PROFILES {
@@ -272,8 +274,8 @@ impl<R: Read> Input<R> {
                 .checked_add(span)
                 .ok_or_else(invalid)?;
             let digest = blake3::Hash::from_bytes(self.bytes()?).to_hex();
-            let (min_signal_identity, max_signal_identity, correlation_filter) = if p.codec == 0 {
-                (None, None, None)
+            let signal = if p.codec == 0 {
+                None
             } else {
                 let min = u128::from_le_bytes(self.bytes()?);
                 let max = u128::from_le_bytes(self.bytes()?);
@@ -281,35 +283,15 @@ impl<R: Read> Input<R> {
                 for word in &mut bits {
                     *word = self.word()?;
                 }
-                (
-                    Some(min),
-                    Some(max),
-                    Some(CorrelationBlockFilter::from_words(bits)),
-                )
+                Some(prepared::Signal {
+                    min,
+                    max,
+                    filter: CorrelationBlockFilter::from_words(bits),
+                })
             };
-            strings.checksum.clear();
-            strings.checksum.push_str(digest.as_str());
-            strings.codec.clear();
-            strings.codec.push_str(p.codec()?);
-            let dictionary_id = if let Some(id) = p.dictionary {
-                use std::fmt::Write;
-                let mut s = std::mem::take(&mut strings.id);
-                s.clear();
-                if s.capacity() < 39 {
-                    s.try_reserve_exact(39).map_err(|_| capacity())?;
-                }
-                write!(s, "{id}").map_err(|_| invalid())?;
-                Some(s)
-            } else {
-                None
-            };
-            let block = TierBlockEntry {
+            let row = prepared::Row {
+                code,
                 block_id,
-                source_compression_cohort: p.cohort,
-                placement_id: p.placement,
-                dictionary_id,
-                compression_codec: std::mem::take(&mut strings.codec),
-                compression_level: p.level,
                 first_offset,
                 last_offset,
                 record_count,
@@ -318,28 +300,20 @@ impl<R: Read> Input<R> {
                 stored_bytes,
                 min_timestamp_unix_nanos,
                 max_timestamp_unix_nanos,
-                compression_temperature: p.temperature,
-                compression_shape_hash: p.shape,
-                compression_temperature_variance_q8: p.variance,
-                max_compression_temperature_deviation: p.deviation,
                 payload_offset,
-                payload_bytes: stored_bytes,
-                payload_checksum: std::mem::take(&mut strings.checksum),
-                min_signal_identity,
-                max_signal_identity,
-                correlation_filter,
+                checksum: digest.as_bytes().try_into().map_err(|_| invalid())?,
             };
+            let block = row.expand(p, signal.as_ref(), &mut strings)?;
             block.validate(dir.payload_bytes)?;
             totals.add(&block)?;
+            if let Some(columns) = prepared.as_deref_mut() {
+                columns.push(row, p, signal)?;
+            }
             visit(&block)?;
             if let Some(out) = retain.as_mut() {
                 out.push(block);
             } else {
-                strings.codec = block.compression_codec;
-                strings.checksum = block.payload_checksum;
-                if let Some(id) = block.dictionary_id {
-                    strings.id = id;
-                }
+                strings.recycle(block);
             }
         }
         if self.0.limit() != 0 || !totals.matches(entry) {
@@ -347,13 +321,6 @@ impl<R: Read> Input<R> {
         }
         Ok(())
     }
-}
-
-#[derive(Default)]
-struct Strings {
-    codec: String,
-    checksum: String,
-    id: String,
 }
 
 /// Recompute catalog pruning bounds as we validate the ordered block stream.

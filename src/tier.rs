@@ -1429,6 +1429,7 @@ struct MemoryCacheEntry {
 #[derive(Debug, Clone)]
 enum ParsedControlObject {
     CatalogPage(Arc<CatalogPage>),
+    Prepared(Arc<compact_manifest::Prepared>),
     GroupManifest(
         Arc<TierGroupManifest>,
         Option<Box<compact_manifest::Binding>>,

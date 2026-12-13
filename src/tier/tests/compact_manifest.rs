@@ -361,3 +361,81 @@ fn compact_manifest_cached_hits_obey_current_summary_and_budgets() {
     assert!(tier.load_group_cached(&entry, &empty).is_err());
     assert_eq!(before, tier.object_store().stats());
 }
+
+#[test]
+fn compact_manifest_repeat_uses_bounded_columns_and_rechecks_the_selection() {
+    let dir = TestDirectory::new("compact-reuse");
+    let mut tier = open(&dir);
+    let manifest = tier.publish_group(group(&dir, 512, 97)).expect("group");
+    let entry = tier.latest_group().expect("page").expect("entry");
+    let cache =
+        SsdObjectCache::open(dir.path.join("cache"), SsdCacheConfig::default()).expect("cache");
+    let work = crate::NativeQueryWorkLimits::for_ram_budget(64 << 20, 1);
+    let layout = |w| {
+        tier.query_group_layout(&entry, &cache, Some(w), None, None)
+            .expect("open")
+    };
+    assert!(matches!(layout(work), QueryGroupLayout::Compact(_)));
+    assert_eq!(cache.stats().parsed_entries, 0);
+    let before = tier.object_store().stats();
+    let QueryGroupLayout::Prepared(prepared) = layout(work) else {
+        panic!("repeat scan should use typed rows");
+    };
+    assert_eq!(cache.stats().parsed_entries, 1);
+    assert_eq!(cache.stats().parsed_used_bytes, prepared.charge());
+    let mut rows = 0;
+    prepared
+        .visit(|artifacts, b| {
+            assert_eq!(artifacts, manifest.artifacts);
+            assert_eq!(b, &manifest.blocks[rows]);
+            if rows == 7 {
+                // A visitor can query the same group while its scratch is in use.
+                let mut nested = 0;
+                layout(work).visit_blocks(|_, other| {
+                    assert_eq!(other, &manifest.blocks[nested]);
+                    nested += 1;
+                    Ok(())
+                })?;
+                assert_eq!(nested, manifest.blocks.len());
+            }
+            rows += 1;
+            Ok(())
+        })
+        .expect("nested repeat");
+    assert_eq!(rows, manifest.blocks.len());
+    let QueryGroupLayout::Prepared(hit) = layout(work) else {
+        panic!("expected a hit");
+    };
+    assert!(Arc::ptr_eq(&hit, &prepared));
+    assert_eq!(before, tier.object_store().stats());
+    let mut small = work;
+    small.max_control_object_bytes = entry.manifest_bytes as usize;
+    assert!(matches!(layout(small), QueryGroupLayout::Compact(_)));
+    let mut changed = entry.clone();
+    changed.max_timestamp_unix_nanos += 1;
+    assert!(
+        tier.query_group_layout(&changed, &cache, Some(work), None, None)
+            .is_err()
+    );
+    let tight = SsdObjectCache::open(
+        dir.path.join("tight"),
+        SsdCacheConfig {
+            parsed_memory_bytes: prepared.charge() - 1,
+            ..SsdCacheConfig::default()
+        },
+    )
+    .expect("cache");
+    for _ in 0..3 {
+        assert!(matches!(
+            tier.query_group_layout(&entry, &tight, Some(work), None, None)
+                .expect("stream"),
+            QueryGroupLayout::Compact(_)
+        ));
+    }
+    assert_eq!(tight.stats().parsed_entries, 0);
+    tier.config.max_blocks_per_group = 1;
+    assert!(
+        tier.query_group_layout(&entry, &cache, Some(work), None, None)
+            .is_err()
+    );
+}
