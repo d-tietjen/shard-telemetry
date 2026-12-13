@@ -125,7 +125,7 @@ impl Ord for OrderedRow {
     }
 }
 
-fn ordered_log_row_bytes(row: &AnalyticsRow) -> usize {
+pub(super) fn ordered_log_row_bytes(row: &AnalyticsRow) -> usize {
     // Charge the populated heap slots, spare capacity, and the old heap buffer
     // during growth or the output batch during emission. Count shared strings
     // again so admission does not depend on whether the source still holds them.

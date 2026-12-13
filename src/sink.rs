@@ -702,6 +702,10 @@ enum SinkCommand {
         include_fields: bool,
         response: SyncSender<(ShardId, TelemetryResult<Vec<LogMatch>>)>,
     },
+    ScanLogs {
+        request: crate::stripe::ScanRequest,
+        response: SyncSender<TelemetryResult<crate::stripe::ScanWindow>>,
+    },
     QueryProjectedSingle {
         query: LogQuery,
         include_typed_metadata: bool,

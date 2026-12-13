@@ -647,3 +647,221 @@ fn native_log_pages_discover_lazily_and_recheck_capacity_after_cold_reopen() {
     drop(store);
     fs::remove_dir_all(config.store.data_directory).expect("remove owned fixture");
 }
+
+#[test]
+fn log_scan_cursor_visits_each_published_frame_once_across_arrow_pages() {
+    use crate::AnalyticsColumn::{Message, Offset, Timestamp};
+    const ROWS: u64 = 1024;
+    for groups in [1, 10] {
+        let mut config = fixture("scan-pages").with_max_ram_bytes(1024 * 1024 * 1024);
+        config.object_tier.target_group_payload_bytes = 1;
+        let store = open(&config);
+        let base = now() - 60_000_000_000;
+        for group in 0..groups {
+            let events = (0..ROWS)
+                .map(|i| OtlpLogEvent {
+                    timestamp_unix_nanos: base + (group * ROWS + i) * 37,
+                    message: Arc::from("read exactly once"),
+                    ..OtlpLogEvent::default()
+                })
+                .collect();
+            store
+                .append_log_events("scan", events, true)
+                .expect("append");
+        }
+        store.flush(Duration::from_secs(30)).expect("publish");
+        drop(store);
+        let store = open(&config);
+        let mut request = AnalyticsScanRequest::new("scan");
+        request.columns = vec![Timestamp, Offset, Message];
+        for temperature in ["cold", "warm"] {
+            crate::stripe::take_scan_counts();
+            let before = store.service.object_store_stats().expect("object store");
+            let mut position = 0;
+            let mut pages = Vec::new();
+            let mut first = None;
+            let start = Instant::now();
+            store
+                .scan_analytics(&request, &mut |rows| {
+                    first.get_or_insert_with(|| start.elapsed());
+                    pages.push(rows.len());
+                    for row in rows {
+                        assert_eq!(row.offset, position);
+                        assert_eq!(row.timestamp_unix_nanos as u64, base + position * 37);
+                        assert_eq!(row.message.as_deref(), Some("read exactly once"));
+                        position += 1;
+                    }
+                    Ok(())
+                })
+                .expect("continuous scan");
+            let after = store.service.object_store_stats().expect("object store");
+            let (frames, peak) = crate::stripe::take_scan_counts();
+            eprintln!(
+                "{temperature} rows={position} frames={frames} pages={pages:?} first={first:?} scratch={peak} gets={} ranges={} bytes={}",
+                after.get_requests - before.get_requests,
+                after.range_requests - before.range_requests,
+                after.get_bytes + after.range_bytes - before.get_bytes - before.range_bytes
+            );
+            assert_eq!(position, groups * ROWS);
+            assert_eq!(frames as u64, groups);
+            assert_eq!(pages[0], position.min(8192) as usize);
+        }
+        drop(store);
+        fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+    }
+}
+
+#[test]
+fn log_scan_cursor_freezes_watermarks_and_stops_on_disconnect() {
+    let mut config = fixture("scan-cancel");
+    config.object_tier.target_group_payload_bytes = 1024 * 1024;
+    let store = open(&config);
+    let base = now() - 60_000_000_000;
+    let append = |id| {
+        store
+            .append_log_events(
+                "scan",
+                vec![OtlpLogEvent {
+                    timestamp_unix_nanos: base + id,
+                    message: Arc::from(format!("log {id}")),
+                    ..OtlpLogEvent::default()
+                }],
+                true,
+            )
+            .expect("writer progresses");
+    };
+    for id in 0..6 {
+        append(id);
+    }
+    let mut request = AnalyticsScanRequest::new("scan");
+    request.start_timestamp_unix_nanos = Some(base + 1);
+    let mut seen = Vec::new();
+    store
+        .scan_analytics(&request, &mut |batch| {
+            assert!(batch.len() <= 2);
+            if seen.is_empty() {
+                append(6);
+                store
+                    .flush(Duration::from_secs(30))
+                    .expect("export while scan is paused");
+            }
+            seen.extend(batch.iter().map(|r| r.offset));
+            Ok(())
+        })
+        .expect("scan with a slow consumer");
+    assert_eq!(seen, [1, 2, 3, 4, 5]);
+    crate::stripe::take_scan_counts();
+    let error = store
+        .scan_analytics(&request, &mut |_| Err(LokiApiError::internal("disconnect")))
+        .expect_err("cancel");
+    assert!(error.to_string().contains("disconnect"));
+    assert_eq!(crate::stripe::take_scan_counts().0, 2);
+    // A delete selector forces residual filtering even for a small limit.
+    // The first match must end the scan without fetching subsequent frames.
+    store
+        .create_delete("scan", 1, 2, r#"{app="other"}"#.to_owned(), 3)
+        .expect("delete");
+    request.limit = Some(1);
+    let mut limited = Vec::new();
+    store
+        .scan_analytics(&request, &mut |batch| {
+            limited.extend(batch.iter().map(|row| row.offset));
+            Ok(())
+        })
+        .expect("early limit");
+    assert_eq!(limited, [1]);
+    assert_eq!(crate::stripe::take_scan_counts().0, 1);
+    append(7);
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
+
+#[test]
+fn log_scan_cursor_orders_mixed_cohorts_and_freezes_later_partitions() {
+    let mut config = fixture("scan-partitions");
+    config.store.tenant_partitions = 2;
+    config.store.shard_count = 2;
+    config = config.with_max_ram_bytes(256 * 1024 * 1024);
+    config
+        .local_limits
+        .native_query_work
+        .as_mut()
+        .expect("work")
+        .max_winner_records = 4;
+    config.object_tier.target_group_payload_bytes = 1;
+    let store = open(&config);
+    let base = now() - 60_000_000_000;
+    let mut traces = BTreeMap::new();
+    for tag in 1..=255 {
+        let id = TraceId::from_bytes([tag; 16]).expect("trace");
+        let partition = store.telemetry_router.log("scan", Some(id), &[]);
+        traces.entry(partition.partition_id.get()).or_insert(id);
+    }
+    assert_eq!(traces.len(), 2);
+    for (&partition, &id) in &traces {
+        let events = (0..4)
+            .map(|ordinal| OtlpLogEvent {
+                timestamp_unix_nanos: base + ordinal,
+                message: Arc::from(format!("{partition}-{ordinal}")),
+                trace_id: Some(id),
+                compression_cohort: crate::CompressionCohortId::new(ordinal % 2),
+                ..OtlpLogEvent::default()
+            })
+            .collect();
+        store
+            .append_log_events("scan", events, true)
+            .expect("append");
+    }
+    store.flush(Duration::from_secs(30)).expect("publish both");
+    let mut request = AnalyticsScanRequest::new("scan");
+    request.columns = vec![
+        crate::AnalyticsColumn::Offset,
+        crate::AnalyticsColumn::Message,
+    ];
+    let mut seen = Vec::new();
+    store
+        .scan_analytics(&request, &mut |batch| {
+            if seen.is_empty() {
+                let other = 1 - batch[0].partition;
+                store
+                    .append_log_events(
+                        "scan",
+                        vec![OtlpLogEvent {
+                            timestamp_unix_nanos: base + 4,
+                            message: Arc::from("later"),
+                            trace_id: Some(traces[&other]),
+                            ..OtlpLogEvent::default()
+                        }],
+                        true,
+                    )
+                    .expect("concurrent append");
+                store
+                    .flush(Duration::from_secs(30))
+                    .expect("other shard publishes");
+            }
+            for row in batch {
+                assert_eq!(
+                    row.message.as_deref(),
+                    Some(format!("{}-{}", row.partition, row.offset).as_str())
+                );
+                seen.push((row.partition, row.offset));
+            }
+            Ok(())
+        })
+        .expect("partition snapshot");
+    assert_eq!(
+        seen,
+        [
+            (0, 0),
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (1, 3)
+        ]
+    );
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}

@@ -2834,3 +2834,57 @@ fn otlp_export_is_decoded_and_published_on_the_owning_stripe() {
         }]
     );
 }
+
+#[test]
+fn log_scan_cursor_merges_direct_and_framed_offsets_and_refuses_corrupt_input() {
+    let shard = ShardId::new(7);
+    let mut stripe = LogStripe::new(shard, StripeConfig::default()).expect("stripe");
+    let work = crate::NativeQueryWorkLimits::for_ram_budget(64 << 20, 1);
+    stripe.set_query_work_limits(Some(work));
+    stripe.apply_durable(record(1, "direct")).expect("first");
+    let events = [2, 3, 4, 5].map(|ordinal| OtlpLogEvent {
+        timestamp_unix_nanos: ordinal * 10,
+        message: Arc::from(format!("event {ordinal}")),
+        compression_cohort: CompressionCohortId::new(ordinal % 2),
+        ..OtlpLogEvent::default()
+    });
+    let pack = prepare_ingest_pack(&events).expect("pack");
+    stripe
+        .apply_indexed_ingest_pack(partition(), LogicalOffset::new(2), 4, pack.payload.into())
+        .expect("indexed");
+    stripe.apply_durable(record(6, "tail")).expect("last");
+    let mut query = LogQuery::new(partition());
+    query.start_offset = Some(LogicalOffset::new(2));
+    query.end_offset = Some(LogicalOffset::new(7));
+    let expected = stripe.query_checked(&query).expect("reference");
+    let stripe = std::rc::Rc::new(std::cell::RefCell::new(stripe));
+    let open = || {
+        let stripe = stripe.clone();
+        LogScan::open(partition(), shard, Some(work), move |request| {
+            stripe.borrow().scan_window(request)
+        })
+        .expect("snapshot")
+    };
+    let mut actual = Vec::new();
+    open()
+        .visit(&query, true, true, &mut |item| {
+            actual.push(item);
+            Ok(())
+        })
+        .expect("stream");
+    assert_eq!(actual, expected);
+    assert_eq!(actual.len(), 5);
+
+    stripe
+        .borrow_mut()
+        .indexed_frame_partitions
+        .get_mut(&partition())
+        .expect("partition")
+        .appends[0]
+        .frames[0]
+        .compressed = Bytes::from_static(b"invalid");
+    let error = open()
+        .visit(&query, true, true, &mut |_| panic!("unexpected data"))
+        .expect_err("corrupt data");
+    assert!(matches!(error, TelemetryError::CompressionFailed(_)));
+}

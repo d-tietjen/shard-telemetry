@@ -1,0 +1,516 @@
+//! A scan owns its catalog generation and a fixed high watermark per source.
+//! Only bounded handoffs run on the ingestion worker. Decoding, object reads
+//! and any wait for the consumer happen on the thread that opened the scan.
+
+use super::query_bounded::{log_append_tenant_matches, visit_cold_frames};
+use super::*;
+use crate::NativeQueryWorkLimits;
+use crate::production::ReadAdmission;
+use crate::query_work::LogQueryWorkBudget;
+
+const WINDOW: usize = 128;
+
+pub(crate) enum ScanRequest {
+    Open(TopicPartition),
+    Frames(TopicPartition, u64, u64),
+    Records(TopicPartition, u64, u64),
+}
+
+struct Published {
+    tier: TelemetryObjectTier<SharedTelemetryObjectStore>,
+    control: Arc<SsdObjectCache>,
+    payload: Arc<SsdObjectCache>,
+}
+
+#[derive(Default)]
+pub(crate) struct ScanWindow {
+    frame_end: Option<u64>,
+    record_end: Option<u64>,
+    published: Option<Box<Published>>,
+    appends: Vec<IndexedFrameAppend>,
+    records: Vec<DurableLog>,
+}
+
+impl LogStripe {
+    pub(crate) fn scan_window(&self, request: ScanRequest) -> TelemetryResult<ScanWindow> {
+        let mut window = ScanWindow::default();
+        let (partition, start, end) = match request {
+            ScanRequest::Open(partition) => {
+                window.record_end = self
+                    .partitions
+                    .get(&partition)
+                    .and_then(|p| p.records.last())
+                    .map(|record| record.record.record_ref.offset.get());
+                window.frame_end = self
+                    .indexed_frame_partitions
+                    .get(&partition)
+                    .and_then(|p| p.appends.last())
+                    .map(|append| append.last_offset.get());
+                (partition, 0, u64::MAX)
+            }
+            ScanRequest::Frames(partition, start, end) => (partition, start, end),
+            ScanRequest::Records(partition, start, end) => {
+                if let Some(index) = self.partitions.get(&partition) {
+                    let from = index
+                        .records
+                        .partition_point(|r| r.record.record_ref.offset.get() < start);
+                    let count = self.native_query_work.map_or(WINDOW, |work| {
+                        WINDOW
+                            .min(work.max_winner_records)
+                            .min(work.max_winner_bytes / size_of::<DurableLog>())
+                    });
+                    if count == 0 {
+                        return Err(capacity());
+                    }
+                    window.records = index.records[from..]
+                        .iter()
+                        .take(count)
+                        .take_while(|r| r.record.record_ref.offset.get() <= end)
+                        .map(|r| r.record.clone())
+                        .collect();
+                }
+                return Ok(window);
+            }
+        };
+        // A resident append can become immutable between pulls. Pin the new
+        // root and resume exactly at the first offset still owed by this scan.
+        if let Some(state) = &self.tier
+            && let Some(tier) = state.tiers.get(&partition)
+            && let Some(last) = tier.root().pages.last().map(|page| page.last_offset)
+            && last >= start
+        {
+            window.frame_end = window.frame_end.max(Some(last.min(end)));
+            window.published = Some(Box::new(Published {
+                tier: tier.read_snapshot(),
+                control: Arc::clone(&state.control_cache),
+                payload: Arc::clone(&state.payload_cache),
+            }));
+        } else if matches!(request, ScanRequest::Frames(..))
+            && let Some(index) = self.indexed_frame_partitions.get(&partition)
+        {
+            let from = index
+                .appends
+                .partition_point(|a| a.last_offset.get() < start);
+            let mut left = self
+                .native_query_work
+                .map_or(usize::MAX, |w| w.max_control_object_bytes);
+            for a in index.appends[from..].iter().take(WINDOW) {
+                if a.first_offset.get() > end {
+                    break;
+                }
+                let charge = size_of::<IndexedFrameAppend>()
+                    .saturating_add(std::mem::size_of_val(a.frames.as_slice()));
+                if charge > left {
+                    if window.appends.is_empty() {
+                        return Err(capacity());
+                    }
+                    break;
+                }
+                left -= charge;
+                // The compressed bytes and embedded indexes remain shared.
+                window.appends.push(IndexedFrameAppend {
+                    tenant: Arc::clone(&a.tenant),
+                    first_offset: a.first_offset,
+                    last_offset: a.last_offset,
+                    record_count: a.record_count,
+                    frames: a.frames.clone(),
+                    next_checkpoint: None,
+                });
+            }
+        }
+        Ok(window)
+    }
+}
+
+type Pull = dyn Fn(ScanRequest) -> TelemetryResult<ScanWindow>;
+
+pub(crate) struct LogScan {
+    window: ScanWindow,
+    pull: Box<Pull>,
+    shard: ShardId,
+    partition: TopicPartition,
+    work: NativeQueryWorkLimits,
+}
+
+impl LogScan {
+    pub(crate) fn open(
+        partition: TopicPartition,
+        shard: ShardId,
+        limits: Option<NativeQueryWorkLimits>,
+        pull: impl Fn(ScanRequest) -> TelemetryResult<ScanWindow> + 'static,
+    ) -> TelemetryResult<Self> {
+        // Legacy stores have no configured query quota. Keep the historical
+        // format bounds while still streaming their rows in finite batches.
+        let work = limits.unwrap_or(NativeQueryWorkLimits {
+            max_encoded_block_bytes: usize::MAX,
+            max_decoded_sidecar_bytes: usize::MAX,
+            max_decoded_records: usize::MAX,
+            max_control_object_bytes: MAX_TIER_QUERY_INDEX_READ_BYTES as usize,
+            max_winner_records: usize::MAX,
+            max_winner_bytes: usize::MAX,
+        });
+        Ok(Self {
+            window: pull(ScanRequest::Open(partition))?,
+            pull: Box::new(pull),
+            shard,
+            partition,
+            work,
+        })
+    }
+
+    pub(crate) fn check_snapshot_count(n: usize, maximum: usize) -> TelemetryResult<()> {
+        // Reserve for the snapshot header, sender and an attached generation
+        // per partition before sending any requests to the owners.
+        let charge = size_of::<Self>()
+            + size_of::<Published>()
+            + size_of::<TopicPartition>()
+            + size_of::<[usize; 8]>();
+        if n > maximum / charge {
+            return Err(capacity());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn batch_limits(&self) -> (usize, usize) {
+        (self.work.max_winner_records, self.work.max_winner_bytes)
+    }
+
+    pub(crate) fn visit(
+        self,
+        query: &LogQuery,
+        typed: bool,
+        fields: bool,
+        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        debug_assert_eq!(query.topic_partition, self.partition);
+        if query.has_invalid_range() {
+            return Ok(());
+        }
+        let mut raw = RawCursor {
+            pull: &*self.pull,
+            query,
+            end: self.window.record_end,
+            next: query.start_offset.map_or(0, LogicalOffset::get),
+            page: Vec::new().into_iter().peekable(),
+        };
+        let mut row_query = query.clone();
+        row_query
+            .exact_fields
+            .retain(|f| f.key.as_ref() != "resource.loki.tenant");
+        let mut decoder = Decoder::new(self.shard, self.work, &row_query, typed, fields);
+        let mut offer = |matched: LogMatch| {
+            raw.through(matched.record.record_ref.offset.get(), emit)?;
+            emit(matched)
+        };
+        if let Some(end) = self.window.frame_end {
+            let end = query
+                .end_offset
+                .map_or(end, |offset| end.min(offset.get().saturating_sub(1)));
+            let mut start = query.start_offset.map_or(0, LogicalOffset::get);
+            let mut published = self.window.published;
+            while start <= end {
+                decoder.check_deadline()?;
+                let window = if let Some(lease) = published.take() {
+                    ScanWindow {
+                        published: Some(lease),
+                        ..ScanWindow::default()
+                    }
+                } else {
+                    (self.pull)(ScanRequest::Frames(self.partition, start, end))?
+                };
+                let through = if let Some(snapshot) = window.published {
+                    let mut range = query.clone();
+                    range.start_offset = Some(LogicalOffset::new(start));
+                    range.end_offset = end.checked_add(1).map(LogicalOffset::new);
+                    visit_cold_frames(
+                        &snapshot.tier,
+                        &snapshot.control,
+                        &snapshot.payload,
+                        &range,
+                        self.work,
+                        |append, frame, last| {
+                            decoder.frame(append, frame.as_ref(), last, &mut offer)
+                        },
+                    )?;
+                    snapshot
+                        .tier
+                        .root()
+                        .pages
+                        .last()
+                        .expect("leased a nonempty root")
+                        .last_offset
+                } else {
+                    let Some(last) = window.appends.last() else {
+                        return Err(TelemetryError::CorruptTier(
+                            "log scan lost its resident range".into(),
+                        ));
+                    };
+                    for append in &window.appends {
+                        if !log_append_tenant_matches(query, &append.tenant) {
+                            continue;
+                        }
+                        for (i, frame) in append.frames.iter().enumerate() {
+                            decoder.frame(
+                                append,
+                                frame_matches_query_bounds(query, frame).then_some(frame),
+                                i + 1 == append.frames.len(),
+                                &mut offer,
+                            )?;
+                        }
+                    }
+                    last.last_offset.get()
+                };
+                if through >= end {
+                    break;
+                }
+                start = through + 1;
+            }
+        }
+        raw.through(u64::MAX, emit)
+    }
+}
+
+// Legacy direct rows and indexed appends can coexist. Merge by durable
+// offset with only one small direct-row window held by the reader.
+struct RawCursor<'a> {
+    pull: &'a Pull,
+    query: &'a LogQuery,
+    end: Option<u64>,
+    next: u64,
+    page: std::iter::Peekable<std::vec::IntoIter<DurableLog>>,
+}
+
+impl RawCursor<'_> {
+    fn through(
+        &mut self,
+        bound: u64,
+        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        while let Some(end) = self.end {
+            if self.next > bound || self.next > end {
+                break;
+            }
+            if self.page.peek().is_none() {
+                let window = (self.pull)(ScanRequest::Records(
+                    self.query.topic_partition,
+                    self.next,
+                    end,
+                ))?;
+                if window.records.is_empty() {
+                    return Err(TelemetryError::InvalidQuery(
+                        "log scan lost its direct records".into(),
+                    ));
+                }
+                self.page = window.records.into_iter().peekable();
+            }
+            if self
+                .page
+                .peek()
+                .is_some_and(|r| r.record_ref.offset.get() > bound)
+            {
+                break;
+            }
+            let record = self.page.next().expect("non-empty record window");
+            let offset = record.record_ref.offset.get();
+            if offset == end {
+                self.end = None;
+            } else {
+                self.next = offset + 1;
+            }
+            if self.query.matches(&record) {
+                emit(LogMatch { record })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn capacity() -> TelemetryError {
+    TelemetryError::InvalidQuery("native query capacity exceeded for log scan window".into())
+}
+
+struct Decoder<'a> {
+    shard: ShardId,
+    work: NativeQueryWorkLimits,
+    query: &'a LogQuery,
+    typed: bool,
+    fields: bool,
+    deadline: Option<std::time::Instant>,
+    structural: Vec<u8>,
+    selected: Vec<u32>,
+    matches: Vec<LogMatch>,
+    reordered: Vec<LogMatch>,
+    budget: LogQueryWorkBudget,
+}
+
+impl<'a> Decoder<'a> {
+    fn new(
+        shard: ShardId,
+        work: NativeQueryWorkLimits,
+        query: &'a LogQuery,
+        typed: bool,
+        fields: bool,
+    ) -> Self {
+        Self {
+            shard,
+            work,
+            query,
+            typed,
+            fields: fields
+                || typed
+                || !query.exact_fields.is_empty()
+                || query.has_residual_predicate(),
+            deadline: ReadAdmission::current().map(|read| read.deadline()),
+            structural: Vec::new(),
+            selected: Vec::new(),
+            matches: Vec::new(),
+            reordered: Vec::new(),
+            budget: LogQueryWorkBudget::new(Some(work)),
+        }
+    }
+
+    fn check_deadline(&self) -> TelemetryResult<()> {
+        if self
+            .deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Err(TelemetryError::QueryWorkerUnavailable(
+                "log scan deadline exceeded".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn frame(
+        &mut self,
+        append: &IndexedFrameAppend,
+        frame: Option<&IndexedIngestFrame>,
+        last: bool,
+        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        if let Some(frame) = frame {
+            self.decode(append, frame, emit)?;
+        }
+        // Cohorts in one append can be physically interleaved. Only those
+        // appends need a bounded reorder buffer, never the whole partition.
+        if last && !self.reordered.is_empty() {
+            self.reordered
+                .sort_unstable_by_key(|m| m.record.record_ref.offset);
+            for matched in self.reordered.drain(..) {
+                emit(matched)?;
+            }
+            self.budget = LogQueryWorkBudget::new(Some(self.work));
+        }
+        Ok(())
+    }
+
+    fn decode(
+        &mut self,
+        append: &IndexedFrameAppend,
+        frame: &IndexedIngestFrame,
+        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        self.check_deadline()?;
+        self.work.encoded(frame.compressed.len())?;
+        self.work.rows(frame.record_count as usize)?;
+        check_log_decoded_bytes(self.work, frame.structural_bytes, "decoded log frame bytes")?;
+        crate::ingest_pack::decompress_scan_frame(frame, &mut self.structural)?;
+        let structural = self.structural.as_slice();
+        crate::structural::validate_structural_query_work_limits(structural, self.work)?;
+        let (offsets, timestamps) = decode_structural_positions(structural)?;
+        if offsets.len() != frame.record_count as usize
+            || timestamps.len() != offsets.len()
+            || offsets
+                .iter()
+                .any(|o| o.get() >= u64::from(append.record_count))
+        {
+            return Err(TelemetryError::InvalidBlockEncoding(
+                "invalid scan frame positions",
+            ));
+        }
+        let reorder = frame.record_count != append.record_count || !offsets.is_sorted();
+        let templates = decode_structural_templates(structural)?;
+        let tables = self
+            .fields
+            .then(|| decode_structural_attribute_tables(structural))
+            .transpose()?;
+        let typed = self
+            .typed
+            .then(|| decode_structural_typed_metadata(structural, offsets.len()))
+            .transpose()?;
+        // Bound repeated template expansion independently of compressed size.
+        let per_row = structural.len().saturating_add(size_of::<DurableLog>());
+        let chunk = WINDOW
+            .min(self.work.max_winner_records)
+            .min((self.work.max_decoded_sidecar_bytes / per_row).max(1));
+        #[cfg(test)]
+        observe_frame(self.structural.capacity());
+        for start in (0..offsets.len()).step_by(chunk) {
+            self.check_deadline()?;
+            self.selected.clear();
+            let stop = (start + chunk).min(offsets.len());
+            for (i, &timestamp) in timestamps[start..stop].iter().enumerate() {
+                if self.query.timestamp_matches(timestamp) {
+                    self.selected.push((start + i) as u32);
+                }
+            }
+            if self.selected.is_empty() {
+                continue;
+            }
+            let rows = decode_structural_records_with_cached_frame_data_and_fields(
+                structural,
+                &self.selected,
+                &frame.index,
+                &templates,
+                &offsets,
+                &timestamps,
+                self.typed,
+                self.fields,
+                None,
+                typed.as_ref().map(|(packed, _)| packed),
+                tables.as_ref(),
+                None,
+            )?;
+            for decoded in rows {
+                LogStripe::push_decoded_frame_match(
+                    self.shard,
+                    self.query,
+                    append,
+                    frame,
+                    decoded,
+                    &mut self.matches,
+                    false,
+                    false,
+                )?;
+            }
+            for matched in self.matches.drain(..) {
+                if reorder {
+                    self.work.winners(self.reordered.len().saturating_add(1))?;
+                    self.budget.replace(None, &matched.record, 0)?;
+                    self.reordered.push(matched);
+                } else {
+                    emit(matched)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCAN_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+fn observe_frame(bytes: usize) {
+    SCAN_COUNTS.with(|counts| {
+        let (visits, peak) = counts.get();
+        counts.set((visits + 1, peak.max(bytes)));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn take_scan_counts() -> (usize, usize) {
+    SCAN_COUNTS.with(std::cell::Cell::take)
+}

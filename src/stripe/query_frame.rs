@@ -628,7 +628,8 @@ impl LogStripe {
                 .enforce_budget();
         }
         for decoded in decoded {
-            self.push_decoded_frame_match(
+            Self::push_decoded_frame_match(
+                self.stream_shard_id,
                 query,
                 append,
                 frame,
@@ -708,7 +709,8 @@ impl LogStripe {
                 .enforce_budget();
         }
         for decoded in decoded {
-            self.push_decoded_frame_match(
+            Self::push_decoded_frame_match(
+                self.stream_shard_id,
                 query,
                 append,
                 frame,
@@ -723,7 +725,7 @@ impl LogStripe {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn push_decoded_frame_match(
-        &self,
+        stream_shard_id: ShardId,
         query: &LogQuery,
         append: &IndexedFrameAppend,
         frame: &IndexedIngestFrame,
@@ -760,7 +762,7 @@ impl LogStripe {
             decoded.severity_text
         };
         let record = DurableLog {
-            stream_shard_id: self.stream_shard_id,
+            stream_shard_id,
             record_ref: TelemetryRecordRef::new(query.topic_partition, absolute_offset),
             timestamp_unix_nanos: decoded.timestamp_unix_nanos,
             observed_timestamp_unix_nanos: decoded.observed_timestamp_unix_nanos,
