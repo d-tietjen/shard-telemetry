@@ -53,7 +53,7 @@ impl LogStripe {
         let has_indexed_frames = self
             .indexed_frame_partitions
             .get(&query.topic_partition)
-            .is_some_and(|partition| !partition.visible().is_empty());
+            .is_some_and(|partition| partition.visible().next().is_some());
         if !has_indexed_frames && self.tier.is_none() {
             if let Some(limit) = query.limit {
                 matches.truncate(limit);

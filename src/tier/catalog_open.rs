@@ -291,6 +291,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     checkpoint_override: None,
                     retired_leases: HashMap::new(),
                     deferred_selection: None,
+                    sealed_retry: None,
                     recovery_reservation: None,
                 };
                 if let Some(recovery) = recovery {
@@ -340,6 +341,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             checkpoint_override: selection.checkpoint_override,
             retired_leases: HashMap::new(),
             deferred_selection: None,
+            sealed_retry: None,
             recovery_reservation: None,
         };
         if let Some(recovery) = recovery {
@@ -517,6 +519,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             checkpoint_override: None,
             retired_leases: HashMap::new(),
             deferred_selection: None,
+            sealed_retry: None,
             recovery_reservation: None,
         }
     }
@@ -547,11 +550,23 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if self.deferred_selection.is_some() || self.root.retired_objects.is_empty() {
             return Ok(());
         }
-        let retired = std::mem::take(&mut Arc::make_mut(&mut self.root).retired_objects);
-        let mut pending = Vec::new();
+        // Never copy-on-write a root that a reader still leases. Its Arc
+        // identity is what keeps a replaced page alive after the next CAS.
+        let Some(root) = Arc::get_mut(&mut self.root) else {
+            return Ok(());
+        };
+        let mut retired = std::mem::take(&mut root.retired_objects);
+        let result = self.reclaim_keys(&mut retired);
+        Arc::get_mut(&mut self.root)
+            .expect("exclusive catalog")
+            .retired_objects = retired;
+        result
+    }
+
+    pub(super) fn reclaim_keys(&mut self, retired: &mut Vec<RetiredObject>) -> TelemetryResult<()> {
         let mut first_error = None;
         let now = unix_time_millis();
-        for retired_object in retired {
+        retired.retain(|retired_object| {
             let key = &retired_object.object_key;
             let leased = self
                 .retired_leases
@@ -559,22 +574,21 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 .and_then(Weak::upgrade)
                 .is_some();
             if leased || now < retired_object.delete_after_unix_millis {
-                pending.push(retired_object);
-                continue;
+                return true;
             }
             match self.store.delete(key) {
                 Ok(()) => {
                     self.retired_leases.remove(key);
+                    false
                 }
                 Err(error) => {
-                    pending.push(retired_object);
                     if first_error.is_none() {
                         first_error = Some(error);
                     }
+                    true
                 }
             }
-        }
-        Arc::make_mut(&mut self.root).retired_objects = pending;
+        });
         if let Some(error) = first_error {
             return Err(error);
         }
@@ -639,6 +653,83 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             return Err(error);
         }
         Ok(metadata)
+    }
+
+    pub(crate) fn sealed_retry_checkpoint(&self) -> Option<TierCheckpoint> {
+        self.sealed_retry.map(|retry| retry.checkpoint)
+    }
+
+    /// A successful readback of our exact CURRENT owns the prefix immediately.
+    /// Do not make a subsequent PENDING read part of the acknowledgement.
+    pub(super) fn resume_sealed_selection(
+        &mut self,
+        retry: SealedRetry,
+        sequence: u64,
+        checkpoint: TierCheckpoint,
+    ) -> TelemetryResult<bool> {
+        if retry.sequence != sequence || retry.checkpoint != checkpoint {
+            return Err(TelemetryError::CorruptTier(
+                "sealed group retry changed its boundary".into(),
+            ));
+        }
+        self.reconcile_deferred_selection()?;
+        if let Some(selection) = self.deferred_selection.as_deref() {
+            // A request can also fail before the store installs CURRENT.
+            // Retry only the identical compare while our immutable objects
+            // are still covered by the transaction we staged.
+            self.verify_current_pointer()?;
+            let key = self.pending_key();
+            let metadata = self.store.head(&key)?;
+            let Some(metadata) = metadata else {
+                return self.restage_expired_selection(retry);
+            };
+            let bytes = self.store.get(&key, self.config.max_control_object_bytes)?;
+            verify_bytes_metadata(&bytes, &metadata, "catalog PENDING transaction")?;
+            let transaction: CatalogTransaction =
+                decode_json(&bytes, "catalog PENDING transaction")?;
+            transaction.validate(&self.namespace, self.max_transaction_objects())?;
+            if transaction.target_root_key != selection.pointer.root_key
+                || transaction.target_generation != selection.pointer.generation
+                || retry.reclaim_after != transaction.reclaim_after_unix_millis
+            {
+                return Err(TelemetryError::ObjectStoreUnavailable(
+                    "sealed group no longer owns the pending transaction".into(),
+                ));
+            }
+            if unix_time_millis() >= retry.reclaim_after {
+                // The old transaction can no longer publish. Use the normal
+                // exact-key cleanup, rechecking CURRENT before deletion.
+                self.recover_pending_from_head(&key, Some(metadata), None, false)?;
+                return self.restage_expired_selection(retry);
+            }
+            let selection = selection.clone();
+            self.select_current(&selection, &selection.encode()?)?;
+            self.reconcile_deferred_selection()?;
+            if self.deferred_selection.is_some() {
+                return Err(TelemetryError::ObjectStoreUnavailable(
+                    "sealed catalog selection is not confirmed".into(),
+                ));
+            }
+        }
+        self.sealed_retry = None;
+        Ok(true)
+    }
+
+    fn restage_expired_selection(&mut self, retry: SealedRetry) -> TelemetryResult<bool> {
+        if unix_time_millis() < retry.reclaim_after {
+            return Err(TelemetryError::ObjectStoreUnavailable(
+                "unconfirmed sealed group has no active transaction".into(),
+            ));
+        }
+        // After expiry a replacement opener may already have cleaned up.
+        // Only an unchanged CURRENT permits abandoning the old selection.
+        self.verify_current_pointer()?;
+        if let Some(reservation) = &mut self.recovery_reservation {
+            reservation.settle(false)?;
+        }
+        self.deferred_selection = None;
+        self.sealed_retry = None;
+        Ok(false)
     }
 
     fn reconcile_deferred_selection(&mut self) -> TelemetryResult<()> {
@@ -754,6 +845,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     }
 
     pub(super) fn recover_pending_transaction(&mut self) -> TelemetryResult<Option<String>> {
+        if self.sealed_retry.is_some() {
+            return Err(TelemetryError::ObjectStoreUnavailable(
+                "the sealed group must reconcile its pending catalog selection first".into(),
+            ));
+        }
         self.reconcile_deferred_selection()?;
         let pending_key = self.pending_key();
         let metadata = self.store.head(&pending_key)?;

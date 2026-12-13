@@ -27,7 +27,7 @@ pub(super) fn offload_signal_partition(
     };
     let mut job = plan.prepare(stripe)?;
     let result = job.publish();
-    job.install(stripe, result.is_ok());
+    job.install(stripe);
     result
 }
 
@@ -37,6 +37,7 @@ pub(super) struct SignalPlan {
     checkpoint: DurableSinkCheckpoint,
     count: usize,
     pub(super) bytes: u64,
+    recovery: Option<crate::metric::CheckpointPlan>,
 }
 
 fn stats<'a>(
@@ -72,9 +73,19 @@ pub(super) fn signal_plan(
     let Some(state) = stripe.signal_tiers.get(&signal) else {
         return Ok(None);
     };
-    if !state.tiers.contains_key(&partition) {
+    let Some(tier) = state.tiers.get(&partition) else {
         return Ok(None);
-    }
+    };
+    // A valid lane gap can advance the incoming offset. The pending
+    // selection still belongs to the original sealed frontier.
+    let retry = tier.sealed_retry_checkpoint();
+    let checkpoint = retry.map_or(checkpoint, |sealed| DurableSinkCheckpoint {
+        topic_partition: partition,
+        next_placement_sequence: shard_stream_core::PlacementSequence::new(
+            sealed.next_placement_sequence,
+        ),
+        next_offset: LogicalOffset::new(sealed.next_offset),
+    });
     seal_native_signal_boundary(stripe, partition)?;
     let state = stripe
         .signal_tiers
@@ -89,6 +100,7 @@ pub(super) fn signal_plan(
     };
     let config = state.config;
     if !force
+        && retry.is_none()
         && bytes < config.target_group_payload_bytes
         && count < (config.max_blocks_per_group / 2).max(1)
     {
@@ -148,16 +160,17 @@ pub(super) fn signal_plan(
         checkpoint,
         count,
         bytes,
+        recovery: (signal == TelemetrySignal::Metrics)
+            .then(|| stripe.metrics.checkpoint_plan(partition)),
     }))
 }
 
 impl SignalPlan {
-    pub(super) fn work_bytes(&self, stripe: &TelemetryStripeState) -> usize {
-        let recovery = if self.signal == TelemetrySignal::Metrics {
-            stripe.metrics.checkpoint_work_bytes(self.partition)
-        } else {
-            0
-        };
+    pub(super) fn work_bytes(&self) -> usize {
+        let recovery = self
+            .recovery
+            .as_ref()
+            .map_or(0, crate::metric::CheckpointPlan::work_bytes);
         self.count
             .saturating_mul(std::mem::size_of::<crate::SignalTierPayload>())
             .saturating_add(recovery)
@@ -172,6 +185,7 @@ impl SignalPlan {
             partition,
             checkpoint,
             count,
+            recovery,
             ..
         } = self;
         let mut payloads = Vec::with_capacity(count);
@@ -185,13 +199,6 @@ impl SignalPlan {
             TelemetrySignal::Logs => unreachable!("selected above"),
         }
         payloads.sort_unstable_by_key(|payload| payload.resident_id);
-        let recovery_state = match signal {
-            TelemetrySignal::Metrics => stripe
-                .metrics
-                .accumulator_checkpoints_for_partition(partition)?,
-            TelemetrySignal::Traces => Vec::new(),
-            TelemetrySignal::Logs => unreachable!("signal was selected above"),
-        };
         let state = stripe
             .signal_tiers
             .get_mut(&signal)
@@ -199,8 +206,22 @@ impl SignalPlan {
         let tier = state
             .tiers
             .get_mut(&partition)
-            .expect("selected signal tier")
-            .take_writer();
+            .expect("selected signal tier");
+        let group_sequence = tier
+            .root()
+            .pages
+            .last()
+            .map_or(0, |page| page.last_group_sequence.saturating_add(1));
+        let group_directory = state.spool_directory.join(format!(
+            "topic-{:032x}-partition-{}/group-{group_sequence:020}",
+            partition.topic_id.get(),
+            partition.partition_id.get()
+        ));
+        let recovery_state = match recovery {
+            Some(plan) => plan.prepare(&stripe.metrics, partition, &group_directory)?,
+            None => crate::tier::SignalRecovery::Inline(Vec::new()),
+        };
+        let tier = tier.take_writer();
         Ok(SignalPublication {
             signal,
             partition,
@@ -208,7 +229,9 @@ impl SignalPlan {
             payloads,
             recovery_state,
             tier,
-            spool_directory: state.spool_directory.clone(),
+            group_directory,
+            group_sequence,
+            committed: false,
             warm_local_cache_on_publish: state.warm_local_cache_on_publish,
             control_cache: Arc::clone(&state.control_cache),
             payload_cache: Arc::clone(&state.payload_cache),
@@ -221,9 +244,11 @@ pub(super) struct SignalPublication {
     partition: TopicPartition,
     checkpoint: DurableSinkCheckpoint,
     payloads: Vec<crate::SignalTierPayload>,
-    recovery_state: Vec<u8>,
+    recovery_state: crate::tier::SignalRecovery,
     tier: TelemetryObjectTier<SharedTelemetryObjectStore>,
-    spool_directory: PathBuf,
+    group_directory: PathBuf,
+    group_sequence: u64,
+    committed: bool,
     warm_local_cache_on_publish: bool,
     control_cache: Arc<SsdObjectCache>,
     payload_cache: Arc<SsdObjectCache>,
@@ -232,22 +257,12 @@ pub(super) struct SignalPublication {
 impl SignalPublication {
     pub(super) fn publish(&mut self) -> TelemetryResult<usize> {
         let tier = &mut self.tier;
-        let partition = self.partition;
         let signal = self.signal;
         let checkpoint = self.checkpoint;
-        let group_sequence = tier
-            .root()
-            .pages
-            .last()
-            .map_or(0, |page| page.last_group_sequence.saturating_add(1));
+        let group_sequence = self.group_sequence;
         let first_block_id = tier.root().next_block_id;
-        let group_directory = self.spool_directory.join(format!(
-            "topic-{:032x}-partition-{}/group-{group_sequence:020}",
-            partition.topic_id.get(),
-            partition.partition_id.get()
-        ));
-        let source = stage_signal_group(
-            &group_directory,
+        let source = crate::tier::stage_signal_files(
+            &self.group_directory,
             "signal",
             signal,
             group_sequence,
@@ -257,18 +272,23 @@ impl SignalPublication {
                 next_offset: checkpoint.next_offset.get(),
             },
             &self.payloads,
-            &self.recovery_state,
+            match &self.recovery_state {
+                crate::tier::SignalRecovery::Inline(bytes) => Some(bytes.as_slice()),
+                crate::tier::SignalRecovery::Staged { .. } => None,
+            },
         )?;
         let staged_paths = source
             .artifacts
             .iter()
             .map(|artifact| artifact.path.clone())
             .collect::<Vec<_>>();
-        let manifest = tier.publish_group_with_recovery(
+        let manifest = tier.publish_sealed_group(
             source,
-            (signal == TelemetrySignal::Metrics).then_some(self.recovery_state.as_slice()),
+            (signal == TelemetrySignal::Metrics).then_some(&self.recovery_state),
         )?;
+        self.committed = true;
         if self.warm_local_cache_on_publish
+            && let Some(manifest) = manifest
             && let Err(error) = (|| -> TelemetryResult<()> {
                 let entry = tier
                     .latest_group_cached(&self.control_cache)?
@@ -304,11 +324,11 @@ impl SignalPublication {
                 );
             }
         }
-        let _ = fs::remove_dir(&group_directory);
+        let _ = fs::remove_dir(&self.group_directory);
         Ok(1)
     }
 
-    pub(super) fn install(self, stripe: &mut TelemetryStripeState, published: bool) {
+    pub(super) fn install(self, stripe: &mut TelemetryStripeState) {
         let state = stripe
             .signal_tiers
             .get_mut(&self.signal)
@@ -317,7 +337,7 @@ impl SignalPublication {
             .tiers
             .get_mut(&self.partition)
             .expect("publishing partition remains attached") = self.tier;
-        if !published {
+        if !self.committed {
             return;
         }
         let resident_ids = self

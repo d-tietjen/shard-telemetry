@@ -33,12 +33,14 @@ mod legacy_catalog;
 mod legacy_control;
 mod legacy_json;
 mod object_store;
+mod signal_recovery;
 pub(crate) use catalog_open::CatalogStartup;
 pub(crate) use catalog_query::QueryGroupLayout;
 pub(crate) use catalog_startup_budget::CatalogRecoveryBudget;
 use io::*;
 pub(crate) use io::{hash_file, validate_object_key};
 pub use io::{mark_group_offloaded, write_staged_payload_pack};
+pub(crate) use signal_recovery::SignalRecovery;
 #[cfg(test)]
 mod tests;
 pub use object_store::{
@@ -358,6 +360,29 @@ pub fn stage_signal_group(
     payloads: &[SignalTierPayload],
     recovery_state: &[u8],
 ) -> TelemetryResult<TierGroupSource> {
+    stage_signal_files(
+        spool_directory,
+        file_stem,
+        signal,
+        group_sequence,
+        first_block_id,
+        checkpoint,
+        payloads,
+        Some(recovery_state),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stage_signal_files(
+    spool_directory: impl AsRef<Path>,
+    file_stem: &str,
+    signal: TelemetrySignal,
+    group_sequence: u64,
+    first_block_id: u64,
+    checkpoint: TierCheckpoint,
+    payloads: &[SignalTierPayload],
+    recovery_state: Option<&[u8]>,
+) -> TelemetryResult<TierGroupSource> {
     if payloads.is_empty() || !matches!(signal, TelemetrySignal::Traces | TelemetrySignal::Metrics)
     {
         return Err(TelemetryError::ObjectStore(
@@ -410,15 +435,21 @@ pub fn stage_signal_group(
             payload.correlation_filter.clone(),
         )?);
     }
-    let index = encode_signal_index(signal, recovery_state)?;
     write_atomically(&payload_path, |file| {
-        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+        let buffer = if payloads.len() == 1 {
+            0
+        } else {
+            payload_end.min(64 * 1024) as usize
+        };
+        let mut writer = std::io::BufWriter::with_capacity(buffer, file);
         for payload in payloads {
             writer.write_all(&payload.payload)?;
         }
         writer.flush()
     })?;
-    write_bytes_atomically(&index_path, &index)?;
+    if let Some(state) = recovery_state {
+        write_bytes_atomically(&index_path, &encode_signal_index(signal, state)?)?;
+    }
     Ok(TierGroupSource {
         group_sequence,
         checkpoint,
@@ -1358,6 +1389,13 @@ impl ObjectTierConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SealedRetry {
+    sequence: u64,
+    checkpoint: TierCheckpoint,
+    reclaim_after: u64,
+}
+
 /// Partition-scoped immutable object tier with a conditionally published root.
 #[derive(Debug)]
 pub struct TelemetryObjectTier<S> {
@@ -1374,6 +1412,9 @@ pub struct TelemetryObjectTier<S> {
     checkpoint_override: Option<TierCheckpoint>,
     retired_leases: HashMap<String, Weak<CatalogRoot>>,
     deferred_selection: Option<Box<CatalogSelection>>,
+    // Only the owner of this exact resident group may finish a deferred
+    // selection. Retention must not move its root behind the owner's back.
+    sealed_retry: Option<SealedRetry>,
     recovery_reservation: Option<catalog_recovery_publication::CatalogRecoveryReservation>,
 }
 

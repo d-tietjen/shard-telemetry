@@ -216,8 +216,21 @@ struct IndexedFramePartition {
 }
 
 impl IndexedFramePartition {
-    fn visible(&self) -> &[IndexedFrameAppend] {
-        self.sealed.as_deref().unwrap_or(&self.appends)
+    fn visible(&self) -> impl DoubleEndedIterator<Item = &IndexedFrameAppend> {
+        self.sealed
+            .iter()
+            .flat_map(|v| v.iter())
+            .chain(&self.appends)
+    }
+
+    fn visible_from(&self, start: u64) -> impl Iterator<Item = &IndexedFrameAppend> {
+        let prefix = self.sealed.as_ref().map_or(&[][..], |v| v.as_slice());
+        [prefix, self.appends.as_slice()]
+            .into_iter()
+            .flat_map(move |entries| {
+                let from = entries.partition_point(|a| a.last_offset.get() < start);
+                entries[from..].iter()
+            })
     }
 }
 

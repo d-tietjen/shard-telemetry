@@ -227,7 +227,7 @@ impl DurableTelemetryStore {
                 "signal retention requires a recovery journal or immutable object tier",
             ));
         }
-        let data_directory_lease = DataDirectoryLease::acquire(&config.data_directory)?;
+        let data_directory_lease = Arc::new(DataDirectoryLease::acquire(&config.data_directory)?);
         let lifetime_rollups = max_lifetime_rollup_series
             .map(|max_series| {
                 MetricRollupCatalog::open(
@@ -355,6 +355,7 @@ impl DurableTelemetryStore {
                 object_tier_config
                     .max_group_payload_bytes
                     .max(budget as u64),
+                Some(Arc::clone(&data_directory_lease)),
             ),
         })
         .map(Arc::new)
@@ -530,7 +531,7 @@ impl DurableTelemetryStore {
             })?)
             .ok_or_else(|| LokiApiError::configuration("tenant_partitions must be nonzero"))?;
         let append_submission_pool = build_append_submission_pool(ingest_stripes_per_tenant, None)?;
-        let data_directory_lease = DataDirectoryLease::acquire(&data_directory)?;
+        let data_directory_lease = Arc::new(DataDirectoryLease::acquire(&data_directory)?);
         let deletes = DeleteCatalog::open(data_directory.join("delete-catalog-v1.json"))?;
         let append_receipts = AppendReceiptCatalog::open(&data_directory)?;
         for topic_id in [

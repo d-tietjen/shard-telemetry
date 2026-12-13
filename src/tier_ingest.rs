@@ -126,8 +126,22 @@ fn write_group(
         .filter(|_| pack)
         .map(|(work, _)| Packer::new(budget, work))
         .unwrap_or_default();
+    // One immutable frame can go straight to the file. Coalesce small
+    // frames without reserving a full buffer for a sparse group.
+    let buffer = if appends.len() == 1 && appends[0].frames.len() == 1 {
+        0
+    } else {
+        let mut bytes = 0usize;
+        for frame in appends.iter().flat_map(|append| &append.frames) {
+            bytes = bytes.saturating_add(frame.compressed.len());
+            if bytes >= 64 * 1024 {
+                break;
+            }
+        }
+        bytes.min(64 * 1024)
+    };
     let mut payload = std::io::BufWriter::with_capacity(
-        64 * 1024,
+        buffer,
         open_truncated(payload_path, "create ingest payload pack")?,
     );
     let mut raw_index = Vec::new();

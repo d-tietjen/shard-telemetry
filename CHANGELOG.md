@@ -13,7 +13,7 @@ and protocol interfaces when called out in release notes.
   Use `publication_stats()` to inspect occupancy and backpressure. The
   WAL and indexed acknowledgement boundaries are unchanged.
 - Create small immutable files in a single conditional PUT. A bounded
-  embedded uploader recycles the same buffer across multipart transfers.
+  embedded uploader recycles the same buffer across multipart transfers (#96).
 
 ## [0.7.0] - Unreleased
 

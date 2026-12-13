@@ -129,7 +129,7 @@ impl LogStripe {
         if self
             .indexed_frame_partitions
             .get(&query.topic_partition)
-            .is_none_or(|partition| partition.visible().is_empty())
+            .is_none_or(|partition| partition.visible().next().is_none())
             && self.tier.is_none()
         {
             let Some(partition) = self.partitions.get(&query.topic_partition) else {

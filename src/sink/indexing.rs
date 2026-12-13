@@ -49,6 +49,31 @@ pub(super) fn index_apply(
             ));
         }
     } else {
+        // A previous explicit flush may have lost its CURRENT response.
+        // Confirm those immutable chunks before changing a metric accumulator
+        // or appending another span to the same resident partition.
+        let partition = expected.topic_partition;
+        if partition.topic_id != crate::LOGS_TOPIC_ID
+            && stripe.signal_tiers.values().any(|state| {
+                state
+                    .tiers
+                    .get(&partition)
+                    .is_some_and(|tier| tier.sealed_retry_checkpoint().is_some())
+            })
+        {
+            if !can_flush {
+                // Outstanding completions can hold the permits this retry
+                // needs. Return to the owner loop so it can retire them.
+                return Err(EngineError::DurableSinkUnavailable(
+                    "another partition is publishing".into(),
+                ));
+            }
+            match publisher {
+                Some(pool) => pool.flush(stripe, partition, Some(expected)),
+                None => offload_signal_partition(stripe, partition, expected, true),
+            }
+            .map_err(log_error_to_engine)?;
+        }
         if let Some(journal) = journal {
             append_to_journal(stripe, checkpoints, journal, command, publisher, can_flush)?;
         }

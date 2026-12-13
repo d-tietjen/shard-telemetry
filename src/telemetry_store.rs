@@ -404,7 +404,7 @@ impl DurableTelemetryConfig {
 /// Signal-native store whose acknowledged writes are durable shard-stream
 /// appends and whose reads execute on the owning ShardTelemetry stripe workers.
 pub struct DurableTelemetryStore {
-    _data_directory_lease: DataDirectoryLease,
+    _data_directory_lease: Arc<DataDirectoryLease>,
     engine: EngineHandle,
     service: TelemetryService,
     append_durability: Durability,

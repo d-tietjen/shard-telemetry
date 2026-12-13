@@ -17,13 +17,38 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// object is created. A crash or stale writer can therefore relinquish
     /// every exact transaction key without object listing or tracing GC.
     pub fn publish_group(&mut self, source: TierGroupSource) -> TelemetryResult<TierGroupManifest> {
-        self.publish_group_with_recovery(source, None)
+        let manifest = self.publish_transaction(source, None, false)?;
+        self.reclaim_retired_objects()?;
+        Ok(manifest)
     }
 
-    pub(crate) fn publish_group_with_recovery(
+    /// For a resident prefix CURRENT is the point of no return. A later
+    /// cleanup error leaves exact keys on the selected root for flush or
+    /// recovery. The owner must retire the prefix rather than replay it.
+    pub(crate) fn publish_sealed_group(
         &mut self,
         source: TierGroupSource,
-        metric_state: Option<&[u8]>,
+        metric_state: Option<&SignalRecovery>,
+    ) -> TelemetryResult<Option<TierGroupManifest>> {
+        if let Some(retry) = self.sealed_retry
+            && self.resume_sealed_selection(retry, source.group_sequence, source.checkpoint)?
+        {
+            // The prior attempt already staged and verified its manifest.
+            // Omit optional cache warming rather than fetching it again.
+            return Ok(None);
+        }
+        let manifest = self.publish_transaction(source, metric_state, true)?;
+        if let Err(error) = self.reclaim_retired_objects() {
+            eprintln!("selected group has deferred retirement work: {error}");
+        }
+        Ok(Some(manifest))
+    }
+
+    fn publish_transaction(
+        &mut self,
+        source: TierGroupSource,
+        metric_state: Option<&SignalRecovery>,
+        sealed: bool,
     ) -> TelemetryResult<TierGroupManifest> {
         self.reclaim_retired_objects()?;
         let _ = self.recover_pending_transaction()?;
@@ -157,6 +182,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let page_ref = CatalogPageRef::from_page(&page, page_key, &page_metadata)?;
 
         let mut next_root = (*self.root).clone();
+        // The owner may be serving reads from the current root. Reclaim
+        // already retired keys on the candidate, leaving the old Arc intact.
+        if Arc::strong_count(&self.root) > 1 && !next_root.retired_objects.is_empty() {
+            self.reclaim_keys(&mut next_root.retired_objects)?;
+        }
         next_root.generation = next_generation;
         next_root.latest_checkpoint = Some(source.checkpoint);
         let first_block_id = manifest
@@ -331,7 +361,17 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if let Err(error) = staged {
             return Err(self.abort_transaction(&transaction, error));
         }
-        let current_metadata = self.select_current(&selection, &pointer_bytes)?;
+        let current_metadata = self
+            .select_current(&selection, &pointer_bytes)
+            .inspect_err(|_| {
+                if sealed {
+                    self.sealed_retry = Some(SealedRetry {
+                        sequence: manifest.group_sequence,
+                        checkpoint: manifest.checkpoint,
+                        reclaim_after: transaction.reclaim_after_unix_millis,
+                    });
+                }
+            })?;
         let retired_root = Arc::clone(&self.root);
         self.root = Arc::new(next_root);
         self.current_root_key = Some(selection.pointer.root_key);
@@ -344,7 +384,6 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         }
         drop(retired_root);
         self.complete_transaction();
-        self.reclaim_retired_objects()?;
         Ok(manifest)
     }
 

@@ -65,7 +65,7 @@ impl Drop for Fixture {
                 }
                 Ok::<_, object_store::Error>(())
             });
-        if result.is_err() && !std::thread::panicking() {
+        if !std::thread::panicking() {
             result.expect("clean up the disposable embedded prefix");
         }
     }

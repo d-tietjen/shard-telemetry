@@ -249,6 +249,10 @@ impl Drop for PublicationReservation {
             .unwrap_or_else(PoisonError::into_inner);
         if buffer.capacity() > used.idle.capacity() {
             used.idle = std::mem::take(buffer);
+        } else {
+            // Release the losing allocation before another worker can spend
+            // the returned capacity.
+            drop(std::mem::take(buffer));
         }
         used.bytes -= self.bytes;
         used.uploads -= 1;

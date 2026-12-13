@@ -40,7 +40,7 @@ use crate::{
     TelemetryEnvelope, TelemetryError, TelemetryObjectTier, TelemetryRecordRef, TelemetryResult,
     TelemetryRouter, TelemetrySignal, TierArtifactKind, TierCheckpoint, TierQueryRange,
     TierRetentionReport, TraceApplyOutcome, TraceId, TraceQuery, TraceStripe, decode_metric_chunk,
-    decode_trace_block, stage_signal_group,
+    decode_trace_block,
 };
 
 #[cfg(unix)]

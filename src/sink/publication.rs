@@ -123,10 +123,10 @@ impl Publication {
         }
     }
 
-    fn install(self, stripe: &mut TelemetryStripeState, success: bool) {
+    fn install(self, stripe: &mut TelemetryStripeState) {
         match self {
             Self::Logs(logs) => stripe.logs.install_publication(logs),
-            Self::Signal(signal) => signal.install(stripe, success),
+            Self::Signal(signal) => signal.install(stripe),
         }
     }
 }
@@ -144,7 +144,7 @@ impl Transfer {
         stripe: &mut TelemetryStripeState,
         (job, result): Finished,
     ) -> TelemetryResult<usize> {
-        job.publication.install(stripe, result.is_ok());
+        job.publication.install(stripe);
         let mut usage = job
             .permit
             .admission
@@ -175,10 +175,18 @@ pub(super) struct Publisher {
     scratch: usize,
     sender: Option<SyncSender<Request>>,
     workers: Vec<JoinHandle<()>>,
+    // A detached durable dispatcher may outlive its public store. Keep the
+    // directory locked through the last physical upload and owner shutdown.
+    _lease: Option<Arc<crate::storage_format::DataDirectoryLease>>,
 }
 
 impl Publisher {
-    pub(super) fn new(workers: usize, budget: usize, payload_limit: u64) -> TelemetryResult<Self> {
+    pub(super) fn new(
+        workers: usize,
+        budget: usize,
+        payload_limit: u64,
+        lease: Option<Arc<crate::storage_format::DataDirectoryLease>>,
+    ) -> TelemetryResult<Self> {
         if workers == 0 || workers > 16 || budget / workers < 1024 * 1024 || payload_limit == 0 {
             return Err(TelemetryError::InvalidConfig(
                 "invalid background publication limits",
@@ -201,6 +209,7 @@ impl Publisher {
             scratch: budget / 2 / workers,
             sender: Some(sender),
             workers: Vec::with_capacity(workers),
+            _lease: lease,
         };
         for index in 0..workers {
             let work = Arc::clone(&receiver);
@@ -256,16 +265,15 @@ impl Publisher {
         barrier: bool,
     ) -> TelemetryResult<Option<Box<Transfer>>> {
         let (permit, publication) = if partition.topic_id == crate::LOGS_TOPIC_ID {
-            let Some(bytes) = stripe.logs.due_log_bytes(partition, force) else {
+            let Some(plan) = stripe.logs.log_plan(partition, force)? else {
                 return Ok(None);
             };
-            let permit = self.admission.reserve(bytes, 0, barrier)?;
-            let Some(job) = stripe
+            let permit = self
+                .admission
+                .reserve(plan.bytes, plan.split_bytes, barrier)?;
+            let job = stripe
                 .logs
-                .prepare_publication(partition, force, self.scratch)?
-            else {
-                return Ok(None);
-            };
+                .prepare_publication(partition, plan, self.scratch)?;
             (permit, Publication::Logs(job))
         } else {
             let checkpoint = checkpoint.ok_or(TelemetryError::InvalidConfig(
@@ -276,7 +284,7 @@ impl Publisher {
             };
             let permit = self
                 .admission
-                .reserve(plan.bytes, plan.work_bytes(stripe), barrier)?;
+                .reserve(plan.bytes, plan.work_bytes(), barrier)?;
             (permit, Publication::Signal(plan.prepare(stripe)?))
         };
         Ok(Some(Box::new(Transfer {
@@ -303,7 +311,7 @@ impl Publisher {
                 std::sync::mpsc::TrySendError::Disconnected(item)
                 | std::sync::mpsc::TrySendError::Full(item) => item,
             };
-            job.publication.install(stripe, false);
+            job.publication.install(stripe);
             return Err(TelemetryError::ObjectStoreUnavailable(
                 "S3 publisher is unavailable".into(),
             ));

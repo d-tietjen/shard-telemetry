@@ -397,8 +397,14 @@ impl TelemetrySinkFactory {
         workers: usize,
         budget: usize,
         payload_limit: u64,
+        lease: Option<Arc<crate::storage_format::DataDirectoryLease>>,
     ) -> TelemetryResult<Self> {
-        self.publisher = Some(Arc::new(Publisher::new(workers, budget, payload_limit)?));
+        self.publisher = Some(Arc::new(Publisher::new(
+            workers,
+            budget,
+            payload_limit,
+            lease,
+        )?));
         Ok(self)
     }
 

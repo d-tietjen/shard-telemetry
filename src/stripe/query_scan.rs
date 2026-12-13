@@ -44,7 +44,7 @@ impl LogStripe {
                 window.frame_end = self
                     .indexed_frame_partitions
                     .get(&partition)
-                    .and_then(|p| p.visible().last())
+                    .and_then(|p| p.visible().next_back())
                     .map(|append| append.last_offset.get());
                 (partition, 0, u64::MAX)
             }
@@ -88,13 +88,10 @@ impl LogStripe {
         } else if matches!(request, ScanRequest::Frames(..))
             && let Some(index) = self.indexed_frame_partitions.get(&partition)
         {
-            let from = index
-                .visible()
-                .partition_point(|a| a.last_offset.get() < start);
             let mut left = self
                 .native_query_work
                 .map_or(usize::MAX, |w| w.max_control_object_bytes);
-            for a in index.visible()[from..].iter().take(WINDOW) {
+            for a in index.visible_from(start).take(WINDOW) {
                 if a.first_offset.get() > end {
                     break;
                 }

@@ -371,7 +371,25 @@ impl Background {
                 break;
             };
             let partition = finished.0.partition;
-            let result = Transfer::install(stripe, finished);
+            let mut result = Transfer::install(stripe, finished);
+            // One job holds exactly one complete group. If a single apply
+            // crosses a hard limit, keep its response until all due prefixes
+            // have committed. An unsealed suffix keeps its original timer.
+            if result.is_ok() && partition.topic_id == crate::LOGS_TOPIC_ID {
+                let next = self
+                    .active
+                    .get(&partition)
+                    .and_then(Option::as_ref)
+                    .map(|(next, _)| *next);
+                match self
+                    .publisher
+                    .schedule(stripe, partition, next, &self.queue)
+                {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => result = Err(error),
+                }
+            }
             match self
                 .active
                 .remove(&partition)

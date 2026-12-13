@@ -102,37 +102,110 @@ impl LogStripe {
         partition: TopicPartition,
         force: bool,
     ) -> TelemetryResult<usize> {
-        let Some(mut job) = self.prepare_publication(partition, force, usize::MAX)? else {
-            return Ok(0);
-        };
-        let result = job.publish();
-        self.install_publication(job);
-        result
+        let mut count = 0;
+        while let Some(plan) = self.log_plan(partition, force)? {
+            let mut job = self.prepare_publication(partition, plan, usize::MAX)?;
+            let result = job.publish();
+            self.install_publication(job);
+            count += result?;
+        }
+        Ok(count)
     }
 
-    pub(crate) fn due_log_bytes(&self, partition: TopicPartition, force: bool) -> Option<u64> {
-        let config = self.tier.as_ref()?.config;
-        let resident = self.indexed_frame_partitions.get(&partition)?;
-        (resident.sealed.is_none()
-            && due(
+    pub(crate) fn log_plan(
+        &self,
+        partition: TopicPartition,
+        force: bool,
+    ) -> TelemetryResult<Option<LogPlan>> {
+        let Some(state) = self.tier.as_ref() else {
+            return Ok(None);
+        };
+        let config = state.config;
+        let retry = state
+            .tiers
+            .get(&partition)
+            .and_then(TelemetryObjectTier::sealed_retry_checkpoint);
+        let Some(resident) = self.indexed_frame_partitions.get(&partition) else {
+            return Ok(None);
+        };
+        if resident.sealed.is_some()
+            || !due(
                 config,
                 force,
                 resident.pending_work,
                 resident.pending_frames,
                 resident.pending_bytes,
-            ))
-        .then_some(resident.pending_bytes)
+            )
+        {
+            return Ok(None);
+        }
+        let remaining = &resident.appends;
+        let mut selected_appends = 0usize;
+        let mut selected_payload_bytes = 0u64;
+        let mut selected_frames = 0usize;
+        let mut selected_work = 0usize;
+        for append in remaining {
+            if append.next_checkpoint.is_none() {
+                break;
+            }
+            let (append_payload_bytes, work) = append_sizes(&append.tenant, &append.frames);
+            let append_frames = append.frames.len();
+            if append_payload_bytes > config.max_group_payload_bytes - selected_payload_bytes
+                || append_frames > config.max_blocks_per_group - selected_frames
+            {
+                if selected_appends == 0 {
+                    return Err(TelemetryError::ObjectStore(
+                        "one durable append exceeds the object-tier group limit".into(),
+                    ));
+                }
+                break;
+            }
+            selected_appends += 1;
+            selected_work = selected_work.saturating_add(work);
+            selected_payload_bytes = selected_payload_bytes
+                .checked_add(append_payload_bytes)
+                .ok_or(TelemetryError::RecordTooLarge)?;
+            selected_frames = selected_frames
+                .checked_add(append_frames)
+                .ok_or(TelemetryError::RecordTooLarge)?;
+            // A quiet seal can be awaiting a CURRENT readback while later
+            // appends arrive. Never merge them into the unresolved prefix.
+            if retry.is_some_and(|boundary| {
+                append.next_checkpoint.is_some_and(|next| {
+                    boundary.next_offset == next.next_offset.get()
+                        && boundary.next_placement_sequence == next.next_placement_sequence.get()
+                })
+            }) || selected_payload_bytes >= config.target_group_payload_bytes
+                || selected_frames == config.max_blocks_per_group
+            {
+                break;
+            }
+        }
+        if selected_appends == 0 {
+            return Err(TelemetryError::CorruptTier(
+                "pending log prefix lacks a checkpoint".into(),
+            ));
+        }
+
+        Ok(Some(LogPlan {
+            count: selected_appends,
+            bytes: selected_payload_bytes,
+            frames: selected_frames,
+            work: selected_work,
+            // Move the smaller side when a complete append crosses the hard
+            // group limit. The common whole-vector transfer needs no array.
+            split_bytes: selected_appends
+                .min(remaining.len() - selected_appends)
+                .saturating_mul(size_of::<IndexedFrameAppend>()),
+        }))
     }
 
     pub(crate) fn prepare_publication(
         &mut self,
         partition: TopicPartition,
-        force: bool,
+        plan: LogPlan,
         scratch: usize,
-    ) -> TelemetryResult<Option<LogPublication>> {
-        if self.due_log_bytes(partition, force).is_none() {
-            return Ok(None);
-        }
+    ) -> TelemetryResult<LogPublication> {
         let state = self.tier.as_mut().expect("due log has a tier");
         let tier = state
             .tiers
@@ -145,28 +218,33 @@ impl LogStripe {
         if let Some(deadline) = pending.seal_at {
             state.deadlines.remove(&(deadline, partition));
         }
-        let appends = Arc::new(std::mem::take(&mut pending.appends));
+        let count = plan.count;
+        let prefix = if count == pending.appends.len() {
+            std::mem::take(&mut pending.appends)
+        } else if count <= pending.appends.len() - count {
+            pending.appends.drain(..count).collect()
+        } else {
+            let tail = pending.appends.split_off(count);
+            std::mem::replace(&mut pending.appends, tail)
+        };
+        let appends = Arc::new(prefix);
         pending.sealed = Some(Arc::clone(&appends));
         let scratch = scratch.min(state.group_scratch_bytes);
-        Ok(Some(LogPublication {
+        Ok(LogPublication {
             partition,
             tier: tier.take_writer(),
             spool_directory: state.spool_directory.clone(),
             warm_local_cache_on_publish: state.warm_local_cache_on_publish,
             control_cache: Arc::clone(&state.control_cache),
             payload_cache: Arc::clone(&state.payload_cache),
-            config: state.config,
             grouping: self
                 .native_query_work
                 .filter(|_| scratch > 0)
                 .map(|work| (work, scratch)),
-            force,
+            plan,
             appends,
-            published: 0,
-            work: pending.pending_work,
-            bytes: pending.pending_bytes,
-            frames: pending.pending_frames,
-        }))
+            committed: false,
+        })
     }
 
     pub(crate) fn install_publication(&mut self, job: LogPublication) {
@@ -186,12 +264,24 @@ impl LogStripe {
         // A later group may fail after earlier groups committed. Retire exactly
         // that prefix and preserve the old deadline for any unsent suffix.
         pending.sealed = None;
-        pending.appends = Arc::try_unwrap(job.appends)
+        let mut prefix = Arc::try_unwrap(job.appends)
             .expect("only the owner and publisher share the append vector");
-        pending.appends.drain(..job.published);
-        pending.pending_work = job.work;
-        pending.pending_bytes = job.bytes;
-        pending.pending_frames = job.frames;
+        if job.committed {
+            pending.pending_work -= job.plan.work;
+            pending.pending_bytes -= job.plan.bytes;
+            pending.pending_frames -= job.plan.frames;
+            if pending.appends.is_empty() {
+                prefix.clear();
+                pending.appends = prefix;
+            }
+        } else if prefix.capacity() >= prefix.len() + pending.appends.len() {
+            prefix.append(&mut pending.appends);
+            pending.appends = prefix;
+        } else {
+            // The owner's original vector retains enough space after drain.
+            pending.appends.append(&mut prefix);
+            pending.appends.rotate_right(job.plan.count);
+        }
         if pending.pending_frames == 0 {
             pending.seal_at = None;
         } else if let Some(deadline) = pending.seal_at {
@@ -469,6 +559,14 @@ fn due(config: ObjectTierConfig, force: bool, work: usize, frames: usize, bytes:
             || frames >= config.max_blocks_per_group)
 }
 
+pub(crate) struct LogPlan {
+    count: usize,
+    frames: usize,
+    work: usize,
+    pub(crate) bytes: u64,
+    pub(crate) split_bytes: usize,
+}
+
 /// One immutable prefix with exclusive ownership of its catalog transaction.
 pub(crate) struct LogPublication {
     partition: TopicPartition,
@@ -477,72 +575,17 @@ pub(crate) struct LogPublication {
     warm_local_cache_on_publish: bool,
     control_cache: Arc<SsdObjectCache>,
     payload_cache: Arc<SsdObjectCache>,
-    config: ObjectTierConfig,
     grouping: Option<(crate::NativeQueryWorkLimits, usize)>,
-    force: bool,
     appends: Arc<Vec<IndexedFrameAppend>>,
-    published: usize,
-    work: usize,
-    bytes: u64,
-    frames: usize,
+    plan: LogPlan,
+    committed: bool,
 }
 
 impl LogPublication {
     pub(crate) fn publish(&mut self) -> TelemetryResult<usize> {
-        let mut groups = 0;
-        while due(self.config, self.force, self.work, self.frames, self.bytes) {
-            self.publish_one()?;
-            groups += 1;
-        }
-        Ok(groups)
-    }
-
-    fn publish_one(&mut self) -> TelemetryResult<()> {
-        let config = self.config;
         let partition = self.partition;
-        let remaining = &self.appends[self.published..];
-        let mut selected_appends = 0usize;
-        let mut selected_payload_bytes = 0u64;
-        let mut selected_frames = 0usize;
-        let mut selected_work = 0usize;
-        for append in remaining {
-            if append.next_checkpoint.is_none() {
-                break;
-            }
-            let (append_payload_bytes, work) = append_sizes(&append.tenant, &append.frames);
-            let append_frames = append.frames.len();
-            if append_payload_bytes > config.max_group_payload_bytes - selected_payload_bytes
-                || append_frames > config.max_blocks_per_group - selected_frames
-            {
-                if selected_appends == 0 {
-                    return Err(TelemetryError::ObjectStore(
-                        "one durable append exceeds the object-tier group limit".into(),
-                    ));
-                }
-                break;
-            }
-            selected_appends += 1;
-            selected_work = selected_work.saturating_add(work);
-            selected_payload_bytes = selected_payload_bytes
-                .checked_add(append_payload_bytes)
-                .ok_or(TelemetryError::RecordTooLarge)?;
-            selected_frames = selected_frames
-                .checked_add(append_frames)
-                .ok_or(TelemetryError::RecordTooLarge)?;
-            if selected_payload_bytes >= config.target_group_payload_bytes
-                || selected_frames == config.max_blocks_per_group
-            {
-                break;
-            }
-        }
-        if selected_appends == 0 {
-            return Err(TelemetryError::CorruptTier(
-                "pending log prefix lacks a checkpoint".into(),
-            ));
-        }
-
-        let sources = &remaining[..selected_appends];
-        let checkpoint = remaining[selected_appends - 1]
+        let sources = self.appends.as_slice();
+        let checkpoint = sources[self.plan.count - 1]
             .next_checkpoint
             .expect("selected checkpointed append has a next checkpoint");
         let tier = &mut self.tier;
@@ -560,27 +603,32 @@ impl LogPublication {
         let query_index_path = group_directory.join("query-index.sltqix");
         let grouping = self.grouping;
         let blocks = write_tier_ingest_group(sources, &payload_path, &query_index_path, grouping)?;
-        let manifest = tier.publish_group(TierGroupSource {
-            group_sequence,
-            checkpoint: TierCheckpoint {
-                next_placement_sequence: checkpoint.next_placement_sequence.get(),
-                next_offset: checkpoint.next_offset.get(),
+        let manifest = tier.publish_sealed_group(
+            TierGroupSource {
+                group_sequence,
+                checkpoint: TierCheckpoint {
+                    next_placement_sequence: checkpoint.next_placement_sequence.get(),
+                    next_offset: checkpoint.next_offset.get(),
+                },
+                blocks,
+                artifacts: vec![
+                    TierArtifactSource {
+                        kind: TierArtifactKind::PayloadPack,
+                        name: "payload.pack".into(),
+                        path: payload_path.clone(),
+                    },
+                    TierArtifactSource {
+                        kind: TierArtifactKind::QueryIndex,
+                        name: "query-index.sltqix".into(),
+                        path: query_index_path.clone(),
+                    },
+                ],
             },
-            blocks,
-            artifacts: vec![
-                TierArtifactSource {
-                    kind: TierArtifactKind::PayloadPack,
-                    name: "payload.pack".into(),
-                    path: payload_path.clone(),
-                },
-                TierArtifactSource {
-                    kind: TierArtifactKind::QueryIndex,
-                    name: "query-index.sltqix".into(),
-                    path: query_index_path.clone(),
-                },
-            ],
-        })?;
+            None,
+        )?;
+        self.committed = true;
         if self.warm_local_cache_on_publish
+            && let Some(manifest) = manifest
             && let Err(error) = (|| -> TelemetryResult<()> {
                 let entry = tier
                     .latest_group_cached(&self.control_cache)?
@@ -609,16 +657,12 @@ impl LogPublication {
         {
             eprintln!("optional cache warming failed for a published log group: {error}");
         }
-        self.published += selected_appends;
-        self.work -= selected_work;
-        self.bytes -= selected_payload_bytes;
-        self.frames -= selected_frames;
         remove_published_spool_file(&payload_path);
         remove_published_spool_file(&query_index_path);
         let _ = fs::remove_dir(&group_directory);
         if let Some(parent) = group_directory.parent() {
             let _ = fs::remove_dir(parent);
         }
-        Ok(())
+        Ok(1)
     }
 }

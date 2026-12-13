@@ -430,7 +430,7 @@ fn bounded_outage(background: bool) {
             .expect("bounded real factory");
         if background {
             factory = factory
-                .with_background_publication(2, 4 << 20, 1024 * 1024)
+                .with_background_publication(2, 4 << 20, 1024 * 1024, None)
                 .expect("shared publisher");
         }
         let service = factory.service();

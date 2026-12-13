@@ -231,7 +231,10 @@ The uploader builds log packs and stages immutable files. While a file is
 in flight the stripe can answer queries from the previous catalog and the
 same resident bytes. Other partitions can make progress. The stripe installs
 each new catalog root before releasing its resident prefix. Only one job
-per partition can be outstanding on that stripe.
+per partition can be outstanding on that stripe. Embedded S3 writers default
+to at least three durable sink dispatchers so a single shard can serve
+independent signals. Partitions routed through the same dispatcher still
+serialize. An explicit dispatcher count takes precedence.
 
 With a RAM limit, the pool uses the existing S3 reservation. Half pays for
 request bodies, one quarter for handoff bookkeeping and metric checkpoints,
@@ -252,7 +255,15 @@ workers. The host must still budget for the rest of the process.
 - When capacity runs out the sink returns backpressure. The durable source
   retains the pending transaction. Once storage recovers the sink retries
   the same boundary without indexing it twice. A quiet log partition retries
-  its timed seal after one second.
+  its timed seal after one second. If a response is lost after catalog
+  selection, the retry confirms the original group before retiring its
+  rows. Later appends stay separate. Cleanup failures after selection
+  leave exact object keys for the next cleanup pass.
+- The owner snapshots metric accumulators as part of sealing. Beyond
+  1,024 series per partition it uses a spool file and sorts at most
+  16,384 series keys at a time. The extra scans and local file I/O trade
+  CPU time for bounded snapshot memory. The restart budget and index
+  size limits still apply.
 
 A successful local WAL append can precede remote visibility. A caller using
 `wait_for_index` also waits for any publication triggered by that boundary.

@@ -405,6 +405,7 @@ pub(super) fn write_atomically(
     let temporary = temporary_path(path);
     let mut file = OpenOptions::new()
         .create_new(true)
+        .read(true)
         .write(true)
         .open(&temporary)
         .map_err(|error| storage_io("create temporary object", error))?;
