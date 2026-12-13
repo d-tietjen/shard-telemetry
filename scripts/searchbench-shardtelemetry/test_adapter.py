@@ -1,5 +1,6 @@
 """Checks for the SearchBench corpus and protocol mappings."""
 
+from contextlib import redirect_stdout
 import io
 import os
 from pathlib import Path
@@ -71,6 +72,7 @@ class SearchBenchAdapterTest(unittest.TestCase):
     def test_success_response_accounts_for_partial_rejection(self, connect):
         response = connect.return_value.getresponse.return_value
         response.status = 200
+        response.length = 0
         response.read.return_value = b""
         batch, = corpus().to_batches()
         self.assertEqual(adapter.send_batch(batch), 2)
@@ -84,14 +86,97 @@ class SearchBenchAdapterTest(unittest.TestCase):
         connect.return_value.close.assert_called()
 
     @patch("adapter.http.client.HTTPConnection")
+    def test_rejects_oversized_and_truncated_otlp_receipts(self, connect):
+        batch, = corpus().to_batches()
+        response = connect.return_value.getresponse.return_value
+        response.status = 200
+        response.length = 0
+        response.read.return_value = bytes(adapter.MAX_RECEIPT_BYTES + 1)
+        with self.assertRaisesRegex(RuntimeError, "exceeds 64 KiB"):
+            adapter.send_batch(batch)
+        response.read.assert_called_once_with(adapter.MAX_RECEIPT_BYTES + 1)
+        response.read.return_value = b""
+        response.length = 2
+        with self.assertRaisesRegex(RuntimeError, "Incomplete OTLP"):
+            adapter.send_batch(batch)
+
+    @patch("adapter.http.client.HTTPConnection")
+    def test_rejects_large_input_and_expanded_wire_payload_before_posting(self, connect):
+        table = corpus()
+        batch, = table.to_batches()
+        with patch.object(adapter, "MAX_BATCH_BYTES", batch.nbytes - 1):
+            with self.assertRaisesRegex(ValueError, "Arrow batch"):
+                adapter.send_batch(batch)
+        body = pa.array(["x" * 8192] * 2).dictionary_encode()
+        batch, = table.set_column(table.schema.get_field_index("Body"), "Body", body).to_batches()
+        with patch.object(adapter, "MAX_BATCH_BYTES", batch.nbytes):
+            with self.assertRaisesRegex(ValueError, "OTLP request"):
+                adapter.send_batch(batch)
+        connect.assert_not_called()
+
+    def test_large_windows_are_refused_before_opening_the_corpus(self):
+        with TemporaryDirectory() as directory, patch("adapter.pq.read_metadata") as metadata:
+            (Path(directory) / "part_000.parquet").touch()
+            for key, count in (("ST_LOAD_BATCH_ROWS", "100000000"), ("ST_LOAD_WORKERS", "17")):
+                with self.subTest(key=key), patch.dict(os.environ, {key: count}, clear=True):
+                    with self.assertRaisesRegex(SystemExit, key):
+                        adapter.load(directory)
+            metadata.assert_not_called()
+
+    @patch.dict(os.environ, {"ST_LOAD_WORKERS": "1", "ST_LOAD_BATCH_ROWS": "1"}, clear=True)
+    def test_reads_one_file_at_a_time_and_reports_per_batch_acceptance(self):
+        opened = []
+        parquet_file = pq.ParquetFile
+
+        def open_one(path):
+            self.assertTrue(all(item.closed for item in opened))
+            opened.append(parquet_file(path))
+            return opened[-1]
+
+        def accept(batch):
+            self.assertEqual(batch.num_rows, 1)
+            self.assertTrue(adapter.make_otlp(batch))
+            return batch.num_rows
+
+        output = io.StringIO()
+        with TemporaryDirectory() as directory:
+            for part in ("000", "001"):
+                pq.write_table(corpus(), Path(directory) / f"part_{part}.parquet")
+            with patch("adapter.pq.ParquetFile", open_one), patch("adapter.send_batch", accept):
+                with redirect_stdout(output):
+                    adapter.load(directory)
+        self.assertEqual(len(opened), 2)
+        self.assertTrue(all(item.closed for item in opened))
+        self.assertIn("loaded rows: 4", output.getvalue())
+        self.assertIn("accepted batches: 4", output.getvalue())
+        self.assertIn("batch acceptance p99 upper ns:", output.getvalue())
+
+    def test_acceptance_histogram_is_per_batch_with_fixed_storage(self):
+        timing = adapter.AcceptanceTimes()
+        size = len(timing.buckets)
+        for i in range(100, 0, -1):
+            timing.record(1 if i < 100 else 500, i * 10_000)
+        self.assertEqual(len(timing.buckets), size)
+        self.assertEqual(timing.rows, 599)
+        self.assertEqual(timing.percentile_upper_ns(50), 500_000)
+        self.assertEqual(timing.percentile_upper_ns(99), 990_000)
+        timing.record(1, adapter.ACCEPTANCE_NS[-1] + 1)
+        self.assertEqual(timing.percentile_upper_ns(100), adapter.ACCEPTANCE_NS[-1] + 1)
+
+    @patch("adapter.http.client.HTTPConnection")
     def test_binary_cardinality_stream_counts_fixed_width_records(self, connect):
-        response = Mock(status=200)
+        response = Mock(status=200, length=None)
         response.read.side_effect = [b"a" * 5, b"b" * 11, b""]
         connect.return_value.getresponse.return_value = response
         output = io.BytesIO()
         rows, _ = adapter.perform(1, output)
         self.assertEqual(rows, 2)
         self.assertEqual(output.getvalue(), b"2\n")
+        response.length = 8
+        response.read.side_effect = [b"a" * 8, b""]
+        with self.assertRaisesRegex(RuntimeError, "incomplete response"):
+            adapter.perform(1, io.BytesIO())
+        response.length = 0
         response.read.side_effect = [b"a" * 7, b""]
         with self.assertRaisesRegex(RuntimeError, "incomplete cardinality record"):
             adapter.perform(1, io.BytesIO())
@@ -99,7 +184,7 @@ class SearchBenchAdapterTest(unittest.TestCase):
     @patch.dict(os.environ, {"SEARCHBENCH_QUERY_TIMEOUT": "120", "SEARCHBENCH_COLD_TIMEOUT": "600"})
     @patch("adapter.http.client.HTTPConnection")
     def test_query_socket_timeout_covers_the_configured_cutoffs(self, connect):
-        response = Mock(status=200)
+        response = Mock(status=200, length=None)
         response.read.return_value = b""
         connect.return_value.getresponse.return_value = response
         adapter.perform(1, io.BytesIO())

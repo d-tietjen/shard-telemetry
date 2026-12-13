@@ -15,7 +15,7 @@ For an S3 run, set these variables before invoking the harness.
 | `ST_S3_BUCKET`, `ST_S3_REGION`, `ST_S3_PREFIX` | Same-region object storage and an empty prefix unique to this run |
 | `ST_TOKEN` | Per-run token for the loopback server |
 | `ST_CPU_SET`, `ST_SHARDS`, `ST_RUNTIME_WORKERS`, `ST_MAX_RAM_BYTES` | Recorded CPU affinity, server topology and memory budget |
-| `ST_LOAD_WORKERS`, `ST_LOAD_BATCH_ROWS` | Bounded concurrent requests (up to four for S3) and Parquet rows per request |
+| `ST_LOAD_WORKERS`, `ST_LOAD_BATCH_ROWS` | Concurrent requests (1–4 for S3, 1–16 locally) and rows per batch (1–8,192) |
 | `SEARCHBENCH_QUERY_TIMEOUT`, `SEARCHBENCH_COLD_TIMEOUT`, `ST_FLUSH_TIMEOUT_SECONDS` | Warm and cold harness cutoffs and final flush deadline in seconds |
 
 Run `./benchmark.sh --index` for ingestion and queries. The upstream corpus fetcher
@@ -31,7 +31,17 @@ corpus's nanosecond `Timestamp` is the event time. Its separate millisecond
 published engine configurations may omit that redundant input column.
 `ServiceName` must agree with the resource's original `service.name` value.
 
-A successful OTLP response records acceptance. The S3 run also waits for the
+The adapter checks file metadata before ingest and reads one Parquet file at
+a time. It keeps at most two batches per worker outstanding. It rejects
+Arrow batches or encoded requests larger than 16 MiB before posting and
+limits OTLP receipts to 64 KiB. Lower `ST_LOAD_BATCH_ROWS` for large rows or a
+server with a smaller request limit. The server RAM setting applies to the
+server process. The external Python client has its own memory usage.
+
+An OTLP response with no rejected rows records acceptance. The adapter
+reports p50, p95 and p99 upper bounds in nanoseconds from a fixed-size
+histogram. Each sample spans one batch's OTLP preparation through validated
+response, excluding queue time and final flush. The S3 run also waits for the
 server's flush and reports elapsed time through that point. The size hook
 reports current S3 object bytes and separately prints the local allocated bytes.
 The caller should collect both sets of data before cleaning the benchmark

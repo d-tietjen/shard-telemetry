@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import datetime as dt
 import http.client
 import os
@@ -22,7 +23,7 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
     ExportLogsServiceResponse,
 )
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, InstrumentationScope, KeyValue
-from opentelemetry.proto.logs.v1.logs_pb2 import LogRecord, ResourceLogs, ScopeLogs
+from opentelemetry.proto.logs.v1.logs_pb2 import ResourceLogs, ScopeLogs
 from opentelemetry.proto.resource.v1.resource_pb2 import Resource
 
 
@@ -34,15 +35,21 @@ TOKEN = os.environ.get("ST_TOKEN", "shard-telemetry-searchbench-token")
 QUERY_FILE = Path(os.environ["ST_QUERY_FILE"])
 S3_DATASET_ROWS = {"otel_logs_100k": 100_000, "otel_logs_100m": 100_000_000, "otel_logs_1b": 1_000_000_000}
 
+MAX_BATCH_ROWS = 8_192
+MAX_BATCH_BYTES = 16 * 1024 * 1024
+MAX_RECEIPT_BYTES = 64 * 1024
+# Two significant decimal digits from 10 us through 990 s, plus overflow.
+ACCEPTANCE_NS = tuple(level * 10**exp for exp in range(3, 11) for level in range(10, 100))
+
 
 def kv(key: str, value: str) -> KeyValue:
     return KeyValue(key=key, value=AnyValue(string_value=value))
 
 
-def columns(table: pa.Table) -> dict[str, list]:
+def columns(table: pa.Table | pa.RecordBatch) -> dict[str, list]:
     result = {}
     for name in table.column_names:
-        array = table[name].combine_chunks()
+        array = table[name]
         if name in ("Timestamp", "TimestampTime"):
             array = array.cast(pa.int64())
         result[name] = array.to_pylist()
@@ -59,8 +66,11 @@ def string_map(items) -> list[KeyValue]:
     return [kv(key, value) for key, value in items]
 
 
-def make_otlp(table: pa.Table) -> bytes:
+def make_otlp(table: pa.Table | pa.RecordBatch) -> bytes:
+    if table.num_rows > MAX_BATCH_ROWS or table.nbytes > MAX_BATCH_BYTES:
+        raise ValueError("Arrow batch exceeds 8,192 rows or 16 MiB. Reduce ST_LOAD_BATCH_ROWS.")
     data = columns(table)
+    request = ExportLogsServiceRequest()
     resources: dict[tuple, tuple[ResourceLogs, dict[tuple, ScopeLogs]]] = {}
     for index in range(table.num_rows):
         service = data["ServiceName"][index] or ""
@@ -73,7 +83,9 @@ def make_otlp(table: pa.Table) -> bytes:
         resource_key = (resource_url, resource_attrs)
         if resource_key not in resources:
             resources[resource_key] = (
-                ResourceLogs(resource=Resource(attributes=string_map(resource_attrs)), schema_url=resource_url),
+                request.resource_logs.add(
+                    resource=Resource(attributes=string_map(resource_attrs)), schema_url=resource_url
+                ),
                 {},
             )
         resource, scopes = resources[resource_key]
@@ -92,23 +104,22 @@ def make_otlp(table: pa.Table) -> bytes:
             )
         trace_id = data["TraceId"][index] or ""
         span_id = data["SpanId"][index] or ""
-        scopes[scope_key].log_records.append(
-            LogRecord(
-                time_unix_nano=int(data["Timestamp"][index]),
-                # The corpus has a second, millisecond-resolution timestamp.
-                observed_time_unix_nano=int(data["TimestampTime"][index]) * 1_000_000,
-                severity_number=int(data["SeverityNumber"][index] or 0),
-                severity_text=data["SeverityText"][index] or "",
-                body=AnyValue(string_value=data["Body"][index] or ""),
-                attributes=string_map(attribute_pairs(data["LogAttributes"][index])),
-                trace_id=bytes.fromhex(trace_id) if trace_id else b"",
-                span_id=bytes.fromhex(span_id) if span_id else b"",
-                flags=int(data["TraceFlags"][index] or 0),
-            )
+        scopes[scope_key].log_records.add(
+            time_unix_nano=int(data["Timestamp"][index]),
+            # The corpus has a second, millisecond-resolution timestamp.
+            observed_time_unix_nano=int(data["TimestampTime"][index]) * 1_000_000,
+            severity_number=int(data["SeverityNumber"][index] or 0),
+            severity_text=data["SeverityText"][index] or "",
+            body=AnyValue(string_value=data["Body"][index] or ""),
+            attributes=string_map(attribute_pairs(data["LogAttributes"][index])),
+            trace_id=bytes.fromhex(trace_id) if trace_id else b"",
+            span_id=bytes.fromhex(span_id) if span_id else b"",
+            flags=int(data["TraceFlags"][index] or 0),
         )
-    return ExportLogsServiceRequest(
-        resource_logs=[resource for resource, _ in resources.values()]
-    ).SerializeToString()
+    payload = request.SerializeToString()
+    if len(payload) > MAX_BATCH_BYTES:
+        raise ValueError("OTLP request exceeds 16 MiB. Reduce ST_LOAD_BATCH_ROWS.")
+    return payload
 
 
 def request_headers() -> dict[str, str]:
@@ -116,7 +127,7 @@ def request_headers() -> dict[str, str]:
 
 
 def send_batch(batch: pa.RecordBatch) -> int:
-    payload = make_otlp(pa.Table.from_batches([batch]))
+    payload = make_otlp(batch)
     with closing(http.client.HTTPConnection(HOST, OTLP_PORT, timeout=180)) as connection:
         connection.request(
             "POST",
@@ -127,7 +138,12 @@ def send_batch(batch: pa.RecordBatch) -> int:
         response = connection.getresponse()
         if response.status != 200:
             raise RuntimeError(f"OTLP load failed: HTTP {response.status}: {response.read(1024)!r}")
-        receipt = ExportLogsServiceResponse.FromString(response.read())
+        body = response.read(MAX_RECEIPT_BYTES + 1)
+        if len(body) > MAX_RECEIPT_BYTES:
+            raise RuntimeError("OTLP acceptance response exceeds 64 KiB")
+        if response.length not in (None, 0):
+            raise RuntimeError("Incomplete OTLP acceptance response")
+        receipt = ExportLogsServiceResponse.FromString(body)
         partial = receipt.partial_success
         if partial.rejected_log_records:
             raise RuntimeError(f"OTLP rejected {partial.rejected_log_records} rows: {partial.error_message}")
@@ -145,43 +161,78 @@ def flush_s3() -> None:
             raise RuntimeError(f"S3 flush failed: HTTP {response.status}: {response.read(1024)!r}")
 
 
+def timed_send(batch: pa.RecordBatch) -> tuple[int, int]:
+    started = time.perf_counter_ns()
+    accepted = send_batch(batch)
+    return accepted, time.perf_counter_ns() - started
+
+
+class AcceptanceTimes:
+    """Accumulate completed requests on the submitting thread, independent of corpus size."""
+
+    def __init__(self):
+        self.rows = 0
+        self.buckets = [0] * (len(ACCEPTANCE_NS) + 1)
+        self.maximum_ns = 0
+
+    def record(self, accepted: int, elapsed_ns: int) -> None:
+        self.rows += accepted
+        self.buckets[bisect_left(ACCEPTANCE_NS, elapsed_ns)] += 1
+        self.maximum_ns = max(self.maximum_ns, elapsed_ns)
+
+    def percentile_upper_ns(self, percent: int) -> int:
+        remaining = (sum(self.buckets) * percent + 99) // 100
+        for bound, count in zip(ACCEPTANCE_NS, self.buckets):
+            remaining -= count
+            if remaining <= 0:
+                return min(bound, self.maximum_ns)
+        return self.maximum_ns
+
+
 def load(data_dir: str) -> None:
     inputs = sorted(Path(data_dir).glob("part_*.parquet"))
     if not inputs:
         raise SystemExit(f"no parquet input in {data_dir}")
-    files = [pq.ParquetFile(path) for path in inputs]
-    source_rows = sum(source.metadata.num_rows for source in files)
     s3 = bool(os.environ.get("ST_S3_BUCKET"))
+    worker_count = int(os.environ.get("ST_LOAD_WORKERS", "4" if s3 else "16"))
+    batch_rows = int(os.environ.get("ST_LOAD_BATCH_ROWS", "4096" if s3 else "8192"))
+    max_workers = 4 if s3 else 16
+    if not 1 <= worker_count <= max_workers:
+        raise SystemExit(f"ST_LOAD_WORKERS must be between 1 and {max_workers}")
+    if not 1 <= batch_rows <= MAX_BATCH_ROWS:
+        raise SystemExit(f"ST_LOAD_BATCH_ROWS must be between 1 and {MAX_BATCH_ROWS}")
+    source_rows = sum(pq.read_metadata(path).num_rows for path in inputs)
+    if source_rows == 0:
+        raise SystemExit("empty Parquet corpus")
     if s3:
         dataset = os.environ.get("SEARCHBENCH_DATASET", "")
         expected = S3_DATASET_ROWS.get(dataset)
         if expected is None or source_rows != expected:
             raise SystemExit(f"{dataset or 'unnamed dataset'} has {source_rows} rows, expected {expected}")
-    worker_count = int(os.environ.get("ST_LOAD_WORKERS", "4" if s3 else "16"))
-    batch_rows = int(os.environ.get("ST_LOAD_BATCH_ROWS", "4096" if s3 else "8192"))
-    if worker_count < 1 or batch_rows < 1:
-        raise SystemExit("ST_LOAD_WORKERS and ST_LOAD_BATCH_ROWS must be positive")
-    if s3 and worker_count > 4:
-        raise SystemExit("The bounded ShardTelemetry HTTP ingester supports at most four workers")
-    total = 0
+    summary = AcceptanceTimes()
     started = time.monotonic()
     pending = set()
     with ThreadPoolExecutor(max_workers=worker_count) as workers:
-        for source in files:
-            for batch in source.iter_batches(batch_size=batch_rows, use_threads=True):
-                pending.add(workers.submit(send_batch, batch))
-                if len(pending) >= worker_count * 2:
-                    completed = next(as_completed(pending))
-                    pending.remove(completed)
-                    total += completed.result()
+        for path in inputs:
+            with pq.ParquetFile(path) as source:
+                for batch in source.iter_batches(batch_size=batch_rows, use_threads=True):
+                    pending.add(workers.submit(timed_send, batch))
+                    if len(pending) >= worker_count * 2:
+                        completed = next(as_completed(pending))
+                        pending.remove(completed)
+                        summary.record(*completed.result())
         for completed in as_completed(pending):
-            total += completed.result()
+            summary.record(*completed.result())
     elapsed = time.monotonic() - started
+    total = summary.rows
     if total != source_rows:
         raise RuntimeError(f"OTLP accepted {total} rows, expected {source_rows}")
     if s3:
         flush_s3()
         print(f"S3 settlement elapsed seconds: {time.monotonic() - started:.6f}")
+    print(f"accepted batches: {sum(summary.buckets)}")
+    for percent in (50, 95, 99):
+        print(f"batch acceptance p{percent} upper ns: {summary.percentile_upper_ns(percent)}")
     print(f"loaded rows: {total}")
     print(f"load elapsed seconds: {elapsed:.6f}")
     print(f"rows per second: {total / elapsed:.2f}")
@@ -485,6 +536,8 @@ def perform(q: int, output: BinaryIO) -> tuple[int, float]:
             else:
                 count += chunk.count(b"\n")
                 output.write(chunk)
+        if response.length not in (None, 0):
+            raise RuntimeError(f"Q{q:02d} returned an incomplete response")
     if cardinality:
         count, remainder = divmod(count, 8)
         if remainder:
