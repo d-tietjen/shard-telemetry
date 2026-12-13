@@ -68,8 +68,23 @@ fn definition<'a>(bytes: &'a [u8], at: &mut usize) -> TelemetryResult<(&'a [u8],
     Ok((&bytes[start..*at], count - 1))
 }
 
+// Most groups contain very few shapes. Grow within the admitted maximum
+// instead of allocating the full 32 KiB table for one literal.
+fn reserve_table<T>(table: &mut Vec<T>, needed: usize, bound: usize) -> TelemetryResult<()> {
+    if needed > bound {
+        return Err(invalid());
+    }
+    if table.capacity() < needed {
+        let target = needed.next_power_of_two().max(4).min(bound);
+        table
+            .try_reserve_exact(target - table.len())
+            .map_err(|_| TelemetryError::RecordTooLarge)?;
+    }
+    Ok(())
+}
+
 impl Templates {
-    // Reserve the directory and one immutable byte extent once per pack.
+    // Bound both the byte extent and its entry directory before any growth.
     pub(crate) fn charge(length: usize) -> TelemetryResult<usize> {
         if !(1..=MAX_BYTES).contains(&length) {
             return Err(invalid());
@@ -90,14 +105,10 @@ impl Templates {
     pub(crate) fn parse(bytes: Vec<u8>) -> TelemetryResult<Arc<Self>> {
         Self::charge(bytes.len())?;
         let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(MAX_DEFINITIONS.min(bytes.len() / 2))
-            .map_err(|_| TelemetryError::RecordTooLarge)?;
         let mut at = 0;
         while at < bytes.len() {
-            if entries.len() == MAX_DEFINITIONS {
-                return Err(invalid());
-            }
+            let next = entries.len() + 1;
+            reserve_table(&mut entries, next, MAX_DEFINITIONS)?;
             let start = at;
             let (raw, slots) = definition(&bytes, &mut at)?;
             entries.push(Entry {
@@ -128,14 +139,8 @@ impl Templates {
         if id >= MAX_DEFINITIONS || raw.len() > limit.saturating_sub(start) {
             return Ok(None);
         }
-        if self.bytes.capacity() == 0 {
-            self.bytes
-                .try_reserve_exact(limit)
-                .map_err(|_| TelemetryError::RecordTooLarge)?;
-            self.entries
-                .try_reserve_exact(MAX_DEFINITIONS)
-                .map_err(|_| TelemetryError::RecordTooLarge)?;
-        }
+        reserve_table(&mut self.bytes, start + raw.len(), limit)?;
+        reserve_table(&mut self.entries, id + 1, MAX_DEFINITIONS)?;
         self.bytes.extend_from_slice(raw);
         self.entries.push(Entry {
             tag,
@@ -239,15 +244,14 @@ impl Packer {
             *id = code;
         }
         require_consumed(defs, at)?;
-        // Only canonical lanes can omit the seek directory. Bound its
-        // checkpoint count before the existing decoder allocates it.
-        let tail = bodies.last_chunk::<4>().ok_or_else(invalid)?;
-        let mut directory = u32::from_le_bytes(*tail) as usize;
-        if read_usize(bodies, &mut directory)? != SEEK_CHECKPOINT_INTERVAL {
+        // Validate checkpoints against the measured slot positions, without
+        // allocating a directory per source frame.
+        let (lane, tail) = bodies.split_last_chunk::<4>().ok_or_else(invalid)?;
+        let offset = u32::from_le_bytes(*tail) as usize;
+        let (payload, directory) = lane.split_at_checked(offset).ok_or_else(invalid)?;
+        if !plan.measure(payload, directory, index)? {
             return Ok(false);
         }
-        let lane = decode_seekable_record_lane(bodies, index.record_count as usize)?;
-        plan.measure(&lane, index)?;
         let bytes = count + 4 + plan.storage_bytes();
         if varint_length(bytes as u64) + bytes >= cursor - start {
             return Ok(false);
@@ -261,7 +265,7 @@ impl Packer {
         write_varint(bytes as u64, out);
         out.extend_from_slice(&ids[..count]);
         out.extend_from_slice(&(bodies.len() as u32).to_le_bytes());
-        plan.write(lane.payload, index, out)?;
+        plan.write(payload, index, out)?;
         out.extend_from_slice(&input[cursor..]);
         Ok(true)
     }

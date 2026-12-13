@@ -31,8 +31,17 @@ fn number(raw: &[u8]) -> Option<(u64, bool)> {
     {
         return None;
     }
+    // Nineteen decimal digits always fit. Only the last digit of a
+    // twenty-digit value needs checked arithmetic.
     let mut value = 0_u64;
-    for &b in digits {
+    for &b in &digits[..digits.len().min(19)] {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + u64::from(b - b'0');
+    }
+    if digits.len() == 20 {
+        let b = digits[19];
         if !b.is_ascii_digit() {
             return None;
         }
@@ -212,17 +221,33 @@ impl Plan {
 
     pub(super) fn measure(
         &mut self,
-        lane: &SeekableRecordLane<'_>,
+        payload: &[u8],
+        directory: &[u8],
         index: &EmbeddedFrameIndex,
-    ) -> TelemetryResult<()> {
+    ) -> TelemetryResult<bool> {
+        let rows = index.record_count as usize;
+        let mut pos = 0;
+        if read_usize(directory, &mut pos)? != SEEK_CHECKPOINT_INTERVAL {
+            return Ok(false);
+        }
+        if read_usize(directory, &mut pos)? != rows.div_ceil(SEEK_CHECKPOINT_INTERVAL) {
+            return Err(invalid());
+        }
         let mut at = 0;
-        for ordinal in 0..index.record_count as usize {
-            validate_checkpoint_cursor(lane, ordinal, at)?;
+        let mut previous = 0;
+        for ordinal in 0..rows {
+            if ordinal.is_multiple_of(SEEK_CHECKPOINT_INTERVAL) {
+                if read_usize(directory, &mut pos)? != at - previous {
+                    return Err(invalid());
+                }
+                previous = at;
+            }
             for col in self.row(index, ordinal)? {
-                col.measure(read_bytes(lane.payload, &mut at)?);
+                col.measure(read_bytes(payload, &mut at)?);
             }
         }
-        require_consumed(lane.payload, at)?;
+        require_consumed(directory, pos)?;
+        require_consumed(payload, at)?;
         self.bytes = self
             .columns()
             .iter_mut()
@@ -231,7 +256,7 @@ impl Plan {
                 1 + varint_length(length as u64) + length
             })
             .sum();
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn storage_bytes(&self) -> usize {
@@ -302,6 +327,30 @@ impl Plan {
             Ok(())
         } else {
             Err(invalid())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::number;
+
+    #[test]
+    fn decimal_limits_preserve_spelling_and_reject_overflow() {
+        assert_eq!(number(b"18446744073709551615"), Some((u64::MAX, false)));
+        assert_eq!(number(b"-9223372036854775808"), Some((1 << 63, true)));
+        for text in [
+            "18446744073709551616",
+            "-9223372036854775809",
+            "1844674407370955161a",
+            "184467440737095516150",
+            "0.0",
+            "01",
+            "-0",
+            "-",
+            "",
+        ] {
+            assert_eq!(number(text.as_bytes()), None);
         }
     }
 }

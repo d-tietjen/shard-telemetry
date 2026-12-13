@@ -274,6 +274,13 @@ fn shared_templates_mix_legacy_frames_and_bound_both_readers() {
             .map(|offset| {
                 let message = if n == 1 {
                     "free form".to_string()
+                } else if id == 2 {
+                    // Same fragments and a new textual spelling for slot two.
+                    format!(
+                        "shared immutable message with value [{}] and code [{:05}]",
+                        9_000_000_000 + next + offset,
+                        200 + offset % 4
+                    )
                 } else {
                     format!(
                         "shared immutable message with value [{}] and code [{}]",
@@ -381,5 +388,13 @@ fn shared_templates_mix_legacy_frames_and_bound_both_readers() {
         let legacy = fs::read(&ix).expect("legacy index");
         assert!(legacy.starts_with(QUERY_INDEX_MAGIC));
         read_all(&legacy, &original).expect("legacy stream");
+        if tiny {
+            let before = fs::metadata(&payload).expect("payload size").len() + legacy.len() as u64;
+            let after = (bytes.len() + index.len()) as u64;
+            println!(
+                "payload and index for {next} rows, {before} bytes inline and {after} bytes shared"
+            );
+            assert!(after < before);
+        }
     }
 }

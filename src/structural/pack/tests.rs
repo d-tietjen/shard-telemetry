@@ -5,18 +5,35 @@ use shard_stream_core::{LogicalPartitionId, ShardId, TopicPartition};
 fn sample() -> (IndexedIngestFrame, Vec<u8>) {
     let cohort = CompressionCohortId::new(5);
     let partition = TopicPartition::new(LOGS_TOPIC_ID, LogicalPartitionId::new(0));
-    let records: Vec<_> = (0..537u64).map(|n| {
-        let sequence = 9_000_000_000 + n;
-        let message = match n {
-            0 => "free form 🦀 long-tail".to_string(),
-            1 => String::new(),
-            2 | 3 => format!("limits [{}] [{}]",u64::MAX-n, i64::MIN+n as i64),
-            4 | 5 => format!("boundary [{}]", if n==4 {u64::MAX.to_string()} else {i64::MIN.to_string()}),
-            6 | 7 => format!("missing optional field [{n}]"),
-            _ => format!("parsed input [{sequence}] for user [{n:06}] with latency [{}] status [{}] bytes [{n}.00]", -(n as i64), 200+n%5),
-        };
-        DurableLog::new(ShardId::new(0),partition,LogicalOffset::new(n),1000-n,message,cohort)
-    }).collect();
+    let records: Vec<_> = (0..537u64)
+        .map(|n| {
+            let sequence = 9_000_000_000 + n;
+            let message = match n {
+                0 => "free form 🦀 long-tail".to_string(),
+                1 => String::new(),
+                2 | 3 => format!("limits [{}] [{}]", u64::MAX - n, i64::MIN + n as i64),
+                4 => format!("boundary [{}]", u64::MAX),
+                5 => format!("boundary [{}]", i64::MIN),
+                6 | 7 => format!("missing optional field [{n}]"),
+                _ => {
+                    let latency = -(n as i64);
+                    let status = 200 + n % 5;
+                    format!(
+                        "parsed input [{sequence}] for user [{n:06}] with latency [{latency}] \
+                     status [{status}] bytes [{n}.00]"
+                    )
+                }
+            };
+            DurableLog::new(
+                ShardId::new(0),
+                partition,
+                LogicalOffset::new(n),
+                1000 - n,
+                message,
+                cohort,
+            )
+        })
+        .collect();
     let indexed = encode_indexed_structural_records(&records).expect("structural");
     let frame = IndexedIngestFrame {
         frame_id: 5,
@@ -45,6 +62,7 @@ fn typed_slots_preserve_exact_bytes_across_seek_boundaries() {
         .expect("transpose")
         .expect("smaller");
     frame.compressed = bytes::Bytes::copy_from_slice(packed);
+    assert!(packer.templates.retained_bytes() < 1024);
     frame.templates = Some(Templates::parse(packer.dictionary().to_vec()).expect("dictionary"));
     let decoded = crate::ingest_pack::decompress_indexed_ingest_frame(&frame).expect("expand");
     assert_eq!(decoded, original);
