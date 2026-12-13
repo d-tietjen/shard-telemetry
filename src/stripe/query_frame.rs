@@ -324,7 +324,7 @@ impl LogStripe {
             // filters accept one; never build a frame-sized match batch.
             let offsets = cached.offsets.as_ref();
             let timestamps = cached.timestamps.as_ref();
-            let structural = cached.structural.as_ref();
+            let structural = cached.structural.as_slice();
             for ordinal in &candidates {
                 let ordinal = usize::try_from(*ordinal).map_err(|_| {
                     TelemetryError::InvalidBlockEncoding("record ordinal does not fit usize")
@@ -378,7 +378,7 @@ impl LogStripe {
             && let Some(limit) = query.limit
             && candidates.len() > limit.saturating_mul(2).max(256)
         {
-            let structural = cached.structural.as_ref();
+            let structural = cached.structural.as_slice();
             if frame.index.timestamp_offset_ordinal_ordered() {
                 let filter_messages_first = query.has_residual_predicate() && message_filterable;
                 let batch_len = if filter_messages_first {

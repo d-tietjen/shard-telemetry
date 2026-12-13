@@ -352,7 +352,8 @@ struct CachedMessageTokenStats {
 
 #[derive(Debug)]
 struct CachedIndexedFrame {
-    structural: Arc<[u8]>,
+    // The frame already has a shared owner. Keep the decoder allocation.
+    structural: Vec<u8>,
     embedded_index: Arc<EmbeddedFrameIndex>,
     templates: Arc<[Vec<Vec<u8>>]>,
     attribute_tables: Arc<DecodedAttributeTables>,

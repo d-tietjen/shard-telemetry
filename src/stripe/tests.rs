@@ -2888,3 +2888,50 @@ fn log_scan_cursor_merges_direct_and_framed_offsets_and_refuses_corrupt_input() 
         .expect_err("corrupt data");
     assert!(matches!(error, TelemetryError::CompressionFailed(_)));
 }
+
+#[test]
+fn shared_templates_query_retains_only_the_decoder_allocation() {
+    use crate::structural::pack::{FIXED_BYTES, Packer, Templates};
+    let events = (0..512_u64)
+        .map(|i| OtlpLogEvent {
+            timestamp_unix_nanos: 1_000 + i,
+            message: format!(
+                "parsed resource [{}] from channel [{i:020}] in shard [{}]",
+                9_000_000_000 + i,
+                200 + i % 8
+            )
+            .into(),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let prepared = prepare_ingest_pack(&events).expect("pack");
+    let mut frame =
+        decode_indexed_ingest_frames(Bytes::from(prepared.payload), None, events.len() as u32)
+            .expect("one frame")
+            .remove(0);
+    let original = decompress_indexed_ingest_frame(&frame).expect("structural");
+    let mut work = crate::NativeQueryWorkLimits::for_ram_budget(64 << 20, 1);
+    let mut packer = Packer::new(1 << 20, work);
+    let packed = packer
+        .pack(&frame, &original)
+        .expect("pack slots")
+        .expect("smaller");
+    frame.compressed = Bytes::copy_from_slice(packed);
+    frame.templates = Some(Templates::parse(packer.dictionary().to_vec()).expect("dictionary"));
+    let mut stripe = LogStripe::new(ShardId::new(7), StripeConfig::default()).expect("stripe");
+    work.max_decoded_sidecar_bytes = 2 * original.len() + FIXED_BYTES;
+    stripe.native_query_work = Some(work);
+    let cached = stripe.cached_indexed_frame(&frame).expect("fits exactly");
+    assert_eq!(&cached.structural, &original);
+    // The scratch for the large text column is part of this same Vec.
+    assert!(cached.structural.capacity() > original.len() + FIXED_BYTES);
+    assert!(cached.structural.capacity() + FIXED_BYTES <= work.max_decoded_sidecar_bytes);
+    assert!(cached.cache_bytes() >= cached.structural.capacity());
+    drop(cached);
+    work.max_decoded_sidecar_bytes -= 1;
+    stripe.native_query_work = Some(work);
+    assert!(matches!(
+        stripe.cached_indexed_frame(&frame),
+        Err(TelemetryError::InvalidQuery(_))
+    ));
+}

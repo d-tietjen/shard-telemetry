@@ -395,7 +395,7 @@ impl CachedIndexedFrame {
                         )
                 });
         self.structural
-            .len()
+            .capacity()
             .saturating_add(self.embedded_index.cache_bytes())
             .saturating_add(
                 self.attribute_tables

@@ -18,7 +18,7 @@ const MAX_SLOTS: usize = 64;
 const MAX_ROWS: usize = 8192;
 const MAX_FRAME: usize = 512 * 1024;
 
-const FIXED_BYTES: usize = size_of::<Plan>() + 1024;
+pub(crate) const FIXED_BYTES: usize = size_of::<Plan>() + 1024;
 
 pub(crate) fn validate_expansion(
     bytes: usize,

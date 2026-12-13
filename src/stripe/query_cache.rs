@@ -217,6 +217,13 @@ impl LogStripe {
             work.encoded(frame.compressed.len())?;
             work.rows(frame.record_count() as usize)?;
             check_log_decoded_bytes(work, frame.structural_bytes, "decoded log frame bytes")?;
+            if frame.templates.is_some() {
+                crate::structural::pack::validate_expansion(
+                    frame.structural_bytes,
+                    frame.record_count(),
+                    Some(work),
+                )?;
+            }
         } else {
             let mut cache = self
                 .indexed_frame_query_cache
@@ -227,7 +234,7 @@ impl LogStripe {
             }
         }
 
-        let structural = Arc::<[u8]>::from(decompress_indexed_ingest_frame(frame)?);
+        let structural = decompress_indexed_ingest_frame(frame)?;
         if let Some(work) = self.native_query_work {
             crate::structural::validate_structural_query_work_limits(&structural, work)?;
         }
