@@ -599,9 +599,24 @@ fn budgeted_read_deadline_refuses_expired_reads_and_still_permits_writes() {
     let endpoint = Endpoint::new(Behavior::Immutable);
     let store = endpoint.store(limits());
     let runtime = read_runtime(Duration::from_millis(1));
+    let file = FixtureFile::new();
+    let directory = file.0.with_extension("cache");
+    let cache =
+        crate::SsdObjectCache::open(&directory, crate::SsdCacheConfig::default()).expect("cache");
     let read = runtime.try_budgeted_read().expect("read admitted");
     thread::sleep(read.deadline().saturating_duration_since(Instant::now()));
     ReadAdmission::with_current(Some(&read), || {
+        let metadata = ObjectMetadata {
+            bytes: 32,
+            version_token: "immutable".into(),
+            content_digest: String::new(),
+        };
+        assert!(matches!(
+            cache.read_ranges_with_metadata(&store, "expired", &metadata, &[0..15, 14..20]),
+            Err(TelemetryError::QueryWorkerUnavailable(_))
+        ));
+        assert_eq!(cache.stats(), crate::SsdCacheStats::default());
+        std::fs::remove_dir(&directory).expect("no partial file");
         let outcomes = [
             store.head("expired-head").map(|_| ()),
             store.get("expired-get", 32).map(|_| ()),

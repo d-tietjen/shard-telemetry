@@ -67,12 +67,11 @@ summaries combine the exact primary trace-ID range with the Bloom filter for
 linked trace IDs. Group/page unions can increase false positives but cannot
 create false negatives; decoded records remain the exact authority.
 
-Selected payload extents are sorted and read as one batch. The cache retains
-the current 4 MiB chunk in memory and returns adjacent single-chunk extents as
-shared views, so one query neither reopens the same SSD chunk for every block,
-repeats an object range request, nor copies every selected extent. This is an
-execution optimization only: every block retains its own checksum and is
-verified independently before decode.
+The reader groups selected payload extents into
+[bounded range batches](tiered-storage.md#ssd-tier). Overlaps share a fetch.
+A short result gets its own bytes when borrowing would retain more than
+twice its length. Each block retains its checksum and is verified
+independently before decode.
 
 One historical error-loop corpus reached 33.13x with bzip2 and 27.56x with zstd-9 as
 raw 8 MiB blocks. A trained dictionary and the current line-template prototype

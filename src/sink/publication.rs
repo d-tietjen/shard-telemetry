@@ -43,6 +43,14 @@ struct Admission {
 }
 
 impl Admission {
+    fn spare_scratch(&self) -> usize {
+        self.usage
+            .try_lock()
+            .ok()
+            .filter(|usage| usage.jobs <= usage.workers)
+            .map_or(0, |usage| usage.max_handoff_bytes / usage.workers)
+    }
+
     fn reserve(
         self: &Arc<Self>,
         bytes: u64,
@@ -116,10 +124,13 @@ enum Publication {
 }
 
 impl Publication {
-    fn run(&mut self) -> TelemetryResult<usize> {
+    fn run(&mut self, permit: &Permit) -> TelemetryResult<usize> {
+        // Yield optional SSD work as soon as an export is waiting. The worker
+        // reuses its staging allowance only after the upload has finished.
+        let spare = || permit.admission.spare_scratch();
         match self {
-            Self::Logs(logs) => logs.publish(),
-            Self::Signal(signal) => signal.publish(),
+            Self::Logs(logs) => logs.publish(spare),
+            Self::Signal(signal) => signal.publish(spare),
         }
     }
 
@@ -225,7 +236,7 @@ impl Publisher {
                             };
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    job.publication.run()
+                                    job.publication.run(&job.permit)
                                 }))
                                 .unwrap_or_else(|_| {
                                     Err(TelemetryError::ObjectStoreUnavailable(

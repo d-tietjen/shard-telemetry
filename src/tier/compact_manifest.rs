@@ -179,7 +179,7 @@ pub(super) fn load<S>(
 /// A normal-size manifest stays in its original cache allocation. A reader
 /// with a lower limit uses the existing verified range reader instead.
 pub(super) enum Body<'a, S> {
-    Cached(Arc<[u8]>),
+    Cached(bytes::Bytes),
     Owned(Vec<u8>),
     Ranges(VerifiedLegacyControl<'a, S>),
 }

@@ -230,16 +230,11 @@ impl LogStripe {
                     ));
                 }
             }
-            let mut payloads = if ranges.is_empty() {
-                Vec::new()
-            } else {
-                state.payload_cache.read_ranges_with_metadata(
-                    tier.object_store(),
-                    &payload_artifact.object_key,
-                    &payload_metadata,
-                    &ranges,
-                )?
-            };
+            let mut payloads = state.payload_cache.payloads(
+                tier.object_store(),
+                &payload_artifact.object_key,
+                &payload_metadata,
+            );
             for (
                 tenant,
                 first_offset,
@@ -250,9 +245,7 @@ impl LogStripe {
                 range_index,
             ) in selected
             {
-                let compressed = range_index
-                    .map(|index| Bytes::from(std::mem::take(&mut payloads[index])))
-                    .unwrap_or_default();
+                let compressed = payloads.take(&ranges, range_index)?;
                 if range_index.is_some()
                     && blake3::hash(&compressed).to_hex().as_str() != cold_frame.payload_checksum
                 {
@@ -1340,16 +1333,11 @@ impl LogStripe {
                     ));
                 }
             }
-            let mut payloads = if ranges.is_empty() {
-                Vec::new()
-            } else {
-                state.payload_cache.read_ranges_with_metadata(
-                    tier.object_store(),
-                    &payload_artifact.object_key,
-                    &payload_metadata,
-                    &ranges,
-                )?
-            };
+            let mut payloads = state.payload_cache.payloads(
+                tier.object_store(),
+                &payload_artifact.object_key,
+                &payload_metadata,
+            );
             for (
                 tenant,
                 first_offset,
@@ -1360,9 +1348,7 @@ impl LogStripe {
                 range_index,
             ) in selected
             {
-                let compressed = range_index
-                    .map(|index| Bytes::from(std::mem::take(&mut payloads[index])))
-                    .unwrap_or_default();
+                let compressed = payloads.take(&ranges, range_index)?;
                 if range_index.is_some()
                     && blake3::hash(&compressed).to_hex().as_str() != cold_frame.payload_checksum
                 {

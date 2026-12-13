@@ -106,8 +106,8 @@ pub struct SinkObjectTierConfig {
     pub payload_cache: SsdCacheConfig,
     /// Admit newly published payloads and indexes to the local caches.
     ///
-    /// This is enabled for S3-backed embedded stores so recent data is local
-    /// immediately after upload instead of only after its first query.
+    /// Best effort, after catalog selection and only with spare local capacity.
+    /// Embedded S3 writers using the Writer profile disable this work.
     pub warm_local_cache_on_publish: bool,
 }
 

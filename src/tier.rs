@@ -1,7 +1,7 @@
 //! Object-tier ownership: object stores, catalog transactions and queries, SSD cache, and storage I/O.
 //! The root keeps catalog models and stable exports; child modules own their behavior.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
@@ -52,7 +52,7 @@ const TIER_FORMAT_VERSION: u8 = 1;
 const CHECKSUM_ALGORITHM: &str = "blake3";
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const POINTER_READ_LIMIT: u64 = 64 * 1024;
-const CACHE_HEADER_MAGIC: &[u8; 8] = b"SLCACHE1";
+const CACHE_HEADER_MAGIC: &[u8; 8] = b"SLCACHE2";
 const SIGNAL_INDEX_MAGIC: &[u8; 4] = b"STSI";
 const SIGNAL_INDEX_HEADER_BYTES: usize = 16;
 const CACHE_HEADER_BYTES: usize = 8 + 8 + 32;
@@ -1425,9 +1425,10 @@ pub struct SsdCacheConfig {
     pub max_bytes: u64,
     /// Object range chunk size.
     pub chunk_bytes: u64,
-    /// Maximum bytes returned by one cache read.
+    /// Maximum total payload bytes returned by one cache read, including a batch.
     pub max_read_bytes: u64,
-    /// Maximum verified immutable chunk bytes retained in RAM.
+    /// Maximum verified immutable chunk bytes retained in RAM. Small entries
+    /// pay a minimum retention charge. The SSD index is also count bounded.
     pub memory_bytes: u64,
     /// Maximum decoded catalog-page and group-manifest bytes retained in RAM.
     pub parsed_memory_bytes: u64,
@@ -1463,14 +1464,14 @@ impl SsdCacheConfig {
 
 #[derive(Debug)]
 struct CacheEntry {
-    path: PathBuf,
     bytes: u64,
     stamp: u64,
 }
 
 #[derive(Debug)]
 struct MemoryCacheEntry {
-    bytes: Arc<[u8]>,
+    bytes: bytes::Bytes,
+    charge: u64,
     stamp: u64,
 }
 
@@ -1494,9 +1495,9 @@ struct ParsedControlEntry {
 
 #[derive(Debug, Default)]
 struct CacheState {
-    entries: HashMap<String, CacheEntry>,
+    entries: BTreeMap<cache::CacheKey, CacheEntry>,
     used_bytes: u64,
-    memory_entries: HashMap<String, MemoryCacheEntry>,
+    memory_entries: BTreeMap<cache::CacheKey, MemoryCacheEntry>,
     memory_used_bytes: u64,
     parsed_entries: HashMap<String, ParsedControlEntry>,
     parsed_used_bytes: u64,
@@ -1529,38 +1530,21 @@ pub struct SsdCacheStats {
     pub parsed_entries: usize,
     /// Conservative decoded-control memory accounted against the RAM budget.
     pub parsed_used_bytes: u64,
-    /// Chunks fetched from object storage since open.
+    /// Range responses fetched from object storage since open. One can fill several chunks.
     pub misses: u64,
     /// Object-store payload bytes fetched by cache misses since open.
     pub source_bytes: u64,
 }
 
-/// One immutable object range backed by a shared verified cache chunk.
-#[derive(Debug, Clone)]
+/// An exact immutable object range with shared ownership of its backing bytes.
+#[derive(Debug, Clone, Default)]
 pub struct CachedObjectRange {
-    bytes: Arc<[u8]>,
-    start: usize,
-    end: usize,
-}
-
-impl CachedObjectRange {
-    fn empty() -> Self {
-        Self::from_owned(Vec::new())
-    }
-
-    fn from_owned(bytes: Vec<u8>) -> Self {
-        let end = bytes.len();
-        Self {
-            bytes: Arc::from(bytes),
-            start: 0,
-            end,
-        }
-    }
+    bytes: bytes::Bytes,
 }
 
 impl AsRef<[u8]> for CachedObjectRange {
     fn as_ref(&self) -> &[u8] {
-        &self.bytes[self.start..self.end]
+        &self.bytes
     }
 }
 

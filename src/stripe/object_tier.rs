@@ -105,7 +105,7 @@ impl LogStripe {
         let mut count = 0;
         while let Some(plan) = self.log_plan(partition, force)? {
             let mut job = self.prepare_publication(partition, plan, usize::MAX)?;
-            let result = job.publish();
+            let result = job.publish(|| usize::MAX);
             self.install_publication(job);
             count += result?;
         }
@@ -582,7 +582,7 @@ pub(crate) struct LogPublication {
 }
 
 impl LogPublication {
-    pub(crate) fn publish(&mut self) -> TelemetryResult<usize> {
+    pub(crate) fn publish(&mut self, spare: impl Fn() -> usize) -> TelemetryResult<usize> {
         let partition = self.partition;
         let sources = self.appends.as_slice();
         let checkpoint = sources[self.plan.count - 1]
@@ -603,7 +603,7 @@ impl LogPublication {
         let query_index_path = group_directory.join("query-index.sltqix");
         let grouping = self.grouping;
         let blocks = write_tier_ingest_group(sources, &payload_path, &query_index_path, grouping)?;
-        let manifest = tier.publish_sealed_group(
+        let selected = tier.publish_sealed_group(
             TierGroupSource {
                 group_sequence,
                 checkpoint: TierCheckpoint {
@@ -628,32 +628,8 @@ impl LogPublication {
         )?;
         self.committed = true;
         if self.warm_local_cache_on_publish
-            && let Some(manifest) = manifest
-            && let Err(error) = (|| -> TelemetryResult<()> {
-                let entry = tier
-                    .latest_group_cached(&self.control_cache)?
-                    .ok_or_else(|| {
-                        TelemetryError::CorruptTier(
-                            "published log group is missing from its catalog".into(),
-                        )
-                    })?;
-                let _ = tier.load_group_cached(&entry, &self.control_cache)?;
-                let payload_artifact = manifest
-                    .artifact(TierArtifactKind::PayloadPack)
-                    .ok_or_else(|| {
-                        TelemetryError::CorruptTier("log group has no payload".into())
-                    })?;
-                self.payload_cache
-                    .admit_file(payload_artifact, &payload_path)?;
-                let query_index_artifact = manifest
-                    .artifact(TierArtifactKind::QueryIndex)
-                    .ok_or_else(|| {
-                        TelemetryError::CorruptTier("log group has no query index".into())
-                    })?;
-                self.control_cache
-                    .admit_file(query_index_artifact, &query_index_path)?;
-                Ok(())
-            })()
+            && let Some(selected) = selected
+            && let Err(error) = selected.warm(&self.control_cache, &self.payload_cache, spare)
         {
             eprintln!("optional cache warming failed for a published log group: {error}");
         }

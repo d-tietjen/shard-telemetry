@@ -253,17 +253,36 @@ two roles:
 - an unpublished write spool for newly sealed groups; and
 - a recoverable range cache for already published objects.
 
-An S3-backed embedded writer admits each newly published payload and query
-index directly from its staging file. It also warms the corresponding catalog
-page and group manifest. The newest data is therefore locally queryable without
-an initial range download, while cache eviction leaves the immutable S3 object
-and catalog ownership unchanged.
+After catalog selection a publisher can write the exact manifest and page
+buffers to the control cache. It can also admit a verified staging file if
+the file fits unused worker scratch and is at most 4 MiB. A fill stops at
+a chunk boundary when an export is waiting. Optional fills skip objects
+larger than 16 chunks or the read budget, never evict a demand entry and
+never require a GET or HEAD. Writer mode disables these fills.
 
-`SsdObjectCache` is byte bounded and uses fixed-size chunks. Its cache identity
-is the BLAKE3 hash of object key, immutable version token, and chunk index. Each local
-chunk has its own length and BLAKE3 integrity header. A corrupt chunk is
-discarded and fetched again. Startup reconstructs the cache directory and
-evicts least-recently-used entries until it fits the configured budget.
+The cache keys an interval by the BLAKE3 digest of the key and immutable
+version token, plus its absolute start and end offsets. A local integrity
+header binds the payload to this identity. Invalid files are discarded and
+fetched on demand. Older cache keys count against the SSD budget until
+eviction but cannot satisfy reads. The durable catalog format is unchanged.
+
+To bound bookkeeping for small ranges, the directory retains one entry per
+2 KiB of configured raw RAM capacity, with a minimum of 64 slots and a
+maximum of 262,144. The separate SSD byte limit includes framing. RAM
+entries cost at least the smaller of 256 bytes and 1/64 of the raw budget.
+
+Both batched read methods accept ranges in ascending start order, including
+overlaps. The total requested lengths, counting duplicates, must fit
+`max_read_bytes` and the current read admission if smaller. Divide that
+effective byte limit by 64 and clamp to 16 through 65,536 for the maximum
+number of ranges. Native log readers split larger selections automatically.
+
+A sparse read can reuse part of a resident interval. Cold requests may join
+across adjacent chunks up to the read limit, 64 chunks and 8 MiB (or one
+chunk when larger). Within a chunk the cache can include small gaps, capped
+at one eighth of the unique selected bytes and 64 KiB per GET. A full scan
+can reuse aligned chunks across successive blocks. Each block still passes
+its own checksum check before decoding.
 
 Production should create at least two cache instances:
 

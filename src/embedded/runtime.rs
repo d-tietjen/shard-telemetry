@@ -28,22 +28,14 @@ impl EmbeddedTelemetryRuntime {
         let max_ssd_bytes = config.max_ssd_bytes;
         let max_lifetime_rollup_bytes = config.local_limits.max_lifetime_rollup_bytes;
         let catalog = config.memory_plan()?.map_or(0, |plan| plan.catalog);
-        let store = if catalog == 0 {
-            DurableTelemetryStore::open_with_storage_limits(
-                config.store,
-                config.object_tier,
-                config.local_limits,
-                s3_publication_limits,
-            )?
-        } else {
-            DurableTelemetryStore::open_with_catalog_recovery_limit(
-                config.store,
-                config.object_tier,
-                config.local_limits,
-                s3_publication_limits,
-                usize_from_u64(catalog),
-            )?
-        };
+        let store = DurableTelemetryStore::open_configured(
+            config.store,
+            config.object_tier,
+            config.local_limits,
+            s3_publication_limits,
+            (catalog != 0).then(|| usize_from_u64(catalog)),
+            config.memory_profile != EmbeddedMemoryProfile::Writer,
+        )?;
         let runtime = Self {
             store: Arc::new(store),
             data_directory,
