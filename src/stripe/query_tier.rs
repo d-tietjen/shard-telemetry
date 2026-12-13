@@ -5,7 +5,66 @@ thread_local! {
     pub(super) static TIER_PAGE_FALLBACK_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// A cold frame can be evicted between planning and decoding. Hold one decoded
+/// entry through consumption, or fall back to the verified payload range.
+pub(super) struct FrameBorrow<'a> {
+    cache: &'a Mutex<IndexedFrameQueryCache>,
+    id: u64,
+}
+
+impl Drop for FrameBorrow<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(index) = state.borrowed.iter().rposition(|(id, _)| *id == self.id) {
+            state.borrowed.swap_remove(index);
+        }
+    }
+}
+
 impl LogStripe {
+    pub(super) fn resolve_tier_frame<'a>(
+        &'a self,
+        cold: &crate::tier_ingest::DecodedTierIngestFrame,
+        ranges: &[std::ops::Range<u64>],
+        index: Option<usize>,
+        payloads: &mut crate::tier::Payloads<'_, SharedTelemetryObjectStore>,
+    ) -> TelemetryResult<(IndexedIngestFrame, Option<FrameBorrow<'a>>)> {
+        let compressed = if let Some(index) = index {
+            payloads.take(ranges, index)?
+        } else {
+            let cache = &self.indexed_frame_query_cache;
+            let mut state = cache
+                .lock()
+                .expect("indexed frame query cache lock is not poisoned");
+            if let Some(frame) = state.get(cold.frame_id) {
+                state.borrowed.push((cold.frame_id, frame));
+                return Ok((
+                    cold.with_payload(Bytes::new()),
+                    Some(FrameBorrow {
+                        cache,
+                        id: cold.frame_id,
+                    }),
+                ));
+            }
+            drop(state);
+            let end = cold
+                .payload_offset
+                .checked_add(cold.payload_bytes)
+                .ok_or(TelemetryError::RecordTooLarge)?;
+            payloads.single(cold.payload_offset..end)?
+        };
+        if blake3::hash(&compressed).to_hex().as_str() != cold.payload_checksum {
+            return Err(TelemetryError::CorruptTier(format!(
+                "tiered frame {} payload checksum failed",
+                cold.frame_id
+            )));
+        }
+        Ok((cold.with_payload(compressed), None))
+    }
+
     pub(super) fn query_tiered_groups(
         &self,
         query: &LogQuery,
@@ -207,6 +266,9 @@ impl LogStripe {
                 &payload_artifact.object_key,
                 &payload_metadata,
             );
+            if query.sort == crate::QuerySort::Timestamp && query.limit.is_some() && !page_head {
+                payloads.set_order(selected.iter().filter_map(|item| item.6));
+            }
             for (
                 tenant,
                 first_offset,
@@ -277,31 +339,8 @@ impl LogStripe {
                     }
                     candidates
                 };
-                let range_index = if page_head
-                    && self
-                        .cached_indexed_frame_if_present(cold_frame.frame_id)
-                        .is_none()
-                {
-                    let range_end = cold_frame
-                        .payload_offset
-                        .checked_add(cold_frame.payload_bytes)
-                        .ok_or(TelemetryError::RecordTooLarge)?;
-                    let index = ranges.len();
-                    ranges.push(cold_frame.payload_offset..range_end);
-                    Some(index)
-                } else {
-                    range_index
-                };
-                let compressed = payloads.take(&ranges, range_index)?;
-                if range_index.is_some()
-                    && blake3::hash(&compressed).to_hex().as_str() != cold_frame.payload_checksum
-                {
-                    return Err(TelemetryError::CorruptTier(format!(
-                        "tiered frame {} payload checksum failed",
-                        cold_frame.frame_id
-                    )));
-                }
-                let frame = cold_frame.with_payload(compressed);
+                let (frame, _borrow) =
+                    self.resolve_tier_frame(cold_frame, &ranges, range_index, &mut payloads)?;
                 let bounds = IndexedFrameAppend {
                     tenant,
                     first_offset,
@@ -493,16 +532,8 @@ impl LogStripe {
                 message_cache_can_supply_the_base,
             ) in selected
             {
-                let compressed = payloads.take(&ranges, range_index)?;
-                if range_index.is_some()
-                    && blake3::hash(&compressed).to_hex().as_str() != cold_frame.payload_checksum
-                {
-                    return Err(TelemetryError::CorruptTier(format!(
-                        "tiered frame {} payload checksum failed",
-                        cold_frame.frame_id
-                    )));
-                }
-                let frame = cold_frame.with_payload(compressed);
+                let (frame, _borrow) =
+                    self.resolve_tier_frame(cold_frame, &ranges, range_index, &mut payloads)?;
                 let bounds = IndexedFrameAppend {
                     tenant,
                     first_offset,
@@ -680,16 +711,8 @@ impl LogStripe {
                 exact_candidates_cached,
             ) in selected
             {
-                let compressed = payloads.take(&ranges, range_index)?;
-                if range_index.is_some()
-                    && blake3::hash(&compressed).to_hex().as_str() != cold_frame.payload_checksum
-                {
-                    return Err(TelemetryError::CorruptTier(format!(
-                        "tiered frame {} payload checksum failed",
-                        cold_frame.frame_id
-                    )));
-                }
-                let frame = cold_frame.with_payload(compressed);
+                let (frame, _borrow) =
+                    self.resolve_tier_frame(cold_frame, &ranges, range_index, &mut payloads)?;
                 let bounds = IndexedFrameAppend {
                     tenant,
                     first_offset,

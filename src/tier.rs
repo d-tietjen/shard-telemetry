@@ -21,6 +21,7 @@ use crate::{
 };
 
 mod cache;
+pub(crate) use cache::Payloads;
 mod catalog_open;
 mod catalog_publish;
 mod catalog_query;

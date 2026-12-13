@@ -483,6 +483,8 @@ fn materialize_indexed_group_value(
 #[derive(Debug, Default)]
 struct IndexedFrameQueryCache {
     entries: HashMap<u64, Arc<CachedIndexedFrame>>,
+    // Only the frame each active cold query is decoding, never its full selection.
+    borrowed: Vec<(u64, Arc<CachedIndexedFrame>)>,
     eviction_order: VecDeque<u64>,
     bytes: usize,
 }

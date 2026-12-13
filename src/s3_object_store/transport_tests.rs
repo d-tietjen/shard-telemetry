@@ -523,6 +523,18 @@ fn explicit_transport_stalled_real_request_returns_only_after_actual_transport_o
     assert!(!endpoint.stopped.load(Ordering::Acquire));
 }
 
+#[test]
+fn exact_response_reuses_whole_bodies_and_releases_unused_capacity() {
+    let body = Bytes::from(vec![7; 4096]);
+    let base = body.as_ptr();
+    let complete = exact_response(body);
+    assert_eq!(complete.as_ptr(), base);
+    let portion = Bytes::from(complete).slice(8..12);
+    let exact = exact_response(portion);
+    assert_eq!(exact, [7; 4]);
+    assert_eq!(exact.capacity(), 4);
+}
+
 fn read_runtime(query_timeout: Duration) -> ProductionRuntime {
     let lifecycle = Arc::new(ServiceLifecycle::new());
     lifecycle.mark_ready();

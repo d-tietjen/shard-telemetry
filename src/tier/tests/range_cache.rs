@@ -296,6 +296,69 @@ fn short_joined_response_cannot_seed_any_chunk_or_partial_result() {
 }
 
 #[test]
+fn reverse_windows_do_not_reread_the_consumed_suffix() {
+    let dir = TestDirectory::new("cache-reverse");
+    let original: Vec<u8> = (0..=255).collect();
+    let (remote, meta) = store(&dir, &original);
+    let mut limits = config(32, 64);
+    limits.memory_bytes = 0;
+    limits.max_bytes = 1;
+    let cache = SsdObjectCache::open(dir.path.join("cache"), limits).expect("cache");
+    let mut cursor = cache.payloads(&remote, "payload", &meta);
+    let ranges = (0..32).map(|i| i * 8..i * 8 + 8).collect::<Vec<_>>();
+    cursor.set_order((0..ranges.len()).rev());
+    for i in (0..ranges.len()).rev() {
+        assert_eq!(
+            cursor.take(&ranges, i).expect("reverse").as_ref(),
+            &original[8 * i..8 * i + 8]
+        );
+    }
+    assert_eq!(
+        (remote.stats().range_requests, remote.stats().range_bytes),
+        (4, 256)
+    );
+    cursor.set_order([1, 0, 3, 2].into_iter());
+    for i in [1, 0, 3, 2] {
+        assert_eq!(
+            cursor.take(&ranges, i).expect("scattered").as_ref(),
+            &original[8 * i..8 * i + 8]
+        );
+    }
+    assert_eq!(remote.stats().range_bytes, 288);
+}
+
+#[test]
+fn block_visitor_never_requires_a_prefix_before_a_cached_result() {
+    let dir = TestDirectory::new("cache-scan-existing");
+    let original: Vec<u8> = (0..=255).collect();
+    let (remote, meta) = store(&dir, &original);
+    let offline = LocalObjectStore::open(dir.path.join("offline")).expect("empty");
+    let cache = SsdObjectCache::open(dir.path.join("cache"), config(128, 256)).expect("cache");
+    cache
+        .read_range_with_metadata(&remote, "payload", &meta, 48..64)
+        .expect("seed");
+    assert_eq!(
+        cache
+            .read_block(&offline, "payload", &meta, 48..64, true)
+            .expect("cache only")
+            .as_ref(),
+        &original[48..64]
+    );
+    for i in (0..48).step_by(16) {
+        cache
+            .read_range_with_metadata(&remote, "payload", &meta, i..i + 16)
+            .expect("seed");
+    }
+    let before = cache.stats();
+    for i in (0..64).step_by(16) {
+        cache
+            .read_block(&offline, "payload", &meta, i..i + 16, true)
+            .expect("cache only");
+    }
+    assert_eq!(cache.stats().hits - before.hits, 4);
+}
+
+#[test]
 fn bounded_payload_windows_preserve_frame_indexes_and_full_scan_chunk_reuse() {
     let dir = TestDirectory::new("cache-windows");
     let original: Vec<u8> = (0..=255).collect();
@@ -304,7 +367,7 @@ fn bounded_payload_windows_preserve_frame_indexes_and_full_scan_chunk_reuse() {
     let mut cursor = cache.payloads(&source, "payload", &meta);
     let ranges = [0..32, 32..64, 64..80, 80..112];
     for index in [0, 3, 1, 2] {
-        let bytes = cursor.take(&ranges, Some(index)).expect("within cap");
+        let bytes = cursor.take(&ranges, index).expect("within cap");
         assert_eq!(
             bytes.as_ref(),
             &original[ranges[index].start as usize..ranges[index].end as usize]

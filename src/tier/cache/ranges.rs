@@ -82,7 +82,9 @@ impl<'a> Plan<'a> {
         let mut wanted = start..first.end.min(chunk.end);
         let mut waste = 0;
         if self.scan {
-            wanted = chunk.start.max(offset)..chunk.end;
+            // A block visitor may start in an already cached sparse extent.
+            // Never demand a prefix that precedes the requested block.
+            wanted.end = chunk.end;
         } else {
             for next in &self.ranges[index + 1..] {
                 if wanted.end == chunk.end || next.start >= chunk.end {
@@ -175,6 +177,12 @@ impl Output for CachedObjectRange {
     }
 }
 
+enum Order {
+    Forward,
+    Reverse,
+    Scattered,
+}
+
 /// Read large historical packs in bounded windows. Results can be consumed in
 /// timestamp order, which need not match the ascending on-disk positions.
 pub(crate) struct Payloads<'a, S> {
@@ -184,17 +192,26 @@ pub(crate) struct Payloads<'a, S> {
     metadata: &'a ObjectMetadata,
     first: usize,
     loaded: Vec<CachedObjectRange>,
+    order: Order,
 }
 
 impl<S: TelemetryObjectStore> Payloads<'_, S> {
-    pub(crate) fn take(
-        &mut self,
-        ranges: &[Range<u64>],
-        index: Option<usize>,
-    ) -> TelemetryResult<Bytes> {
-        let Some(index) = index else {
-            return Ok(Bytes::new());
+    pub(crate) fn set_order(&mut self, order: impl DoubleEndedIterator<Item = usize> + Clone) {
+        self.order = if order.clone().is_sorted() {
+            Order::Forward
+        } else if order.rev().is_sorted() {
+            Order::Reverse
+        } else {
+            Order::Scattered
         };
+    }
+
+    pub(crate) fn single(&self, range: Range<u64>) -> TelemetryResult<Bytes> {
+        self.cache
+            .read_block(self.store, self.key, self.metadata, range, false)
+    }
+
+    pub(crate) fn take(&mut self, ranges: &[Range<u64>], index: usize) -> TelemetryResult<Bytes> {
         if let Some(slot) = index
             .checked_sub(self.first)
             .and_then(|i| self.loaded.get_mut(i))
@@ -202,34 +219,45 @@ impl<S: TelemetryObjectStore> Payloads<'_, S> {
         {
             return Ok(std::mem::take(&mut slot.bytes));
         }
-        let tail = ranges
-            .get(index..)
-            .filter(|tail| !tail.is_empty())
-            .ok_or_else(|| {
-                TelemetryError::CorruptTier("tiered frame payload range is missing".into())
-            })?;
+        let current = ranges.get(index).ok_or_else(|| {
+            TelemetryError::CorruptTier("tiered frame payload range is missing".into())
+        })?;
         let max = self.cache.max_read_bytes();
         let mut room =
             ReadAdmission::current().map_or(max, |read| max.min(read.reserved_bytes() as u64));
-        let mut count = 0;
-        for range in tail.iter().take(descriptor_limit(room)) {
+        let limit = descriptor_limit(room);
+        let fits = |range: &&Range<u64>| {
             let Some(left) = room.checked_sub(range.end.saturating_sub(range.start)) else {
-                break;
+                return false;
             };
-            count += 1;
             room = left;
-        }
+            true
+        };
         self.loaded.clear();
+        let batch = match self.order {
+            Order::Forward => {
+                let count = ranges[index..].iter().take(limit).take_while(fits).count();
+                self.first = index;
+                &ranges[index..index + count]
+            }
+            Order::Reverse => {
+                let count = ranges[..=index]
+                    .iter()
+                    .rev()
+                    .take(limit)
+                    .take_while(fits)
+                    .count();
+                self.first = index + 1 - count;
+                &ranges[self.first..index + 1]
+            }
+            // Unordered timestamps can revisit a window many times. Never
+            // prefetch its already-consumed suffix for each individual result.
+            Order::Scattered => return self.single(current.clone()),
+        };
+        let count = batch.len();
         if count <= 1 {
-            return self.cache.read_block(
-                self.store,
-                self.key,
-                self.metadata,
-                tail[0].clone(),
-                false,
-            );
+            return self.single(current.clone());
         }
-        let batch = &tail[..count];
         let plan = Plan::new(self.cache.config, self.metadata.bytes, batch, false)?;
         self.loaded
             .try_reserve_exact(count)
@@ -237,8 +265,7 @@ impl<S: TelemetryObjectStore> Payloads<'_, S> {
         self.loaded.resize_with(count, CachedObjectRange::default);
         self.cache
             .read_into(self.store, self.key, self.metadata, plan, &mut self.loaded)?;
-        self.first = index;
-        Ok(std::mem::take(&mut self.loaded[0].bytes))
+        Ok(std::mem::take(&mut self.loaded[index - self.first].bytes))
     }
 }
 
@@ -256,6 +283,7 @@ impl SsdObjectCache {
             metadata,
             first: 0,
             loaded: Vec::new(),
+            order: Order::Forward,
         }
     }
 
