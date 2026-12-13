@@ -6,7 +6,7 @@ if [[ -f "${ST_ENGINE_DATA_DIR:?ST_ENGINE_DATA_DIR must be set}/pid" ]]; then
     if kill -0 "$pid" 2>/dev/null; then
         kill -TERM "$pid" 2>/dev/null || true
         stop_timeout=30
-        if [[ -n "${ST_S3_BUCKET:-}" ]]; then
+        if [[ -n "${ST_S3_BUCKET:-}" || -n "${ST_MAX_RAM_BYTES:-}" ]]; then
             stop_timeout=$((${ST_FLUSH_TIMEOUT_SECONDS:-600} + 5))
         fi
         deadline=$((SECONDS + stop_timeout))

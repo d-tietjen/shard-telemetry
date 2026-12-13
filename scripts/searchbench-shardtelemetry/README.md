@@ -18,7 +18,11 @@ For an S3 run, set these variables before invoking the harness.
 | `ST_LOAD_WORKERS`, `ST_LOAD_BATCH_ROWS` | Concurrent requests (1–4 for S3, 1–16 locally) and rows per batch (1–8,192) |
 | `SEARCHBENCH_QUERY_TIMEOUT`, `SEARCHBENCH_COLD_TIMEOUT`, `ST_FLUSH_TIMEOUT_SECONDS` | Warm and cold harness cutoffs and final flush deadline in seconds |
 
-Run `./benchmark.sh --index` for ingestion and queries. The upstream corpus fetcher
+Run `./benchmark.sh --index` for ingestion and queries. If the server omits
+`--version` (as in 0.4.0), the result records its executable SHA-256 digest
+using `sha256sum`. Compare it with the extracted server file when reproducing a run.
+
+The upstream corpus fetcher
 uses `ST_PYTHON` unless you set `SEARCHBENCH_PYTHON`. Verify the corpus file
 digests and set `SEARCHBENCH_SKIP_DOWNLOAD=yes` when using a pre-staged corpus.
 The adapter verifies the declared S3 scale against the Parquet row count. The
@@ -48,7 +52,25 @@ reports current S3 object bytes and separately prints the local allocated bytes.
 The caller should collect both sets of data before cleaning the benchmark
 prefix. Process-level object store metrics count logical requests.
 
-For S3, the server query deadline is five seconds longer than the larger harness
+To reproduce the 2 GiB local control, omit `ST_S3_BUCKET` and use a new
+`ST_ENGINE_DATA_DIR` with the same `ST_TOKEN` and `ST_CPU_SET` requirements
+as the S3 run. Set the following variables before starting the benchmark.
+
+```bash
+export ST_MAX_RAM_BYTES=2147483648 ST_SHARDS=1 ST_RUNTIME_WORKERS=1
+export ST_TENANT_PARTITIONS=4 ST_LOAD_WORKERS=4 ST_LOAD_BATCH_ROWS=1024
+export SEARCHBENCH_DATASET=otel_logs_100k
+./benchmark.sh --index
+```
+
+The server stores local state in `data/server` and immutable objects in
+`data/objects`. The local size hook counts the apparent bytes in both.
+Without an S3 bucket or a memory budget the adapter uses the original
+development server. Only use a disposable data directory for that mode,
+as indexing clears existing development data. The installer refuses to clear a
+bounded run even if the memory setting is omitted.
+
+For S3 and bounded local runs, the server query deadline is five seconds longer than the larger harness
 cutoff. The query socket timeout covers that deadline and is at least 180 seconds.
 Set `ST_READER_GRACE_SECONDS` above the server deadline for longer cuts.
 The default local development router in 0.4.0 limits the pending writes wait

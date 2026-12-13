@@ -17,7 +17,19 @@ if [[ -n "${ST_S3_BUCKET:-}" ]]; then
         echo "S3 indexing needs a new, empty prefix" >&2
         exit 1
     fi
+elif [[ -n "${ST_MAX_RAM_BYTES:-}" ]]; then
+    if [[ -e "$ST_ENGINE_DATA_DIR/data" || -L "$ST_ENGINE_DATA_DIR/data" ]]; then
+        echo "Bounded local indexing needs a new data directory" >&2
+        exit 1
+    fi
 else
+    # A new shell can omit ST_MAX_RAM_BYTES while pointing at a bounded run.
+    for path in "$ST_ENGINE_DATA_DIR/data/"{server,objects}; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            echo "Use a fresh directory for development indexing" >&2
+            exit 1
+        fi
+    done
     rm -rf -- "$ST_ENGINE_DATA_DIR/data"
 fi
 mkdir -p "$ST_ENGINE_DATA_DIR/data"

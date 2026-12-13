@@ -13,6 +13,10 @@ and protocol interfaces when called out in release notes.
 
 ### Fixed
 
+- Honor the local SearchBench RAM budget with a directory-backed object
+  tier. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+- Identify SearchBench runs by executable SHA-256 when a released server
+  lacks `--version`. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
 - Preserve typed log fields in the SearchBench adapter and report ingestion
   acceptance, S3 settlement, and local and S3 storage separately.
   ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
