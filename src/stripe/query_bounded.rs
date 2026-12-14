@@ -1,4 +1,4 @@
-//! Native log traversal retains one frame and an admitted ordered result set.
+//! Native log traversal decodes one payload at a time and bounds pending reads and winners.
 
 use super::*;
 use crate::NativeQueryWorkLimits;
@@ -8,24 +8,31 @@ use crate::tier::QueryGroupLayout;
 use crate::tier_ingest::{DecodedTierIngestFrame, TierIngestIndexReader};
 use std::cmp::Ordering;
 
-pub(super) fn for_each_admitted_tier_log_frame(
+mod payload;
+pub(super) use payload::{visit_cold_frames, visit_indexed_cold_frames};
+
+pub(super) struct AdmittedLogGroup<'a> {
+    tier: &'a TelemetryObjectTier<SharedTelemetryObjectStore>,
+    cache: &'a SsdObjectCache,
+    layout: QueryGroupLayout<'a, SharedTelemetryObjectStore>,
+    index: TierArtifact,
+    compact: bool,
+    work: NativeQueryWorkLimits,
+    deadline: Option<std::time::Instant>,
+}
+
+pub(super) fn for_each_admitted_log_group(
     tier: &TelemetryObjectTier<SharedTelemetryObjectStore>,
     cache: &SsdObjectCache,
     range: TierQueryRange,
     work: NativeQueryWorkLimits,
-    mut visit: impl FnMut(
-        &IndexedFrameAppend,
-        DecodedTierIngestFrame,
-        bool,
-        &str,
-        &ObjectMetadata,
-    ) -> TelemetryResult<()>,
+    mut visit: impl FnMut(AdmittedLogGroup<'_>, &str, &ObjectMetadata) -> TelemetryResult<()>,
 ) -> TelemetryResult<()> {
     let deadline = ReadAdmission::current()
         .as_deref()
         .map(ReadAdmission::deadline);
     tier.for_each_query_group_cached_until(range, cache, None, Some(work), deadline, |group| {
-        let mut layout = tier.query_group_layout(
+        let layout = tier.query_group_layout(
             group,
             cache,
             Some(work),
@@ -47,10 +54,54 @@ pub(super) fn for_each_admitted_tier_log_frame(
             version_token: payload.checksum.clone(),
             content_digest: payload.checksum.clone(),
         };
-        let mut deliver = |bounds: &IndexedFrameAppend, frame, last| {
-            visit(bounds, frame, last, &payload.object_key, &metadata)
+        visit(
+            AdmittedLogGroup {
+                tier,
+                cache,
+                layout,
+                index,
+                compact: group.has_compact_manifest(),
+                work,
+                deadline,
+            },
+            &payload.object_key,
+            &metadata,
+        )
+    })
+}
+
+impl AdmittedLogGroup<'_> {
+    pub(super) fn frames(
+        self,
+        mut deliver: impl FnMut(IndexedFrameAppend, DecodedTierIngestFrame, bool) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        let Self {
+            tier,
+            cache,
+            mut layout,
+            index,
+            compact,
+            work,
+            deadline,
+        } = self;
+        // Adjacent frames usually share a tenant. Keep one name per run
+        // even when several append descriptors are queued for a read.
+        let mut tenant = None::<Arc<str>>;
+        let mut bounds = |name: &str, first_offset, last_offset, record_count| {
+            let shared = match &tenant {
+                Some(previous) if previous.as_ref() == name => previous,
+                _ => tenant.insert(Arc::from(name)),
+            };
+            IndexedFrameAppend {
+                tenant: Arc::clone(shared),
+                first_offset,
+                last_offset,
+                record_count,
+                frames: Vec::new(),
+                next_checkpoint: None,
+            }
         };
-        if group.has_compact_manifest() && work.control(index.bytes).is_ok() {
+        if compact && work.control(index.bytes).is_ok() {
             // A small query index still takes a single cache read. Pull one
             // frame per descriptor without materializing both whole vectors.
             let encoded =
@@ -58,18 +109,18 @@ pub(super) fn for_each_admitted_tier_log_frame(
             let mut reader = TierIngestIndexReader::cached(&encoded, work, deadline.is_some())?;
             layout.visit_blocks(|_, block| {
                 let decoded = reader.read_frame(block)?;
-                let bounds = tier_log_append_bounds(
-                    Arc::from(decoded.tenant),
+                let bounds = bounds(
+                    decoded.tenant,
                     decoded.first_offset,
                     decoded.last_offset,
                     decoded.record_count,
                 );
-                deliver(&bounds, decoded.frame, decoded.last_in_append)
+                deliver(bounds, decoded.frame, decoded.last_in_append)
             })?;
             return reader.finish();
         }
         if let QueryGroupLayout::Cached(manifest) = &layout
-            && !group.has_compact_manifest()
+            && !compact
             && (deadline.is_none() || work.control(index.bytes).is_ok())
         {
             work.control(index.bytes)?;
@@ -83,15 +134,15 @@ pub(super) fn for_each_admitted_tier_log_frame(
             match result {
                 Ok(appends) => {
                     for append in appends {
-                        let bounds = tier_log_append_bounds(
-                            Arc::from(append.tenant),
-                            append.first_offset,
-                            append.last_offset,
-                            append.record_count,
-                        );
                         let mut frames = append.frames.into_iter().peekable();
                         while let Some(frame) = frames.next() {
-                            deliver(&bounds, frame, frames.peek().is_none())?;
+                            let bounds = bounds(
+                                &append.tenant,
+                                append.first_offset,
+                                append.last_offset,
+                                append.record_count,
+                            );
+                            deliver(bounds, frame, frames.peek().is_none())?;
                         }
                     }
                     return Ok(());
@@ -120,33 +171,17 @@ pub(super) fn for_each_admitted_tier_log_frame(
                     TierIngestIndexReader::open(input, index.bytes, decode_work)?;
                 layout.visit_blocks(|_, block| {
                     let decoded = index_reader.read_frame(block)?;
-                    let bounds = tier_log_append_bounds(
-                        Arc::from(decoded.tenant),
+                    let bounds = bounds(
+                        decoded.tenant,
                         decoded.first_offset,
                         decoded.last_offset,
                         decoded.record_count,
                     );
-                    deliver(&bounds, decoded.frame, decoded.last_in_append)
+                    deliver(bounds, decoded.frame, decoded.last_in_append)
                 })?;
                 index_reader.finish()
             },
         )
-    })
-}
-
-fn tier_log_append_bounds(
-    tenant: Arc<str>,
-    first_offset: LogicalOffset,
-    last_offset: LogicalOffset,
-    record_count: u32,
-) -> IndexedFrameAppend {
-    IndexedFrameAppend {
-        tenant,
-        first_offset,
-        last_offset,
-        record_count,
-        frames: Vec::new(),
-        next_checkpoint: None,
     }
 }
 
@@ -487,81 +522,6 @@ impl LogStripe {
         }
         Ok(())
     }
-}
-
-pub(super) fn visit_cold_frames(
-    tier: &TelemetryObjectTier<SharedTelemetryObjectStore>,
-    control_cache: &SsdObjectCache,
-    payload_cache: &SsdObjectCache,
-    query: &LogQuery,
-    work: NativeQueryWorkLimits,
-    mut visit: impl FnMut(&IndexedFrameAppend, Option<IndexedIngestFrame>, bool) -> TelemetryResult<()>,
-) -> TelemetryResult<()> {
-    let range = TierQueryRange {
-        first_offset: query.start_offset.map(LogicalOffset::get),
-        last_offset: query.end_offset.map(LogicalOffset::get),
-        min_timestamp_unix_nanos: query.start_timestamp_unix_nanos,
-        max_timestamp_unix_nanos: query.end_timestamp_unix_nanos,
-        signal_identity: None,
-    };
-    // A leased scan pins offsets to its published watermark even when the
-    // caller asked for the full partition.
-    let pages = &tier.root().pages;
-    let scan = range
-        .first_offset
-        .is_none_or(|start| pages.first().is_some_and(|page| start <= page.first_offset))
-        && range
-            .last_offset
-            .is_none_or(|end| pages.last().is_some_and(|page| end > page.last_offset))
-        && range.min_timestamp_unix_nanos.is_none()
-        && range.max_timestamp_unix_nanos.is_none()
-        && query.limit.is_none()
-        && query.after.is_none()
-        && query
-            .exact_fields
-            .iter()
-            .all(|field| field.key.as_ref() != "resource.loki.tenant");
-    for_each_admitted_tier_log_frame(
-        tier,
-        control_cache,
-        range,
-        work,
-        |bounds, cold, last, payload_key, metadata| {
-            if !append_matches_query_bounds(query, bounds)
-                || !log_append_tenant_matches(query, &bounds.tenant)
-                || !timestamp_bounds_overlap(
-                    query,
-                    cold.min_timestamp_unix_nanos,
-                    cold.max_timestamp_unix_nanos,
-                )
-            {
-                return visit(bounds, None, last);
-            }
-            work.encoded(
-                usize::try_from(cold.payload_bytes).map_err(|_| TelemetryError::RecordTooLarge)?,
-            )?;
-            work.rows(cold.record_count as usize)?;
-            check_log_decoded_bytes(work, cold.structural_bytes, "decoded log frame bytes")?;
-            let end = cold
-                .payload_offset
-                .checked_add(cold.payload_bytes)
-                .ok_or(TelemetryError::RecordTooLarge)?;
-            let bytes = payload_cache.read_block(
-                tier.object_store(),
-                payload_key,
-                metadata,
-                cold.payload_offset..end,
-                scan,
-            )?;
-            if blake3::hash(&bytes).to_hex().as_str() != cold.payload_checksum {
-                return Err(TelemetryError::CorruptTier(
-                    "tiered frame payload checksum failed".into(),
-                ));
-            }
-            let frame = cold.with_payload(bytes);
-            visit(bounds, Some(frame), last)
-        },
-    )
 }
 
 pub(super) fn log_append_tenant_matches(query: &LogQuery, tenant: &str) -> bool {

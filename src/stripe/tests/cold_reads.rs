@@ -1,0 +1,220 @@
+//! Cold, bounded traversal through the same published packs as an embedded reader.
+use super::*;
+use crate::{LocalObjectStore, NativeQueryWorkLimits, SsdCacheConfig};
+use shard_stream_core::PlacementSequence;
+
+const ROWS: u64 = 64;
+const SHARD: ShardId = ShardId::new(7);
+
+struct Fixture {
+    root: PathBuf,
+    startup: crate::tier::CatalogStartup,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+impl Fixture {
+    fn published() -> Self {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cold-logs-{}-{nonce}", std::process::id()));
+        let store = LocalObjectStore::open(root.join("objects")).expect("object store");
+        let startup = crate::tier::CatalogStartup::new(store.into(), 1).expect("catalog");
+        let fixture = Self { root, startup };
+        let (mut writer, _) = fixture.open("writer");
+        let mut checkpoint = DurableSinkCheckpoint::initial(partition());
+        for i in 0..ROWS {
+            let message = format!("{} log {i}", if i == 25 { "isolated" } else { "ordinary" });
+            let pack = prepare_ingest_pack(&[OtlpLogEvent {
+                timestamp_unix_nanos: 100 + i,
+                message: message.into(),
+                ..OtlpLogEvent::default()
+            }])
+            .expect("pack");
+            let next = DurableSinkCheckpoint {
+                topic_partition: partition(),
+                next_placement_sequence: PlacementSequence::new(i + 1),
+                next_offset: LogicalOffset::new(i + 1),
+            };
+            writer
+                .apply_checkpointed_ingest_pack(
+                    Arc::from("test"),
+                    partition(),
+                    LogicalOffset::new(i),
+                    1,
+                    pack.payload.into(),
+                    None,
+                    false,
+                    (checkpoint, next),
+                )
+                .expect("append");
+            checkpoint = next;
+        }
+        assert_eq!(writer.flush_log_partitions().expect("publish"), 1);
+        fixture
+    }
+
+    fn open(&self, name: &str) -> (LogStripe, Arc<SsdObjectCache>) {
+        let path = self.root.join(name);
+        let cache = |kind| {
+            Arc::new(
+                SsdObjectCache::open(path.join(kind), SsdCacheConfig::default()).expect("cache"),
+            )
+        };
+        let payload = cache("payload");
+        let mut stripe = LogStripe::new(SHARD, StripeConfig::default()).expect("stripe");
+        stripe
+            .attach_object_tier(
+                &self.startup,
+                path.join("spool"),
+                (cache("control"), Arc::clone(&payload)),
+                &[partition()],
+                ObjectTierConfig::default(),
+                false,
+            )
+            .expect("attach");
+        stripe.set_query_work_limits(Some(NativeQueryWorkLimits::for_ram_budget(64 << 20, 1)));
+        (stripe, payload)
+    }
+}
+
+fn interval(first: u64, end: u64) -> LogQuery {
+    LogQuery::new(partition())
+        .with_field("resource.loki.tenant", "test")
+        .with_timestamp_range(100 + first, 100 + end)
+        .oldest_first()
+}
+
+#[test]
+fn cold_scan_joins_adjacent_frames_around_a_cached_island() {
+    let fixture = Fixture::published();
+    let (stripe, payload) = fixture.open("scan");
+    let stripe = std::rc::Rc::new(stripe);
+    let scan = |first, end| {
+        let stripe = stripe.clone();
+        let mut offsets = Vec::new();
+        LogScan::open(
+            partition(),
+            SHARD,
+            stripe.native_query_work,
+            move |request| stripe.scan_window(request),
+        )
+        .expect("open")
+        .visit(&interval(first, end), true, true, &mut |hit| {
+            offsets.push(hit.record.record_ref.offset.get());
+            Ok(())
+        })
+        .expect("scan");
+        assert_eq!(offsets, (first..end).collect::<Vec<_>>());
+    };
+    scan(25, 26);
+    let single = payload.stats();
+    assert_eq!(single.misses, 1);
+    scan(8, 56);
+    let dense = payload.stats();
+    assert_eq!(
+        dense.misses - single.misses,
+        2,
+        "one range each side of the hit"
+    );
+    assert!(single.source_bytes * 8 < dense.source_bytes);
+    scan(8, 56);
+    assert_eq!(payload.stats().misses, dense.misses);
+}
+
+#[test]
+fn cold_counts_prune_isolated_hits_and_batch_dense_candidates() {
+    let fixture = Fixture::published();
+    let (stripe, payload) = fixture.open("counts");
+    let count = |q| stripe.count_query_partitions_checked(&[q]).expect("count");
+    assert_eq!(
+        stripe
+            .count_tenant_records("test", &[partition()])
+            .expect("tenant"),
+        ROWS
+    );
+    assert_eq!(count(interval(2, 18).with_term("isolated")), 0);
+    assert_eq!(payload.stats().misses, 0);
+    assert_eq!(count(interval(0, ROWS).with_term("isolated")), 1);
+    let single = payload.stats();
+    assert_eq!(single.misses, 1);
+    assert_eq!(count(interval(8, 56).with_term("ordinary")), 47);
+    let dense = payload.stats();
+    assert_eq!(dense.misses - single.misses, 2);
+    assert!(single.source_bytes * 8 < dense.source_bytes);
+    assert_eq!(count(interval(8, 56).with_term("ordinary")), 47);
+    assert_eq!(payload.stats().source_bytes, dense.source_bytes);
+}
+
+#[test]
+fn tiny_windows_keep_individual_frame_limits() {
+    let fixture = Fixture::published();
+    let (mut stripe, payload) = fixture.open("tiny");
+    let mut work = stripe.native_query_work.expect("work");
+    work.max_encoded_block_bytes = 1;
+    stripe.set_query_work_limits(Some(work));
+    let query = [interval(2, 7).with_term("ordinary")];
+    assert!(stripe.count_query_partitions_checked(&query).is_err());
+    assert_eq!(payload.stats().misses, 0);
+    work.max_encoded_block_bytes = 1024;
+    stripe.set_query_work_limits(Some(work));
+    assert_eq!(
+        stripe
+            .count_query_partitions_checked(&query)
+            .expect("small"),
+        5
+    );
+    assert_eq!(payload.stats().misses, 5);
+}
+
+#[test]
+fn cancelled_projection_stops_before_the_next_window() {
+    let fixture = Fixture::published();
+    let (stripe, payload) = fixture.open("cancel");
+    let mut work = stripe.native_query_work.expect("work");
+    work.max_encoded_block_bytes = 16 * 1024;
+    let mut seen = 0;
+    let scan = LogScan::open(partition(), SHARD, Some(work), move |req| {
+        stripe.scan_window(req)
+    })
+    .expect("open");
+    let result = scan.visit(&interval(0, ROWS), true, true, &mut |_| {
+        seen += 1;
+        Err(TelemetryError::QueryWorkerUnavailable("cancel".into()))
+    });
+    assert!(
+        matches!(result, Err(TelemetryError::QueryWorkerUnavailable(reason)) if reason == "cancel")
+    );
+    assert_eq!(seen, 1);
+    assert_eq!(payload.stats().misses, 1);
+    assert!(payload.stats().source_bytes <= work.max_encoded_block_bytes as u64 / 8);
+}
+
+#[test]
+fn reopened_reader_checks_each_payload_in_a_joined_response() {
+    let fixture = Fixture::published();
+    let (stripe, _) = fixture.open("inspect");
+    let tier = &stripe.tier.as_ref().expect("tier").tiers[&partition()];
+    let group = tier.latest_group().expect("page").expect("group");
+    let manifest = tier.load_group(&group).expect("manifest");
+    let pack = manifest
+        .artifact(TierArtifactKind::PayloadPack)
+        .expect("pack");
+    let path = fixture.root.join("objects").join(&pack.object_key);
+    let mut bytes = fs::read(&path).expect("payload");
+    bytes[manifest.blocks[40].payload_offset as usize] ^= 1;
+    drop(stripe);
+    fs::write(path, bytes).expect("change a later frame");
+    let (reader, payload) = fixture.open("reopened");
+    let result = reader.count_query_partitions_checked(&[interval(30, 55).with_term("ordinary")]);
+    assert!(
+        matches!(result, Err(TelemetryError::CorruptTier(reason)) if reason.contains("payload checksum"))
+    );
+    assert_eq!(payload.stats().misses, 1);
+}
