@@ -49,6 +49,7 @@ ARROW_TYPES = {
 MODULUS = 1 << 512
 ARROW_END = b"\xff\xff\xff\xff\x00\x00\x00\x00"
 ARROW_READ_LIMIT = 16 * 1024 * 1024
+ARROW_READ_MIB = (16, 32, 64)
 ARROW_BATCH_IPC_LIMIT = 8 * 1024 * 1024
 ARROW_SCHEMA = pa.schema(list(ARROW_TYPES.items()))
 ENCODE_ROW = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False).encode
@@ -312,16 +313,33 @@ def windows(reference, width):
 class ArrowBody:
     """Track the IPC terminator while PyArrow requests bounded reads."""
 
-    def __init__(self, response):
+    def __init__(self, response, read_limit=ARROW_READ_LIMIT):
+        if read_limit not in (mib * 1024 * 1024 for mib in ARROW_READ_MIB):
+            raise ValueError("Unsupported Arrow read limit")
         self.response = response
+        self.read_limit = read_limit
+        self.peak_read = 0
         self.tail = b""
         self.closed = False
 
     def read(self, size=-1):
-        if not 0 <= size <= ARROW_READ_LIMIT:
+        if not 0 <= size <= self.read_limit:
             raise ValueError(f"Arrow read limit exceeded by request for {size} bytes")
-        data = self.response.read(size)
-        self.tail = (self.tail + data[-len(ARROW_END):])[-len(ARROW_END):]
+        self.peak_read = max(size, self.peak_read)
+        if size <= ARROW_READ_LIMIT:
+            data = self.response.read(size)
+        else:
+            # Arrow needs a contiguous body. Fill it in place without joining
+            # Python byte strings or asking the socket for a larger read.
+            data = pa.allocate_buffer(size)
+            view = memoryview(data).cast("B")
+            offset = 0
+            while offset < size:
+                count = self.response.readinto(view[offset:offset + ARROW_READ_LIMIT])
+                if not count:
+                    raise ValueError(f"Truncated Arrow body after {offset} of {size} bytes")
+                offset += count
+        self.tail = (self.tail + bytes(data[-len(ARROW_END):]))[-len(ARROW_END):]
         return data
 
     def close(self):
@@ -342,7 +360,7 @@ def digest_arrow_batch(serialized):
     return observed
 
 
-def scan_arrow(window, observed, idle_timeout, pool=None, workers=1):
+def scan_arrow(window, observed, idle_timeout, pool=None, workers=1, read_limit=ARROW_READ_LIMIT):
     parameters = {"relation": "logs", "wire": "arrow", "columns": ",".join(ARROW_TYPES)}
     path = "/shardtelemetry/api/v1/clickhouse/scan?" + urlencode({**parameters, **window})
     host = os.environ.get("ST_HTTP_HOST", "127.0.0.1")
@@ -362,7 +380,7 @@ def scan_arrow(window, observed, idle_timeout, pool=None, workers=1):
                 or response.getheader("x-shardtelemetry-relation") != "logs"
             ):
                 raise ValueError("Unexpected Arrow readback content type or schema contract")
-            body = ArrowBody(response)
+            body = ArrowBody(response, read_limit)
             pending = deque()
             with pa.ipc.open_stream(body) as reader:
                 if reader.schema.names != list(ARROW_TYPES) or reader.schema.types != list(ARROW_TYPES.values()):
@@ -370,14 +388,16 @@ def scan_arrow(window, observed, idle_timeout, pool=None, workers=1):
                 for batch in reader:
                     if pool is None or batch.nbytes > ARROW_BATCH_IPC_LIMIT:
                         add_arrow_rows(batch, observed)
-                        continue
-                    if len(pending) == workers:
-                        observed.merge(pending.popleft().result())
-                    serialized = batch.serialize()
-                    if serialized.size > ARROW_BATCH_IPC_LIMIT:
-                        add_arrow_rows(batch, observed)
-                        continue
-                    pending.append(pool.submit(digest_arrow_batch, serialized.to_pybytes()))
+                    else:
+                        if len(pending) == workers:
+                            observed.merge(pending.popleft().result())
+                        serialized = batch.serialize()
+                        if serialized.size > ARROW_BATCH_IPC_LIMIT:
+                            add_arrow_rows(batch, observed)
+                        else:
+                            pending.append(pool.submit(digest_arrow_batch, serialized.to_pybytes()))
+                        del serialized
+                    del batch  # Release the previous body before requesting the next one.
             if body.tail != ARROW_END:
                 raise ValueError(f"Arrow readback {window} has no explicit IPC end marker")
             if response.read(1):
@@ -386,6 +406,7 @@ def scan_arrow(window, observed, idle_timeout, pool=None, workers=1):
                 raise ValueError(f"Arrow readback {window} has an incomplete HTTP body")
             for result in pending:
                 observed.merge(result.result())
+            return body.peak_read
 
 
 def merge_window(total, current, window):
@@ -413,6 +434,8 @@ def main():
                         help="process budget for Parquet verification (default: 1)")
     parser.add_argument("--arrow-workers", type=int, choices=range(1, 5), default=1,
                         help="process budget for Arrow row checks (default: 1)")
+    parser.add_argument("--arrow-read-mib", type=int, choices=ARROW_READ_MIB, default=16,
+                        help="maximum single PyArrow read in MiB (default: 16)")
     parser.add_argument("--window-ns", type=positive_integer, default=200_000_000,
                         help="Arrow query window in nanoseconds (default: 200 ms)")
     parser.add_argument("--idle-timeout", type=positive_integer, default=600, help="socket idle timeout in seconds")
@@ -427,6 +450,8 @@ def main():
 
     observed = MultisetDigest()
     window_count = 0
+    read_limit = args.arrow_read_mib * 1024 * 1024
+    peak_read = 0
     arrow_started = time.monotonic()
     worker_pool = nullcontext()
     if args.arrow_workers > 1:
@@ -436,7 +461,8 @@ def main():
     with worker_pool as pool:
         for window in windows(reference, args.window_ns):
             current = MultisetDigest()
-            scan_arrow(window, current, args.idle_timeout, pool, args.arrow_workers)
+            peak = scan_arrow(window, current, args.idle_timeout, pool, args.arrow_workers, read_limit)
+            peak_read = max(peak_read, peak)
             merge_window(observed, current, window)
             window_count += 1
     arrow_elapsed = time.monotonic() - arrow_started
@@ -449,6 +475,8 @@ def main():
         "arrow_columns": list(ARROW_TYPES),
         "window_ns": args.window_ns,
         "arrow_streams": window_count,
+        "arrow_read_limit_bytes": read_limit,
+        "arrow_peak_read_bytes": peak_read,
         "source_reference_elapsed_seconds": source_elapsed,
         "arrow_readback_elapsed_seconds": arrow_elapsed,
         "reference": expected,

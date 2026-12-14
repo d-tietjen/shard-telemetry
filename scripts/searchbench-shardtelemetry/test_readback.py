@@ -125,6 +125,57 @@ class ReadbackTest(unittest.TestCase):
             verify.ArrowBody(response).read(16 * 1024 * 1024 + 1)
         self.assertEqual(response.tell(), 0)
 
+    def test_explicit_read_limit_checks_before_allocation_or_socket_io(self):
+        response = io.BytesIO(b"untouched")
+        with self.assertRaisesRegex(ValueError, "Unsupported Arrow"):
+            verify.ArrowBody(response, 65 * 1024 * 1024)
+        with patch.object(verify.pa, "allocate_buffer") as allocate:
+            for mib in (32, 64):
+                body = verify.ArrowBody(response, mib * 1024 * 1024)
+                for size in (-1, mib * 1024 * 1024 + 1):
+                    with self.assertRaisesRegex(ValueError, "Arrow read limit"):
+                        body.read(size)
+            allocate.assert_not_called()
+        self.assertEqual(response.tell(), 0)
+
+    def test_short_reads_fill_one_buffer_and_reject_truncation(self):
+        size = 16_929_472  # Read requested by a 100M SearchBench stream.
+
+        class Partial(Response):
+            def readinto(self, view):
+                self.max_request = max(len(view), getattr(self, "max_request", 0))
+                return super().readinto(view[:4093])
+
+        data = b"xyz!" * (size // 4 - 2) + verify.ARROW_END
+        response = Partial(data)
+        body = verify.ArrowBody(response, 32 * 1024 * 1024)
+        result = body.read(size)
+        self.assertIsInstance(result, pa.Buffer)
+        self.assertTrue(result.equals(pa.py_buffer(data)))
+        self.assertEqual(body.peak_read, size)
+        self.assertLessEqual(response.max_request, verify.ARROW_READ_LIMIT)
+        self.assertEqual(body.tail, verify.ARROW_END)
+        with self.assertRaisesRegex(ValueError, "Truncated Arrow body"):
+            verify.ArrowBody(Partial(data[:-1]), 32 * 1024 * 1024).read(size)
+
+    def test_large_real_ipc_batch_is_hashed_inline_with_explicit_limit(self):
+        source = expected_rows()[0]
+        message = "x" * (8 * 1024 * 1024)
+        source = (*source[:7], message, *source[8:])
+        data = ipc([arrow_row(source)])
+        with self.assertRaisesRegex(ValueError, "Arrow read limit"):
+            read(data)
+        observed, expected = verify.MultisetDigest(), verify.MultisetDigest()
+        expected.add(source)
+        with patch.dict(os.environ, ST_TOKEN="fixture"), patch.object(verify.http.client, "HTTPConnection") as conn:
+            conn.return_value.getresponse.return_value = Response(data)
+            with patch.object(verify, "ProcessPoolExecutor") as pool:
+                peak = verify.scan_arrow({}, observed, 1, pool, 1, 32 * 1024 * 1024)
+                pool.submit.assert_not_called()
+        self.assertGreater(peak, verify.ARROW_READ_LIMIT)
+        self.assertLessEqual(peak, 32 * 1024 * 1024)
+        self.assertEqual(observed.result(), expected.result())
+
     def test_missing_http_bytes_fail_even_after_ipc_end(self):
         with patch.object(Response, "length", 1), self.assertRaisesRegex(ValueError, "HTTP body"):
             read(ipc([arrow_row(expected_rows()[0])]))

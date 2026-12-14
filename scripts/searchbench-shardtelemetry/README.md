@@ -101,7 +101,7 @@ Python environment.
 "$ST_PYTHON" -m pip install pyarrow==22.0.0 blake3==1.0.8
 "$ST_PYTHON" verify_readback.py "$SEARCHBENCH_DATA_DIR/otel_logs_100m" \
   --expected-rows 100000000 --window-ns 200000000 \
-  --source-workers 4 --arrow-workers 4 > readback.json
+  --source-workers 4 --arrow-workers 4 --arrow-read-mib 32 > readback.json
 ```
 
 Pass the exact Parquet file or the directory containing `part_*.parquet`.
@@ -114,8 +114,13 @@ fails the command. Inspect the exit code as well as the JSON result.
 
 Only one time window is requested at a time. The first and last have open
 outer bounds to detect extra rows. Both worker counts default to one.
-Additional workers parallelize hashing and decoding on the client. Each
-Arrow read is limited to 16 MiB. The verifier queues up to one serialized
+Additional workers parallelize hashing and decoding on the client. The
+default PyArrow read limit is 16 MiB. The 100M slice includes a request for
+16,929,472 bytes, so the example allows 32 MiB. Use `--arrow-read-mib`
+to select 16, 32 or 64 MiB within the client budget. Larger bodies fill
+one contiguous buffer in chunks of at most 16 MiB. A request over the
+selected limit fails before allocation. The JSON report includes the
+limit and largest request in bytes. The verifier queues up to one serialized
 batch of at most 8 MiB per worker and decodes larger batches inline.
 Allow additional client memory for Python objects, Arrow and Parquet buffers.
 The server cap excludes those processes. For the first 100,000 rows, use `--expected-rows 100000`
