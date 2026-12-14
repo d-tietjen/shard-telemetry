@@ -6,6 +6,12 @@ and protocol interfaces when called out in release notes.
 
 ## [0.9.6] - Unreleased
 
+### Changed
+
+- Reduce SearchBench client CPU by reusing strings within Arrow batches and
+  building log attributes directly in the OTLP request.
+  ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+
 ### Added
 
 - Verify SearchBench Parquet input against streamed, typed log rows from a

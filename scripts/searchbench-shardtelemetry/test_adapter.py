@@ -47,6 +47,42 @@ def corpus():
 
 
 class SearchBenchAdapterTest(unittest.TestCase):
+    def test_record_batch_slices_match_the_reference_arrow_maps(self):
+        pairs = [("route", "/α"), ("route", "/β"), ("empty", "")]
+        table = pa.concat_tables([corpus()] * 2).combine_chunks()
+        field = table.schema.get_field_index("LogAttributes")
+        maps = pa.array(
+            [[("ignored", "before")], pairs, [], [("ignored", "after")]],
+            type=table.schema.field(field).type,
+        )
+        table = table.set_column(field, "LogAttributes", maps)
+        batch, = table.to_batches()
+        # The table uses Arrow's chunked conversion as an independent reference.
+        sliced = batch.slice(1, 2)
+        self.assertEqual(adapter.make_otlp(sliced), adapter.make_otlp(table.slice(1, 2)))
+        self.assertEqual(adapter.make_otlp(batch.slice(2, 0)), b"")
+        request = ExportLogsServiceRequest.FromString(adapter.make_otlp(sliced))
+        first, second = [r.scope_logs[0].log_records[0] for r in request.resource_logs]
+        self.assertEqual([(a.key, a.value.string_value) for a in first.attributes], pairs)
+        self.assertEqual(list(second.attributes), [])
+
+    def test_record_batch_preserves_nullable_maps_and_values(self):
+        table = corpus()
+        field = table.schema.get_field_index("LogAttributes")
+        for empty in (None, []):
+            with self.subTest(empty=empty):
+                maps = pa.array([[("none", None), ("empty", "")], empty],
+                                type=table.schema.field(field).type)
+                batch, = table.set_column(field, "LogAttributes", maps).to_batches()
+                request = ExportLogsServiceRequest.FromString(adapter.make_otlp(batch))
+                first, second = [r.scope_logs[0].log_records[0] for r in request.resource_logs]
+                item, blank = first.attributes
+                self.assertTrue(item.HasField("value"))
+                self.assertIsNone(item.value.WhichOneof("value"))
+                self.assertEqual(blank.value.WhichOneof("value"), "string_value")
+                self.assertEqual(blank.value.string_value, "")
+                self.assertEqual(list(second.attributes), [])
+
     def test_corpus_fields_survive_otlp_encoding(self):
         request = ExportLogsServiceRequest.FromString(adapter.make_otlp(corpus()))
         first, second = request.resource_logs

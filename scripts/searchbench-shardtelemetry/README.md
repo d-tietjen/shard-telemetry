@@ -42,6 +42,13 @@ limits OTLP receipts to 64 KiB. Lower `ST_LOAD_BATCH_ROWS` for large rows or a
 server with a smaller request limit. The server RAM setting applies to the
 server process. The external Python client has its own memory usage.
 
+The Python loader decodes repeated attribute strings once per map column
+in each non-null record batch. It preserves the order of the original pairs,
+including duplicate keys. Dictionaries live only during batch conversion.
+The independent verifier reads the Parquet values directly with Arrow.
+Record client CPU and peak memory separately from the server when comparing
+runs. The loader includes Parquet decoding and protobuf construction.
+
 An OTLP response with no rejected rows records acceptance. The adapter
 reports p50, p95 and p99 upper bounds in nanoseconds from a fixed-size
 histogram. Each sample spans one batch's OTLP preparation through validated

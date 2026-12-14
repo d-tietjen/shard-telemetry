@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections.abc import Iterable
 import datetime as dt
 import http.client
+from itertools import islice, pairwise
 import os
 import re
 import sys
@@ -46,13 +48,42 @@ def kv(key: str, value: str) -> KeyValue:
     return KeyValue(key=key, value=AnyValue(string_value=value))
 
 
+def attribute_values(array: pa.Array) -> Iterable[str | None]:
+    """Decode each distinct string once per batch while reading Arrow map entries."""
+    if not len(array) or array.null_count or not pa.types.is_string(array.type):
+        return array.to_pylist()
+    encoded = array.dictionary_encode()
+    indices = encoded.indices
+    if indices.type != pa.int32():
+        return array.to_pylist()
+    # The non-null index buffer is native int32. Keep the slice offset when
+    # iterating it directly, without building a second list of Python integers.
+    ids = memoryview(indices.buffers()[1]).cast("i")
+    values = encoded.dictionary.to_pylist()
+    return map(values.__getitem__, ids[indices.offset:indices.offset + len(indices)])
+
+
+def attribute_rows(array: pa.MapArray) -> list[tuple]:
+    """Decode only this slice. Keep duplicate field names and original pair order."""
+    offsets = array.offsets.to_pylist()
+    start = offsets[0]
+    length = offsets[-1] - start
+    keys = attribute_values(array.keys.slice(start, length))
+    values = attribute_values(array.items.slice(start, length))
+    pairs = zip(keys, values, strict=True)
+    return [tuple(islice(pairs, hi - lo)) for lo, hi in pairwise(offsets)]
+
+
 def columns(table: pa.Table | pa.RecordBatch) -> dict[str, list]:
     result = {}
     for name in table.column_names:
         array = table[name]
         if name in ("Timestamp", "TimestampTime"):
             array = array.cast(pa.int64())
-        result[name] = array.to_pylist()
+        if isinstance(array, pa.MapArray) and not array.null_count:
+            result[name] = attribute_rows(array)
+        else:
+            result[name] = array.to_pylist()
     return result
 
 
@@ -104,18 +135,24 @@ def make_otlp(table: pa.Table | pa.RecordBatch) -> bytes:
             )
         trace_id = data["TraceId"][index] or ""
         span_id = data["SpanId"][index] or ""
-        scopes[scope_key].log_records.add(
+        record = scopes[scope_key].log_records.add(
             time_unix_nano=int(data["Timestamp"][index]),
             # The corpus has a second, millisecond-resolution timestamp.
             observed_time_unix_nano=int(data["TimestampTime"][index]) * 1_000_000,
             severity_number=int(data["SeverityNumber"][index] or 0),
             severity_text=data["SeverityText"][index] or "",
-            body=AnyValue(string_value=data["Body"][index] or ""),
-            attributes=string_map(attribute_pairs(data["LogAttributes"][index])),
             trace_id=bytes.fromhex(trace_id) if trace_id else b"",
             span_id=bytes.fromhex(span_id) if span_id else b"",
             flags=int(data["TraceFlags"][index] or 0),
         )
+        record.body.string_value = data["Body"][index] or ""
+        for key, value in attribute_pairs(data["LogAttributes"][index]):
+            item = record.attributes.add(key=key)
+            if value is None:
+                # Preserve an explicitly present AnyValue with no selected field.
+                item.value.SetInParent()
+            else:
+                item.value.string_value = value
     payload = request.SerializeToString()
     if len(payload) > MAX_BATCH_BYTES:
         raise ValueError("OTLP request exceeds 16 MiB. Reduce ST_LOAD_BATCH_ROWS.")
