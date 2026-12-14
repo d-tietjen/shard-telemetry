@@ -495,6 +495,29 @@ fn page_index_mixes_frame_versions_and_ignores_stale_sizing_hints() {
         let index = fs::read(&ix).expect("index");
         (blocks, bytes, index)
     };
+    // A tied payload requires charging the original index. A failed
+    // comparison must decline the plan before allocating that index.
+    let mut cost = cost::Cost::default();
+    for append in &appends {
+        let frame = &append.frames[0];
+        cost.add(
+            append,
+            frame,
+            frame.structural_bytes,
+            frame.compressed.len() as u64,
+        );
+    }
+    let mut raw = Vec::new();
+    assert!(
+        !cost
+            .smaller_than_input(&appends, 0, &mut raw, 16)
+            .expect("too little scratch")
+    );
+    assert_eq!(raw.capacity(), 0);
+    assert!(
+        cost.smaller_than_input(&appends, 0, &mut raw, 8 << 20)
+            .expect("compressed index")
+    );
     let (_, old, old_index) = write(None, None);
     let grouping = Some((work(), 8 << 20));
     let (blocks, bytes, index) = write(grouping, None);

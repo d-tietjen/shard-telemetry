@@ -234,7 +234,13 @@ impl Packer {
         {
             return Self::new(scratch, work);
         }
-        let mut packer = Self::new(scratch - budget, work);
+        // Mixed packs have one dictionary. The reader reserves its page
+        // plan for every flagged frame, including a template-only SLP2.
+        // Apply that same ceiling before selecting a template candidate.
+        let mut slots = work;
+        slots.max_decoded_sidecar_bytes =
+            slots.max_decoded_sidecar_bytes.saturating_sub(page::FIXED);
+        let mut packer = Self::new(scratch - budget, slots);
         packer.pages = Some(Box::new(page::Builder::new(budget, work)));
         packer
     }

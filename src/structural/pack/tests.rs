@@ -74,6 +74,28 @@ fn typed_slots_preserve_exact_bytes_across_seek_boundaries() {
 }
 
 #[test]
+fn template_only_members_of_a_page_pack_fit_the_same_reader_limit() {
+    let (frame, _) = sample();
+    let mut work = NativeQueryWorkLimits::for_ram_budget(64 << 20, 1);
+    let at_limit = 2 * frame.structural_bytes + FIXED_BYTES + page::FIXED;
+    work.max_decoded_sidecar_bytes = at_limit - 1;
+    assert!(Packer::new(4 << 20, work).slots_eligible(&frame));
+    assert!(!Packer::with_pages(8 << 20, work).eligible(&frame));
+    let dict = Templates {
+        contexts: Some(Box::default()),
+        ..Templates::default()
+    };
+    assert!(
+        dict.validate_frame(frame.structural_bytes, frame.record_count(), Some(work))
+            .is_err()
+    );
+    work.max_decoded_sidecar_bytes = at_limit + 128;
+    assert!(Packer::with_pages(8 << 20, work).slots_eligible(&frame));
+    dict.validate_frame(frame.structural_bytes, frame.record_count(), Some(work))
+        .expect("same limit");
+}
+
+#[test]
 fn reject_missing_slots_unknown_kinds_and_broken_references() {
     let (mut frame, original) = sample();
     let mut packer = Packer::new(1 << 20, NativeQueryWorkLimits::for_ram_budget(64 << 20, 1));

@@ -72,7 +72,40 @@ impl Cost {
         }
         // Reuse the index and the released encoder allowance. A close call
         // that cannot be measured within the reservation keeps the old pack.
+        // The original sidecar can be larger than the one just generated.
+        // Reserve its upper bound and the largest of the run planner and
+        // compressed output before appending even the first header. A u32
+        // list uses at most five bytes per four resident bytes. Packed ID
+        // columns never exceed direct storage plus their fixed headers.
+        let mut bound = 4usize;
+        let mut runs = 0;
+        for append in appends {
+            bound = bound.saturating_add(28 + append.tenant.len());
+            for frame in &append.frames {
+                bound = bound
+                    .saturating_add(64)
+                    .saturating_add(frame.index.cache_bytes().saturating_mul(2));
+                // One pair of u32s and two varints per row, allowing
+                // geometric capacity growth for both temporary vectors.
+                runs = runs.max(
+                    (frame.record_count() as usize)
+                        .saturating_mul(40)
+                        .saturating_add(128),
+                );
+            }
+        }
+        if bound > MAX_QUERY_INDEX_BYTES
+            || bound
+                .saturating_sub(raw.capacity())
+                .saturating_add(runs.max(zstd::zstd_safe::compress_bound(bound)))
+                > scratch
+        {
+            return Ok(false);
+        }
         raw.clear();
+        if raw.try_reserve_exact(bound).is_err() {
+            return Ok(false);
+        }
         append_u32(
             raw,
             u32::try_from(appends.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
