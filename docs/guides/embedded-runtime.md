@@ -4,15 +4,14 @@
 
 An application can own its telemetry directly. Start with the
 [three-signal Rust example](../skills/shard-telemetry/references/embedded.md)
-for a local store. To publish immutable groups to S3, replace the example's
-local configuration with a dedicated archive and keep the writer directory
-on persistent storage.
+for a local store. To try direct S3 publication, use a new, empty directory
+and an unused prefix in a test bucket. Set `TELEMETRY_BUCKET`,
+`TELEMETRY_PREFIX` and `AWS_REGION` in the host environment. In the
+[example source](../skills/shard-telemetry/references/embedded-example.rs),
+replace only the `let config = |profile| { ... };` block with this code.
 
 ~~~rust
-use std::time::Duration;
-use shard_telemetry::{
-    EmbeddedEvictionPolicy, EmbeddedMemoryProfile, EmbeddedTelemetryConfig, S3ObjectStoreConfig,
-};
+use shard_telemetry::{EmbeddedEvictionPolicy, S3ObjectStoreConfig};
 
 let archive = S3ObjectStoreConfig {
     bucket: std::env::var("TELEMETRY_BUCKET")?,
@@ -22,20 +21,21 @@ let archive = S3ObjectStoreConfig {
     allow_http: false,
     virtual_hosted_style: false,
 };
-let config = EmbeddedTelemetryConfig::bounded(
-    &directory,
-    Duration::from_secs(15 * 60),
-    EmbeddedEvictionPolicy::OffloadToS3(archive),
-)
-.with_memory_profile(EmbeddedMemoryProfile::Writer, 256 << 20)
-.with_max_ssd_bytes(1024 << 20);
-let plan = config.memory_plan()?.ok_or("expected a memory plan")?;
-assert!(plan.charged_bytes() <= 256 << 20);
+let config = |profile| {
+    EmbeddedTelemetryConfig::bounded(
+        &directory,
+        Duration::from_secs(15 * 60),
+        EmbeddedEvictionPolicy::OffloadToS3(archive.clone()),
+    )
+    .with_memory_profile(profile, 256 * MIB)
+    .with_max_ssd_bytes(1024 * MIB)
+};
 ~~~
 
-Choose a fresh, nonempty prefix for each independent writer. The host
-supplies the bucket, prefix and region. A separate reader can use the same
-archive, a different local directory and the Reader profile. Check
+The example drains the writer and reopens the same directory with the Reader
+profile. Keep the writer directory on persistent storage in your application.
+Give each independent writer a dedicated prefix. A separate reader can use
+the same archive with a different local directory and the Reader profile. Check
 `is_read_only()` before attaching a writer. The memory profile alone does
 not control write access. See [writer recovery](#resuming-an-archived-writer).
 
@@ -387,8 +387,9 @@ If even one partition is ahead of the local source, the entire store opens for
 queries only. You can mark it ready, query published records and drain it.
 Appends, Fast Telemetry exporter creation and retention maintenance return a
 recovery error. Lifetime rollup queries use only the saved local summary, which
-can be older than the archive or empty. This applies to all memory profiles. The Reader profile can
-still write when the original source is intact. The standalone server also
+can be older than the archive or empty. This applies to all memory profiles.
+The Reader profile can still write when the original source is intact.
+The standalone server also
 keeps detached readers available with retention enabled. Queries respect the
 time window while scheduled flush and physical retention tasks stay off.
 
