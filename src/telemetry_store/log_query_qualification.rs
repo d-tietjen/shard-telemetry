@@ -1518,3 +1518,52 @@ fn typed_pages_keep_offsets_and_cohorts_across_flushes_and_cold_selective_reads(
     drop(store);
     fs::remove_dir_all(config.store.data_directory).expect("cleanup");
 }
+
+#[test]
+fn alternating_single_event_submissions_share_one_frame_per_cohort() {
+    let mut config = fixture("single-event-pages")
+        .with_memory_profile(crate::EmbeddedMemoryProfile::Writer, 128 << 20);
+    config.object_tier.target_group_payload_bytes = 1 << 20;
+    config.object_tier.max_blocks_per_group = 64;
+    let store = open(&config);
+    let base = now() - 1_000_000;
+    for n in 0..32u64 {
+        let row = OtlpLogEvent {
+            timestamp_unix_nanos: base + n,
+            message: format!("accepted request [{n}] for shard [{}]", n % 2).into(),
+            compression_cohort: crate::CompressionCohortId::new(n % 2),
+            ..Default::default()
+        };
+        let ack = store
+            .append_log_events("one", vec![row], true)
+            .expect("append");
+        assert_eq!(ack.partitions[0].first_offset, n);
+    }
+    store.flush(Duration::from_secs(10)).expect("publish tail");
+    drop(store);
+    let store = open(&config);
+    let mut request = AnalyticsScanRequest::new("one");
+    request.columns = vec![
+        crate::AnalyticsColumn::Offset,
+        crate::AnalyticsColumn::Message,
+    ];
+    let mut next = 0;
+    crate::stripe::take_scan_counts();
+    store
+        .scan_analytics(&request, &mut |rows| {
+            for row in rows {
+                assert_eq!(row.offset, next);
+                assert_eq!(
+                    row.message.as_deref(),
+                    Some(format!("accepted request [{next}] for shard [{}]", next % 2).as_str())
+                );
+                next += 1;
+            }
+            Ok(())
+        })
+        .expect("ordered scan");
+    let frames = crate::stripe::take_scan_counts().0;
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+    assert_eq!((next, frames), (32, 2));
+}

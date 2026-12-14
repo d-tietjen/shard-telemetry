@@ -213,11 +213,18 @@ lengths. Options include direct values, dictionary codes, integers and
 binary encodings for bytes, lowercase hex and UUID strings. Noncanonical
 spellings such as `0042` must round-trip unchanged.
 
-The worker uses bounded, reusable buffers during a publication. It drops
-an unsuccessful candidate before upload. A successful publication keeps
-only a fixed-size sizing hint for the next group in the partition. The
-writer checks the tenant, checkpoint and previous sequence against the
-catalog it already holds. The hint can change reservation sizes only.
+The worker reuses bounded buffers during a publication. Additional savings
+over template-only encoding must cover the extra context table. The writer
+also includes the compressed query index and variable manifest fields in
+its comparison with the input. When the new pack already costs less than
+the original payload and descriptors alone, it skips compressing a second
+index. For close decisions, it reuses the private index buffer and released
+encoder allowance to measure the original representation before upload.
+
+A successful publication keeps only sizing information for the next
+group in the partition. The writer checks the tenant, checkpoint and
+previous sequence against the catalog it already holds. The hint can
+change reservation sizes only.
 Dictionaries and row references are always local to the current pack.
 There is no dictionary lookup, peer coordination or new object to retire.
 The reader rebuilds the ordinary structural sections within its work limit,

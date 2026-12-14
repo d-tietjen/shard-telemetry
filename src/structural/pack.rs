@@ -226,7 +226,9 @@ impl Packer {
     }
 
     pub(crate) fn with_pages(scratch: usize, work: crate::NativeQueryWorkLimits) -> Self {
-        let budget = scratch / 4 * 3;
+        // Preserve the template writer's original quarter of the overall
+        // publication budget. The other half here pays only for typed pages.
+        let budget = scratch / 2;
         if budget < page::FIXED + 20 * 1024
             || work.max_control_object_bytes < page::charge(1).unwrap_or(usize::MAX)
         {
@@ -276,6 +278,10 @@ impl Packer {
 
     pub(crate) fn profitable(&self) -> bool {
         self.saved > self.dictionary().len() + 4
+            && self
+                .pages
+                .as_ref()
+                .is_none_or(|p| !p.used() || p.profitable(self.templates.bytes.len()))
     }
 
     pub(crate) fn eligible(&self, frame: &IndexedIngestFrame) -> bool {
@@ -296,15 +302,19 @@ impl Packer {
     ) -> TelemetryResult<Option<&[u8]>> {
         let mark = (self.templates.entries.len(), self.templates.bytes.len());
         self.expanded = frame.structural_bytes;
-        let slots = self.slots_eligible(frame) && self.transpose(structural, &frame.index)?;
-        let mut best = frame.compressed.len();
-        if slots {
+        let slots = if self.slots_eligible(frame) && self.transpose(structural, &frame.index)? {
             crate::ingest_pack::compress_structural_into(&self.encoded, &mut self.compressed)?;
-            best = best.min(self.compressed.len());
+            self.compressed.len() < frame.compressed.len()
+        } else {
+            false
+        };
+        let best = if slots {
+            self.compressed.len()
         } else {
             self.templates.entries.truncate(mark.0);
             self.templates.bytes.truncate(mark.1);
-        }
+            frame.compressed.len()
+        };
         if let Some(pages) = &mut self.pages
             && let Some(expanded) =
                 pages.pack(frame, if slots { &self.encoded } else { structural }, best)?
@@ -313,12 +323,10 @@ impl Packer {
             self.saved += frame.compressed.len() - pages.compressed.len();
             return Ok(Some(&pages.compressed));
         }
-        if best < frame.compressed.len() {
+        if slots {
             self.saved += frame.compressed.len() - best;
             return Ok(Some(&self.compressed));
         }
-        self.templates.entries.truncate(mark.0);
-        self.templates.bytes.truncate(mark.1);
         Ok(None)
     }
 

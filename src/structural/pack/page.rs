@@ -67,7 +67,7 @@ impl Contexts {
 #[derive(Default)]
 pub(super) struct Builder {
     limit: usize,
-    used: bool,
+    saved: usize,
     columns: columns::Columns,
     contexts: Contexts,
     aliases: metadata::Aliases,
@@ -111,7 +111,13 @@ impl Builder {
     }
 
     pub(super) fn used(&self) -> bool {
-        self.used
+        self.saved > 0
+    }
+
+    /// The template-only choice is already available. Its savings must
+    /// not subsidize a context table that costs more than typed pages save.
+    pub(super) fn profitable(&self, template_bytes: usize) -> bool {
+        self.saved > self.dictionary.len().saturating_sub(template_bytes) + 4
     }
 
     /// A failed attempt cannot change later ordinals or hold references to
@@ -128,7 +134,7 @@ impl Builder {
         let mark = (self.contexts.entries.len(), self.contexts.bytes.len());
         match self.encode(frame, source) {
             Ok(expanded) if self.compressed.len() < best => {
-                self.used = true;
+                self.saved += best - self.compressed.len();
                 return Ok(Some(expanded));
             }
             Ok(_)

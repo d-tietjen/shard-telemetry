@@ -31,7 +31,20 @@ impl Groups {
             return Ok(None);
         }
         let first = &appends[0];
-        let [head] = first.frames.as_slice() else {
+        // A logger may submit just one event per call. If the very next
+        // call switches service, use the same complete-window planner as
+        // a submission that already contains several cohorts.
+        let compatible_head = match first.frames.as_slice() {
+            [head]
+                if appends.get(1).is_none_or(
+                    |next| matches!(next.frames.as_slice(), [frame] if frame.cohort == head.cohort),
+                ) =>
+            {
+                Some(head)
+            }
+            _ => None,
+        };
+        let Some(head) = compatible_head else {
             return if combine_cohorts {
                 self.mixed(appends, query, scratch)
             } else {
@@ -203,7 +216,7 @@ impl Groups {
         let mut source = 0;
         let mut payload = 0;
         let mut frame_count = 0;
-        for append in appends {
+        'window: for append in appends {
             let n = append.record_count as usize;
             if n == 0
                 || append.tenant != first.tenant
@@ -232,7 +245,7 @@ impl Groups {
                 let length = frame.structural_bytes;
                 let cells = frame.record_count() as usize;
                 if cells == 0 || length > MAX_INPUT_BYTES {
-                    return Ok(None);
+                    break 'window;
                 }
                 charge =
                     charge.saturating_add((length + 1024).saturating_mul(cells).saturating_mul(4));

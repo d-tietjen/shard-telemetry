@@ -470,3 +470,64 @@ pub(super) fn fields(
     require_consumed(lane.payload, at)?;
     columns.literal(&data[mark..])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reversible_fields_store_only_references_and_keep_distinct_spellings_literal() {
+        let attributes = [
+            TelemetryAttribute::new(
+                "client.request.id",
+                TelemetryValue::String("payment-007".into()),
+            ),
+            TelemetryAttribute::new("client.request.status", TelemetryValue::Integer(42)),
+            TelemetryAttribute::new("client.request.closed", TelemetryValue::Boolean(true)),
+            TelemetryAttribute::new(
+                "client.request.digest",
+                TelemetryValue::Bytes(vec![0, 255].into()),
+            ),
+            TelemetryAttribute::new(
+                "client.request.items",
+                TelemetryValue::Array(Arc::new(vec![
+                    TelemetryValue::String("x".into()),
+                    TelemetryValue::Integer(-7),
+                ])),
+            ),
+        ];
+        let source = rmp_serde::to_vec(&attributes).expect("attributes");
+        let mut aliases = Aliases::default();
+        aliases.reset(source.len());
+        Typed::new(&source)
+            .attributes(None, Some(&mut aliases))
+            .expect("projection");
+        let mut plan = Columns::default();
+        let mut encoded = Vec::new();
+        for (values, count) in [
+            (&["payment-007", "42", "true", "00ff", "[x,-7]"][..], 0),
+            (&["payment-7", "0042", "TRUE", "00FF", "[x, -7]"][..], 5),
+        ] {
+            let mut expected = Vec::new();
+            plan.reset(4096);
+            for (key, text) in values.iter().enumerate() {
+                aliases
+                    .field(&mut plan, &source, key, text.as_bytes())
+                    .expect("field");
+                append_bytes(&mut expected, text.as_bytes()).expect("text");
+            }
+            encoded.clear();
+            plan.encode(&mut encoded).expect("columns");
+            let mut at = 0;
+            read_bytes(&encoded, &mut at).expect("layout");
+            assert_eq!(
+                read_usize(&encoded, &mut at).expect("physical field columns"),
+                count
+            );
+            let mut restored = vec![0; expected.len()];
+            columns::restore(&encoded, &mut 0, None, Some(&source), &mut restored)
+                .expect("resolve");
+            assert_eq!(restored, expected);
+        }
+    }
+}

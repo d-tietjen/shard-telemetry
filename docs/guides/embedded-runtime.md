@@ -202,18 +202,18 @@ Use a successful drain to confirm publication of the tail before shutdown.
 
 ### Small log appends
 
-An owner with bounded append and query work can combine consecutive small
-appends into one existing structural frame at publication. Each run stays in
-one partition and tenant with contiguous offsets. For a single cohort the
-writer combines up to 256 rows and 64 KiB of matching structural input.
-When submissions interleave cohorts, the writer can combine up to 1,024
-rows and 256 KiB of input into one frame per cohort. The complete run must
-fit the reader's reorder window. The writer checks the original offsets and
-keeps each event's resource, scope, field types and cohort. Original WAL
-offsets and the selected checkpoint remain unchanged. The owner retains the source frames until publication
-succeeds and keeps the old representation if recompression cannot shrink
-the payload. This trades extra encoding work on fragmented writes for fewer
-stored frames. Large source frames keep their original boundaries.
+A bounded writer can combine consecutive small appends at publication.
+Each run stays in one partition and tenant with contiguous offsets. For a
+single cohort the writer combines up to 256 rows and 64 KiB of matching
+structural input. When submissions interleave cohorts, even one event at a
+time, the writer can combine up to 1,024 rows and 256 KiB of input into one
+frame per cohort. The complete run must fit the reader's reorder window.
+
+The writer checks every original offset and preserves each event's resource,
+scope, field types and cohort. The WAL and selected checkpoint are unchanged.
+The owner retains the source frames until publication succeeds. It keeps the
+old representation when a candidate exceeds the work budget or fails the
+size comparison. Large source frames keep their original boundaries.
 
 ### Upgrading readers and writers
 
@@ -233,10 +233,8 @@ in the existing query index. New readers handle both `SLTQIX1` and `SLTQIX2`,
 including a mix of packed and original frames after restart. The WAL,
 acknowledgement boundary and object count are unchanged.
 
-A pre-0.6.0 reader cannot open a pack that uses the new index. Keep a
-compatible reader for any prefix containing these packs. To roll back
-every component, restore a pre-upgrade snapshot into a separate prefix
-and reconcile subsequent writes first. See the [format and limits](../architecture/compression.md#pack-local-log-templates).
+A pre-0.6.0 reader cannot open a pack that uses `SLTQIX2`.
+See the [format and limits](../architecture/compression.md#pack-local-log-templates).
 
 ## Query work limits
 

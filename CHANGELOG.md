@@ -12,7 +12,8 @@ and protocol interfaces when called out in release notes.
   cohorts and store typed log, resource and scope attributes in compressed
   columns. Search fields reuse reversible typed values. Each
   [log page](docs/architecture/compression.md#typed-log-pages) can be read
-  from its pack without a separate dictionary object.
+  from its pack without a separate dictionary object. See
+  [#103](https://github.com/d-tietjen/shard-telemetry/pull/103).
 
 ### Upgrading
 

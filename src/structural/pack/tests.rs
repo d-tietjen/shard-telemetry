@@ -288,6 +288,16 @@ fn compact_pages_restore_typed_values_search_projections_and_reused_contexts() {
     assert_eq!(repeated, page);
     assert!(packer.finish().expect("table"));
     let table = packer.dictionary();
+    for key in ["custom-telemetry", "https://example.org/resource/v1"] {
+        assert_eq!(
+            table
+                .windows(key.len())
+                .filter(|w| *w == key.as_bytes())
+                .count(),
+            1,
+            "resource and scope must be stored once per pack",
+        );
+    }
     assert!(
         page.len() + table.len() < old,
         "old {old}, new {}, table {}",
