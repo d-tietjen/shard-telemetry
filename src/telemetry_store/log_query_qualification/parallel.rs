@@ -2,6 +2,23 @@
 use super::*;
 use crate::{AnalyticsColumn, EmbeddedMemoryProfile};
 
+fn payload_path(directory: &Path) -> Option<std::path::PathBuf> {
+    fs::read_dir(directory)
+        .expect("owned objects")
+        .find_map(|entry| {
+            let entry = entry.expect("owned object");
+            if entry.file_type().expect("object type").is_dir() {
+                payload_path(&entry.path())
+            } else {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("payload-")
+                    .then(|| entry.path())
+            }
+        })
+}
+
 fn typed_event(trace: TraceId, time: u64, offset: u64) -> OtlpLogEvent {
     // Consecutive duplicates are distinct durable records. Alternate cohorts
     // between pairs so the physical page order differs from offset order.
@@ -83,19 +100,27 @@ fn dense_scan_releases_cancelled_readers_and_never_holds_ingestion() {
             AnalyticsColumn::AttributesJson,
             AnalyticsColumn::TraceId,
         ];
-        // Temporarily disconnect this fixture's backing directory after the
-        // catalog lease has opened. A failed cold read must free every slot.
+        // Fail discovery first, then a cold payload fetch. Each failure must
+        // settle all admitted reads before the immediate retry.
         let objects = config
             .store
             .object_store_directory
             .as_ref()
             .expect("objects");
-        let offline = objects.with_extension("offline");
-        fs::rename(objects, &offline).expect("disconnect local objects");
-        let failed = store.scan_analytics(&req, &mut |_| Ok(()));
-        fs::rename(&offline, objects).expect("restore local objects");
-        assert!(failed.is_err());
-        assert_eq!(available(), idle);
+        let payload = payload_path(objects).expect("cold payload");
+        let operations = || store.service.object_store_stats().expect("operations");
+        for path in [objects, &payload] {
+            let before = operations();
+            let offline = path.with_extension("offline");
+            fs::rename(path, &offline).expect("disconnect local object");
+            let start = Instant::now();
+            let failed = store.scan_analytics(&req, &mut |_| Ok(()));
+            fs::rename(&offline, path).expect("restore local object");
+            assert!(start.elapsed() < Duration::from_secs(10));
+            assert!(failed.is_err());
+            assert!(operations().failures > before.failures);
+            assert_eq!(available(), idle);
+        }
 
         let mut batches = 0;
         let error = store
@@ -118,13 +143,16 @@ fn dense_scan_releases_cancelled_readers_and_never_holds_ingestion() {
                 Err(LokiApiError::bad_request("consumer closed"))
             })
             .expect_err("cancelled");
+        assert_eq!(
+            error.to_string(),
+            "consumer closed",
+            "{profile:?} after {batches} batches"
+        );
         assert!(error.is_bad_request());
-        assert_eq!(error.to_string(), "consumer closed");
         assert_eq!(batches, 1);
         assert_eq!(available(), idle);
 
         let mut seen = 0;
-        let operations = || store.service.object_store_stats().expect("operations");
         let before = operations();
         store
             .scan_analytics(&req, &mut |rows| {

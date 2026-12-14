@@ -694,29 +694,41 @@ impl TelemetryService {
             return Ok(partitions.clone());
         }
         let workers = self.worker_senders()?;
-        let worker_count = workers.len();
-        let (response, receiver) = sync_channel(worker_count);
+        let (response, receiver) = sync_channel(workers.len());
+        let mut dispatched = 0;
+        let mut failure = None;
         for (shard_id, sender) in workers {
-            sender
-                .send(SinkCommand::ActiveLogPartitions {
-                    tenant: Arc::clone(&tenant),
-                    response: response.clone(),
-                })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before resolving active log partitions"
-                    ))
-                })?;
+            if let Err(error) = sender.send(SinkCommand::ActiveLogPartitions {
+                tenant: Arc::clone(&tenant),
+                response: response.clone(),
+            }) {
+                failure = Some(error.query_error(|| {
+                    format!("stripe {shard_id} stopped before resolving active log partitions")
+                }));
+                break;
+            }
+            dispatched += 1;
         }
+        drop(response);
 
+        // Even on a failed catalog read, settle each admitted command. A
+        // retry must not collide with our own outstanding stripe read slot.
         let mut partitions = Vec::new();
-        for _ in 0..worker_count {
+        for _ in 0..dispatched {
             let (_shard_id, worker_result) = receiver.recv().map_err(|_| {
                 TelemetryError::QueryWorkerUnavailable(
                     "a stripe stopped while resolving active log partitions".into(),
                 )
             })?;
-            partitions.extend(worker_result?);
+            if failure.is_none() {
+                match worker_result {
+                    Ok(found) => partitions.extend(found),
+                    Err(error) => failure = Some(error),
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
         }
         partitions.sort_unstable();
         partitions.dedup();
