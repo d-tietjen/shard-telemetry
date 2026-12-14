@@ -87,8 +87,8 @@ fn fixture(extra_appends: u64) -> (Vec<u8>, Vec<TierBlockEntry>) {
             frames: vec![frame(60 + ordinal, offset, offset, "other archived frame")],
         });
     }
-    let blocks =
-        write_tier_ingest_group(&appends, &packed, &index, None).expect("legacy index writer");
+    let blocks = write_tier_ingest_group(&appends, &packed, &index, None, None)
+        .expect("legacy index writer");
     (fs::read(index).expect("read actual legacy index"), blocks)
 }
 
@@ -322,8 +322,8 @@ fn shared_templates_mix_legacy_frames_and_bound_both_readers() {
         });
         next += n;
     }
-    let blocks =
-        write_tier_ingest_group(&appends, &payload, &ix, Some((work(), 4 << 20))).expect("write");
+    let blocks = write_tier_ingest_group(&appends, &payload, &ix, Some((work(), 4 << 20)), None)
+        .expect("write");
     let bytes = Bytes::from(fs::read(&payload).expect("payload"));
     let index = fs::read(&ix).expect("index");
     assert!(index.starts_with(PACK_INDEX_MAGIC));
@@ -383,8 +383,9 @@ fn shared_templates_mix_legacy_frames_and_bound_both_readers() {
             appends[1].tenant = "other".into();
             4 << 20
         };
-        let original = write_tier_ingest_group(&appends, &payload, &ix, Some((work(), scratch)))
-            .expect("pass through");
+        let original =
+            write_tier_ingest_group(&appends, &payload, &ix, Some((work(), scratch)), None)
+                .expect("pass through");
         let legacy = fs::read(&ix).expect("legacy index");
         assert!(legacy.starts_with(QUERY_INDEX_MAGIC));
         read_all(&legacy, &original).expect("legacy stream");

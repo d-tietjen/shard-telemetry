@@ -1,10 +1,11 @@
-//! Immutable pack dictionary and lossless transposition of the message slots.
+//! Pack-local templates, resource and scope dictionaries and typed columns.
 //! The WAL keeps its self-contained STLG representation. No object outside
-//! the selected pack is needed to interpret an SLP2 payload.
+//! the selected pack is needed to interpret an SLP2 or SLP3 page.
 
 use super::*;
 use crate::ingest_pack::IndexedIngestFrame;
 
+mod page;
 mod slots;
 use slots::Plan;
 #[cfg(test)]
@@ -54,6 +55,7 @@ struct Entry {
 pub(crate) struct Templates {
     bytes: Vec<u8>,
     entries: Vec<Entry>,
+    contexts: Option<Box<page::Contexts>>,
 }
 
 fn definition<'a>(bytes: &'a [u8], at: &mut usize) -> TelemetryResult<(&'a [u8], usize)> {
@@ -95,9 +97,45 @@ impl Templates {
             + 2 * size_of::<usize>())
     }
 
+    pub(crate) fn dictionary_charge(length: usize, pages: bool) -> TelemetryResult<usize> {
+        if pages {
+            page::charge(length)
+        } else {
+            Self::charge(length)
+        }
+    }
+
+    pub(crate) fn read_dictionary(bytes: Vec<u8>, pages: bool) -> TelemetryResult<Arc<Self>> {
+        if pages {
+            page::parse(&bytes)
+        } else {
+            Self::parse(bytes)
+        }
+    }
+
+    pub(crate) fn validate_frame(
+        &self,
+        bytes: usize,
+        rows: u32,
+        work: Option<crate::NativeQueryWorkLimits>,
+    ) -> TelemetryResult<()> {
+        let work = work.map(|mut limits| {
+            if self.contexts.is_some() {
+                limits.max_decoded_sidecar_bytes =
+                    limits.max_decoded_sidecar_bytes.saturating_sub(page::FIXED);
+            }
+            limits
+        });
+        validate_expansion(bytes, rows, work)
+    }
+
     pub(crate) fn retained_bytes(&self) -> usize {
         self.bytes.capacity()
             + self.entries.capacity() * size_of::<Entry>()
+            + self
+                .contexts
+                .as_deref()
+                .map_or(0, page::Contexts::retained_bytes)
             + size_of::<Self>()
             + 2 * size_of::<usize>()
     }
@@ -118,7 +156,11 @@ impl Templates {
                 slots: slots as u8,
             });
         }
-        Ok(Arc::new(Self { bytes, entries }))
+        Ok(Arc::new(Self {
+            bytes,
+            entries,
+            contexts: None,
+        }))
     }
 
     fn intern(
@@ -160,6 +202,8 @@ pub(crate) struct Packer {
     limit: usize,
     scratch: usize,
     saved: usize,
+    expanded: usize,
+    pages: Option<Box<page::Builder>>,
 }
 
 impl Packer {
@@ -181,7 +225,52 @@ impl Packer {
         }
     }
 
+    pub(crate) fn with_pages(scratch: usize, work: crate::NativeQueryWorkLimits) -> Self {
+        let budget = scratch / 4 * 3;
+        if budget < page::FIXED + 20 * 1024
+            || work.max_control_object_bytes < page::charge(1).unwrap_or(usize::MAX)
+        {
+            return Self::new(scratch, work);
+        }
+        let mut packer = Self::new(scratch - budget, work);
+        packer.pages = Some(Box::new(page::Builder::new(budget, work)));
+        packer
+    }
+
+    pub(crate) fn prime(&mut self, bytes: usize) {
+        if let Some(pages) = &mut self.pages {
+            pages.prime(bytes);
+        }
+    }
+
+    pub(crate) fn expanded_bytes(&self) -> usize {
+        self.expanded
+    }
+
+    pub(crate) fn has_pages(&self) -> bool {
+        self.pages.as_deref().is_some_and(page::Builder::used)
+    }
+
+    pub(crate) fn finish(&mut self) -> TelemetryResult<bool> {
+        if let Some(pages) = &mut self.pages
+            && pages.used()
+        {
+            match pages.finish(&self.templates.bytes) {
+                Err(TelemetryError::InvalidBlockEncoding(_) | TelemetryError::RecordTooLarge) => {
+                    return Ok(false);
+                }
+                result => result?,
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn dictionary(&self) -> &[u8] {
+        if let Some(pages) = &self.pages
+            && pages.used()
+        {
+            return &pages.dictionary;
+        }
         &self.templates.bytes
     }
 
@@ -190,6 +279,10 @@ impl Packer {
     }
 
     pub(crate) fn eligible(&self, frame: &IndexedIngestFrame) -> bool {
+        self.slots_eligible(frame) || self.pages.as_ref().is_some_and(|p| p.eligible(frame))
+    }
+
+    fn slots_eligible(&self, frame: &IndexedIngestFrame) -> bool {
         frame.index.layout_count > 1
             && frame.index.layout_count as usize <= MAX_LOCAL + 1
             && frame.record_count() as usize <= MAX_ROWS
@@ -202,13 +295,27 @@ impl Packer {
         structural: &[u8],
     ) -> TelemetryResult<Option<&[u8]>> {
         let mark = (self.templates.entries.len(), self.templates.bytes.len());
-        let candidate = self.transpose(structural, &frame.index)?;
-        if candidate {
+        self.expanded = frame.structural_bytes;
+        let slots = self.slots_eligible(frame) && self.transpose(structural, &frame.index)?;
+        let mut best = frame.compressed.len();
+        if slots {
             crate::ingest_pack::compress_structural_into(&self.encoded, &mut self.compressed)?;
-            if self.compressed.len() < frame.compressed.len() {
-                self.saved += frame.compressed.len() - self.compressed.len();
-                return Ok(Some(&self.compressed));
-            }
+            best = best.min(self.compressed.len());
+        } else {
+            self.templates.entries.truncate(mark.0);
+            self.templates.bytes.truncate(mark.1);
+        }
+        if let Some(pages) = &mut self.pages
+            && let Some(expanded) =
+                pages.pack(frame, if slots { &self.encoded } else { structural }, best)?
+        {
+            self.expanded = expanded;
+            self.saved += frame.compressed.len() - pages.compressed.len();
+            return Ok(Some(&pages.compressed));
+        }
+        if best < frame.compressed.len() {
+            self.saved += frame.compressed.len() - best;
+            return Ok(Some(&self.compressed));
         }
         self.templates.entries.truncate(mark.0);
         self.templates.bytes.truncate(mark.1);
@@ -292,9 +399,14 @@ pub(crate) fn prepare_scan_buffer(
     frame: &IndexedIngestFrame,
     work: crate::NativeQueryWorkLimits,
 ) -> TelemetryResult<()> {
-    if frame.templates.is_some() {
-        validate_expansion(frame.structural_bytes, frame.record_count(), Some(work))?;
-        if buffer.capacity() > work.max_decoded_sidecar_bytes.saturating_sub(FIXED_BYTES) {
+    if let Some(dict) = &frame.templates {
+        dict.validate_frame(frame.structural_bytes, frame.record_count(), Some(work))?;
+        let fixed = if dict.contexts.is_some() {
+            page::FIXED + FIXED_BYTES
+        } else {
+            FIXED_BYTES
+        };
+        if buffer.capacity() > work.max_decoded_sidecar_bytes.saturating_sub(fixed) {
             *buffer = Vec::new();
         }
     }
@@ -333,6 +445,13 @@ impl Output<'_> {
 /// Restore only the template and body sections for the existing selective
 /// reader. The untouched metadata, identifiers and embedded index move once.
 pub(crate) fn restore(frame: &IndexedIngestFrame, data: &mut Vec<u8>) -> TelemetryResult<()> {
+    if data.starts_with(page::MAGIC) {
+        return page::restore(frame, data);
+    }
+    restore_slots(frame, data)
+}
+
+fn restore_slots(frame: &IndexedIngestFrame, data: &mut Vec<u8>) -> TelemetryResult<()> {
     let dict = frame.templates.as_deref().ok_or_else(invalid)?;
     let index = &frame.index;
     let count = (index.layout_count as usize)

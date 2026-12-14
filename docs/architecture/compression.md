@@ -193,6 +193,36 @@ the combined savings must cover the uncompressed table and its length.
 The decision is an estimate of index overhead, since the whole index gets
 compressed together.
 
+### Typed log pages
+
+Since 0.10.0, a bounded storage worker can publish a `SLTQIX3` query index
+for a single-tenant log pack. Its compressed prefix includes the template
+table and a pack-local directory for up to 512 exact resource and scope
+definitions (128 KiB expanded). The entire encoded prefix is capped at
+256 KiB. A table miss can keep its definition in the frame. Each `SLP3`
+page still occupies one checksummed payload range with its own embedded
+search index. A pack can also contain `SLP2` and original frames.
+
+Each attribute column groups a key, its string-table index and the original
+value type. A separate layout records presence and order. It distinguishes
+an absent key, a missing value, an explicit empty value and repeated keys.
+Search field columns can reference exact typed bytes or a verified text
+rendering of those bytes. A mismatch keeps the searchable spelling. The
+writer compares compressed representations including their codebooks and
+lengths. Options include direct values, dictionary codes, integers and
+binary encodings for bytes, lowercase hex and UUID strings. Noncanonical
+spellings such as `0042` must round-trip unchanged.
+
+The worker uses bounded, reusable buffers during a publication. It drops
+an unsuccessful candidate before upload. A successful publication keeps
+only a fixed-size sizing hint for the next group in the partition. The
+writer checks the tenant, checkpoint and previous sequence against the
+catalog it already holds. The hint can change reservation sizes only.
+Dictionaries and row references are always local to the current pack.
+There is no dictionary lookup, peer coordination or new object to retire.
+The reader rebuilds the ordinary structural sections within its work limit,
+then uses the existing range, ordering and typed query paths.
+
 ### Single-pass attribute planning
 
 The structural encoder resolves attribute identity once per input field. Its

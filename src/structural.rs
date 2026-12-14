@@ -64,6 +64,9 @@ const DIRECT_ATTRIBUTE_VALUE: u8 = 0;
 const DICTIONARY_ATTRIBUTE_VALUE: u8 = 1;
 const TIMESTAMP_PCO_LEVEL: usize = 8;
 const TYPED_METADATA_ZSTD_LEVEL: i32 = 1;
+// Only in memory after expanding a compact page. WAL frames still carry a
+// compressed typed lane whose 64 MiB ceiling leaves the high bit available.
+const RAW_TYPED: u32 = 1 << 31;
 const MESSAGE_LAYOUT_CACHE_ENTRIES: usize = 1_024;
 const FIELD_SET_CACHE_ENTRIES: usize = 1_024;
 const EMPTY_MESSAGE_LAYOUT: u32 = u32::MAX;

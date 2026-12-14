@@ -204,16 +204,25 @@ Use a successful drain to confirm publication of the tail before shutdown.
 
 An owner with bounded append and query work can combine consecutive small
 appends into one existing structural frame at publication. Each run stays in
-one partition and tenant and requires one cohort, matching resource, scope
-and field shape, and contiguous offsets. It stops at a gap, a mixed append,
-a changed schema or a work limit. The maximum candidate has 256 rows and
-64 KiB of structural input. Original WAL offsets and the selected checkpoint
-remain unchanged. The owner retains the source frames until publication
+one partition and tenant with contiguous offsets. For a single cohort the
+writer combines up to 256 rows and 64 KiB of matching structural input.
+When submissions interleave cohorts, the writer can combine up to 1,024
+rows and 256 KiB of input into one frame per cohort. The complete run must
+fit the reader's reorder window. The writer checks the original offsets and
+keeps each event's resource, scope, field types and cohort. Original WAL
+offsets and the selected checkpoint remain unchanged. The owner retains the source frames until publication
 succeeds and keeps the old representation if recompression cannot shrink
 the payload. This trades extra encoding work on fragmented writes for fewer
 stored frames. Large source frames keep their original boundaries.
 
 ### Upgrading readers and writers
+
+Install 0.10.0 or later on all readers and recovery hosts before starting a
+0.10.0 writer. Older readers cannot interpret a `SLTQIX3` log pack. New
+readers accept earlier packs alongside [typed pages](../architecture/compression.md#typed-log-pages)
+in the same catalog. No rewrite or external dictionary is needed. Keep a
+compatible reader or restore a separate pre-upgrade snapshot and reconcile
+subsequent writes before rolling back.
 
 Install 0.7.0 or later on every reader and recovery host before upgrading
 an embedded writer to 0.7.0. The writer publishes [compact group manifests](../architecture/tiered-storage.md#compact-group-manifests)

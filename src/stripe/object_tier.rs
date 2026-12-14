@@ -233,6 +233,7 @@ impl LogStripe {
         Ok(LogPublication {
             partition,
             tier: tier.take_writer(),
+            layout_hint: pending.layout_hint,
             spool_directory: state.spool_directory.clone(),
             warm_local_cache_on_publish: state.warm_local_cache_on_publish,
             control_cache: Arc::clone(&state.control_cache),
@@ -267,6 +268,7 @@ impl LogStripe {
         let mut prefix = Arc::try_unwrap(job.appends)
             .expect("only the owner and publisher share the append vector");
         if job.committed {
+            pending.layout_hint = job.layout_hint;
             pending.pending_work -= job.plan.work;
             pending.pending_bytes -= job.plan.bytes;
             pending.pending_frames -= job.plan.frames;
@@ -576,6 +578,7 @@ pub(crate) struct LogPublication {
     control_cache: Arc<SsdObjectCache>,
     payload_cache: Arc<SsdObjectCache>,
     grouping: Option<(crate::NativeQueryWorkLimits, usize)>,
+    layout_hint: Option<crate::tier_ingest::LayoutHint>,
     appends: Arc<Vec<IndexedFrameAppend>>,
     plan: LogPlan,
     committed: bool,
@@ -602,7 +605,13 @@ impl LogPublication {
         let payload_path = group_directory.join("payload.pack");
         let query_index_path = group_directory.join("query-index.sltqix");
         let grouping = self.grouping;
-        let blocks = write_tier_ingest_group(sources, &payload_path, &query_index_path, grouping)?;
+        let hint = self
+            .layout_hint
+            .filter(|h| h.compatible(tier.root(), sources));
+        let blocks =
+            write_tier_ingest_group(sources, &payload_path, &query_index_path, grouping, hint)?;
+        self.layout_hint =
+            crate::tier_ingest::LayoutHint::from_group(group_sequence, sources, &blocks);
         let selected = tier.publish_sealed_group(
             TierGroupSource {
                 group_sequence,

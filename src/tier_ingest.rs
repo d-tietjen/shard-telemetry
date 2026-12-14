@@ -7,17 +7,39 @@ use crate::stripe::IndexedFrameAppend;
 use shard_stream_core::LogicalOffset;
 
 use crate::structural::decode_embedded_frame_index_section;
-use crate::structural::pack::{Packer, Templates, validate_expansion};
+use crate::structural::pack::{Packer, Templates};
 use crate::{
     CompressionCohortId, EmbeddedFrameIndex, TelemetryError, TelemetryResult, TierBlockEntry,
 };
 
+mod cost;
 mod group;
 mod stream;
 pub(crate) use stream::TierIngestIndexReader;
 
 const QUERY_INDEX_MAGIC: &[u8; 8] = b"SLTQIX1\0";
 const PACK_INDEX_MAGIC: &[u8; 8] = b"SLTQIX2\0";
+const PAGE_INDEX_MAGIC: &[u8; 8] = b"SLTQIX3\0";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Plain,
+    Templates,
+    Pages,
+}
+
+impl Layout {
+    fn read(encoded: &[u8]) -> TelemetryResult<Self> {
+        match encoded.get(..8) {
+            Some(bytes) if bytes == QUERY_INDEX_MAGIC => Ok(Self::Plain),
+            Some(bytes) if bytes == PACK_INDEX_MAGIC => Ok(Self::Templates),
+            Some(bytes) if bytes == PAGE_INDEX_MAGIC => Ok(Self::Pages),
+            _ => Err(TelemetryError::CorruptTier(
+                "ingest query-index header is invalid".into(),
+            )),
+        }
+    }
+}
 // The bounded raw index never has room for a 2 GiB field.
 const PACK_FLAG: u32 = 1 << 31;
 const QUERY_INDEX_HEADER_BYTES: usize = QUERY_INDEX_MAGIC.len() + 8;
@@ -70,7 +92,7 @@ fn frame_templates(
     let dictionary = dictionary.as_ref().ok_or_else(|| {
         TelemetryError::CorruptTier("packed frame has no template dictionary".into())
     })?;
-    validate_expansion(structural_bytes, rows, work)?;
+    dictionary.validate_frame(structural_bytes, rows, work)?;
     Ok(Some(Arc::clone(dictionary)))
 }
 
@@ -83,11 +105,70 @@ pub(crate) struct DecodedTierIngestAppend {
     pub(crate) frames: Vec<DecodedTierIngestFrame>,
 }
 
+/// Keep only sizing information across publications. No values, schema
+/// assumptions or dictionary ordinals survive a pack. The loaded catalog
+/// selects a hint only for a contiguous successor of the same tenant.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LayoutHint {
+    sequence: u64,
+    tenant: u64,
+    blocks: usize,
+    mean_bytes: usize,
+}
+
+impl LayoutHint {
+    fn tenant(tenant: &str) -> u64 {
+        let mut tag = [0; 8];
+        tag.copy_from_slice(&blake3::hash(tenant.as_bytes()).as_bytes()[..8]);
+        u64::from_le_bytes(tag)
+    }
+
+    pub(crate) fn from_group(
+        sequence: u64,
+        appends: &[IndexedFrameAppend],
+        blocks: &[TierBlockEntry],
+    ) -> Option<Self> {
+        let first = appends.first()?;
+        if blocks.is_empty() || appends.iter().any(|a| a.tenant != first.tenant) {
+            return None;
+        }
+        let bytes = blocks
+            .iter()
+            .fold(0u64, |n, b| n.saturating_add(b.structural_bytes));
+        Some(Self {
+            sequence,
+            tenant: Self::tenant(&first.tenant),
+            blocks: blocks.len(),
+            mean_bytes: usize::try_from(bytes / blocks.len() as u64).ok()?,
+        })
+    }
+
+    pub(crate) fn compatible(
+        self,
+        root: &crate::CatalogRoot,
+        appends: &[IndexedFrameAppend],
+    ) -> bool {
+        let Some((page, first)) = root.pages.last().zip(appends.first()) else {
+            return false;
+        };
+        self.sequence == page.last_group_sequence
+            && Some(page.last_checkpoint) == root.latest_checkpoint
+            && page.last_checkpoint.next_offset == first.first_offset.get()
+            && first
+                .frames
+                .first()
+                .is_some_and(|frame| frame.frame_id == root.next_block_id)
+            && self.tenant == Self::tenant(&first.tenant)
+            && appends.iter().all(|a| a.tenant == first.tenant)
+    }
+}
+
 pub(crate) fn write_tier_ingest_group(
     appends: &[IndexedFrameAppend],
     payload_path: &Path,
     query_index_path: &Path,
     grouping: Option<(crate::NativeQueryWorkLimits, usize)>,
+    hint: Option<LayoutHint>,
 ) -> TelemetryResult<Vec<TierBlockEntry>> {
     if appends.is_empty() || appends.iter().any(|append| append.frames.is_empty()) {
         return Err(TelemetryError::ObjectStore(
@@ -96,20 +177,74 @@ pub(crate) fn write_tier_ingest_group(
     }
     create_parent(payload_path)?;
     create_parent(query_index_path)?;
-    let pack = grouping.filter(|_| appends.iter().all(|a| a.tenant == appends[0].tenant));
-    if let Some(blocks) = write_group(
+    if grouping.is_some() && appends.iter().all(|a| a.tenant == appends[0].tenant) {
+        for layout in [Layout::Pages, Layout::Templates] {
+            if let Some(blocks) = write_group(
+                appends,
+                payload_path,
+                query_index_path,
+                grouping,
+                layout,
+                hint,
+            )? {
+                return Ok(blocks);
+            }
+        }
+    }
+    // Rebuild only the private spool after dropping all temporary buffers.
+    write_group(
         appends,
         payload_path,
         query_index_path,
         grouping,
-        pack.is_some(),
-    )? {
-        return Ok(blocks);
+        Layout::Plain,
+        None,
+    )?
+    .ok_or(TelemetryError::RecordTooLarge)
+}
+
+fn append_header(raw_index: &mut Vec<u8>, append: &IndexedFrameAppend) -> TelemetryResult<()> {
+    append_bytes(raw_index, append.tenant.as_bytes())?;
+    append_u64(raw_index, append.first_offset.get());
+    append_u64(raw_index, append.last_offset.get());
+    append_u32(raw_index, append.record_count);
+    append_u32(
+        raw_index,
+        u32::try_from(append.frames.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
+    );
+    Ok(())
+}
+
+fn frame_header(
+    raw_index: &mut Vec<u8>,
+    frame: &crate::ingest_pack::IndexedIngestFrame,
+    structural_bytes: usize,
+    payload_offset: u64,
+    payload_bytes: u64,
+    packed: bool,
+) -> TelemetryResult<()> {
+    append_u64(raw_index, frame.frame_id);
+    append_u64(raw_index, frame.cohort.get());
+    append_u32(raw_index, frame.record_count());
+    append_u64(
+        raw_index,
+        u64::try_from(structural_bytes).map_err(|_| TelemetryError::RecordTooLarge)?,
+    );
+    append_u64(raw_index, frame.min_timestamp_unix_nanos);
+    append_u64(raw_index, frame.max_timestamp_unix_nanos);
+    append_u64(raw_index, payload_offset);
+    append_u64(raw_index, payload_bytes);
+    let length_offset = raw_index.len();
+    append_u32(raw_index, 0);
+    let start = raw_index.len();
+    frame.index.encode_into(raw_index)?;
+    let len = u32::try_from(raw_index.len() - start).map_err(|_| TelemetryError::RecordTooLarge)?;
+    if len >= PACK_FLAG {
+        return Err(TelemetryError::RecordTooLarge);
     }
-    // A small final pack can save less than its dictionary costs. Rebuild
-    // only the private spool after all temporary buffers have been dropped.
-    write_group(appends, payload_path, query_index_path, grouping, false)?
-        .ok_or(TelemetryError::RecordTooLarge)
+    let tagged = if packed { len | PACK_FLAG } else { len };
+    raw_index[length_offset..start].copy_from_slice(&tagged.to_le_bytes());
+    Ok(())
 }
 
 fn write_group(
@@ -117,15 +252,16 @@ fn write_group(
     payload_path: &Path,
     query_index_path: &Path,
     grouping: Option<(crate::NativeQueryWorkLimits, usize)>,
-    pack: bool,
+    layout: Layout,
+    hint: Option<LayoutHint>,
 ) -> TelemetryResult<Option<Vec<TierBlockEntry>>> {
-    let budget = grouping
-        .filter(|_| pack)
-        .map_or(0, |(_, scratch)| scratch / 4);
-    let mut packer = grouping
-        .filter(|_| pack)
-        .map(|(work, _)| Packer::new(budget, work))
-        .unwrap_or_default();
+    let (budget, mut packer) = match (grouping, layout) {
+        (Some((work, scratch)), Layout::Pages) => {
+            (scratch / 2, Packer::with_pages(scratch / 2, work))
+        }
+        (Some((work, scratch)), Layout::Templates) => (scratch / 4, Packer::new(scratch / 4, work)),
+        _ => (0, Packer::default()),
+    };
     // One immutable frame can go straight to the file. Coalesce small
     // frames without reserving a full buffer for a sparse group.
     let buffer = if appends.len() == 1 && appends[0].frames.len() == 1 {
@@ -145,23 +281,42 @@ fn write_group(
         open_truncated(payload_path, "create ingest payload pack")?,
     );
     let mut raw_index = Vec::new();
+    let mut blocks = Vec::new();
+    if let Some(previous) = hint {
+        // Clamp both reservations to the current append's paid limits.
+        // Failure to reuse a hint leaves the ordinary growth path intact.
+        let n = previous
+            .blocks
+            .min(appends.iter().map(|a| a.frames.len()).sum());
+        let _ = blocks.try_reserve_exact(n);
+        let _ = raw_index.try_reserve_exact(n.saturating_mul(64));
+        packer.prime(
+            previous
+                .mean_bytes
+                .min(appends[0].frames[0].structural_bytes),
+        );
+    }
     // The stored count is known only after grouping complete append prefixes.
     append_u32(&mut raw_index, 0);
     let mut stored = 0_u32;
+    let mut cost = cost::Cost::default();
+    let mut regrouped = false;
     let mut groups = group::Groups::default();
     let mut remaining = appends;
-    let mut blocks = Vec::new();
     let mut payload_offset = 0u64;
     let mut previous_frame_id = None;
     while let Some(first) = remaining.first() {
         let grouped = match grouping {
-            Some((query, scratch)) => groups.next(remaining, query, scratch - budget)?,
+            Some((query, scratch)) => {
+                groups.next(remaining, query, scratch - budget, layout == Layout::Pages)?
+            }
             None => None,
         };
         let (consumed, append) = match &grouped {
             Some((n, joined)) => (*n, joined),
             None => (1, first),
         };
+        regrouped |= consumed > 1;
         remaining = &remaining[consumed..];
         stored = stored
             .checked_add(1)
@@ -174,14 +329,7 @@ fn write_group(
                 "ingest tier append bounds are invalid".into(),
             ));
         }
-        append_bytes(&mut raw_index, append.tenant.as_bytes())?;
-        append_u64(&mut raw_index, append.first_offset.get());
-        append_u64(&mut raw_index, append.last_offset.get());
-        append_u32(&mut raw_index, append.record_count);
-        append_u32(
-            &mut raw_index,
-            u32::try_from(append.frames.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
-        );
+        append_header(&mut raw_index, append)?;
         for frame in &append.frames {
             if previous_frame_id.is_some_and(|previous| previous >= frame.frame_id)
                 || frame.record_count() == 0
@@ -194,7 +342,7 @@ fn write_group(
             }
             previous_frame_id = Some(frame.frame_id);
             let compact = if packer.eligible(frame) {
-                if grouped.is_none() {
+                if grouped.is_none() || append.frames.len() > 1 {
                     crate::ingest_pack::decompress_scan_frame(frame, &mut groups.structural)?;
                 }
                 packer.pack(frame, &groups.structural)?
@@ -208,33 +356,21 @@ fn write_group(
             payload
                 .write_all(bytes)
                 .map_err(|error| storage_io("write ingest payload pack", error))?;
-            append_u64(&mut raw_index, frame.frame_id);
-            append_u64(&mut raw_index, frame.cohort.get());
-            append_u32(&mut raw_index, frame.record_count());
-            append_u64(
-                &mut raw_index,
-                u64::try_from(frame.structural_bytes)
-                    .map_err(|_| TelemetryError::RecordTooLarge)?,
-            );
-            append_u64(&mut raw_index, frame.min_timestamp_unix_nanos);
-            append_u64(&mut raw_index, frame.max_timestamp_unix_nanos);
-            append_u64(&mut raw_index, payload_offset);
-            append_u64(&mut raw_index, payload_bytes);
-            let length_offset = raw_index.len();
-            append_u32(&mut raw_index, 0);
-            let start = raw_index.len();
-            frame.index.encode_into(&mut raw_index)?;
-            let len = u32::try_from(raw_index.len() - start)
-                .map_err(|_| TelemetryError::RecordTooLarge)?;
-            if len >= PACK_FLAG {
-                return Err(TelemetryError::RecordTooLarge);
-            }
-            let tagged = if compact.is_some() {
-                len | PACK_FLAG
+            let packed = compact.is_some();
+            let structural_bytes = if packed {
+                packer.expanded_bytes()
             } else {
-                len
+                frame.structural_bytes
             };
-            raw_index[length_offset..start].copy_from_slice(&tagged.to_le_bytes());
+            frame_header(
+                &mut raw_index,
+                frame,
+                structural_bytes,
+                payload_offset,
+                payload_bytes,
+                packed,
+            )?;
+            cost.add(append, frame, structural_bytes, payload_bytes);
             blocks.push(TierBlockEntry {
                 block_id: frame.frame_id,
                 source_compression_cohort: frame.cohort.get(),
@@ -245,9 +381,9 @@ fn write_group(
                 first_offset: append.first_offset.get(),
                 last_offset: append.last_offset.get(),
                 record_count: frame.record_count(),
-                source_bytes: u64::try_from(frame.structural_bytes)
+                source_bytes: u64::try_from(structural_bytes)
                     .map_err(|_| TelemetryError::RecordTooLarge)?,
-                structural_bytes: u64::try_from(frame.structural_bytes)
+                structural_bytes: u64::try_from(structural_bytes)
                     .map_err(|_| TelemetryError::RecordTooLarge)?,
                 stored_bytes: payload_bytes,
                 min_timestamp_unix_nanos: frame.min_timestamp_unix_nanos,
@@ -269,13 +405,16 @@ fn write_group(
         }
     }
     raw_index[..4].copy_from_slice(&stored.to_le_bytes());
+    if !packer.finish()? {
+        return Ok(None);
+    }
     let dictionary = packer.dictionary();
     let magic = if dictionary.is_empty() {
         QUERY_INDEX_MAGIC
     } else {
         let extra = 4 + dictionary.len();
         let original = raw_index.len();
-        let charge = Templates::charge(dictionary.len())?;
+        let charge = Templates::dictionary_charge(dictionary.len(), packer.has_pages())?;
         if !packer.profitable()
             || original.saturating_add(extra) > MAX_QUERY_INDEX_BYTES
             || grouping
@@ -290,10 +429,25 @@ fn write_group(
         raw_index.copy_within(..original, extra);
         raw_index[..4].copy_from_slice(&(dictionary.len() as u32).to_le_bytes());
         raw_index[4..extra].copy_from_slice(dictionary);
-        PACK_INDEX_MAGIC
+        if packer.has_pages() {
+            PAGE_INDEX_MAGIC
+        } else {
+            PACK_INDEX_MAGIC
+        }
     };
     if raw_index.len() > MAX_QUERY_INDEX_BYTES {
         return Err(TelemetryError::RecordTooLarge);
+    }
+    let measure = layout == Layout::Pages && (regrouped || packer.has_pages());
+    drop(packer);
+    drop(groups);
+    let raw_len = raw_index.len();
+    let compressed_index = zstd::bulk::compress(&raw_index, QUERY_INDEX_LEVEL)
+        .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))?;
+    if measure
+        && !cost.smaller_than_input(appends, compressed_index.len(), &mut raw_index, budget)?
+    {
+        return Ok(None);
     }
     payload
         .flush()
@@ -302,12 +456,10 @@ fn write_group(
         .get_ref()
         .sync_data()
         .map_err(|error| storage_io("sync ingest payload pack", error))?;
-    let compressed_index = zstd::bulk::compress(&raw_index, QUERY_INDEX_LEVEL)
-        .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))?;
     let mut index_file = open_truncated(query_index_path, "create ingest query index")?;
     index_file
         .write_all(magic)
-        .and_then(|()| index_file.write_all(&(raw_index.len() as u64).to_le_bytes()))
+        .and_then(|()| index_file.write_all(&(raw_len as u64).to_le_bytes()))
         .and_then(|()| index_file.write_all(&compressed_index))
         .and_then(|()| index_file.sync_data())
         .map_err(|error| storage_io("write ingest query index", error))?;
@@ -330,11 +482,9 @@ pub(crate) fn decode_tier_ingest_group(
 fn decode_index_bytes(
     encoded: &[u8],
     work: Option<crate::NativeQueryWorkLimits>,
-) -> TelemetryResult<(Vec<u8>, bool)> {
-    let packed = encoded.starts_with(PACK_INDEX_MAGIC);
-    if encoded.len() < QUERY_INDEX_HEADER_BYTES
-        || !(packed || encoded.starts_with(QUERY_INDEX_MAGIC))
-    {
+) -> TelemetryResult<(Vec<u8>, Layout)> {
+    let layout = Layout::read(encoded)?;
+    if encoded.len() < QUERY_INDEX_HEADER_BYTES {
         return Err(TelemetryError::CorruptTier(
             "ingest query-index header is invalid".into(),
         ));
@@ -363,7 +513,7 @@ fn decode_index_bytes(
             "ingest query-index decoded length changed".into(),
         ));
     }
-    Ok((raw, packed))
+    Ok((raw, layout))
 }
 
 /// Checks control expansion and per-frame rows before parsing a bounded query index.
@@ -372,16 +522,19 @@ pub(crate) fn decode_tier_ingest_group_with_work_limits(
     blocks: &[TierBlockEntry],
     work: Option<crate::NativeQueryWorkLimits>,
 ) -> TelemetryResult<Vec<DecodedTierIngestAppend>> {
-    let (raw, packed) = decode_index_bytes(encoded, work)?;
+    let (raw, layout) = decode_index_bytes(encoded, work)?;
     let uncompressed_bytes = raw.len();
     let mut cursor = 0usize;
-    let dictionary = if packed {
+    let dictionary = if layout != Layout::Plain {
         let bytes = read_bytes(&raw, &mut cursor)?;
-        let charge = Templates::charge(bytes.len())?;
+        let charge = Templates::dictionary_charge(bytes.len(), layout == Layout::Pages)?;
         if let Some(work) = work {
             work.control(uncompressed_bytes.saturating_add(charge) as u64)?;
         }
-        Some(Templates::parse(bytes.to_vec())?)
+        Some(Templates::read_dictionary(
+            bytes.to_vec(),
+            layout == Layout::Pages,
+        )?)
     } else {
         None
     };

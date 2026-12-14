@@ -29,9 +29,9 @@ pub(crate) fn validate_structural_query_work_limits(
         let header = typed.get(..4).ok_or(TelemetryError::InvalidBlockEncoding(
             "truncated typed log metadata lane",
         ))?;
-        let raw = u32::from_le_bytes(header.try_into().map_err(|_| {
+        let raw = (u32::from_le_bytes(header.try_into().map_err(|_| {
             TelemetryError::InvalidBlockEncoding("invalid typed log metadata length")
-        })?) as usize;
+        })?) & !RAW_TYPED) as usize;
         if raw > work.max_decoded_sidecar_bytes {
             return Err(TelemetryError::InvalidQuery(format!(
                 "native query capacity exceeded for decoded typed log metadata bytes: {raw} > {}",
@@ -870,17 +870,24 @@ pub(super) fn decode_packed_typed_metadata_with_size(
             "truncated typed log metadata lane",
         ));
     }
-    let raw_len = u32::from_le_bytes(encoded[..4].try_into().expect("fixed range")) as usize;
+    let header = u32::from_le_bytes(encoded[..4].try_into().expect("fixed range"));
+    let raw_len = (header & !RAW_TYPED) as usize;
     if raw_len > 64 * 1024 * 1024 {
         return Err(TelemetryError::InvalidBlockEncoding(
             "typed log metadata lane exceeds safety limit",
         ));
     }
-    let raw = TYPED_METADATA_DECOMPRESSOR.with_borrow_mut(|decompressor| {
-        decompressor
-            .decompress(&encoded[4..], raw_len)
-            .map_err(|_| TelemetryError::InvalidBlockEncoding("invalid typed log metadata lane"))
-    })?;
+    let raw = if header & RAW_TYPED != 0 {
+        Cow::Borrowed(&encoded[4..])
+    } else {
+        Cow::Owned(TYPED_METADATA_DECOMPRESSOR.with_borrow_mut(|decompressor| {
+            decompressor
+                .decompress(&encoded[4..], raw_len)
+                .map_err(|_| {
+                    TelemetryError::InvalidBlockEncoding("invalid typed log metadata lane")
+                })
+        })?)
+    };
     if raw.len() != raw_len {
         return Err(TelemetryError::InvalidBlockEncoding(
             "typed log metadata length mismatch",
