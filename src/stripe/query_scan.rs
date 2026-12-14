@@ -265,6 +265,7 @@ impl LogScan {
                             &snapshot.payload,
                             &range,
                             self.work,
+                            super::query_bounded::IndexedScan::Ranked,
                             |append, frame, ordinals| {
                                 decoder.decode(append, &frame, Some(ordinals), &mut offer)
                             },
