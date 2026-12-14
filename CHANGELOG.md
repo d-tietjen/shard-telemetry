@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.9.2] - Unreleased
+
+### Fixed
+
+- Repeated and concurrent calls to `EmbeddedTelemetryRuntime::drain()` now
+  keep a successfully stopped runtime in `Stopped` without flushing again.
+  A failed flush can still be retried with ingestion closed.
+
 ## [0.9.1] - Unreleased
 
 ### Fixed

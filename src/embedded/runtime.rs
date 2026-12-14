@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 impl EmbeddedTelemetryRuntime {
     /// True when the recovered archive can be queried but its matching local
     /// source must be restored before ingestion. Independent of memory profile.
@@ -57,6 +60,8 @@ impl EmbeddedTelemetryRuntime {
             maintenance_running: Arc::new(AtomicBool::new(false)),
             state: AtomicU8::new(EmbeddedTelemetryState::Recovering as u8),
             lifecycle_gate: Mutex::new(()),
+            #[cfg(test)]
+            successful_drain_flushes: AtomicU64::new(0),
             ingestion_gate: RwLock::new(()),
         };
         runtime.state.store(
@@ -339,6 +344,10 @@ impl EmbeddedTelemetryRuntime {
 
     /// Stops new host work and flushes every current durable boundary.
     ///
+    /// Concurrent calls wait for the current drain. After success, further
+    /// calls leave the runtime stopped without flushing again. If a flush
+    /// fails, ingestion stays closed and a later call retries the flush.
+    ///
     /// The caller remains responsible for stopping its producers before this
     /// method, because producer ownership is intentionally outside this generic
     /// runtime.
@@ -347,17 +356,19 @@ impl EmbeddedTelemetryRuntime {
             .lifecycle_gate
             .lock()
             .map_err(|_| LokiApiError::internal("embedded telemetry lifecycle gate poisoned"))?;
-        let previous = self
-            .state
-            .swap(EmbeddedTelemetryState::Draining as u8, Ordering::AcqRel);
-        if EmbeddedTelemetryState::from_u8(previous) == EmbeddedTelemetryState::Stopped {
+        if self.state() == EmbeddedTelemetryState::Stopped {
             return Ok(());
         }
+        self.state
+            .store(EmbeddedTelemetryState::Draining as u8, Ordering::Release);
         let _ingestion = self
             .ingestion_gate
             .write()
             .map_err(|_| LokiApiError::internal("embedded telemetry ingestion gate poisoned"))?;
         LokiStore::flush(self.store.as_ref(), self.shutdown_flush_timeout)?;
+        #[cfg(test)]
+        self.successful_drain_flushes
+            .fetch_add(1, Ordering::Relaxed);
         self.state
             .store(EmbeddedTelemetryState::Stopped as u8, Ordering::Release);
         Ok(())
