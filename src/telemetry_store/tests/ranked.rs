@@ -14,6 +14,7 @@ fn open(path: &Path, max_records: usize, max_bytes: usize) -> DurableTelemetrySt
     DurableTelemetryStore::open_with_local_limits(
         config,
         DurableTelemetryLimits {
+            correlations: crate::CorrelationConfig::disabled(),
             native_query_work: Some(work),
             ..DurableTelemetryLimits::default()
         },
