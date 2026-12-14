@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.9.4] - Unreleased
+
+### Fixed
+
+- Bounded log scans and counts now combine nearby reads from the same
+  object. A time filter or tenant selection could previously cause a
+  separate request for every matching frame. Existing archives and query
+  interfaces are unchanged. See the [cache limits](docs/architecture/tiered-storage.md#ssd-tier).
+
 ## [0.9.3] - 2026-12-14
 
 ### Changed

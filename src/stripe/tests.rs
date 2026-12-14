@@ -15,6 +15,8 @@ use crate::{
     TextMatchKind, TextMatcher, ingest_pack::prepare_ingest_pack,
 };
 
+mod cold_reads;
+
 fn partition() -> TopicPartition {
     TopicPartition::new(TopicId::new(9), LogicalPartitionId::new(3))
 }
