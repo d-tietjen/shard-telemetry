@@ -724,7 +724,7 @@ impl LogStripe {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn push_decoded_frame_match(
+    fn push_decoded_frame_match(
         stream_shard_id: ShardId,
         query: &LogQuery,
         append: &IndexedFrameAppend,
@@ -734,6 +734,31 @@ impl LogStripe {
         candidates_are_exact: bool,
         message_predicate_checked: bool,
     ) -> TelemetryResult<()> {
+        let record = Self::decoded_frame_record(stream_shard_id, query, append, frame, decoded)?;
+        let tenant_exact_fields_only = query
+            .exact_fields
+            .iter()
+            .all(|field| field.key.as_ref() == "resource.loki.tenant");
+        if candidates_are_exact
+            || message_predicate_checked
+            || (tenant_exact_fields_only && !query.has_residual_predicate())
+        {
+            if query.matches_index_bounds(&record) {
+                matches.push(LogMatch { record });
+            }
+        } else if query.matches(&record) {
+            matches.push(LogMatch { record });
+        }
+        Ok(())
+    }
+
+    pub(super) fn decoded_frame_record(
+        stream_shard_id: ShardId,
+        query: &LogQuery,
+        append: &IndexedFrameAppend,
+        frame: &IndexedIngestFrame,
+        decoded: crate::DecodedStructuralRecord,
+    ) -> TelemetryResult<DurableLog> {
         let relative_offset = decoded.offset.get();
         if relative_offset >= u64::from(append.record_count) {
             return Err(TelemetryError::InvalidBlockEncoding(
@@ -761,7 +786,7 @@ impl LogStripe {
         } else {
             decoded.severity_text
         };
-        let record = DurableLog {
+        Ok(DurableLog {
             stream_shard_id,
             record_ref: TelemetryRecordRef::new(query.topic_partition, absolute_offset),
             timestamp_unix_nanos: decoded.timestamp_unix_nanos,
@@ -780,21 +805,6 @@ impl LogStripe {
             span_id: decoded.span_id,
             event_name: decoded.event_name,
             compression_cohort: frame.cohort,
-        };
-        let tenant_exact_fields_only = query
-            .exact_fields
-            .iter()
-            .all(|field| field.key.as_ref() == "resource.loki.tenant");
-        if candidates_are_exact
-            || message_predicate_checked
-            || (tenant_exact_fields_only && !query.has_residual_predicate())
-        {
-            if query.matches_index_bounds(&record) {
-                matches.push(LogMatch { record });
-            }
-        } else if query.matches(&record) {
-            matches.push(LogMatch { record });
-        }
-        Ok(())
+        })
     }
 }

@@ -292,6 +292,25 @@ at one eighth of the unique selected bytes and 64 KiB per GET. A full scan
 can reuse aligned chunks across successive blocks. Each block still passes
 its own checksum check before decoding.
 
+Bounded log scans select frames by offset, tenant and time before reading
+payloads. Counts can also discard frames with no matching index entries.
+For each pack the reader collects up to 512 selected frames in file order.
+The smallest of the encoded block limit, control object limit, cache read
+limit and active read reservation sets the window size. Up to a quarter of
+that space covers descriptors. Up to half (capped at 8 MiB) covers retained
+index entries, candidate row numbers and encoded data including copy space.
+The reader decodes one frame at a time. An isolated match reads only its
+frame. A frame that fits the individual limits but exceeds the window
+budget follows the same single-frame path.
+
+Ranked projections use the same window and verify each candidate against
+the original message. A dense selection can scan from the first selected
+frame to the end of the last one, slicing the result in memory. This needs
+at least three gaps and at least one third of the bytes selected. Each gap
+is at most 64 KiB and the mean gap is at most 16 KiB. Skipped bytes consume
+the same buffer allowance as selected bytes. Tenant and time exclusions
+close the window. Other selections use the sparse range reader.
+
 Production should create at least two cache instances:
 
 | Cache | Suggested policy |

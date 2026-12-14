@@ -1115,7 +1115,7 @@ impl LogStripe {
         };
         if let Some(work) = self.native_query_work {
             let mut total = 0_u64;
-            super::query_bounded::for_each_admitted_tier_log_frame(
+            super::query_bounded::for_each_admitted_log_group(
                 tier,
                 &state.control_cache,
                 TierQueryRange {
@@ -1126,13 +1126,15 @@ impl LogStripe {
                     signal_identity: None,
                 },
                 work,
-                |append, _, last, _, _| {
-                    if last && append.tenant.as_ref() == tenant {
-                        total = total
-                            .checked_add(u64::from(append.record_count))
-                            .ok_or(TelemetryError::RecordTooLarge)?;
-                    }
-                    Ok(())
+                |group, _, _| {
+                    group.frames(|append, _, last| {
+                        if last && append.tenant.as_ref() == tenant {
+                            total = total
+                                .checked_add(u64::from(append.record_count))
+                                .ok_or(TelemetryError::RecordTooLarge)?;
+                        }
+                        Ok(())
+                    })
                 },
             )?;
             return Ok(total);
@@ -1383,58 +1385,14 @@ impl LogStripe {
         predicate_query
             .exact_fields
             .retain(|field| field.key.as_ref() != "resource.loki.tenant");
-        super::query_bounded::for_each_admitted_tier_log_frame(
+        super::query_bounded::visit_indexed_cold_frames(
             tier,
             &state.control_cache,
-            TierQueryRange {
-                first_offset: query.start_offset.map(LogicalOffset::get),
-                last_offset: query.end_offset.map(LogicalOffset::get),
-                min_timestamp_unix_nanos: query.start_timestamp_unix_nanos,
-                max_timestamp_unix_nanos: query.end_timestamp_unix_nanos,
-                signal_identity: None,
-            },
+            &state.payload_cache,
+            query,
             work,
-            |append, cold, _, payload_key, metadata| {
-                if !append_matches_query_bounds(query, append)
-                    || !timestamp_bounds_overlap(
-                        query,
-                        cold.min_timestamp_unix_nanos,
-                        cold.max_timestamp_unix_nanos,
-                    )
-                {
-                    return Ok(());
-                }
-                work.rows(cold.record_count as usize)?;
-                let candidates = indexed_frame_candidates_for_append(
-                    query,
-                    &cold.index,
-                    cold.record_count,
-                    &append.tenant,
-                );
-                if candidates.is_empty() {
-                    return Ok(());
-                }
-                work.encoded(
-                    usize::try_from(cold.payload_bytes)
-                        .map_err(|_| TelemetryError::RecordTooLarge)?,
-                )?;
-                check_log_decoded_bytes(work, cold.structural_bytes, "decoded log frame bytes")?;
-                let end = cold
-                    .payload_offset
-                    .checked_add(cold.payload_bytes)
-                    .ok_or(TelemetryError::RecordTooLarge)?;
-                let compressed = state.payload_cache.read_range_with_metadata(
-                    tier.object_store(),
-                    payload_key,
-                    metadata,
-                    cold.payload_offset..end,
-                )?;
-                if blake3::hash(&compressed).to_hex().as_str() != cold.payload_checksum {
-                    return Err(TelemetryError::CorruptTier(
-                        "tiered frame payload checksum failed".into(),
-                    ));
-                }
-                let frame = cold.with_payload(Bytes::from(compressed));
+            super::query_bounded::IndexedScan::Count,
+            |append, frame, candidates| {
                 let cached = self.cached_indexed_frame(&frame)?;
                 let metadata = typed
                     .then(|| self.cached_typed_metadata(&cached, frame.record_count()))

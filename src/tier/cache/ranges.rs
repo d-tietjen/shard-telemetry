@@ -81,10 +81,14 @@ impl<'a> Plan<'a> {
     // Coalesce the union, never counting overlapping bytes twice toward
     // the gap allowance. One eighth of useful bytes, at most 64 KiB.
     fn extent(&self, index: usize, offset: u64) -> Extent {
+        self.extent_before(index, offset, self.size)
+    }
+
+    fn extent_before(&self, index: usize, offset: u64, stop: u64) -> Extent {
         let first = &self.ranges[index];
         let start = first.start.max(offset);
         let base = start - start % self.chunk;
-        let chunk = base..base.saturating_add(self.chunk).min(self.size);
+        let chunk = base..base.saturating_add(self.chunk).min(stop);
         let mut wanted = start..first.end.min(chunk.end);
         let mut waste = 0;
         if matches!(self.access, Access::Scan) {
@@ -451,11 +455,12 @@ impl SsdObjectCache {
                     (hit.start..hit.end, bytes)
                 } else {
                     if let Some(hit) = next {
-                        extent.wanted.end = hit.start;
                         if extent.waste > 0 {
-                            // Do not count cached suffixes toward the gap allowance.
-                            extent.wanted.end = extent.wanted.end.min(plan.ranges[index].end);
-                            extent.waste = 0;
+                            // Recompute the prefix. Cached suffixes cannot pay for
+                            // gaps, but adjacent misses can still travel together.
+                            extent = plan.extent_before(index, offset, hit.start);
+                        } else {
+                            extent.wanted.end = hit.start;
                         }
                     }
                     let run = self.join_misses(object, &plan, index, extent)?;

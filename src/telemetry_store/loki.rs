@@ -868,120 +868,141 @@ impl LokiStore for DurableTelemetryStore {
             })
             && relevance_message_predicate_only(&request.predicate);
         let relevance_scorer = crate::analytics::RelevanceScorer::from_request(request);
-        let mut rows = if message_only {
-            let mut top =
-                BinaryHeap::with_capacity(limit.min(crate::analytics::DEFAULT_SCAN_BATCH_ROWS));
-            let matches = self
-                .service
-                .query_partitions_messages_top_k_unordered(&queries, &relevance_scorer, limit)
-                .map_err(|error| LokiApiError::internal(error.to_string()))?;
-            let mut visit = |matched: &crate::stripe::LogMessageMatch,
-                             score: f64|
-             -> Result<(), LokiApiError> {
-                let timestamp_unix_nanos =
-                    i64::try_from(matched.timestamp_unix_nanos).map_err(|_| {
-                        LokiApiError::internal("timestamp exceeds ClickHouse i64 range")
-                    })?;
-                let offset = matched.record_ref.offset.get();
-                let partition = matched.record_ref.topic_partition.partition_id.get();
-                let belongs_in_top = top.len() < limit
-                    || top.peek().is_some_and(
-                        |Reverse(worst): &Reverse<MessageRelevanceHeapItem>| {
-                            score
-                                .total_cmp(&worst.score)
-                                .then_with(|| timestamp_unix_nanos.cmp(&worst.timestamp_unix_nanos))
-                                .then_with(|| offset.cmp(&worst.offset))
-                                == CmpOrdering::Greater
-                        },
-                    );
-                if belongs_in_top {
-                    let item = MessageRelevanceHeapItem {
-                        score,
-                        timestamp_unix_nanos,
-                        offset,
-                        partition,
-                        message: matched.message_arc(),
-                    };
-                    if top.len() == limit {
-                        top.pop();
-                    }
-                    top.push(Reverse(item));
-                }
-                Ok(())
+        if !message_only {
+            // Pin each partition once. Only bounded snapshot handoffs run on
+            // ingestion workers, and a single heap serves the entire request.
+            self.service
+                .admit_log_snapshots(queries.len())
+                .map_err(|e| LokiApiError::too_many_requests(e.to_string()))?;
+            let scans = queries
+                .iter()
+                .map(|q| self.service.log_scan(q.topic_partition))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| LokiApiError::internal(e.to_string()))?;
+            let Some(first) = scans.first() else {
+                return Ok(());
             };
-            crate::stripe::for_each_message_match_score(&matches, &relevance_scorer, &mut visit)?;
-            top.into_iter()
-                .map(|Reverse(item)| {
-                    let mut row = AnalyticsRow::empty(
-                        Arc::clone(&request.tenant),
-                        "logs",
-                        u64::try_from(item.timestamp_unix_nanos)
-                            .expect("validated message timestamp is non-negative"),
-                        item.partition,
-                        item.offset,
-                    )?;
-                    row.message = Some(item.message);
-                    row.score = Some(item.score);
-                    Ok(row)
-                })
-                .collect::<Result<Vec<_>, LokiApiError>>()?
-        } else {
-            let mut top =
-                BinaryHeap::with_capacity(limit.min(crate::analytics::DEFAULT_SCAN_BATCH_ROWS));
-            let mut push_row = |mut row: AnalyticsRow| {
-                row.score =
-                    Some(relevance_scorer.score(row.message.as_deref().unwrap_or_default()));
-                let item = RelevanceHeapItem {
-                    score: row.score.unwrap_or_default(),
-                    timestamp_unix_nanos: row.timestamp_unix_nanos,
-                    offset: row.offset,
-                    row,
+            let mut top = OrderedLogRows::ranked(limit, first.batch_limits());
+            let mut frequencies = Vec::new();
+            // Check the last accepted cutoff before expanding typed columns.
+            // A chunk may see a stale cutoff, so offer_ranked still makes the
+            // final decision. Both callbacks run on this scan's thread.
+            let cutoff = std::cell::Cell::new(None::<RelevanceKey>);
+            let mut probe_frequencies = Vec::new();
+            let mut competitive = |message: &str, timestamp: u64, offset: u64| {
+                let (Some(worst), Ok(timestamp_unix_nanos)) =
+                    (cutoff.get(), i64::try_from(timestamp))
+                else {
+                    return true;
                 };
-                if top.len() < limit {
-                    top.push(Reverse(item));
-                } else if top.peek().is_some_and(|Reverse(worst)| item > *worst) {
-                    top.pop();
-                    top.push(Reverse(item));
-                }
+                let score = relevance_scorer.score_with_scratch(message, &mut probe_frequencies);
+                RelevanceKey {
+                    score,
+                    timestamp_unix_nanos,
+                    offset,
+                } > worst
             };
-            let matches = self
-                .service
-                .query_partitions_projected_unordered_with_fields(
-                    &queries,
-                    include_typed_metadata,
-                    include_fields,
-                )
-                .map_err(|error| LokiApiError::internal(error.to_string()))?;
-            for matched in matches {
-                let row = if needs_post_filter {
-                    if delete_filter.is_empty() {
-                        let row = analytics_row_from_match(&request.tenant, matched)?;
-                        if !crate::analytics::row_matches(&row, request) {
-                            continue;
-                        }
-                        row
-                    } else {
-                        let (row, entry) = analytics_row_and_entry(&request.tenant, matched)?;
-                        if delete_filter.matches(&entry)
-                            || !crate::analytics::row_matches(&row, request)
-                        {
-                            continue;
-                        }
-                        row
-                    }
-                } else {
-                    crate::analytics::projected_log_row(
+            let project = |matched: LogMatch| -> Result<Option<AnalyticsRow>, LokiApiError> {
+                if !needs_post_filter {
+                    return crate::analytics::projected_log_row(
                         &request.tenant,
                         &matched.record,
                         &request.columns,
-                    )?
+                    )
+                    .map(Some);
+                }
+                let row = if delete_filter.is_empty() {
+                    analytics_row_from_match(&request.tenant, matched)?
+                } else {
+                    let (row, entry) = analytics_row_and_entry(&request.tenant, matched)?;
+                    if delete_filter.matches(&entry) {
+                        return Ok(None);
+                    }
+                    row
                 };
-                push_row(row);
+                Ok(crate::analytics::row_matches(&row, request).then_some(row))
+            };
+            for (scan, query) in scans.into_iter().zip(&queries) {
+                let mut failure = None;
+                let result = scan.visit_unordered(
+                    query,
+                    include_typed_metadata,
+                    include_fields || !delete_filter.is_empty(),
+                    &mut competitive,
+                    &mut |matched| {
+                        let score = relevance_scorer
+                            .score_with_scratch(&matched.record.message, &mut frequencies);
+                        top.offer_ranked(matched, score, project).map_err(|e| {
+                            failure = Some(e);
+                            crate::TelemetryError::InvalidQuery("ranked scan stopped".into())
+                        })?;
+                        cutoff.set(top.ranked_cutoff());
+                        Ok(())
+                    },
+                );
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+                result.map_err(|e| LokiApiError::internal(e.to_string()))?;
             }
-            top.into_iter()
-                .map(|Reverse(item)| item.row)
-                .collect::<Vec<_>>()
+            return top.emit(emit);
+        }
+
+        let mut top =
+            BinaryHeap::with_capacity(limit.min(crate::analytics::DEFAULT_SCAN_BATCH_ROWS));
+        let matches = self
+            .service
+            .query_partitions_messages_top_k_unordered(&queries, &relevance_scorer, limit)
+            .map_err(|error| LokiApiError::internal(error.to_string()))?;
+        let mut visit = |matched: &crate::stripe::LogMessageMatch,
+                         score: f64|
+         -> Result<(), LokiApiError> {
+            let timestamp_unix_nanos = i64::try_from(matched.timestamp_unix_nanos)
+                .map_err(|_| LokiApiError::internal("timestamp exceeds ClickHouse i64 range"))?;
+            let offset = matched.record_ref.offset.get();
+            let partition = matched.record_ref.topic_partition.partition_id.get();
+            let belongs_in_top = top.len() < limit
+                || top
+                    .peek()
+                    .is_some_and(|Reverse(worst): &Reverse<MessageRelevanceHeapItem>| {
+                        score
+                            .total_cmp(&worst.score)
+                            .then_with(|| timestamp_unix_nanos.cmp(&worst.timestamp_unix_nanos))
+                            .then_with(|| offset.cmp(&worst.offset))
+                            == CmpOrdering::Greater
+                    });
+            if belongs_in_top {
+                let item = MessageRelevanceHeapItem {
+                    score,
+                    timestamp_unix_nanos,
+                    offset,
+                    partition,
+                    message: matched.message_arc(),
+                };
+                if top.len() == limit {
+                    top.pop();
+                }
+                top.push(Reverse(item));
+            }
+            Ok(())
         };
+        crate::stripe::for_each_message_match_score(&matches, &relevance_scorer, &mut visit)?;
+        let mut rows = top
+            .into_iter()
+            .map(|Reverse(item)| {
+                let mut row = AnalyticsRow::empty(
+                    Arc::clone(&request.tenant),
+                    "logs",
+                    u64::try_from(item.timestamp_unix_nanos)
+                        .expect("validated message timestamp is non-negative"),
+                    item.partition,
+                    item.offset,
+                )?;
+                row.message = Some(item.message);
+                row.score = Some(item.score);
+                Ok(row)
+            })
+            .collect::<Result<Vec<_>, LokiApiError>>()?;
         rows.sort_unstable_by(|left, right| {
             right
                 .score

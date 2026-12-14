@@ -70,10 +70,16 @@ impl RelevanceScorer {
     }
 
     pub(crate) fn score(&self, message: &str) -> f64 {
+        self.score_with_scratch(message, &mut Vec::new())
+    }
+
+    /// Reuse one frequency buffer for all candidates in a projected scan.
+    pub(crate) fn score_with_scratch(&self, message: &str, frequencies: &mut Vec<u32>) -> f64 {
         if self.terms.is_empty() {
             return 1.0;
         }
-        let mut frequencies = vec![0_u32; self.terms.len()];
+        frequencies.clear();
+        frequencies.resize(self.terms.len(), 0);
         let mut document_length = 0_u32;
         let mut score_token = |token: &[u8]| {
             document_length = document_length.saturating_add(1);
@@ -102,19 +108,13 @@ impl RelevanceScorer {
         if start < message.len() {
             score_token(&message[start..]);
         }
-        self.score_indexed(document_length, |term| {
-            let expected = term.as_bytes();
-            self.terms
-                .iter()
-                .position(|known| known.as_bytes() == expected)
-                .map(|index| frequencies[index])
-                .unwrap_or_default()
-        })
+        self.score_indexed_by_index(document_length, |index| frequencies[index])
     }
 
     /// Scores a document whose token frequencies were materialized by the
     /// structural frame index. Keeping the BM25 calculation here makes the
     /// indexed and fallback paths use exactly the same ranking semantics.
+    #[cfg(test)]
     pub(crate) fn score_indexed(
         &self,
         document_length: u32,

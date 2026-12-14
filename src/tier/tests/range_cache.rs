@@ -272,6 +272,30 @@ fn sparse_hits_survive_a_change_of_query_shape_and_skip_cached_islands() {
 }
 
 #[test]
+fn cached_suffix_does_not_subsidize_a_gap_or_split_a_dense_prefix() {
+    let dir = TestDirectory::new("cache-joined-prefix");
+    let original: Vec<u8> = (0..128).collect();
+    let (source, meta) = store(&dir, &original);
+    let cache = SsdObjectCache::open(dir.path.join("cache"), config(128, 256)).expect("cache");
+    cache
+        .read_range_with_metadata(&source, "payload", &meta, 22..56)
+        .expect("seed");
+    let before = source.stats();
+    let result = cache
+        .read_ranges_with_metadata(&source, "payload", &meta, &[0..8, 8..16, 20..64])
+        .expect("joined");
+    assert_eq!(
+        result,
+        [&original[..8], &original[8..16], &original[20..64]]
+    );
+    // Only 18 cold bytes precede the hit, too few to justify the 4-byte gap.
+    // Fetch 0..16, 20..22 and 56..64. The hit fills the middle of the last result.
+    let after = source.stats();
+    assert_eq!(after.range_requests - before.range_requests, 3);
+    assert_eq!(after.range_bytes - before.range_bytes, 26);
+}
+
+#[test]
 fn cache_rejects_wrong_length_or_swapped_files_and_prevents_stale_offsets() {
     let dir = TestDirectory::new("cache-integrity");
     let original: Vec<u8> = (0..=255).collect();
