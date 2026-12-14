@@ -4,23 +4,22 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
-## [0.9.5] - Unreleased
+## [0.9.5] - 2026-12-14
 
 ### Fixed
 
-- Ranked log searches with projected fields keep only the requested winners.
-  Matching more rows than the result allowance permits no longer prevents a
-  small result from fitting. Scores use the original message even when the
-  query omits the message column.
-
-## [0.9.4] - Unreleased
-
-### Fixed
-
+- Ranked log queries with projected fields now retain at most the requested
+  number of results across partitions. A query can scan more matches than
+  the result limit allows. Scores use the original message even when the
+  query omits it. If the winners exceed the read budget, the query fails
+  before emitting rows.
 - Bounded log scans and counts now combine nearby reads from the same
   object. A time filter or tenant selection could previously cause a
-  separate request for every matching frame. Existing archives and query
-  interfaces are unchanged. See the [cache limits](docs/architecture/tiered-storage.md#ssd-tier).
+  separate request for every matching frame. See the
+  [cache limits](docs/architecture/tiered-storage.md#ssd-tier).
+
+This release includes the changes from the unpublished 0.9.4 build.
+Existing 0.9.3 archives and query interfaces are unchanged.
 
 ## [0.9.3] - 2026-12-14
 

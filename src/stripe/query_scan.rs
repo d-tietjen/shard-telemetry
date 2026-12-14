@@ -2,7 +2,9 @@
 //! Only bounded handoffs run on the ingestion worker. Decoding, object reads
 //! and any wait for the consumer happen on the thread that opened the scan.
 
-use super::query_bounded::{log_append_tenant_matches, visit_cold_frames};
+use super::query_bounded::{
+    log_append_tenant_matches, visit_cold_frames, visit_indexed_cold_frames,
+};
 use super::*;
 use crate::NativeQueryWorkLimits;
 use crate::production::ReadAdmission;
@@ -244,16 +246,29 @@ impl LogScan {
                     let mut range = query.clone();
                     range.start_offset = Some(LogicalOffset::new(start));
                     range.end_offset = end.checked_add(1).map(LogicalOffset::new);
-                    visit_cold_frames(
-                        &snapshot.tier,
-                        &snapshot.control,
-                        &snapshot.payload,
-                        &range,
-                        self.work,
-                        |append, frame, last| {
-                            decoder.frame(append, frame.as_ref(), last, &mut offer)
-                        },
-                    )?;
+                    if decoder.indexed {
+                        visit_indexed_cold_frames(
+                            &snapshot.tier,
+                            &snapshot.control,
+                            &snapshot.payload,
+                            &range,
+                            self.work,
+                            |append, frame, ordinals| {
+                                decoder.decode(append, &frame, Some(ordinals), &mut offer)
+                            },
+                        )?;
+                    } else {
+                        visit_cold_frames(
+                            &snapshot.tier,
+                            &snapshot.control,
+                            &snapshot.payload,
+                            &range,
+                            self.work,
+                            |append, frame, last| {
+                                decoder.frame(append, frame.as_ref(), last, &mut offer)
+                            },
+                        )?;
+                    }
                     snapshot
                         .tier
                         .root()
@@ -358,10 +373,10 @@ struct Decoder<'a> {
     typed: bool,
     fields: bool,
     ordered: bool,
+    indexed: bool,
     deadline: Option<std::time::Instant>,
     structural: Vec<u8>,
     selected: Vec<u32>,
-    matches: Vec<LogMatch>,
     reordered: Vec<LogMatch>,
     budget: LogQueryWorkBudget,
 }
@@ -375,7 +390,16 @@ impl<'a> Decoder<'a> {
         fields: bool,
         ordered: bool,
     ) -> Self {
+        // Only a supported token shape may exclude entire payloads. Use the
+        // original query here, before pinning a scan window's offset bounds.
+        let indexed = !ordered
+            && (query
+                .exact_message_token_conjunction()
+                .is_some_and(|tokens| !tokens.is_empty())
+                || query.exact_message_token_disjunction().is_some()
+                || message_token_min_match_shape(&query.predicate).is_some());
         Self {
+            indexed,
             shard,
             work,
             query,
@@ -388,7 +412,6 @@ impl<'a> Decoder<'a> {
             deadline: ReadAdmission::current().map(|read| read.deadline()),
             structural: Vec::new(),
             selected: Vec::new(),
-            matches: Vec::new(),
             reordered: Vec::new(),
             budget: LogQueryWorkBudget::new(Some(work)),
         }
@@ -414,7 +437,22 @@ impl<'a> Decoder<'a> {
         emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         if let Some(frame) = frame {
-            self.decode(append, frame, emit)?;
+            // The indexed cold visitor already supplies its candidate list.
+            // Only resident frames need to look it up here.
+            if self.indexed {
+                self.work.rows(frame.record_count() as usize)?;
+                let ordinals = indexed_frame_candidates_for_append(
+                    self.query,
+                    &frame.index,
+                    frame.record_count(),
+                    &append.tenant,
+                );
+                if !ordinals.is_empty() {
+                    self.decode(append, frame, Some(ordinals), emit)?;
+                }
+                return Ok(());
+            }
+            self.decode(append, frame, None, emit)?;
         }
         // Cohorts in one append can be physically interleaved. Only those
         // appends need a bounded reorder buffer, never the whole partition.
@@ -433,6 +471,7 @@ impl<'a> Decoder<'a> {
         &mut self,
         append: &IndexedFrameAppend,
         frame: &IndexedIngestFrame,
+        mut ordinals: Option<Vec<u32>>,
         emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         self.check_deadline()?;
@@ -456,15 +495,20 @@ impl<'a> Decoder<'a> {
         }
         let reorder =
             self.ordered && (frame.record_count() != append.record_count || !offsets.is_sorted());
+        let n = if let Some(indices) = &mut ordinals {
+            normalize_structural_candidate_ordinals(indices);
+            if indices.last().is_some_and(|&i| i as usize >= offsets.len()) {
+                return Err(TelemetryError::InvalidBlockEncoding(
+                    "invalid scan candidate ordinal",
+                ));
+            }
+            indices.len()
+        } else {
+            offsets.len()
+        };
         let templates = decode_structural_templates(structural)?;
-        let tables = self
-            .fields
-            .then(|| decode_structural_attribute_tables(structural))
-            .transpose()?;
-        let typed = self
-            .typed
-            .then(|| decode_structural_typed_metadata(structural, offsets.len()))
-            .transpose()?;
+        let mut tables = None;
+        let mut typed = None;
         // Bound repeated template expansion independently of compressed size.
         let per_row = structural.len().saturating_add(size_of::<DurableLog>());
         let chunk = WINDOW
@@ -472,17 +516,58 @@ impl<'a> Decoder<'a> {
             .min((self.work.max_decoded_sidecar_bytes / per_row).max(1));
         #[cfg(test)]
         observe_frame(self.structural.capacity());
-        for start in (0..offsets.len()).step_by(chunk) {
+        for start in (0..n).step_by(chunk) {
             self.check_deadline()?;
             self.selected.clear();
-            let stop = (start + chunk).min(offsets.len());
-            for (i, &timestamp) in timestamps[start..stop].iter().enumerate() {
-                if self.query.timestamp_matches(timestamp) {
-                    self.selected.push((start + i) as u32);
+            for i in start..(start + chunk).min(n) {
+                let ordinal = ordinals.as_ref().map_or(i as u32, |v| v[i]);
+                if self.query.timestamp_matches(timestamps[ordinal as usize]) {
+                    self.selected.push(ordinal);
                 }
             }
             if self.selected.is_empty() {
                 continue;
+            }
+            // Rank only exact matches. Filter on messages first and compact
+            // both vectors in place before materializing the typed fields.
+            let mut verified = !self.ordered && self.query.exact_fields.is_empty();
+            let messages = if verified {
+                let mut messages = decode_structural_messages_with_embedded_index_and_templates(
+                    structural,
+                    &self.selected,
+                    &frame.index,
+                    &templates,
+                )?;
+                let mut input = 0;
+                let mut output = 0;
+                messages.retain(|message| {
+                    let keep = match self.query.message_candidate_matches(message) {
+                        Some(matched) => matched,
+                        None => {
+                            verified = false;
+                            true
+                        }
+                    };
+                    if keep {
+                        self.selected[output] = self.selected[input];
+                        output += 1;
+                    }
+                    input += 1;
+                    keep
+                });
+                if messages.is_empty() {
+                    continue;
+                }
+                self.selected.truncate(output);
+                Some(messages)
+            } else {
+                None
+            };
+            if self.fields && tables.is_none() {
+                tables = Some(decode_structural_attribute_tables(structural)?);
+            }
+            if self.typed && typed.is_none() {
+                typed = Some(decode_structural_typed_metadata(structural, offsets.len())?);
             }
             let rows = decode_structural_records_with_cached_frame_data_and_fields(
                 structural,
@@ -493,24 +578,25 @@ impl<'a> Decoder<'a> {
                 &timestamps,
                 self.typed,
                 self.fields,
-                None,
+                messages.as_deref(),
                 typed.as_ref().map(|(packed, _)| packed),
                 tables.as_ref(),
                 None,
             )?;
             for decoded in rows {
-                LogStripe::push_decoded_frame_match(
-                    self.shard,
-                    self.query,
-                    append,
-                    frame,
-                    decoded,
-                    &mut self.matches,
-                    false,
-                    false,
+                let record = LogStripe::decoded_frame_record(
+                    self.shard, self.query, append, frame, decoded,
                 )?;
-            }
-            for matched in self.matches.drain(..) {
+                // A candidate ordinal alone is never an exact match.
+                let eligible = if verified {
+                    self.query.matches_index_bounds(&record)
+                } else {
+                    self.query.matches(&record)
+                };
+                if !eligible {
+                    continue;
+                }
+                let matched = LogMatch { record };
                 if reorder {
                     self.work.winners(self.reordered.len().saturating_add(1))?;
                     self.budget.replace(None, &matched.record, 0)?;

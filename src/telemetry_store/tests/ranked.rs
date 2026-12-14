@@ -125,6 +125,71 @@ fn projected_winners_stay_bounded_as_the_match_count_grows() {
     assert_eq!(rows[0], expected[0]);
     assert_eq!(rows[1].timestamp_unix_nanos, 11);
     assert_eq!(rows[2], expected[1]);
+    store.flush(Duration::from_secs(30)).expect("publish");
+    drop(store);
+    let store = open(&path, 3, 64 * 1024);
+    assert_eq!(scan(&store, &req), rows);
+    drop(store);
+    fs::remove_dir_all(path).expect("cleanup");
+}
+
+#[test]
+fn projected_ranking_requires_a_limit_and_enforces_the_retained_row_ceiling() {
+    use axum::response::IntoResponse;
+
+    let path = directory("limit");
+    let store = open(&path, 1, 64 * 1024);
+    let mut req = request(2);
+    append(&store, 0, &[event(1, "charge", "first")]);
+    // The requested limit alone does not reserve space for nonexistent matches.
+    assert_eq!(scan(&store, &req).len(), 1);
+    append(&store, 1, &[event(2, "charge", "second")]);
+    for (limit, expected) in [
+        (Some(2), axum::http::StatusCode::TOO_MANY_REQUESTS),
+        (None, axum::http::StatusCode::BAD_REQUEST),
+    ] {
+        req.limit = limit;
+        let err = store
+            .scan_analytics(&req, &mut |_| panic!("unexpected partial result"))
+            .expect_err("invalid or over-budget result");
+        assert_eq!(err.into_response().status(), expected);
+    }
+    assert_eq!(scan(&store, &request(1))[0].timestamp_unix_nanos, 2);
+    drop(store);
+    fs::remove_dir_all(path).expect("cleanup");
+}
+
+#[test]
+fn ranked_projection_checks_exact_predicates_in_resident_and_published_frames() {
+    let path = directory("predicate");
+    let store = open(&path, 10, 64 * 1024);
+    append(
+        &store,
+        0,
+        &[
+            event(1, "charge", "checkout"),
+            event(2, "charge_again", "checkout"),
+            event(3, "refund", "checkout"),
+            event(4, "CHARGE", "payments"),
+        ],
+    );
+    for published in [false, true] {
+        if published {
+            store.flush(Duration::from_secs(30)).expect("publish");
+        }
+        let mut req = request(10);
+        let rows = scan(&store, &req);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].timestamp_unix_nanos, 4);
+        assert_eq!(rows[1].timestamp_unix_nanos, 1);
+        req.case_insensitive_message_tokens.clear();
+        req.terms.push(Arc::from("refund"));
+        let rows = scan(&store, &req);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].timestamp_unix_nanos, 3);
+        req.predicate = LogPredicate::MatchNone;
+        assert!(scan(&store, &req).is_empty());
+    }
     drop(store);
     fs::remove_dir_all(path).expect("cleanup");
 }
