@@ -9,7 +9,9 @@ and protocol interfaces when called out in release notes.
 ### Changed
 
 - Reduce SearchBench client CPU by reusing strings within Arrow batches and
-  building log attributes directly in the OTLP request.
+  building log attributes directly in the OTLP request. Allow larger opt-in
+  row and Arrow input limits while keeping the OTLP ceiling at 16 MiB or a
+  lower configured receiver limit.
   ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
 
 ### Added

@@ -151,10 +151,45 @@ class SearchBenchAdapterTest(unittest.TestCase):
                 adapter.send_batch(batch)
         connect.assert_not_called()
 
+    @patch.dict(os.environ, {}, clear=True)
+    def test_large_row_target_preserves_records_and_default_byte_limits(self):
+        table = corpus().take(pa.array([0, 1] * 8192, type=pa.int32()))
+        batch, = table.combine_chunks().to_batches()
+        self.assertEqual(adapter.load_byte_limits(), (16 << 20, 16 << 20))
+        request = ExportLogsServiceRequest.FromString(adapter.make_otlp(batch))
+        records = [
+            record
+            for resource in request.resource_logs
+            for scope in resource.scope_logs
+            for record in scope.log_records
+        ]
+        self.assertEqual(len(records), 16_384)
+        self.assertEqual(sum(r.time_unix_nano == 1_123_456_789 for r in records), 8192)
+
+    @patch.dict(os.environ, {"ST_LOAD_ARROW_MIB": "64"}, clear=True)
+    @patch("adapter.http.client.HTTPConnection")
+    def test_wider_arrow_window_still_enforces_server_body_limit(self, connect):
+        batch, = corpus().to_batches()
+        self.assertEqual(adapter.load_byte_limits(), (64 << 20, 16 << 20))
+        payload = adapter.make_otlp(batch)
+        os.environ["ST_LOAD_MAX_REQUEST_BYTES"] = str(len(payload))
+        self.assertEqual(adapter.make_otlp(batch), payload)
+        os.environ["ST_LOAD_MAX_REQUEST_BYTES"] = str(len(payload) - 1)
+        with self.assertRaisesRegex(ValueError, "OTLP request"):
+            adapter.send_batch(batch)
+        connect.assert_not_called()
+
     def test_large_windows_are_refused_before_opening_the_corpus(self):
         with TemporaryDirectory() as directory, patch("adapter.pq.read_metadata") as metadata:
             (Path(directory) / "part_000.parquet").touch()
-            for key, count in (("ST_LOAD_BATCH_ROWS", "100000000"), ("ST_LOAD_WORKERS", "17")):
+            for key, count in (
+                ("ST_LOAD_BATCH_ROWS", "65537"),
+                ("ST_LOAD_WORKERS", "17"),
+                ("ST_LOAD_ARROW_MIB", "128"),
+                ("ST_LOAD_MAX_REQUEST_BYTES", "0"),
+                ("ST_LOAD_MAX_REQUEST_BYTES", str((16 << 20) + 1)),
+                ("ST_LOAD_MAX_REQUEST_BYTES", "invalid"),
+            ):
                 with self.subTest(key=key), patch.dict(os.environ, {key: count}, clear=True):
                     with self.assertRaisesRegex(SystemExit, key):
                         adapter.load(directory)

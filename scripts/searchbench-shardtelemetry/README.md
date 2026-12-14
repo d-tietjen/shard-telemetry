@@ -15,7 +15,9 @@ For an S3 run, set these variables before invoking the harness.
 | `ST_S3_BUCKET`, `ST_S3_REGION`, `ST_S3_PREFIX` | Same-region object storage and an empty prefix unique to this run |
 | `ST_TOKEN` | Per-run token for the loopback server |
 | `ST_CPU_SET`, `ST_SHARDS`, `ST_RUNTIME_WORKERS`, `ST_MAX_RAM_BYTES` | Recorded CPU affinity, server topology and memory budget |
-| `ST_LOAD_WORKERS`, `ST_LOAD_BATCH_ROWS` | Concurrent requests (1–4 for S3, 1–16 locally) and rows per batch (1–8,192) |
+| `ST_LOAD_WORKERS`, `ST_LOAD_BATCH_ROWS` | Concurrent requests (1–4 for S3, 1–16 locally) and rows per batch (1–65,536) |
+| `ST_LOAD_ARROW_MIB` | Decoded Arrow limit per batch. Accepts 16 (default), 32 or 64 MiB |
+| `ST_LOAD_MAX_REQUEST_BYTES` | Client limit on each serialized OTLP body, 1–16,777,216 bytes. Defaults to 16 MiB |
 | `SEARCHBENCH_QUERY_TIMEOUT`, `SEARCHBENCH_COLD_TIMEOUT`, `ST_FLUSH_TIMEOUT_SECONDS` | Warm and cold harness cutoffs and final flush deadline in seconds |
 
 Run `./benchmark.sh --index` for ingestion and queries. If the server omits
@@ -36,11 +38,25 @@ published engine configurations may omit that redundant input column.
 `ServiceName` must agree with the resource's original `service.name` value.
 
 The adapter checks file metadata before ingest and reads one Parquet file at
-a time. It keeps at most two batches per worker outstanding. It rejects
-Arrow batches or encoded requests larger than 16 MiB before posting and
-limits OTLP receipts to 64 KiB. Lower `ST_LOAD_BATCH_ROWS` for large rows or a
-server with a smaller request limit. The server RAM setting applies to the
-server process. The external Python client has its own memory usage.
+a time. It defaults to 4,096 rows per request for S3 and 8,192 locally. To
+compare batch sizes, keep the input, worker count and server settings fixed
+and use a fresh data directory and object prefix per run. A larger Arrow
+window allows more decoded input while the serialized body stays capped at
+16 MiB. Set `ST_LOAD_MAX_REQUEST_BYTES` to a smaller receiver limit when
+needed. None of these switches changes the server's memory budget.
+
+The loader checks decoded sizes before OTLP conversion and encoded sizes
+before sending. An oversize batch fails the trial without silently splitting
+the requested batch size. Reduce `ST_LOAD_BATCH_ROWS` if either limit is
+exceeded. The final batch may be shorter. Responses are limited to 64 KiB.
+Successful loads report all three batch limits.
+
+Allow memory for the separate Python loader. It keeps up to two batches
+per worker outstanding. The Arrow check uses the decoded batch's logical
+byte size after Parquet decoding. Process memory also includes decoder
+buffers, Python objects, protobuf messages and serialized bodies. Record
+peak client and server memory separately and reduce concurrency on small
+machines.
 
 The Python loader decodes repeated attribute strings once per map column
 in each non-null record batch. It preserves the order of the original pairs,

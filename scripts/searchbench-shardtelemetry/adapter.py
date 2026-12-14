@@ -37,7 +37,7 @@ TOKEN = os.environ.get("ST_TOKEN", "shard-telemetry-searchbench-token")
 QUERY_FILE = Path(os.environ["ST_QUERY_FILE"])
 S3_DATASET_ROWS = {"otel_logs_100k": 100_000, "otel_logs_100m": 100_000_000, "otel_logs_1b": 1_000_000_000}
 
-MAX_BATCH_ROWS = 8_192
+MAX_BATCH_ROWS = 65_536
 MAX_BATCH_BYTES = 16 * 1024 * 1024
 MAX_RECEIPT_BYTES = 64 * 1024
 # Two significant decimal digits from 10 us through 990 s, plus overflow.
@@ -97,9 +97,24 @@ def string_map(items) -> list[KeyValue]:
     return [kv(key, value) for key, value in items]
 
 
+def load_byte_limits() -> tuple[int, int]:
+    """Bound decoded input independently of the server's smaller OTLP allowance."""
+    arrow_mib = os.environ.get("ST_LOAD_ARROW_MIB")
+    if arrow_mib is not None and arrow_mib not in ("16", "32", "64"):
+        raise ValueError("ST_LOAD_ARROW_MIB must be 16, 32, or 64")
+    wire = os.environ.get("ST_LOAD_MAX_REQUEST_BYTES")
+    if wire is not None and (not wire.isdecimal() or not 1 <= int(wire) <= MAX_BATCH_BYTES):
+        raise ValueError(f"ST_LOAD_MAX_REQUEST_BYTES must be between 1 and {MAX_BATCH_BYTES}")
+    arrow_bytes = MAX_BATCH_BYTES if arrow_mib is None else int(arrow_mib) << 20
+    return arrow_bytes, MAX_BATCH_BYTES if wire is None else int(wire)
+
+
 def make_otlp(table: pa.Table | pa.RecordBatch) -> bytes:
-    if table.num_rows > MAX_BATCH_ROWS or table.nbytes > MAX_BATCH_BYTES:
-        raise ValueError("Arrow batch exceeds 8,192 rows or 16 MiB. Reduce ST_LOAD_BATCH_ROWS.")
+    arrow_bytes, request_bytes = load_byte_limits()
+    if table.num_rows > MAX_BATCH_ROWS or table.nbytes > arrow_bytes:
+        raise ValueError(
+            f"Arrow batch exceeds {MAX_BATCH_ROWS:,} rows or {arrow_bytes:,} bytes. Reduce ST_LOAD_BATCH_ROWS."
+        )
     data = columns(table)
     request = ExportLogsServiceRequest()
     resources: dict[tuple, tuple[ResourceLogs, dict[tuple, ScopeLogs]]] = {}
@@ -154,8 +169,10 @@ def make_otlp(table: pa.Table | pa.RecordBatch) -> bytes:
             else:
                 item.value.string_value = value
     payload = request.SerializeToString()
-    if len(payload) > MAX_BATCH_BYTES:
-        raise ValueError("OTLP request exceeds 16 MiB. Reduce ST_LOAD_BATCH_ROWS.")
+    if len(payload) > request_bytes:
+        raise ValueError(
+            f"OTLP request of {len(payload):,} bytes exceeds {request_bytes:,} bytes. Reduce ST_LOAD_BATCH_ROWS."
+        )
     return payload
 
 
@@ -238,6 +255,10 @@ def load(data_dir: str) -> None:
         raise SystemExit(f"ST_LOAD_WORKERS must be between 1 and {max_workers}")
     if not 1 <= batch_rows <= MAX_BATCH_ROWS:
         raise SystemExit(f"ST_LOAD_BATCH_ROWS must be between 1 and {MAX_BATCH_ROWS}")
+    try:
+        arrow_bytes, request_bytes = load_byte_limits()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     source_rows = sum(pq.read_metadata(path).num_rows for path in inputs)
     if source_rows == 0:
         raise SystemExit("empty Parquet corpus")
@@ -268,6 +289,7 @@ def load(data_dir: str) -> None:
     flush_store()
     destination = "S3" if s3 else "Local"
     print(f"{destination} settlement elapsed seconds: {time.monotonic() - started:.6f}")
+    print(f"batch limits: {batch_rows} rows, {arrow_bytes} Arrow bytes, {request_bytes} OTLP bytes")
     print(f"accepted batches: {sum(summary.buckets)}")
     for percent in (50, 95, 99):
         print(f"batch acceptance p{percent} upper ns: {summary.percentile_upper_ns(percent)}")
