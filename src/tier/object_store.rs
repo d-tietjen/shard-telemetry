@@ -92,6 +92,9 @@ pub struct ObjectStoreStats {
 #[derive(Clone)]
 pub struct SharedTelemetryObjectStore {
     inner: Arc<dyn TelemetryObjectStore>,
+    // Production can stream a response into a caller's allocation. Third-party
+    // adapters keep the existing, object-safe range contract.
+    s3: Option<Arc<crate::S3ObjectStore>>,
     counters: Arc<ObjectStoreCounters>,
 }
 
@@ -101,8 +104,47 @@ impl SharedTelemetryObjectStore {
     pub fn new(store: Arc<dyn TelemetryObjectStore>) -> Self {
         Self {
             inner: store,
+            s3: None,
             counters: Arc::new(ObjectStoreCounters::default()),
         }
+    }
+
+    pub(crate) fn for_s3(store: crate::S3ObjectStore) -> Self {
+        let store = Arc::new(store);
+        Self {
+            inner: store.clone(),
+            s3: Some(store),
+            counters: Arc::new(ObjectStoreCounters::default()),
+        }
+    }
+
+    pub(in crate::tier) fn read_span(
+        &self,
+        key: &str,
+        range: Range<u64>,
+        buffer: Vec<u8>,
+    ) -> TelemetryResult<Vec<u8>> {
+        let Some(s3) = &self.s3 else {
+            drop(buffer);
+            return self.get_range(key, range);
+        };
+        self.count_range(|| s3.read_span(key, range, buffer))
+    }
+
+    fn count_range(
+        &self,
+        read: impl FnOnce() -> TelemetryResult<Vec<u8>>,
+    ) -> TelemetryResult<Vec<u8>> {
+        self.counters.range_requests.fetch_add(1, Ordering::Relaxed);
+        let result = read();
+        self.record_failure(&result);
+        if let Ok(bytes) = &result {
+            self.counters.range_bytes.fetch_add(
+                u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        }
+        result
     }
 
     /// Returns operation and transfer counters shared by every clone.
@@ -181,16 +223,7 @@ impl TelemetryObjectStore for SharedTelemetryObjectStore {
     }
 
     fn get_range(&self, key: &str, range: Range<u64>) -> TelemetryResult<Vec<u8>> {
-        self.counters.range_requests.fetch_add(1, Ordering::Relaxed);
-        let result = self.inner.get_range(key, range);
-        self.record_failure(&result);
-        if let Ok(bytes) = &result {
-            self.counters.range_bytes.fetch_add(
-                u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
-        }
-        result
+        self.count_range(|| self.inner.get_range(key, range))
     }
 
     fn head(&self, key: &str) -> TelemetryResult<Option<ObjectMetadata>> {

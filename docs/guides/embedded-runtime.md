@@ -180,6 +180,21 @@ for the allocator, thread stacks, transport internals and caller-owned data.
 The default `Balanced` profile retains the prior split and leaves startup
 sizing to the host.
 
+## Reading published logs
+
+For an unlimited log projection across multiple partitions, the store can
+overlap reads and decoding on up to four workers. Timestamp bounds still
+prune frames before the reader joins adjacent ranges. A single available
+thread or an insufficient query allowance keeps the scan serial.
+
+Both memory profiles fund these workers from query work alone. Each active
+worker reserves capacity for encoded data, control data, decoding,
+restoring append order and one output batch. Shared cache limits and the
+publication reserve stay unchanged. A slow callback holds its batch until
+it returns. A second parallel scan can receive a capacity error when all
+workers are busy. Returning an error cancels the scan and releases its
+workers before control returns to the caller.
+
 ## Log publication
 
 The shard owner seals a complete append prefix at the byte target, at

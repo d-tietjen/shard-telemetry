@@ -415,6 +415,7 @@ pub struct DurableTelemetryStore {
     detached_source: bool,
     tenant_partitions: u32,
     physical_shard_count: Option<u32>,
+    scan_readers: Option<loki::ScanReaders>,
     telemetry_router: crate::TelemetryRouter,
     ingest_stripes_per_tenant: u32,
     indexed_ack_timeout: Duration,

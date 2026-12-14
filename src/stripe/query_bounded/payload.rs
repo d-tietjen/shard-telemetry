@@ -15,14 +15,14 @@ pub(in crate::stripe) enum IndexedScan {
     Ranked,
 }
 
-const MAX_RANKED_GAP: u64 = 64 << 10;
+const MAX_CANDIDATE_GAP: u64 = 64 << 10;
 const PAYLOAD_COPIES: usize = 4;
+const MAX_SCAN_SPAN: usize = 8 << 20;
 
-// A dense ranked search can alternate between matching and nonmatching
-// frames throughout a pack. Scan the covered interval if it saves at least
-// three gaps, spends at most 16 KiB per gap on average, and at least a third
-// of the bytes are useful. The window already charged for all skipped bytes.
-fn ranked_span(ranges: &[Range<u64>]) -> Option<Range<u64>> {
+// Only join a gapped selection if it saves at least three gaps averaging at
+// most 16 KiB. Counts need at least 64 KiB of candidates and half the bytes
+// selected. Ranked queries retain their existing one-third density rule.
+fn candidate_span(ranges: &[Range<u64>], ranked: bool) -> Option<Range<u64>> {
     let span = ranges.first()?.start..ranges.last()?.end;
     let mut gaps = 0;
     let mut extra = 0_u64;
@@ -34,7 +34,12 @@ fn ranked_span(ranges: &[Range<u64>]) -> Option<Range<u64>> {
         }
     }
     let useful = span.end.checked_sub(span.start)?.checked_sub(extra)?;
-    (gaps >= 3 && extra <= gaps * (16 << 10) && extra <= useful.saturating_mul(2)).then_some(span)
+    let dense = if ranked {
+        extra <= useful.saturating_mul(2)
+    } else {
+        useful >= 64 << 10 && extra <= useful
+    };
+    (gaps >= 3 && extra <= gaps * (16 << 10) && dense).then_some(span)
 }
 
 struct Selected {
@@ -68,8 +73,10 @@ impl Selected {
     }
 }
 
-struct Window {
-    ranked: bool,
+struct Window<'a> {
+    selection: Option<IndexedScan>,
+    scan: bool,
+    buffer: &'a mut Vec<u8>,
     frames: Vec<Selected>,
     ranges: Vec<Range<u64>>,
     slots: usize,
@@ -78,8 +85,14 @@ struct Window {
     deadline: Option<Instant>,
 }
 
-impl Window {
-    fn new(cache: &SsdObjectCache, work: NativeQueryWorkLimits, ranked: bool) -> Self {
+impl<'a> Window<'a> {
+    fn new(
+        cache: &SsdObjectCache,
+        work: NativeQueryWorkLimits,
+        selection: Option<IndexedScan>,
+        scan: bool,
+        buffer: &'a mut Vec<u8>,
+    ) -> Self {
         let admission = ReadAdmission::current();
         let room = work
             .max_encoded_block_bytes
@@ -94,12 +107,15 @@ impl Window {
         // Limit lookahead even for readers with a very large reservation.
         const SLOT: usize =
             size_of::<Selected>() + size_of::<Range<u64>>() + size_of::<CachedObjectRange>();
+        let scan = scan && room >= 16 << 20;
         Self {
-            ranked,
+            selection,
+            scan,
+            buffer,
             frames: Vec::new(),
             ranges: Vec::new(),
-            slots: (room / 4 / SLOT).min(512),
-            budget: (room / 2).min(8 << 20),
+            slots: (room / 4 / SLOT).min(if scan { 4096 } else { 512 }),
+            budget: (room / 2).min(if scan { 40 << 20 } else { 8 << 20 }),
             used: 0,
             deadline: admission.as_ref().map(|a| a.deadline()),
         }
@@ -110,10 +126,28 @@ impl Window {
         payloads: &mut Payloads<'_, SharedTelemetryObjectStore>,
         visit: &mut Visitor<'_>,
     ) -> TelemetryResult<()> {
-        let dense = if self.ranked
-            && let Some(span) = ranked_span(&self.ranges)
+        let ranked = matches!(self.selection, Some(IndexedScan::Ranked));
+        let span = if self.scan
+            && self.ranges.len() > 1
+            && self
+                .ranges
+                .windows(2)
+                .all(|pair| pair[0].end == pair[1].start)
         {
-            Some((span.start, payloads.single(span)?))
+            Some(self.ranges[0].start..self.ranges[self.ranges.len() - 1].end)
+        } else if ranked || (self.scan && self.selection.is_some()) {
+            candidate_span(&self.ranges, ranked)
+        } else {
+            None
+        };
+        let dense = if let Some(span) = span {
+            let base = span.start;
+            let bytes = if self.scan {
+                payloads.span(span, std::mem::take(self.buffer))?
+            } else {
+                payloads.single(span)?
+            };
+            Some((base, bytes))
         } else {
             None
         };
@@ -134,6 +168,16 @@ impl Window {
             };
             frame.deliver(bytes, visit)?;
         }
+        if self.scan
+            && let Some((_, bytes)) = dense
+            && let Ok(buffer) = bytes.try_into_mut()
+        {
+            // All frame views have expired. Only reclaim an exclusively owned
+            // allocation, never a cached chunk or an oversized provider view.
+            if buffer.capacity() <= MAX_SCAN_SPAN.min(self.budget / PAYLOAD_COPIES) {
+                *self.buffer = buffer.into();
+            }
+        }
         self.ranges.clear();
         self.used = 0;
         Ok(())
@@ -147,7 +191,9 @@ impl Window {
         visit: &mut Visitor<'_>,
     ) -> TelemetryResult<()> {
         let charge = frame.charge((range.end - range.start) as usize);
-        let gap = if self.ranked {
+        let gap = if self.selection.is_some()
+            && (self.scan || matches!(self.selection, Some(IndexedScan::Ranked)))
+        {
             self.ranges
                 .last()
                 .map_or(0, |r| range.start.saturating_sub(r.end))
@@ -156,9 +202,13 @@ impl Window {
         };
         // Spend the same reservation for a skipped byte as for a selected
         // one. A large gap or a tight budget starts a new window.
-        let bridge = (gap.min(MAX_RANKED_GAP) as usize) * PAYLOAD_COPIES;
+        let bridge = (gap.min(MAX_CANDIDATE_GAP) as usize) * PAYLOAD_COPIES;
         if self.frames.len() == self.slots
-            || gap > MAX_RANKED_GAP
+            || (self.scan
+                && self.ranges.first().is_some_and(|first| {
+                    range.end.saturating_sub(first.start) > MAX_SCAN_SPAN as u64
+                }))
+            || gap > MAX_CANDIDATE_GAP
             || charge.saturating_add(bridge) > self.budget - self.used
         {
             self.flush(payloads, visit)?;
@@ -166,6 +216,7 @@ impl Window {
             self.used += bridge;
         }
         if self.slots < 2 || charge > self.budget {
+            *self.buffer = Vec::new();
             return frame.deliver(payloads.single(range)?, visit);
         }
         if self.frames.len() == self.frames.capacity() {
@@ -190,6 +241,7 @@ pub(in crate::stripe) fn visit_cold_frames(
     payload_cache: &SsdObjectCache,
     query: &LogQuery,
     work: NativeQueryWorkLimits,
+    buffer: &mut Vec<u8>,
     mut visit: impl FnMut(&IndexedFrameAppend, Option<IndexedIngestFrame>, bool) -> TelemetryResult<()>,
 ) -> TelemetryResult<()> {
     read(
@@ -198,7 +250,7 @@ pub(in crate::stripe) fn visit_cold_frames(
         payload_cache,
         query,
         work,
-        None,
+        ReadMode::Projected(buffer),
         &mut |append, frame, last, _| visit(append, frame, last),
     )
 }
@@ -218,12 +270,17 @@ pub(in crate::stripe) fn visit_indexed_cold_frames(
         payload_cache,
         query,
         work,
-        Some(selection),
+        ReadMode::Indexed(selection),
         &mut |append, frame, _, ordinals| match frame {
             Some(frame) => visit(append, frame, ordinals),
             None => Ok(()),
         },
     )
+}
+
+enum ReadMode<'a> {
+    Projected(&'a mut Vec<u8>),
+    Indexed(IndexedScan),
 }
 
 fn read(
@@ -232,9 +289,14 @@ fn read(
     payload_cache: &SsdObjectCache,
     query: &LogQuery,
     work: NativeQueryWorkLimits,
-    selection: Option<IndexedScan>,
+    mode: ReadMode<'_>,
     visit: &mut Visitor<'_>,
 ) -> TelemetryResult<()> {
+    let mut scratch = Vec::new();
+    let (selection, buffer) = match mode {
+        ReadMode::Projected(buffer) => (None, buffer),
+        ReadMode::Indexed(selection) => (Some(selection), &mut scratch),
+    };
     let indexed = selection.is_some();
     let ranked = matches!(selection, Some(IndexedScan::Ranked));
     let range = TierQueryRange {
@@ -262,7 +324,16 @@ fn read(
             .exact_fields
             .iter()
             .all(|field| field.key.as_ref() != "resource.loki.tenant");
-    let mut window = Window::new(payload_cache, work, ranked);
+    let scan = indexed
+        || query.limit.is_none()
+            && query.after.is_none()
+            && query.terms.is_empty()
+            && query.predicate == LogPredicate::MatchAll
+            && query
+                .exact_fields
+                .iter()
+                .all(|f| f.key.as_ref() == "resource.loki.tenant");
+    let mut window = Window::new(payload_cache, work, selection, scan, buffer);
     for_each_admitted_log_group(tier, control_cache, range, work, |group, key, metadata| {
         let mut payloads = payload_cache.payloads(tier.object_store(), key, metadata);
         group.frames(|append, cold, last| {
@@ -275,7 +346,7 @@ fn read(
                 )
             {
                 // Even a skipped final frame can release a reordered append.
-                if !indexed || ranked {
+                if !indexed || ranked || window.scan {
                     window.flush(&mut payloads, visit)?;
                 }
                 if !indexed {
@@ -313,7 +384,7 @@ fn read(
                 last,
                 ordinals,
             };
-            if full {
+            if full && !window.scan {
                 let bytes =
                     payload_cache.read_block(tier.object_store(), key, metadata, range, true)?;
                 return frame.deliver(bytes, visit);
@@ -326,10 +397,32 @@ fn read(
 
 #[cfg(test)]
 mod tests {
-    use super::ranked_span;
+    use super::candidate_span;
+
+    #[test]
+    fn count_spans_require_substantial_selected_bytes_and_small_holes() {
+        let selected = |bytes: u64, gap: u64| {
+            let ranges = (0..4)
+                .map(|i| {
+                    let start = i * (bytes + gap);
+                    start..start + bytes
+                })
+                .collect::<Vec<_>>();
+            candidate_span(&ranges, false)
+        };
+        assert_eq!(selected(16 << 10, 16 << 10), Some(0..(112 << 10)));
+        assert_eq!(selected(16 << 10, 17 << 10), None);
+        assert_eq!(selected(15 << 10, 100), None);
+        assert_eq!(selected(16 << 10, 0), None);
+        let sparse = (0..8)
+            .map(|i| i * 20_000..i * 20_000 + 8_192)
+            .collect::<Vec<_>>();
+        assert_eq!(candidate_span(&sparse, false), None);
+    }
 
     #[test]
     fn ranked_spans_require_dense_ordered_candidates() {
+        let ranked_span = |ranges: &[std::ops::Range<u64>]| candidate_span(ranges, true);
         assert_eq!(ranked_span(&[]), None);
         assert_eq!(ranked_span(&[10..11, 12..13, 14..15]), None);
         assert_eq!(ranked_span(&[10..11, 12..13, 14..15, 16..17]), Some(10..17));

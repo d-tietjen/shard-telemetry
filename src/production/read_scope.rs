@@ -2,11 +2,13 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
+use tokio::sync::watch;
 
 use super::ReadAdmission;
 
 thread_local! {
     static CURRENT_READ: RefCell<Option<Arc<ReadAdmission>>> = const { RefCell::new(None) };
+    static SCAN_STOP: RefCell<Option<watch::Receiver<()>>> = const { RefCell::new(None) };
 }
 
 struct RestoreRead(Option<Arc<ReadAdmission>>);
@@ -20,6 +22,27 @@ impl Drop for RestoreRead {
 }
 
 impl ReadAdmission {
+    /// A scan's sender lives on the consuming thread. Closing it wakes both
+    /// the decoder and any pending S3 operation, including metadata reads.
+    pub(crate) fn with_scan_stop<T>(stop: watch::Receiver<()>, work: impl FnOnce() -> T) -> T {
+        struct Restore(Option<watch::Receiver<()>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SCAN_STOP.set(self.0.take());
+            }
+        }
+        let _restore = Restore(SCAN_STOP.replace(Some(stop)));
+        work()
+    }
+
+    pub(crate) fn scan_stop() -> Option<watch::Receiver<()>> {
+        SCAN_STOP.with_borrow(Clone::clone)
+    }
+
+    pub(crate) fn scan_stopped() -> bool {
+        SCAN_STOP.with_borrow(|stop| stop.as_ref().is_some_and(|rx| rx.has_changed().is_err()))
+    }
+
     pub(crate) fn with_current<T>(
         admission: Option<&Arc<Self>>,
         operation: impl FnOnce() -> T,

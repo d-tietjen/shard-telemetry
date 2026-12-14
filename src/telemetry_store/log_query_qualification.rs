@@ -10,6 +10,8 @@ use std::io::Read;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod parallel;
+
 fn now() -> u64 {
     u64::try_from(
         SystemTime::now()

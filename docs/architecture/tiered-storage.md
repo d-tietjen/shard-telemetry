@@ -294,22 +294,37 @@ its own checksum check before decoding.
 
 Bounded log scans select frames by offset, tenant and time before reading
 payloads. Counts can also discard frames with no matching index entries.
-For each pack the reader collects up to 512 selected frames in file order.
 The smallest of the encoded block limit, control object limit, cache read
-limit and active read reservation sets the window size. Up to a quarter of
-that space covers descriptors. Up to half (capped at 8 MiB) covers retained
-index entries, candidate row numbers and encoded data including copy space.
-The reader decodes one frame at a time. An isolated match reads only its
-frame. A frame that fits the individual limits but exceeds the window
-budget follows the same single-frame path.
+limit and active read reservation determines the working space. Up to a
+quarter covers descriptors. Up to half covers retained index entries,
+candidate row numbers and four times the encoded bytes for transfer,
+assembly and cache copies.
 
-Ranked projections use the same window and verify each candidate against
-the original message. A dense selection can scan from the first selected
-frame to the end of the last one, slicing the result in memory. This needs
-at least three gaps and at least one third of the bytes selected. Each gap
-is at most 64 KiB and the mean gap is at most 16 KiB. Skipped bytes consume
-the same buffer allowance as selected bytes. Tenant and time exclusions
-close the window. Other selections use the sparse range reader.
+With at least 16 MiB of working space, unlimited projections and indexed
+count and ranking scans consider up to 4,096 frames in file order and
+cap the second allowance at 40 MiB. Other windows use up to 512 frames
+and 8 MiB. A contiguous selection can become one request up to 8 MiB,
+including inside a timestamp interval. Each frame still passes its own
+checksum before decoding. Once every slice has expired, the S3 reader can
+reuse the allocation. Cache entries retain just their own bytes. Cached
+islands split the request into the missing extents.
+
+An isolated match reads only its frame. A frame that fits the individual
+limits but exceeds the window budget follows the same single-frame path.
+A ranked selection with at least three gaps can join them when at least a
+third of the bytes are selected. Counts require the larger window, at
+least 64 KiB of selected bytes and at least half the span selected. Each
+gap is at most 64 KiB and the mean gap is at most 16 KiB. Skipped bytes
+consume the same allowance as selected bytes. Tenant and time exclusions
+close a dense window. Other selections use the sparse range reader.
+
+Unordered projections without a row limit or residual filters first
+freeze every partition's published generation and high watermark.
+Independent workers can read and decode those snapshots concurrently.
+The consumer drains partitions in their original order. Each worker
+hands off a single bounded batch and waits for its storage to return.
+Closing the consumer interrupts outstanding S3 reads. The store releases
+the worker slots after all workers have stopped.
 
 Production should create at least two cache instances:
 

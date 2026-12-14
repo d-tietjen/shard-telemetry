@@ -2935,17 +2935,17 @@ fn log_scan_cursor_merges_direct_and_framed_offsets_and_refuses_corrupt_input() 
     query.start_offset = Some(LogicalOffset::new(2));
     query.end_offset = Some(LogicalOffset::new(7));
     let expected = stripe.query_checked(&query).expect("reference");
-    let stripe = std::rc::Rc::new(std::cell::RefCell::new(stripe));
+    let stripe = Arc::new(Mutex::new(stripe));
     let open = || {
         let stripe = stripe.clone();
         LogScan::open(partition(), shard, Some(work), move |request| {
-            stripe.borrow().scan_window(request)
+            stripe.lock().expect("stripe").scan_window(request)
         })
         .expect("snapshot")
     };
     let mut actual = Vec::new();
     open()
-        .visit(&query, true, true, &mut |item| {
+        .visit(&query, true, true, &mut Vec::new(), &mut |item| {
             actual.push(item);
             Ok(())
         })
@@ -2954,7 +2954,8 @@ fn log_scan_cursor_merges_direct_and_framed_offsets_and_refuses_corrupt_input() 
     assert_eq!(actual.len(), 5);
 
     stripe
-        .borrow_mut()
+        .lock()
+        .expect("stripe")
         .indexed_frame_partitions
         .get_mut(&partition())
         .expect("partition")
@@ -2962,7 +2963,9 @@ fn log_scan_cursor_merges_direct_and_framed_offsets_and_refuses_corrupt_input() 
         .frames[0]
         .compressed = Bytes::from_static(b"invalid");
     let error = open()
-        .visit(&query, true, true, &mut |_| panic!("unexpected data"))
+        .visit(&query, true, true, &mut Vec::new(), &mut |_| {
+            panic!("unexpected data")
+        })
         .expect_err("corrupt data");
     assert!(matches!(error, TelemetryError::CompressionFailed(_)));
 }

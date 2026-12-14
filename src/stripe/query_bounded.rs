@@ -442,6 +442,7 @@ impl LogStripe {
             &state.payload_cache,
             query,
             work,
+            &mut Vec::new(),
             |bounds, frame, _| {
                 if let Some(frame) = frame {
                     self.visit_bounded_log_frame(&row_query, bounds, &frame, typed, fields, emit)?;
