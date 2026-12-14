@@ -367,7 +367,8 @@ impl EmbeddedTelemetryRuntime {
             .map_err(|_| LokiApiError::internal("embedded telemetry ingestion gate poisoned"))?;
         LokiStore::flush(self.store.as_ref(), self.shutdown_flush_timeout)?;
         #[cfg(test)]
-        self.successful_drain_flushes.fetch_add(1, Ordering::Relaxed);
+        self.successful_drain_flushes
+            .fetch_add(1, Ordering::Relaxed);
         self.state
             .store(EmbeddedTelemetryState::Stopped as u8, Ordering::Release);
         Ok(())
