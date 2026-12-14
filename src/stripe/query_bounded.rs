@@ -9,7 +9,7 @@ use crate::tier_ingest::{DecodedTierIngestFrame, TierIngestIndexReader};
 use std::cmp::Ordering;
 
 mod payload;
-pub(super) use payload::{visit_cold_frames, visit_indexed_cold_frames};
+pub(super) use payload::{IndexedScan, visit_cold_frames, visit_indexed_cold_frames};
 
 pub(super) struct AdmittedLogGroup<'a> {
     tier: &'a TelemetryObjectTier<SharedTelemetryObjectStore>,

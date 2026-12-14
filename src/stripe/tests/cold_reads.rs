@@ -30,7 +30,9 @@ impl Fixture {
         let (mut writer, _) = fixture.open("writer");
         let mut checkpoint = DurableSinkCheckpoint::initial(partition());
         for i in 0..ROWS {
-            let message = format!("{} log {i}", if i == 25 { "isolated" } else { "ordinary" });
+            let kind = if i == 25 { "isolated" } else { "ordinary" };
+            let lane = if i % 2 == 0 { "blue" } else { "gold" };
+            let message = format!("{kind} log {i} {lane}");
             let pack = prepare_ingest_pack(&[OtlpLogEvent {
                 timestamp_unix_nanos: 100 + i,
                 message: message.into(),
@@ -149,6 +151,51 @@ fn cold_counts_prune_isolated_hits_and_batch_dense_candidates() {
     assert_eq!(dense.misses - single.misses, 2);
     assert!(single.source_bytes * 8 < dense.source_bytes);
     assert_eq!(count(interval(8, 56).with_term("ordinary")), 47);
+    assert_eq!(payload.stats().source_bytes, dense.source_bytes);
+}
+
+#[test]
+fn cold_ranked_scans_keep_isolated_hits_small_and_read_interleaved_hits_together() {
+    let fixture = Fixture::published();
+    let (stripe, payload) = fixture.open("ranked");
+    let stripe = std::rc::Rc::new(stripe);
+    let scan = |token: &str| {
+        let stripe = stripe.clone();
+        let mut query = interval(0, ROWS);
+        query.predicate = crate::LogPredicate::MessageToken {
+            value: Arc::from(token),
+            case_sensitivity: crate::CaseSensitivity::Insensitive,
+        };
+        let mut offsets = Vec::new();
+        LogScan::open(
+            partition(),
+            SHARD,
+            stripe.native_query_work,
+            move |request| stripe.scan_window(request),
+        )
+        .expect("open")
+        .visit_unordered(&query, true, true, &mut |_, _, _| true, &mut |hit| {
+            offsets.push(hit.record.record_ref.offset.get());
+            Ok(())
+        })
+        .expect("ranked scan");
+        offsets
+    };
+    assert!(scan("absent").is_empty());
+    assert_eq!(payload.stats().misses, 0);
+    assert_eq!(scan("isolated"), [25]);
+    let single = payload.stats();
+    assert_eq!(single.misses, 1);
+    let expected = (0..ROWS).step_by(2).collect::<Vec<_>>();
+    assert_eq!(scan("blue"), expected);
+    let dense = payload.stats();
+    assert!(single.source_bytes * 8 < dense.source_bytes);
+    assert_eq!(
+        dense.misses - single.misses,
+        2,
+        "one read per side of the cached frame"
+    );
+    assert_eq!(scan("blue"), expected);
     assert_eq!(payload.stats().source_bytes, dense.source_bytes);
 }
 

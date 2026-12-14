@@ -303,6 +303,14 @@ The reader decodes one frame at a time. An isolated match reads only its
 frame. A frame that fits the individual limits but exceeds the window
 budget follows the same single-frame path.
 
+Ranked projections use the same window and verify each candidate against
+the original message. A dense selection can scan from the first selected
+frame to the end of the last one, slicing the result in memory. This needs
+at least three gaps and at least one third of the bytes selected. Each gap
+is at most 64 KiB and the mean gap is at most 16 KiB. Skipped bytes consume
+the same buffer allowance as selected bytes. Tenant and time exclusions
+close the window. Other selections use the sparse range reader.
+
 Production should create at least two cache instances:
 
 | Cache | Suggested policy |

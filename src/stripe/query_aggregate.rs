@@ -1391,6 +1391,7 @@ impl LogStripe {
             &state.payload_cache,
             query,
             work,
+            super::query_bounded::IndexedScan::Count,
             |append, frame, candidates| {
                 let cached = self.cached_indexed_frame(&frame)?;
                 let metadata = typed
