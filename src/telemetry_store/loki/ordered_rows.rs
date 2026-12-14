@@ -49,6 +49,18 @@ impl OrderedLogRows {
         self.offer_with(position, || Ok(Some(row)))
     }
 
+    /// Only accepted rows set the cutoff. Once full, the heap's worst
+    /// position can only improve, even with deletes and residual filters.
+    pub(super) fn ranked_cutoff(&self) -> Option<RelevanceKey> {
+        if self.rows.len() == self.limit
+            && let SortPosition::Ranked(Reverse(key)) = self.rows.peek()?.position
+        {
+            Some(key)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn offer_ranked(
         &mut self,
         matched: LogMatch,

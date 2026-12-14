@@ -884,6 +884,24 @@ impl LokiStore for DurableTelemetryStore {
             };
             let mut top = OrderedLogRows::ranked(limit, first.batch_limits());
             let mut frequencies = Vec::new();
+            // Check the last accepted cutoff before expanding typed columns.
+            // A chunk may see a stale cutoff, so offer_ranked still makes the
+            // final decision. Both callbacks run on this scan's thread.
+            let cutoff = std::cell::Cell::new(None::<RelevanceKey>);
+            let mut probe_frequencies = Vec::new();
+            let mut competitive = |message: &str, timestamp: u64, offset: u64| {
+                let (Some(worst), Ok(timestamp_unix_nanos)) =
+                    (cutoff.get(), i64::try_from(timestamp))
+                else {
+                    return true;
+                };
+                let score = relevance_scorer.score_with_scratch(message, &mut probe_frequencies);
+                RelevanceKey {
+                    score,
+                    timestamp_unix_nanos,
+                    offset,
+                } > worst
+            };
             let project = |matched: LogMatch| -> Result<Option<AnalyticsRow>, LokiApiError> {
                 if !needs_post_filter {
                     return crate::analytics::projected_log_row(
@@ -910,13 +928,16 @@ impl LokiStore for DurableTelemetryStore {
                     query,
                     include_typed_metadata,
                     include_fields || !delete_filter.is_empty(),
+                    &mut competitive,
                     &mut |matched| {
                         let score = relevance_scorer
                             .score_with_scratch(&matched.record.message, &mut frequencies);
                         top.offer_ranked(matched, score, project).map_err(|e| {
                             failure = Some(e);
                             crate::TelemetryError::InvalidQuery("ranked scan stopped".into())
-                        })
+                        })?;
+                        cutoff.set(top.ranked_cutoff());
+                        Ok(())
                     },
                 );
                 if let Some(error) = failure {

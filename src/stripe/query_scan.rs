@@ -122,6 +122,9 @@ impl LogStripe {
 }
 
 type Pull = dyn Fn(ScanRequest) -> TelemetryResult<ScanWindow>;
+/// Returns false only if the message, timestamp and absolute offset already
+/// rule out a winner. Remaining candidates still undergo the full row checks.
+type Competitive<'a> = &'a mut dyn FnMut(&str, u64, u64) -> bool;
 
 pub(crate) struct LogScan {
     window: ScanWindow,
@@ -181,7 +184,7 @@ impl LogScan {
         fields: bool,
         emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
-        self.visit_inner(query, typed, fields, true, emit)
+        self.visit_inner(query, typed, fields, None, emit)
     }
 
     /// Ranking compares durable positions explicitly and consumes matches
@@ -191,9 +194,10 @@ impl LogScan {
         query: &LogQuery,
         typed: bool,
         fields: bool,
+        competitive: Competitive<'_>,
         emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
-        self.visit_inner(query, typed, fields, false, emit)
+        self.visit_inner(query, typed, fields, Some(competitive), emit)
     }
 
     fn visit_inner(
@@ -201,7 +205,7 @@ impl LogScan {
         query: &LogQuery,
         typed: bool,
         fields: bool,
-        ordered: bool,
+        competitive: Option<Competitive<'_>>,
         emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         debug_assert_eq!(query.topic_partition, self.partition);
@@ -219,7 +223,15 @@ impl LogScan {
         row_query
             .exact_fields
             .retain(|f| f.key.as_ref() != "resource.loki.tenant");
-        let mut decoder = Decoder::new(self.shard, self.work, &row_query, typed, fields, ordered);
+        let ordered = competitive.is_none();
+        let mut decoder = Decoder::new(
+            self.shard,
+            self.work,
+            &row_query,
+            typed,
+            fields,
+            competitive,
+        );
         let mut offer = |matched: LogMatch| {
             if ordered {
                 raw.through(matched.record.record_ref.offset.get(), emit)?;
@@ -366,13 +378,13 @@ fn capacity() -> TelemetryError {
     TelemetryError::InvalidQuery("native query capacity exceeded for log scan window".into())
 }
 
-struct Decoder<'a> {
+struct Decoder<'a, 'c> {
     shard: ShardId,
     work: NativeQueryWorkLimits,
     query: &'a LogQuery,
     typed: bool,
     fields: bool,
-    ordered: bool,
+    competitive: Option<Competitive<'c>>,
     indexed: bool,
     deadline: Option<std::time::Instant>,
     structural: Vec<u8>,
@@ -381,18 +393,18 @@ struct Decoder<'a> {
     budget: LogQueryWorkBudget,
 }
 
-impl<'a> Decoder<'a> {
+impl<'a, 'c> Decoder<'a, 'c> {
     fn new(
         shard: ShardId,
         work: NativeQueryWorkLimits,
         query: &'a LogQuery,
         typed: bool,
         fields: bool,
-        ordered: bool,
+        competitive: Option<Competitive<'c>>,
     ) -> Self {
         // Only a supported token shape may exclude entire payloads. Use the
         // original query here, before pinning a scan window's offset bounds.
-        let indexed = !ordered
+        let indexed = competitive.is_some()
             && (query
                 .exact_message_token_conjunction()
                 .is_some_and(|tokens| !tokens.is_empty())
@@ -404,7 +416,7 @@ impl<'a> Decoder<'a> {
             work,
             query,
             typed,
-            ordered,
+            competitive,
             fields: fields
                 || typed
                 || !query.exact_fields.is_empty()
@@ -493,8 +505,8 @@ impl<'a> Decoder<'a> {
                 "invalid scan frame positions",
             ));
         }
-        let reorder =
-            self.ordered && (frame.record_count() != append.record_count || !offsets.is_sorted());
+        let reorder = self.competitive.is_none()
+            && (frame.record_count() != append.record_count || !offsets.is_sorted());
         let n = if let Some(indices) = &mut ordinals {
             normalize_structural_candidate_ordinals(indices);
             if indices.last().is_some_and(|&i| i as usize >= offsets.len()) {
@@ -530,8 +542,11 @@ impl<'a> Decoder<'a> {
             }
             // Rank only exact matches. Filter on messages first and compact
             // both vectors in place before materializing the typed fields.
-            let mut verified = !self.ordered && self.query.exact_fields.is_empty();
-            let messages = if verified {
+            let mut verified = false;
+            let messages = if let Some(competitive) = &mut self.competitive
+                && self.query.exact_fields.is_empty()
+            {
+                verified = true;
                 let mut messages = decode_structural_messages_with_embedded_index_and_templates(
                     structural,
                     &self.selected,
@@ -548,6 +563,14 @@ impl<'a> Decoder<'a> {
                             true
                         }
                     };
+                    // Preserve the normal error path for invalid positions.
+                    let ordinal = self.selected[input] as usize;
+                    let keep = keep
+                        && append
+                            .first_offset
+                            .get()
+                            .checked_add(offsets[ordinal].get())
+                            .is_none_or(|offset| competitive(message, timestamps[ordinal], offset));
                     if keep {
                         self.selected[output] = self.selected[input];
                         output += 1;

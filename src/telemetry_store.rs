@@ -1058,6 +1058,7 @@ fn relevance_message_predicate_only(predicate: &LogPredicate) -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
 struct RelevanceKey {
     score: f64,
     timestamp_unix_nanos: i64,

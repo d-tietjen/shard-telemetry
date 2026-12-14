@@ -134,6 +134,47 @@ fn projected_winners_stay_bounded_as_the_match_count_grows() {
 }
 
 #[test]
+fn ranked_cutoff_uses_score_then_time_then_absolute_offset_across_appends() {
+    let path = directory("cutoff");
+    let store = open(&path, 2, 64 * 1024);
+    let req = request(2);
+    append(
+        &store,
+        0,
+        &[event(50, "charge", "old"), event(50, "charge", "older")],
+    );
+    // The later append starts at a nonzero offset. Its first record wins a
+    // tie even though its ordinal within the new frame is zero.
+    append(
+        &store,
+        0,
+        &[
+            event(50, "charge", "tie"),
+            event(49, "charge", "below"),
+            event(1, "charge charge charge", "best"),
+            event(60, "refund", "unrelated"),
+        ],
+    );
+    for published in [false, true] {
+        if published {
+            store.flush(Duration::from_secs(30)).expect("publish");
+        }
+        let rows = scan(&store, &req);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].timestamp_unix_nanos, rows[0].offset), (1, 4));
+        assert_eq!((rows[1].timestamp_unix_nanos, rows[1].offset), (50, 2));
+        assert!(
+            rows[1]
+                .resource_attributes_json
+                .as_deref()
+                .is_some_and(|s| s.contains("tie"))
+        );
+    }
+    drop(store);
+    fs::remove_dir_all(path).expect("cleanup");
+}
+
+#[test]
 fn projected_ranking_requires_a_limit_and_enforces_the_retained_row_ceiling() {
     use axum::response::IntoResponse;
 
