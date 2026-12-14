@@ -128,7 +128,7 @@ compares typed attributes and checks the displayed message against its
 typed body. A missing stream terminator, wrong schema or mismatched digest
 fails the command. Inspect the exit code as well as the JSON result.
 
-Only one time window is requested at a time. The first and last have open
+By default the client requests one time window at a time. The first and last have open
 outer bounds to detect extra rows. Both worker counts default to one.
 Additional workers parallelize hashing and decoding on the client. The
 default PyArrow read limit is 16 MiB. The 100M slice includes a request for
@@ -136,8 +136,24 @@ default PyArrow read limit is 16 MiB. The 100M slice includes a request for
 to select 16, 32 or 64 MiB within the client budget. Larger bodies fill
 one contiguous buffer in chunks of at most 16 MiB. A request over the
 selected limit fails before allocation. The JSON report includes the
-limit and largest request in bytes. The verifier queues up to one serialized
+limit and largest request in bytes. The default mode queues up to one serialized
 batch of at most 8 MiB per worker and decodes larger batches inline.
+
+On a settled snapshot, add `--parallel-windows` to let each Arrow worker
+fetch and verify one independent time window. For example, use
+`--arrow-workers 2 --parallel-windows` to overlap two scans. Each process
+parses its own stream and returns only the digest, counts, timestamp bounds
+and largest read. The verifier checks each window against its own bounds
+even if responses finish out of order. With one worker the scan stays serial.
+
+The read limit applies to each active stream. Budget for simultaneous reads
+and decoded rows on the client and concurrent scans on the server. Reduce
+the worker count if either side is tight on memory. Use the same immutable
+snapshot, window width, worker budget and cold-start conditions when
+comparing modes. The report records the maximum simultaneous windows
+configured in `arrow_window_limit`. On POSIX, `arrow_client_cpu_seconds`
+includes CPU time used by the client and its workers during Arrow
+verification. Elapsed time includes the server, transfer and verification.
 Allow additional client memory for Python objects, Arrow and Parquet buffers.
 The server cap excludes those processes. For the first 100,000 rows, use `--expected-rows 100000`
 and `--window-ns 20000000` to exercise ten windows.

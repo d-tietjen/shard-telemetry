@@ -18,7 +18,9 @@ and protocol interfaces when called out in release notes.
 
 - Verify SearchBench Parquet input against streamed, typed log rows from a
   separate reader. Support bounded reads for large Arrow batches and report
-  the maximum read size. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+  the maximum read size. Allow opt-in parallel verification of independent
+  time windows and report verifier CPU on POSIX.
+  ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
 
 ### Fixed
 
