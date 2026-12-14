@@ -17,6 +17,8 @@ use shard_stream_protocol::{FetchMode, FetchRequest};
 use super::*;
 use crate::ingest_pack::{decode_ingest_pack, validate_ingest_pack};
 
+mod ranked;
+
 #[test]
 fn append_submission_pool_preserves_grouping_concurrency() {
     assert_eq!(

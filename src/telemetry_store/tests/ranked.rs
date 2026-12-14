@@ -1,0 +1,244 @@
+use super::*;
+use crate::AnalyticsColumn;
+
+fn open(path: &Path, max_records: usize, max_bytes: usize) -> DurableTelemetryStore {
+    let mut config =
+        crate::EmbeddedTelemetryConfig::bounded_local(path, Duration::from_secs(60)).store;
+    config.retention = None;
+    config.shard_count = 2;
+    config.tenant_partitions = 2;
+    config.append_linger = Duration::ZERO;
+    let mut work = crate::NativeQueryWorkLimits::for_ram_budget(256 << 20, 2);
+    work.max_winner_records = max_records;
+    work.max_winner_bytes = max_bytes;
+    DurableTelemetryStore::open_with_local_limits(
+        config,
+        DurableTelemetryLimits {
+            native_query_work: Some(work),
+            ..DurableTelemetryLimits::default()
+        },
+    )
+    .expect("open bounded store")
+}
+
+fn directory(case: &str) -> std::path::PathBuf {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "shard-telemetry-ranked-{case}-{}-{nonce}",
+        std::process::id()
+    ))
+}
+
+fn append(store: &DurableTelemetryStore, partition: u32, events: &[crate::OtlpLogEvent]) {
+    let topic_partition = TopicPartition::new(LOKI_TOPIC_ID, LogicalPartitionId::new(partition));
+    let batch = crate::NativeTelemetryBatch {
+        partitions: vec![crate::NativePartitionAppend {
+            topic_partition,
+            envelope: crate::prepare_log_envelope("tenant-a", events).expect("envelope"),
+            transient_context: None,
+        }],
+    };
+    store.append_telemetry_batch(&batch, true).expect("append");
+}
+
+fn event(ts: u64, message: &str, service: &str) -> crate::OtlpLogEvent {
+    crate::OtlpLogEvent {
+        timestamp_unix_nanos: ts,
+        message: Arc::from(message),
+        body: Some(crate::TelemetryValue::String(Arc::from(message))),
+        fields: Arc::new(vec![crate::MetadataField::new(
+            "resource.service.name",
+            service,
+        )]),
+        resource: Arc::new(crate::ResourceContext {
+            attributes: Arc::new(vec![crate::TelemetryAttribute::new(
+                "service.name",
+                crate::TelemetryValue::String(Arc::from(service)),
+            )]),
+            ..crate::ResourceContext::default()
+        }),
+        ..crate::OtlpLogEvent::default()
+    }
+}
+
+fn request(k: usize) -> AnalyticsScanRequest {
+    let mut req = AnalyticsScanRequest::new("tenant-a");
+    req.case_insensitive_message_tokens
+        .push(Arc::from("charge"));
+    req.order = Some(AnalyticsScanOrder::RelevanceDescending);
+    req.limit = Some(k);
+    req.columns = vec![
+        AnalyticsColumn::Timestamp,
+        AnalyticsColumn::Message,
+        AnalyticsColumn::ResourceAttributesJson,
+        AnalyticsColumn::Score,
+    ];
+    req
+}
+
+fn scan(store: &DurableTelemetryStore, req: &AnalyticsScanRequest) -> Vec<AnalyticsRow> {
+    let mut rows = Vec::new();
+    store
+        .scan_analytics(req, &mut |batch| {
+            rows.extend_from_slice(batch);
+            Ok(())
+        })
+        .expect("only the ranked winners need to fit");
+    rows
+}
+
+#[test]
+fn projected_winners_stay_bounded_as_the_match_count_grows() {
+    let path = directory("count");
+    let store = open(&path, 3, 64 * 1024);
+    let req = request(3);
+    append(
+        &store,
+        0,
+        &[event(10, "charge", "api"), event(10, "charge", "web")],
+    );
+    append(&store, 1, &[event(5, "charge charge charge", "checkout")]);
+    let expected = scan(&store, &req);
+    assert_eq!(expected.len(), 3);
+    assert_eq!(expected[0].timestamp_unix_nanos, 5);
+    assert_eq!(expected[1].offset, 1);
+    assert_eq!(expected[2].offset, 0);
+    assert!(
+        expected[0]
+            .resource_attributes_json
+            .as_deref()
+            .is_some_and(|s| s.contains("checkout"))
+    );
+    for n in [32, 256] {
+        let more: Vec<_> = (0..n)
+            .map(|_| event(2, "charge accepted", "extra"))
+            .collect();
+        append(&store, 0, &more);
+        assert_eq!(scan(&store, &req), expected);
+    }
+    append(&store, 1, &[event(11, "charge", "last")]);
+    let rows = scan(&store, &req);
+    assert_eq!(rows[0], expected[0]);
+    assert_eq!(rows[1].timestamp_unix_nanos, 11);
+    assert_eq!(rows[2], expected[1]);
+    drop(store);
+    fs::remove_dir_all(path).expect("cleanup");
+}
+
+#[test]
+fn projected_winners_apply_residual_filters_before_the_cutoff() {
+    let path = directory("residual");
+    let store = open(&path, 2, 64 * 1024);
+    append(
+        &store,
+        0,
+        &[
+            event(1, "charge accepted", "checkout"),
+            event(2, "charge", "checkout"),
+            event(3, "charge charge charge", "other"),
+            event(4, "charge charge", "other"),
+        ],
+    );
+    let mut req = request(1);
+    req.resource_attributes
+        .push(crate::MetadataField::new("service.name", "checkout"));
+    let result = scan(&store, &req);
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].timestamp_unix_nanos, 2);
+    drop(store);
+    fs::remove_dir_all(path).expect("cleanup");
+}
+
+#[test]
+fn projected_winners_score_the_message_even_if_it_is_not_returned() {
+    let path = directory("score");
+    let store = open(&path, 10, 64 * 1024);
+    append(
+        &store,
+        0,
+        &[
+            event(1, "charge charge charge", "old"),
+            event(8, "charge accepted", "new"),
+        ],
+    );
+    let mut req = request(1);
+    let expected = scan(&store, &req);
+    req.columns.retain(|c| *c != AnalyticsColumn::Message);
+    let rows = scan(&store, &req);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].timestamp_unix_nanos, 1);
+    assert_eq!(rows[0].score, expected[0].score);
+    assert!(rows[0].message.is_none());
+    drop(store);
+    fs::remove_dir_all(path).expect("cleanup");
+}
+
+#[test]
+fn ranked_projection_counts_only_retained_bytes_and_never_emits_a_partial_result() {
+    use axum::response::IntoResponse;
+
+    let path = directory("bytes");
+    let store = open(&path, 10, 8 * 1024);
+    let huge = "x".repeat(12 * 1024);
+    append(&store, 0, &[event(1, "charge", "first")]);
+    append(&store, 0, &[event(2, "charge accepted", &huge)]);
+    let req = request(1);
+    assert_eq!(scan(&store, &req)[0].timestamp_unix_nanos, 1);
+
+    // A genuine winner cannot be admitted, even when K itself is small.
+    append(&store, 0, &[event(3, "charge charge charge", &huge)]);
+    let error = store
+        .scan_analytics(&req, &mut |_| panic!("partial result"))
+        .expect_err("winning projection exceeds byte allowance");
+    assert_eq!(
+        error.into_response().status(),
+        axum::http::StatusCode::TOO_MANY_REQUESTS
+    );
+
+    // The same query still fits if the large output column is omitted.
+    let mut narrow = req;
+    narrow.columns = vec![AnalyticsColumn::Offset, AnalyticsColumn::Score];
+    assert_eq!(scan(&store, &narrow)[0].timestamp_unix_nanos, 3);
+    drop(store);
+    fs::remove_dir_all(path).expect("cleanup");
+}
+
+#[test]
+fn ranked_projection_excludes_logical_deletes_before_selecting_winners() {
+    let path = directory("deleted");
+    let store = open(&path, 10, 64 * 1024);
+    store
+        .push(
+            "tenant-a",
+            ["charge accepted", "charge charge charge"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, line)| LokiEntry {
+                    timestamp_unix_nanos: 100 + i as i64,
+                    labels: BTreeMap::from([("app".to_owned(), "api".to_owned())]),
+                    line: line.to_owned(),
+                    structured_metadata: BTreeMap::new(),
+                })
+                .collect(),
+        )
+        .expect("push");
+    let req = request(1);
+    assert_eq!(scan(&store, &req)[0].timestamp_unix_nanos, 101);
+    store
+        .create_delete(
+            "tenant-a",
+            1,
+            200,
+            r#"{app="api"} |= "charge charge""#.to_owned(),
+            1000,
+        )
+        .expect("logical delete");
+    let rows = scan(&store, &req);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].timestamp_unix_nanos, 100);
+    drop(store);
+    fs::remove_dir_all(path).expect("cleanup");
+}

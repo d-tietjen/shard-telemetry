@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.9.5] - Unreleased
+
+### Fixed
+
+- Ranked log searches with projected fields keep only the requested winners.
+  Matching more rows than the result allowance permits no longer prevents a
+  small result from fitting. Scores use the original message even when the
+  query omits the message column.
+
 ## [0.9.4] - Unreleased
 
 ### Fixed

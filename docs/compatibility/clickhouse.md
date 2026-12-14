@@ -56,6 +56,14 @@ When the server has a RAM budget, timestamp-ordered log scans that apply
 residual filters or logical deletes fail if their retained result exceeds the
 query's memory allowance.
 
+For relevance-ordered log scans with projected attributes, the reader scores
+the original message even if the output omits it. It checks filters and logical
+deletes before retaining a candidate. The reader keeps at most the requested
+number of results across partitions and charges their projected fields against
+the configured query limits. If the winners exceed the allowance the scan
+fails before emitting a result batch. A large number of matching records can
+still increase scan time.
+
 ## Stock ClickHouse tables
 
 The production relation uses ClickHouse's built-in `URL` engine:

@@ -179,6 +179,29 @@ impl LogScan {
         fields: bool,
         emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
+        self.visit_inner(query, typed, fields, true, emit)
+    }
+
+    /// Ranking compares durable positions explicitly and consumes matches
+    /// immediately. Skip the per-append reorder buffer even for mixed cohorts.
+    pub(crate) fn visit_unordered(
+        self,
+        query: &LogQuery,
+        typed: bool,
+        fields: bool,
+        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
+        self.visit_inner(query, typed, fields, false, emit)
+    }
+
+    fn visit_inner(
+        self,
+        query: &LogQuery,
+        typed: bool,
+        fields: bool,
+        ordered: bool,
+        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
+    ) -> TelemetryResult<()> {
         debug_assert_eq!(query.topic_partition, self.partition);
         if query.has_invalid_range() {
             return Ok(());
@@ -194,9 +217,11 @@ impl LogScan {
         row_query
             .exact_fields
             .retain(|f| f.key.as_ref() != "resource.loki.tenant");
-        let mut decoder = Decoder::new(self.shard, self.work, &row_query, typed, fields);
+        let mut decoder = Decoder::new(self.shard, self.work, &row_query, typed, fields, ordered);
         let mut offer = |matched: LogMatch| {
-            raw.through(matched.record.record_ref.offset.get(), emit)?;
+            if ordered {
+                raw.through(matched.record.record_ref.offset.get(), emit)?;
+            }
             emit(matched)
         };
         if let Some(end) = self.window.frame_end {
@@ -332,6 +357,7 @@ struct Decoder<'a> {
     query: &'a LogQuery,
     typed: bool,
     fields: bool,
+    ordered: bool,
     deadline: Option<std::time::Instant>,
     structural: Vec<u8>,
     selected: Vec<u32>,
@@ -347,12 +373,14 @@ impl<'a> Decoder<'a> {
         query: &'a LogQuery,
         typed: bool,
         fields: bool,
+        ordered: bool,
     ) -> Self {
         Self {
             shard,
             work,
             query,
             typed,
+            ordered,
             fields: fields
                 || typed
                 || !query.exact_fields.is_empty()
@@ -426,7 +454,8 @@ impl<'a> Decoder<'a> {
                 "invalid scan frame positions",
             ));
         }
-        let reorder = frame.record_count() != append.record_count || !offsets.is_sorted();
+        let reorder =
+            self.ordered && (frame.record_count() != append.record_count || !offsets.is_sorted());
         let templates = decode_structural_templates(structural)?;
         let tables = self
             .fields

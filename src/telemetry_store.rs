@@ -1058,11 +1058,10 @@ fn relevance_message_predicate_only(predicate: &LogPredicate) -> bool {
     }
 }
 
-struct RelevanceHeapItem {
+struct RelevanceKey {
     score: f64,
     timestamp_unix_nanos: i64,
     offset: u64,
-    row: AnalyticsRow,
 }
 
 struct MessageRelevanceHeapItem {
@@ -1073,7 +1072,7 @@ struct MessageRelevanceHeapItem {
     message: Arc<str>,
 }
 
-impl PartialEq for RelevanceHeapItem {
+impl PartialEq for RelevanceKey {
     fn eq(&self, other: &Self) -> bool {
         self.score.total_cmp(&other.score) == CmpOrdering::Equal
             && self.timestamp_unix_nanos == other.timestamp_unix_nanos
@@ -1081,15 +1080,15 @@ impl PartialEq for RelevanceHeapItem {
     }
 }
 
-impl Eq for RelevanceHeapItem {}
+impl Eq for RelevanceKey {}
 
-impl PartialOrd for RelevanceHeapItem {
+impl PartialOrd for RelevanceKey {
     fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for RelevanceHeapItem {
+impl Ord for RelevanceKey {
     fn cmp(&self, other: &Self) -> CmpOrdering {
         self.score
             .total_cmp(&other.score)

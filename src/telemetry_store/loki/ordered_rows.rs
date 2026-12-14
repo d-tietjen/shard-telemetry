@@ -2,15 +2,17 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::mem::size_of;
 
+use super::RelevanceKey;
 use crate::analytics::DEFAULT_SCAN_BATCH_ROWS;
 use crate::production::ReadAdmission;
-use crate::{AnalyticsRow, LokiApiError};
+use crate::{AnalyticsRow, LogMatch, LokiApiError};
 
 /// Keeps only the requested ordered winners while scanning sparse or deleted log rows.
 pub(super) struct OrderedLogRows {
     rows: BinaryHeap<OrderedRow>,
     limit: usize,
     newest_first: bool,
+    max_records: usize,
     max_bytes: Option<usize>,
     retained_bytes: usize,
 }
@@ -21,10 +23,20 @@ impl OrderedLogRows {
             rows: BinaryHeap::new(),
             limit,
             newest_first,
+            max_records: usize::MAX,
             // Leave the rest of the read reservation for owner scans and response encoding.
             max_bytes: ReadAdmission::current().map(|read| read.reserved_bytes() / 4),
             retained_bytes: 0,
         }
+    }
+
+    pub(super) fn ranked(limit: usize, (records, bytes): (usize, usize)) -> Self {
+        let mut result = Self::new(false, limit);
+        result.max_records = records;
+        if bytes != usize::MAX {
+            result.max_bytes = Some(result.max_bytes.unwrap_or(usize::MAX).min(bytes));
+        }
+        result
     }
 
     pub(super) fn offer(&mut self, row: AnalyticsRow) -> Result<(), LokiApiError> {
@@ -34,6 +46,37 @@ impl OrderedLogRows {
         } else {
             SortPosition::OldestFirst(position)
         };
+        self.offer_with(position, || Ok(Some(row)))
+    }
+
+    pub(super) fn offer_ranked(
+        &mut self,
+        matched: LogMatch,
+        score: f64,
+        project: impl FnOnce(LogMatch) -> Result<Option<AnalyticsRow>, LokiApiError>,
+    ) -> Result<(), LokiApiError> {
+        let key = RelevanceKey {
+            score,
+            timestamp_unix_nanos: i64::try_from(matched.record.timestamp_unix_nanos)
+                .map_err(|_| LokiApiError::internal("timestamp exceeds ClickHouse i64 range"))?,
+            offset: matched.record.record_ref.offset.get(),
+        };
+        self.offer_with(SortPosition::Ranked(Reverse(key)), || {
+            let Some(mut row) = project(matched)? else {
+                return Ok(None);
+            };
+            row.score = Some(score);
+            Ok(Some(row))
+        })
+    }
+
+    // Defer projection until a candidate could win. Rejected rows, including
+    // logical deletes, never evict a winner or consume its byte allowance.
+    fn offer_with(
+        &mut self,
+        position: SortPosition,
+        project: impl FnOnce() -> Result<Option<AnalyticsRow>, LokiApiError>,
+    ) -> Result<(), LokiApiError> {
         let full = self.rows.len() == self.limit;
         let replaced_bytes = if full {
             let Some(worst) = self.rows.peek().filter(|worst| position < worst.position) else {
@@ -43,6 +86,10 @@ impl OrderedLogRows {
         } else {
             0
         };
+        let Some(row) = project()? else { return Ok(()) };
+        if !full && self.rows.len() >= self.max_records {
+            return Err(capacity_error());
+        }
         let bytes = self.max_bytes.map_or(0, |_| ordered_log_row_bytes(&row));
         let retained = self
             .retained_bytes
@@ -97,6 +144,7 @@ type LogPosition = (i64, u32, u64);
 enum SortPosition {
     OldestFirst(LogPosition),
     NewestFirst(Reverse<LogPosition>),
+    Ranked(Reverse<RelevanceKey>),
 }
 
 struct OrderedRow {
