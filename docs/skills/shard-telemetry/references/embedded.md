@@ -1,4 +1,4 @@
-# Embedded Rust with ShardTelemetry 0.9.2
+# Embedded Rust with ShardTelemetry 0.9.3
 
 The [example](embedded-example.rs) writes a log, an integer gauge and a span
 to a new local directory. It closes the writer, reopens the same directory
@@ -25,16 +25,16 @@ The two directories contain disposable example data.
 
 ## Embed in a separate application
 
-Check [crates.io](https://crates.io/crates/shard-telemetry) for the exact
-version first. Until 0.9.2 is published, use the source commands above.
+Check [crates.io](https://crates.io/crates/shard-telemetry) for version
+0.9.3 first. If unavailable, use the source commands above.
 The [standalone Cargo manifest](embedded-Cargo.toml.example) pins
-`shard-telemetry = "=0.9.2"` with default features disabled. The example
+`shard-telemetry = "=0.9.3"` with default features disabled. The example
 uses `shard-stream-core = "=0.4.2"` for placement types. Keep both on the
 same dependency source. A Git checkout and a registry build can supply
 different Rust types even when their versions match.
 
-Once that version is available, run these commands from the directory
-containing this guide with Rust 1.93.0 or later.
+Run these commands from the directory containing this guide with Rust
+1.93.0 or later.
 
 ```sh
 scratch=$(mktemp -d)

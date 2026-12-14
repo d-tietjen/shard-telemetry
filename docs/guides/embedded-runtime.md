@@ -103,6 +103,12 @@ allocated directory bytes, rollup bytes and series, WAL payload bytes, index
 backlog, retention failures, quota headroom, and the last successful
 maintenance time.
 
+Stop producers and the maintenance worker before calling `embedded.drain()`.
+It waits for admitted writes and flushes the store. After a successful drain,
+the runtime stays in `Stopped`. Concurrent and later calls return successfully
+without another flush. If the flush fails, the runtime stays in `Draining`
+and refuses new writes. Resolve the error and call `drain()` again.
+
 ### Snapshot sizing
 
 Keep the exporter on a background thread. Applications still update their

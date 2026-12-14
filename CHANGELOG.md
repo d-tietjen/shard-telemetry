@@ -4,7 +4,7 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
-## [0.9.2] - Unreleased
+## [0.9.3] - 2026-12-14
 
 ### Changed
 
@@ -22,6 +22,14 @@ manifests. Keep a verified copy of the writer directory and its matching
 archive. Review the [recovery and rollback steps](docs/guides/embedded-runtime.md#resuming-an-archived-writer)
 and the intervening API and storage changes below. An append acknowledges
 local storage. Confirm a successful drain before retiring writer state.
+
+## [0.9.2] - Unreleased
+
+### Fixed
+
+- Repeated and concurrent calls to `EmbeddedTelemetryRuntime::drain()` now
+  keep a successfully stopped runtime in `Stopped` without flushing again.
+  A failed flush can still be retried with ingestion closed.
 
 ## [0.9.1] - Unreleased
 
