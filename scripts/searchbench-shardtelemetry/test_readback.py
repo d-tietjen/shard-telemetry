@@ -1,14 +1,12 @@
 """Regression tests for independent SearchBench Parquet and Arrow verification."""
 
-from concurrent.futures import Future, ThreadPoolExecutor
 import io
 import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -115,52 +113,47 @@ class ReadbackTest(unittest.TestCase):
         verify.merge_window(total, subset, {"start_ns": 120})
         self.assertEqual(total.rows, 4)
 
-    def test_parallel_windows_overlap_without_passing_batches_between_workers(self):
-        first, last = Event(), Event()
-        total = verify.MultisetDigest()
-        expected = verify.MultisetDigest()
-        for stamp in (100, 120, 120):
-            expected.add((stamp,))
+    def test_worker_pool_finishes_one_http_window_before_opening_the_next(self):
+        replies = [Response(ipc([arrow_row(row)])) for row in expected_rows()]
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "part_000.parquet"
+            pq.write_table(corpus(), path)
+            argv = ["verify_readback.py", str(path), "--expected-rows", "2",
+                    "--arrow-workers", "2", "--window-ns", "1000000000"]
+            with (
+                patch.dict(os.environ, ST_TOKEN="fixture"),
+                patch("sys.argv", argv),
+                patch("sys.stdout", new_callable=io.StringIO) as output,
+                patch.object(verify.http.client, "HTTPConnection") as connection,
+            ):
+                def check_previous_closed(*args, **kwargs):
+                    if connection.call_count > 1:
+                        self.assertTrue(replies[0].closed)
 
-        def stream(window, observed, idle_timeout, *, read_limit):
-            self.assertEqual((idle_timeout, read_limit), (7, 32 << 20))
-            if "start_ns" not in window:
-                first.set()
-                self.assertTrue(last.wait(5))
-                observed.add((100,))
-            elif "end_ns" not in window:
-                last.set()
-                observed.add((120,))
-                observed.add((120,))
-                return 123
-            else:
-                self.assertTrue(first.wait(5))  # The middle interval is empty.
-            return 42
+                connection.return_value.request.side_effect = check_previous_closed
+                connection.return_value.getresponse.side_effect = replies
+                verify.main()
+                self.assertEqual(connection.call_count, 2)
+                self.assertTrue(all(response.closed for response in replies))
+                report = json.loads(output.getvalue())
+        self.assertTrue(report["match"])
+        self.assertEqual(report["arrow_streams"], 2)
+        if os.name == "posix":
+            self.assertGreaterEqual(report["arrow_client_cpu_seconds"], 0)
+        else:
+            self.assertIsNone(report["arrow_client_cpu_seconds"])
 
-        with patch.object(verify, "scan_arrow", stream), ThreadPoolExecutor(max_workers=2) as pool:
-            counts = verify.scan_parallel_windows(verify.windows(expected, 10), total, pool, 2, 7, 32 << 20)
-        self.assertEqual(counts, (3, 123))
-        self.assertEqual(total.result(), expected.result())
-
-    def test_parallel_failure_stops_submission_and_cancels_pending_work(self):
-        for crossed in (True, False):
-            pending, failed = Future(), Future()
-            current = verify.MultisetDigest()
-            current.add((5,))
-            if crossed:
-                failed.set_result((current, 42))
-            else:
-                failed.set_exception(ValueError("truncated stream"))
-            pool = Mock()
-            pool.submit.side_effect = [pending, failed]
-            total = verify.MultisetDigest()
-            queries = iter([{"end_ns": 10}, {"start_ns": 10, "end_ns": 20}, {"start_ns": 20}])
-            with self.assertRaisesRegex(ValueError, "outside" if crossed else "truncated"):
-                verify.scan_parallel_windows(queries, total, pool, 2, 1, 16 << 20)
-            self.assertEqual(pool.submit.call_count, 2)
-            self.assertEqual(next(queries), {"start_ns": 20})
-            self.assertTrue(pending.cancelled())
-            self.assertEqual(total.rows, 0)
+    def test_read_capacity_refusal_fails_without_retry_or_credited_rows(self):
+        result = verify.MultisetDigest()
+        reply = Response()
+        reply.status = 429
+        with patch.dict(os.environ, ST_TOKEN="fixture"), patch.object(verify.http.client, "HTTPConnection") as conn:
+            conn.return_value.getresponse.return_value = reply
+            with self.assertRaisesRegex(RuntimeError, "HTTP 429"):
+                verify.scan_arrow({}, result, 1)
+            conn.return_value.request.assert_called_once()
+        self.assertTrue(reply.closed)
+        self.assertEqual(result.rows, 0)
 
     def test_group_partitions_cover_empty_and_split_files(self):
         parts = verify.partition_source_groups([("a", 2), ("b", 0), ("c", 7)], 4)

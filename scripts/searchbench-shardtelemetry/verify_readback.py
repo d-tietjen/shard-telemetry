@@ -7,11 +7,10 @@ ignores row order. It does not compare raw Arrow bytes or recover output rows.
 
 import argparse
 from collections import deque
-from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing, nullcontext
 from functools import lru_cache
 import http.client
-from itertools import islice
 import json
 import multiprocessing
 import os
@@ -420,39 +419,6 @@ def merge_window(total, current, window):
     total.merge(current)
 
 
-def digest_window(window, idle_timeout, read_limit):
-    # Keep Arrow buffers in the worker that opened the stream. Only a fixed-size
-    # digest and the largest read size cross the process boundary.
-    current = MultisetDigest()
-    peak = scan_arrow(window, current, idle_timeout, read_limit=read_limit)
-    return current, peak
-
-
-def scan_parallel_windows(queries, observed, pool, workers, idle_timeout, read_limit):
-    """Keep at most one request per worker outstanding, including queued work."""
-    queries = iter(queries)
-    pending = {}
-    count = peak_read = 0
-    try:
-        while True:
-            for window in islice(queries, workers - len(pending)):
-                future = pool.submit(digest_window, window, idle_timeout, read_limit)
-                pending[future] = window
-            if not pending:
-                return count, peak_read
-            ready, _ = wait(pending, return_when=FIRST_COMPLETED)
-            for future in ready:
-                window = pending.pop(future)
-                current, peak = future.result()
-                # Completion order can differ from the order of the requested intervals.
-                merge_window(observed, current, window)
-                peak_read = max(peak_read, peak)
-                count += 1
-    finally:
-        for future in pending:
-            future.cancel()
-
-
 def positive_integer(value):
     parsed = int(value)
     if parsed <= 0:
@@ -467,9 +433,7 @@ def main():
     parser.add_argument("--source-workers", type=int, choices=range(1, 9), default=1,
                         help="process budget for Parquet verification (default: 1)")
     parser.add_argument("--arrow-workers", type=int, choices=range(1, 5), default=1,
-                        help="process budget for Arrow row checks (default: 1)")
-    parser.add_argument("--parallel-windows", action="store_true",
-                        help="give each Arrow worker its own window and stream on a settled reader")
+                        help="parallel row checks on a single Arrow stream (default: 1)")
     parser.add_argument("--arrow-read-mib", type=int, choices=ARROW_READ_MIB, default=16,
                         help="maximum single PyArrow read in MiB (default: 16)")
     parser.add_argument("--window-ns", type=positive_integer, default=200_000_000,
@@ -496,20 +460,14 @@ def main():
             max_workers=args.arrow_workers, mp_context=multiprocessing.get_context("spawn")
         )
     with worker_pool as pool:
-        queries = windows(reference, args.window_ns)
-        if args.parallel_windows and pool is not None:
-            window_count, peak_read = scan_parallel_windows(
-                queries, observed, pool, args.arrow_workers, args.idle_timeout, read_limit
-            )
-        else:
-            for window in queries:
-                current = MultisetDigest()
-                peak = scan_arrow(window, current, args.idle_timeout, pool, args.arrow_workers, read_limit)
-                peak_read = max(peak_read, peak)
-                merge_window(observed, current, window)
-                window_count += 1
+        for window in windows(reference, args.window_ns):
+            current = MultisetDigest()
+            peak = scan_arrow(window, current, args.idle_timeout, pool, args.arrow_workers, read_limit)
+            peak_read = max(peak_read, peak)
+            merge_window(observed, current, window)
+            window_count += 1
     arrow_elapsed = time.monotonic() - arrow_started
-    # POSIX process times include exited children only after the pool has joined.
+    # The POSIX child times include exited workers once the pool has joined.
     cpu_finished = os.times()
     expected = reference.result()
     actual = observed.result()
@@ -520,7 +478,6 @@ def main():
         "arrow_columns": list(ARROW_TYPES),
         "window_ns": args.window_ns,
         "arrow_streams": window_count,
-        "arrow_window_limit": args.arrow_workers if args.parallel_windows else 1,
         "arrow_client_cpu_seconds": (
             sum(cpu_finished[:4]) - sum(cpu_started[:4]) if os.name == "posix" else None
         ),
