@@ -244,6 +244,8 @@ pub struct EmbeddedTelemetryRuntime {
     /// atomic state remains cheap for steady-state ingestion checks, while this
     /// lock makes lifecycle transitions linearizable.
     lifecycle_gate: Mutex<()>,
+    #[cfg(test)]
+    successful_drain_flushes: AtomicU64,
     /// Coordinates direct in-process producers with shutdown. A producer holds
     /// a shared lease across the complete durable append; shutdown first marks
     /// the runtime draining, then takes the exclusive lease before flushing.
