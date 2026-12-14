@@ -6,15 +6,16 @@ description: Embed ShardTelemetry in a Rust application or run its standalone se
 # ShardTelemetry
 
 Start with the exact version the application uses. Check its Cargo dependency or
-server build before selecting APIs, features, or endpoints. Use the published
-0.2.0 recipes below for registry installs. Use documentation from the matching
-source revision when working with a source build.
+server build before selecting APIs, features, or endpoints. Use the embedded
+recipe for ShardTelemetry 0.9.2. The standalone walkthrough uses the older
+0.2.0 server. Match source builds to the documentation in the same checkout.
 
 ## Choose the recipe
 
 - **Embedded Rust** — read [references/embedded.md](references/embedded.md) to
-  open a bounded local store, append the three telemetry signals, and verify
-  their values.
+  open a bounded writer, append all three signals and verify exact values
+  after reopening with the Reader profile. Enable the optional Fast Telemetry
+  example to check a cumulative counter.
 - **Standalone server** — read [references/standalone.md](references/standalone.md)
   to start a loopback service, send an OTLP fixture, and query each signal back.
 
@@ -31,6 +32,6 @@ selected query interface by checking the returned log, metric, and span values.
 - For an object-backed deployment, follow the matching storage and deployment
   guides. Use a dedicated test prefix for publication and recovery checks.
 
-[Published 0.2.0 API](https://docs.rs/shard-telemetry/0.2.0/shard_telemetry/) ·
-[Published 0.2.0 source](https://github.com/d-tietjen/shard-telemetry/tree/v0.2.0) ·
+[Published versions](https://crates.io/crates/shard-telemetry) ·
+[API documentation](https://docs.rs/shard-telemetry) ·
 [Current public documentation](https://github.com/d-tietjen/shard-telemetry/tree/main/docs)

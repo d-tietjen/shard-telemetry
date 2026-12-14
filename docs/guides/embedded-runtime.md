@@ -2,11 +2,56 @@
 
 ## Deployment model
 
-The standalone server owns the canonical object catalog and global archive for
-a deployment. An application can either send data remotely to that service or
-use EmbeddedTelemetryRuntime locally and forward the durable local WAL with
-UpstreamOffloader. An embedded node must not publish objects directly into the
-central service's catalog prefix.
+An application can own its telemetry directly. Start with the
+[three-signal Rust example](../skills/shard-telemetry/references/embedded.md)
+for a local store. To publish immutable groups to S3, replace the example's
+local configuration with a dedicated archive and keep the writer directory
+on persistent storage.
+
+~~~rust
+use std::time::Duration;
+use shard_telemetry::{
+    EmbeddedEvictionPolicy, EmbeddedMemoryProfile, EmbeddedTelemetryConfig, S3ObjectStoreConfig,
+};
+
+let archive = S3ObjectStoreConfig {
+    bucket: std::env::var("TELEMETRY_BUCKET")?,
+    prefix: std::env::var("TELEMETRY_PREFIX")?,
+    region: Some(std::env::var("AWS_REGION")?),
+    endpoint: None,
+    allow_http: false,
+    virtual_hosted_style: false,
+};
+let config = EmbeddedTelemetryConfig::bounded(
+    &directory,
+    Duration::from_secs(15 * 60),
+    EmbeddedEvictionPolicy::OffloadToS3(archive),
+)
+.with_memory_profile(EmbeddedMemoryProfile::Writer, 256 << 20)
+.with_max_ssd_bytes(1024 << 20);
+let plan = config.memory_plan()?.ok_or("expected a memory plan")?;
+assert!(plan.charged_bytes() <= 256 << 20);
+~~~
+
+Choose a fresh, nonempty prefix for each independent writer. The host
+supplies the bucket, prefix and region. A separate reader can use the same
+archive, a different local directory and the Reader profile. Check
+`is_read_only()` before attaching a writer. The memory profile alone does
+not control write access. See [writer recovery](#resuming-an-archived-writer).
+
+### What a successful write means
+
+An append acknowledges the local write-ahead log. Passing `true` also waits
+for the local index. An independent reader sees a group once S3 publication
+and catalog selection succeed. On shutdown, stop producers, finish pending
+exports and shut down maintenance before calling `drain()`. Check its result
+before releasing the directory. If publication fails, preserve the local
+state and retry the drain after restoring access. Do not resubmit accepted
+records just because a remote reader cannot see them yet.
+
+If a standalone server owns the archive, send records to that service or
+forward the local WAL using `UpstreamOffloader`. Only the server publishes
+to its catalog prefix.
 
 Production deployments require an authenticated service configuration and a
 durable object backend. Keep the native listener on loopback or behind
@@ -352,6 +397,19 @@ lost, keep the old archive for reads and start a separate writer with a new
 directory and unused prefix. Never reuse an unrelated directory with matching
 offsets. These counters cannot identify the original writer or coordinate
 multiple writers on one prefix.
+
+### Upgrade and rollback
+
+Before changing a pre-1.0 release, stop producers, drain and preserve the
+old binary, configuration and a consistent backup of the local directory
+and archive. Rehearse the candidate on an isolated copy with a separate
+prefix. Verify known logs, metric values and trace IDs after two restarts
+and check write continuity with the restored writer directory.
+
+An older binary may be unable to read newer packs. To roll back, restore
+the matching pre-upgrade state to an isolated location and reconcile any
+writes accepted since the backup before switching traffic. A cold reader
+with only S3 data cannot replace the writer's local recovery state.
 
 ### Cache warming and local rollups
 

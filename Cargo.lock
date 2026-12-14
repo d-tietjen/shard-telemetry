@@ -2417,8 +2417,8 @@ dependencies = [
 
 [[package]]
 name = "ordered-segment-map"
-version = "0.4.1"
-source = "git+https://github.com/d-tietjen/shard-stream.git?rev=8abd72dfa95df01b368baff6ef0d97a1e4b635d9#8abd72dfa95df01b368baff6ef0d97a1e4b635d9"
+version = "0.4.2"
+source = "git+https://github.com/d-tietjen/shard-stream.git?rev=1763e510704badd19d88505e8b839858a5f19551#1763e510704badd19d88505e8b839858a5f19551"
 dependencies = [
  "hashbrown 0.17.1",
  "xxhash-rust",
@@ -3270,8 +3270,8 @@ dependencies = [
 
 [[package]]
 name = "shard-stream-core"
-version = "0.4.1"
-source = "git+https://github.com/d-tietjen/shard-stream.git?rev=8abd72dfa95df01b368baff6ef0d97a1e4b635d9#8abd72dfa95df01b368baff6ef0d97a1e4b635d9"
+version = "0.4.2"
+source = "git+https://github.com/d-tietjen/shard-stream.git?rev=1763e510704badd19d88505e8b839858a5f19551#1763e510704badd19d88505e8b839858a5f19551"
 dependencies = [
  "bytes",
  "rustix",
@@ -3281,8 +3281,8 @@ dependencies = [
 
 [[package]]
 name = "shard-stream-engine"
-version = "0.4.1"
-source = "git+https://github.com/d-tietjen/shard-stream.git?rev=8abd72dfa95df01b368baff6ef0d97a1e4b635d9#8abd72dfa95df01b368baff6ef0d97a1e4b635d9"
+version = "0.4.2"
+source = "git+https://github.com/d-tietjen/shard-stream.git?rev=1763e510704badd19d88505e8b839858a5f19551#1763e510704badd19d88505e8b839858a5f19551"
 dependencies = [
  "blake3",
  "bytes",
@@ -3298,8 +3298,8 @@ dependencies = [
 
 [[package]]
 name = "shard-stream-protocol"
-version = "0.4.1"
-source = "git+https://github.com/d-tietjen/shard-stream.git?rev=8abd72dfa95df01b368baff6ef0d97a1e4b635d9#8abd72dfa95df01b368baff6ef0d97a1e4b635d9"
+version = "0.4.2"
+source = "git+https://github.com/d-tietjen/shard-stream.git?rev=1763e510704badd19d88505e8b839858a5f19551#1763e510704badd19d88505e8b839858a5f19551"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3309,7 +3309,7 @@ dependencies = [
 
 [[package]]
 name = "shard-telemetry"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -3380,8 +3380,8 @@ dependencies = [
 
 [[package]]
 name = "shardlog"
-version = "0.4.1"
-source = "git+https://github.com/d-tietjen/shard-stream.git?rev=8abd72dfa95df01b368baff6ef0d97a1e4b635d9#8abd72dfa95df01b368baff6ef0d97a1e4b635d9"
+version = "0.4.2"
+source = "git+https://github.com/d-tietjen/shard-stream.git?rev=1763e510704badd19d88505e8b839858a5f19551#1763e510704badd19d88505e8b839858a5f19551"
 dependencies = [
  "blake3",
  "bytes",

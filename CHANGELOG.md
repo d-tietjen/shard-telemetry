@@ -4,6 +4,25 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.9.2] - Unreleased
+
+### Changed
+
+- Pin the three ShardStream dependencies to the
+  [0.4.2 release](https://github.com/d-tietjen/shard-stream/tree/v0.4.2)
+  for source and registry builds.
+- Run the [embedded Rust example](docs/skills/shard-telemetry/references/embedded.md)
+  with Cargo. It verifies logs, metrics and spans after reopening and includes
+  an optional Fast Telemetry counter.
+
+### Upgrading from 0.4.0
+
+Upgrade readers before writers to support shared log templates and binary
+manifests. Keep a verified copy of the writer directory and its matching
+archive. Review the [recovery and rollback steps](docs/guides/embedded-runtime.md#resuming-an-archived-writer)
+and the intervening API and storage changes below. An append acknowledges
+local storage. Confirm a successful drain before retiring writer state.
+
 ## [0.9.1] - Unreleased
 
 ### Fixed
@@ -73,7 +92,7 @@ and protocol interfaces when called out in release notes.
 ### Added
 
 - Choose Writer or Reader memory profiles for embedded stores. Inspect the
-  byte split with `memory_plan()` before opening the store. (EDEN-4433)
+  byte split with `memory_plan()` before opening the store. ([#92](https://github.com/d-tietjen/shard-telemetry/pull/92))
 
 ### Changed
 
@@ -91,29 +110,29 @@ and protocol interfaces when called out in release notes.
 
 - Stream analytical log pages from one set of partition watermarks. Read
   published frames outside ingestion workers and release the generation when
-  the reader finishes or disconnects. (EDEN-4432)
+  the reader finishes or disconnects. ([#91](https://github.com/d-tietjen/shard-telemetry/pull/91))
 
 ## [0.4.0] - 2026-12-12
 
 ### Added
 
 - Configure an embedded or standalone memory budget that reserves capacity for
-  ingestion and S3 publication under read pressure. (EDEN-4384)
+  ingestion and S3 publication under read pressure. ([#88](https://github.com/d-tietjen/shard-telemetry/pull/88))
 
 ### Fixed
 
 - Bound catalog and journal recovery separately in the standalone memory plan.
   When a journal reaches its recovery allowance, publish already-indexed data
-  to free room for subsequent appends. (EDEN-4384)
+  to free room for subsequent appends. ([#88](https://github.com/d-tietjen/shard-telemetry/pull/88))
 - Enforce query deadlines during bounded analytics streaming and limit the
-  retained rows in ordered scans. (EDEN-4384)
+  retained rows in ordered scans. ([#88](https://github.com/d-tietjen/shard-telemetry/pull/88))
 
 ## [0.3.8] - Unreleased
 
 ### Fixed
 
 - Overlap independent S3 catalog metadata reads during startup while preserving
-  validation and recovery order within each catalog. (EDEN-4381)
+  validation and recovery order within each catalog. ([#87](https://github.com/d-tietjen/shard-telemetry/pull/87))
 
 ## [0.3.7] - Unreleased
 
@@ -148,7 +167,7 @@ and protocol interfaces when called out in release notes.
 ### Fixed
 
 - Update the locked `serde_json` to 1.0.157 for JSON deserialization fixes.
-  (EDEN-4282)
+  ([#83](https://github.com/d-tietjen/shard-telemetry/pull/83))
 
 ## [0.3.2] - Unreleased
 
@@ -180,7 +199,7 @@ and protocol interfaces when called out in release notes.
   origin progress. Exact registry dependency requirements are `=0.3.0`;
   registry publication and release qualification remain pending.
 - Updated the PromQL parser to 0.11.0 for ShardTelemetry 0.2.2, with an exact
-  maintenance allowance for its locked bincode dependency. (EDEN-4258)
+  maintenance allowance for its locked bincode dependency. ([#56](https://github.com/d-tietjen/shard-telemetry/pull/56))
 
 ### Compatibility
 
@@ -198,7 +217,7 @@ and protocol interfaces when called out in release notes.
   cursors, and result limits.
 - Updated locked dependencies for the public release checks on Rust 1.93.
 - Run the pinned ClickHouse compatibility image by its immutable repository
-  digest across Docker image stores. (EDEN-4255)
+  digest across Docker image stores. ([#76](https://github.com/d-tietjen/shard-telemetry/pull/76))
 
 ## [0.2.0] - 2026-09-07
 
