@@ -1,6 +1,6 @@
 [package]
 name = "shard-telemetry"
-version = "0.9.1"
+version = "0.9.4"
 edition = "2024"
 license = "Apache-2.0"
 description = "Signal-native, object-tiered observability storage for shard-stream"
@@ -26,6 +26,10 @@ all-features = true
 # Keep this standalone repository independent when it is checked out beneath
 # an unrelated Cargo workspace (as on a dedicated benchmark host).
 [workspace]
+
+[[example]]
+name = "embedded"
+path = "docs/skills/shard-telemetry/references/embedded-example.rs"
 
 [features]
 default = []
@@ -76,9 +80,9 @@ rustix = { version = "1.1", features = ["fs"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 serde_urlencoded = "0.7"
-shard-stream-core = { git = "https://github.com/d-tietjen/shard-stream.git", rev = "8abd72dfa95df01b368baff6ef0d97a1e4b635d9", version = "=0.4.1" }
-shard-stream-engine = { git = "https://github.com/d-tietjen/shard-stream.git", rev = "8abd72dfa95df01b368baff6ef0d97a1e4b635d9", version = "=0.4.1" }
-shard-stream-protocol = { git = "https://github.com/d-tietjen/shard-stream.git", rev = "8abd72dfa95df01b368baff6ef0d97a1e4b635d9", version = "=0.4.1" }
+shard-stream-core = { git = "https://github.com/d-tietjen/shard-stream.git", rev = "1763e510704badd19d88505e8b839858a5f19551", version = "=0.4.2" }
+shard-stream-engine = { git = "https://github.com/d-tietjen/shard-stream.git", rev = "1763e510704badd19d88505e8b839858a5f19551", version = "=0.4.2" }
+shard-stream-protocol = { git = "https://github.com/d-tietjen/shard-stream.git", rev = "1763e510704badd19d88505e8b839858a5f19551", version = "=0.4.2" }
 snap = "1"
 tokio = { version = "1.48", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream = "0.1"

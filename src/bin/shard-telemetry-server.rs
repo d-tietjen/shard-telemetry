@@ -686,7 +686,15 @@ async fn run(
     let mut native_shutdown = shutdown.subscribe();
     let mut otlp_http_shutdown = shutdown.subscribe();
     let mut otlp_grpc_shutdown = shutdown.subscribe();
-    if object_tier_configured {
+    // A detached archive still applies retention cutoffs to queries. Starting
+    // the writer's retention ticker would mark the reader failed on its first tick.
+    let writable = !store.is_read_only();
+    if !writable {
+        eprintln!(
+            "telemetry archive is read-only. Restore the matching local source before writing."
+        );
+    }
+    if writable && object_tier_configured {
         let maintenance_store = Arc::clone(&store);
         let maintenance_lifecycle = Arc::clone(&lifecycle);
         let mut maintenance_shutdown = shutdown.subscribe();
@@ -728,7 +736,7 @@ async fn run(
             }
         });
     }
-    if arguments.retention_seconds > 0 {
+    if writable && arguments.retention_seconds > 0 {
         let retention_store = Arc::clone(&store);
         let retention_lifecycle = Arc::clone(&lifecycle);
         let mut retention_shutdown = shutdown.subscribe();

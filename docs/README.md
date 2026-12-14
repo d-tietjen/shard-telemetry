@@ -4,6 +4,8 @@ Use the [repository README](../README.md) to build and run ShardTelemetry.
 
 ## Guides
 
+- [Rust quick start](skills/shard-telemetry/references/embedded.md) writes and
+  reopens all three signals, with optional Fast Telemetry counter export.
 - [Embedded runtime](guides/embedded-runtime.md) covers deployment, retention,
   memory limits, object storage, and the Fast Telemetry bridge.
 - [Embedded usage ledger](guides/embedded-usage.md) covers offline product usage

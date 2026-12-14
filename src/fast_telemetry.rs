@@ -179,6 +179,7 @@ impl FastTelemetryExporter {
         config: FastTelemetryConfig,
     ) -> Result<Self, LokiApiError> {
         config.validate()?;
+        embedded.require_writable_source()?;
         Ok(Self {
             runtime,
             embedded,

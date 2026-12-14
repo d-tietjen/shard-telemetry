@@ -170,6 +170,7 @@ impl DurableTelemetryStore {
         &self,
         sizes: impl IntoIterator<Item = usize>,
     ) -> Result<(), LokiApiError> {
+        self.require_writable_source()?;
         let mut total = 0_usize;
         for size in sizes {
             if size > self.engine.maximum_batch_bytes() {

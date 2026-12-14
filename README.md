@@ -9,9 +9,18 @@ immutable object tier and a bounded local cache.
 
 ## Quick start
 
-For embedded use, follow the [Rust runtime guide](docs/guides/embedded-runtime.md)
-to configure a bounded local store, attach a Fast Telemetry exporter, and
-schedule retention. The [host integration guide](docs/guides/host-integration.md)
+Try the embedded database from a source checkout using Rust 1.93.0. The
+example writes a log, a gauge and a span, closes the writer and verifies
+all three from a reopened store. Each run needs an empty directory.
+
+~~~sh
+cargo run --locked --example embedded -- "$(mktemp -d)"
+~~~
+
+The [Rust quick start](docs/skills/shard-telemetry/references/embedded.md)
+includes a separate Cargo application and optional Fast Telemetry export.
+See the [runtime guide](docs/guides/embedded-runtime.md) for S3 publication,
+memory budgets and retention. The [host integration guide](docs/guides/host-integration.md)
 covers attaching an application-owned stream engine.
 
 For standalone use, clone the repository and inspect the server options with its
@@ -33,15 +42,15 @@ ShardTelemetry is pre-release. Storage formats, protocols, and operating
 defaults may change before a stable release. Check the compatibility guide and
 evaluate representative workloads before relying on it for production data.
 Published versions are listed on [crates.io](https://crates.io/crates/shard-telemetry).
-Documentation for the published 0.2.0 release is preserved at its
-[source tag](https://github.com/d-tietjen/shard-telemetry/tree/v0.2.0).
+Use documentation from the [tag](https://github.com/d-tietjen/shard-telemetry/tags)
+matching your installed version.
 
 ## What it provides
 
 - Native STEL ingestion and query over TCP with checksummed frames and durable
   acknowledgements, plus OTLP/gRPC and OTLP/HTTP ingestion.
-- Durable embedded storage and store-and-forward shipping to a standalone
-  ShardTelemetry service.
+- Embedded storage with a local write-ahead log and direct S3 publication
+  to a dedicated prefix, or forwarding to a standalone ShardTelemetry service.
 - Bounded local status reporting for WAL and applied-index progress.
 - [Immutable evidence publication](docs/architecture/evidence-dataset.md) for
   admitted STEL batches. Host export and central snapshot queries have their

@@ -30,8 +30,8 @@ documentation="$(
 )"
 test "$documentation" = "https://docs.rs/shard-telemetry" || fail "docs.rs package metadata is missing"
 
-expected_shard_stream_rev="8abd72dfa95df01b368baff6ef0d97a1e4b635d9"
-expected_shard_stream_version="=0.4.1"
+expected_shard_stream_rev="1763e510704badd19d88505e8b839858a5f19551"
+expected_shard_stream_version="=0.4.2"
 shard_stream_dependencies=0
 while IFS=$'\t' read -r dependency requirement source; do
   test -n "$dependency" || continue
@@ -41,7 +41,7 @@ while IFS=$'\t' read -r dependency requirement source; do
   esac
   test "$requirement" = "$expected_shard_stream_version" || fail "$dependency must require $expected_shard_stream_version"
   case "$source" in
-    *"rev=$expected_shard_stream_rev"*) ;;
+    "git+https://github.com/d-tietjen/shard-stream.git?rev=$expected_shard_stream_rev") ;;
     *) fail "$dependency is not pinned to shard-stream $expected_shard_stream_rev" ;;
   esac
   shard_stream_dependencies=$((shard_stream_dependencies + 1))
@@ -66,6 +66,10 @@ required_files=(
   Cargo.toml
   docs/README.md
   docs/guides/embedded-usage.md
+  docs/guides/embedded-runtime.md
+  docs/skills/shard-telemetry/references/embedded-Cargo.toml.example
+  docs/skills/shard-telemetry/references/embedded-example.rs
+  docs/skills/shard-telemetry/references/embedded.md
   LICENSE
   NOTICE
   README.md

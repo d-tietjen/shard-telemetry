@@ -226,18 +226,21 @@ fn durable_sink_worker_count(physical_shards: u32, configured_threads: Option<us
     })
 }
 
-fn object_tier_partitions(partition_count: u32) -> Vec<TopicPartition> {
-    let mut partitions = [
+fn configured_partitions(partition_count: u32) -> impl Iterator<Item = TopicPartition> {
+    [
         crate::LOGS_TOPIC_ID,
         crate::TRACES_TOPIC_ID,
         crate::METRICS_TOPIC_ID,
     ]
     .into_iter()
-    .flat_map(|topic_id| {
+    .flat_map(move |topic_id| {
         (0..partition_count)
             .map(move |partition| TopicPartition::new(topic_id, LogicalPartitionId::new(partition)))
     })
-    .collect::<Vec<_>>();
+}
+
+fn object_tier_partitions(partition_count: u32) -> Vec<TopicPartition> {
+    let mut partitions = configured_partitions(partition_count).collect::<Vec<_>>();
     partitions.sort_unstable();
     partitions
 }
@@ -409,6 +412,7 @@ pub struct DurableTelemetryStore {
     service: TelemetryService,
     append_durability: Durability,
     append_gate: Option<Arc<dyn TelemetryAppendGate>>,
+    detached_source: bool,
     tenant_partitions: u32,
     physical_shard_count: Option<u32>,
     telemetry_router: crate::TelemetryRouter,

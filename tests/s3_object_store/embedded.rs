@@ -84,8 +84,9 @@ fn all_three_signals_are_exact_after_background_upload_and_cold_open() {
     };
     std::fs::create_dir(&fixture.directory).expect("own test directory");
     let trace_id = TraceId::from_bytes([7; 16]).expect("trace id");
-    {
+    let (retry_spans, retry_point) = {
         let writer = fixture.open("writer", EmbeddedMemoryProfile::Writer);
+        assert!(!writer.is_read_only());
         let trace = ExportTraceServiceRequest {
             resource_spans: vec![ResourceSpans {
                 scope_spans: vec![ScopeSpans {
@@ -138,8 +139,12 @@ fn all_three_signals_are_exact_after_background_upload_and_cold_open() {
             })
             .collect();
         writer.append_log_events("demo", logs, true).expect("logs");
-        writer.append_trace_events(spans, true).expect("trace");
-        writer.append_metric_point(point, true).expect("metric");
+        writer
+            .append_trace_events(spans.clone(), true)
+            .expect("trace");
+        writer
+            .append_metric_point(point.clone(), true)
+            .expect("metric");
         writer.drain().expect("publish");
         let stats = writer.publication_stats().expect("publisher");
         assert!(stats.published_groups >= 3);
@@ -152,9 +157,32 @@ fn all_three_signals_are_exact_after_background_upload_and_cold_open() {
             ),
             (0, 0, 0, 0)
         );
-    }
+        (spans, point)
+    };
     // No writer WAL, local journal, spill file or cache in this directory.
     let reader = fixture.open("reader", EmbeddedMemoryProfile::Reader);
+    assert!(reader.is_read_only());
+    for error in [
+        reader
+            .append_log_events(
+                "demo",
+                vec![OtlpLogEvent {
+                    timestamp_unix_nanos: now + 8,
+                    message: Arc::from("uncommitted"),
+                    ..Default::default()
+                }],
+                false,
+            )
+            .expect_err("log admission"),
+        reader
+            .append_trace_events(retry_spans, true)
+            .expect_err("trace admission"),
+        reader
+            .append_metric_point(retry_point, false)
+            .expect_err("metric admission"),
+    ] {
+        assert!(error.to_string().contains("read-only"), "{error}");
+    }
     let logs = reader
         .query_native(&NativeQuery {
             tenant: "demo".into(),

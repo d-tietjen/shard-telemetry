@@ -32,6 +32,7 @@ impl DurableTelemetryStore {
     /// fails or its configured series bound is exhausted, reclamation fails
     /// closed and the raw source remains available.
     pub fn checkpoint_lifetime_rollups(&self) -> Result<LifetimeRollupReport, LokiApiError> {
+        self.require_writable_source()?;
         let Some(lifetime_rollups) = &self.lifetime_rollups else {
             return Ok(LifetimeRollupReport::default());
         };
@@ -97,13 +98,16 @@ impl DurableTelemetryStore {
     }
 
     /// Returns locally persisted lifetime metric outcomes without reading raw
-    /// object-tier data.
+    /// object-tier data. A read-only source returns only the saved local
+    /// summary and does not incorporate its detached WAL.
     pub fn query_lifetime_metric_rollups(
         &self,
         tenant: &str,
         name: Option<&str>,
     ) -> Result<Vec<crate::LifetimeMetricRollup>, LokiApiError> {
-        self.checkpoint_lifetime_rollups()?;
+        if !self.is_read_only() {
+            self.checkpoint_lifetime_rollups()?;
+        }
         self.lifetime_rollups
             .as_ref()
             .ok_or_else(|| LokiApiError::configuration("lifetime metric rollups are not enabled"))?
@@ -132,6 +136,7 @@ impl DurableTelemetryStore {
     /// The durable sink checkpoint is an engine-level retention pin, so this
     /// cannot reclaim a source pack before its query index has applied it.
     pub fn compact_retention(&self) -> Result<RetentionReport, LokiApiError> {
+        self.require_writable_source()?;
         let cutoffs = [
             crate::TelemetrySignal::Logs,
             crate::TelemetrySignal::Traces,
@@ -193,6 +198,7 @@ impl DurableTelemetryStore {
         &self,
         cutoffs: [u64; 3],
     ) -> Result<RetentionReport, LokiApiError> {
+        self.require_writable_source()?;
         let mut report = RetentionReport {
             cutoff_timestamp_unix_nanos: cutoffs.into_iter().min().unwrap_or(0),
             ..RetentionReport::default()
