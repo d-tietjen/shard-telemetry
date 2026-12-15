@@ -15,6 +15,9 @@ pub(crate) struct CatalogRecoveryBudget {
     peak_scratch: AtomicUsize,
 }
 
+pub(super) const NAMESPACE_BYTES: usize =
+    size_of::<TelemetryObjectTier<SharedTelemetryObjectStore>>() + size_of::<CatalogRoot>();
+
 impl CatalogRecoveryBudget {
     pub(crate) fn new(max_bytes: usize, namespaces: usize) -> TelemetryResult<Self> {
         if max_bytes == 0 || max_bytes > isize::MAX as usize {
@@ -23,10 +26,7 @@ impl CatalogRecoveryBudget {
             ));
         }
         let fixed_bytes = namespaces
-            .checked_mul(
-                size_of::<TelemetryObjectTier<SharedTelemetryObjectStore>>()
-                    + size_of::<CatalogRoot>(),
-            )
+            .checked_mul(NAMESPACE_BYTES)
             .ok_or_else(|| refused("fixed catalog topology", max_bytes))?;
         let budget = Self {
             max_bytes,
@@ -144,16 +144,7 @@ impl CatalogRecoveryBudget {
         let bytes = root.retired_objects.iter().fold(bytes, |sum, retired| {
             sum.saturating_add(retired.object_key.capacity())
         });
-        let bytes = tier
-            .view_positions
-            .iter()
-            .flat_map(|entries| entries.iter())
-            .fold(bytes, |size, (id, positions)| {
-                // Allow for a sparsely populated map node and its child pointers.
-                size.saturating_add(12 * size_of::<(String, Vec<u64>, usize)>())
-                    .saturating_add(id.capacity())
-                    .saturating_add(positions.capacity().saturating_mul(size_of::<u64>()))
-            });
+        let bytes = bytes.saturating_add(tier.view_position_bytes(false));
         self.retain(bytes, "retained catalog roots")
     }
 
@@ -161,6 +152,25 @@ impl CatalogRecoveryBudget {
         let charge = metric_accumulator_charge(state)?;
         self.check(charge.scratch, "metric accumulator recovery")?;
         self.retain(charge.retained, "retained metric accumulators")
+    }
+}
+
+impl<S> TelemetryObjectTier<S> {
+    pub(super) fn view_position_bytes(&self, reopening: bool) -> usize {
+        self.view_positions
+            .iter()
+            .flat_map(|entries| entries.iter())
+            .fold(0usize, |size, (id, positions)| {
+                let offsets = if reopening {
+                    array_allocation::<u64>(positions.len())
+                } else {
+                    positions.capacity().saturating_mul(size_of::<u64>())
+                };
+                // Allow for a sparsely populated map node and its child pointers.
+                size.saturating_add(12 * size_of::<(String, Vec<u64>, usize)>())
+                    .saturating_add(id.capacity())
+                    .saturating_add(offsets)
+            })
     }
 }
 

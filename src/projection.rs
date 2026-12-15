@@ -10,7 +10,8 @@ use crate::{CatalogPage, LokiApiError, TelemetryError, TelemetryObjectTier, Tele
 
 pub(crate) mod materialized;
 pub use materialized::{
-    InsertSettings, MaterializedView, MaterializedViewStatus, ViewColumn, ViewStatement, ViewTarget,
+    InsertSettings, MaterializedView, MaterializedViewStatus, ProjectionSelect, ViewColumn,
+    ViewStatement, ViewTarget,
 };
 mod aggregate;
 pub use aggregate::{ProjectionAggregate, ProjectionBucket};
@@ -25,6 +26,7 @@ mod tests;
 
 pub(crate) use target::Storage;
 use target::TargetStore;
+type ColumnDefaults = std::collections::BTreeMap<String, ProjectionValue>;
 
 const MAX_COLUMNS: usize = 64;
 const MAX_NAME: usize = 128;
@@ -79,7 +81,7 @@ pub struct ProjectionColumn {
     pub nullable: bool,
 }
 
-/// Immutable definition of a named target within a tenant.
+/// Schema of one immutable target generation within a tenant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectionSchema {
@@ -148,7 +150,7 @@ pub struct ProjectionBatch {
 /// Committed position of one target. An empty target starts at generation zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProjectionVersion {
-    /// Advances on each nonempty batch and each target consolidation.
+    /// Advances on each nonempty batch, schema change or target consolidation.
     pub generation: u64,
     /// Total visible rows through that generation.
     pub rows: u64,
@@ -230,6 +232,7 @@ pub struct ProjectionSnapshot<'a> {
     storage: &'a Storage,
     schema: ProjectionSchema,
     logical: Option<ProjectionSchema>,
+    defaults: ColumnDefaults,
     digest: [u8; 32],
     version: ProjectionVersion,
     tier: TelemetryObjectTier<TargetStore<'a>>,

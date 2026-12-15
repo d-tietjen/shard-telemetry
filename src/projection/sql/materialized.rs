@@ -5,9 +5,15 @@ use super::*;
 use crate::{AnalyticsRelation, DurableTelemetryStore, OtlpLogEvent};
 
 mod display;
+mod lifecycle;
 
 enum Command {
-    Create(MaterializedView, bool),
+    Create(MaterializedView, bool, bool),
+    Detach(String, bool, bool),
+    Attach(String, bool),
+    Modify(String, ProjectionSelect),
+    Add(String, ProjectionColumn, Option<ProjectionValue>),
+    Backfill(String, Vec<String>, ProjectionSelect),
     Drop(String, bool),
     Optimize(String),
     Show(String),
@@ -17,9 +23,11 @@ enum Command {
 }
 
 pub(crate) fn mutating(sql: &str) -> bool {
-    ["CREATE", "DROP", "INSERT", "OPTIMIZE"]
-        .iter()
-        .any(|verb| Parser(sql).keyword(verb))
+    [
+        "CREATE", "DROP", "INSERT", "OPTIMIZE", "DETACH", "ATTACH", "ALTER",
+    ]
+    .iter()
+    .any(|verb| Parser(sql).keyword(verb))
 }
 
 pub(crate) fn execute(
@@ -31,9 +39,28 @@ pub(crate) fn execute(
         return Err(api_error(invalid("materialized view SQL exceeds 16 KiB")));
     }
     Ok(match Parser(sql).command().map_err(api_error)? {
-        Command::Create(view, if_not_exists) => {
-            ViewStatement::Created(store.create_materialized_view(tenant, &view, if_not_exists)?)
+        Command::Create(view, if_not_exists, populate) => ViewStatement::Created(if populate {
+            store.populate_materialized_view(tenant, &view, if_not_exists)?
+        } else {
+            store.create_materialized_view(tenant, &view, if_not_exists)?
+        }),
+        Command::Detach(name, permanent, if_exists) => ViewStatement::Detached(
+            store.detach_materialized_view(tenant, &name, permanent, if_exists)?,
+        ),
+        Command::Attach(name, if_not_exists) => {
+            ViewStatement::Attached(store.attach_materialized_view(tenant, &name, if_not_exists)?)
         }
+        Command::Modify(name, query) => {
+            store.modify_materialized_view_query(tenant, &name, query)?;
+            ViewStatement::Altered
+        }
+        Command::Add(name, column, default) => {
+            store.add_projection_column(tenant, &name, column, default)?;
+            ViewStatement::Altered
+        }
+        Command::Backfill(name, columns, select) => ViewStatement::Backfilled(
+            store.insert_projection_select(tenant, &name, &columns, select)?,
+        ),
         Command::Drop(name, if_exists) => {
             ViewStatement::Dropped(store.drop_materialized_view(tenant, &name, if_exists)?)
         }
@@ -66,6 +93,15 @@ impl Parser<'_> {
     fn command(&mut self) -> TelemetryResult<Command> {
         if self.keyword("CREATE") {
             return self.create();
+        }
+        if self.keyword("ALTER") {
+            return self.alter();
+        }
+        if self.keyword("DETACH") {
+            return self.detach();
+        }
+        if self.keyword("ATTACH") {
+            return self.attach();
         }
         if self.keyword("OPTIMIZE") {
             self.expect("TABLE")?;
@@ -153,8 +189,20 @@ impl Parser<'_> {
                 ViewTarget::MergeTree { order_by }
             }
         };
+        let populate = self.keyword("POPULATE");
+        if populate && matches!(&target, ViewTarget::To(_)) {
+            return Err(invalid("TO and POPULATE are incompatible"));
+        }
         self.expect("AS")?;
         self.expect("SELECT")?;
+        Ok(Command::Create(
+            self.selection()?.bind(name, target),
+            if_not_exists,
+            populate,
+        ))
+    }
+
+    fn selection(&mut self) -> TelemetryResult<ProjectionSelect> {
         let distinct = self.keyword("DISTINCT");
         let mut columns = Vec::new();
         loop {
@@ -178,19 +226,14 @@ impl Parser<'_> {
             }
         }
         let (filters, order_by, limit) = self.clauses(&schema, &columns)?;
-        Ok(Command::Create(
-            MaterializedView {
-                name,
-                target,
-                source,
-                columns,
-                filters,
-                distinct,
-                order_by,
-                limit,
-            },
-            if_not_exists,
-        ))
+        Ok(ProjectionSelect {
+            source,
+            columns,
+            filters,
+            distinct,
+            order_by,
+            limit,
+        })
     }
 
     pub(super) fn require_symbol(&mut self, symbol: &str) -> TelemetryResult<()> {
@@ -221,11 +264,20 @@ impl Parser<'_> {
 
     fn insert(&mut self) -> TelemetryResult<Command> {
         self.expect("INTO")?;
-        if self.name()? != "logs" {
-            return Err(invalid("explicit VALUES inserts support logs only"));
+        let target = self.name()?;
+        let names = if self.symbol("(") {
+            self.names()?
+        } else {
+            Vec::new()
+        };
+        if self.keyword("SELECT") {
+            return Ok(Command::Backfill(target, names, self.selection()?));
         }
-        self.require_symbol("(")?;
-        let names = self.names()?;
+        if target != "logs" || names.is_empty() {
+            return Err(invalid(
+                "explicit VALUES inserts require logs and a column list",
+            ));
+        }
         let schema = AnalyticsRelation::Logs.scalar_schema();
         let mut settings = InsertSettings::default();
         if self.keyword("SETTINGS") {

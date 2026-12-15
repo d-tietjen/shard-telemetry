@@ -114,6 +114,32 @@ sed -e 's/materialized_views_ignore_errors=0/materialized_views_ignore_errors=1/
 diff -u "$VIEW_CONTROL/failure.jsonl" "$RESULT_DIR/view-ignore.jsonl"
 echo "PASS incremental-materialized-views"
 
+# An Atomic database persists the detached definition for short ATTACH.
+HISTORY_CONTROL=$(cd -- "$VIEW_CONTROL/../history" && pwd)
+sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$HISTORY_CONTROL/control.sql" |
+    run_clickhouse local --multiquery | compact_json_rows >"$RESULT_DIR/history.jsonl"
+diff -u "$HISTORY_CONTROL/expected.jsonl" "$RESULT_DIR/history.jsonl"
+while IFS= read -r invalid; do
+    if {
+        sed -n '1,6p' "$HISTORY_CONTROL/control.sql"
+        printf '%s\n' "$invalid"
+    } | run_clickhouse local --multiquery 2>"$RESULT_DIR/history.err" |
+        compact_json_rows >"$RESULT_DIR/history.out"; then
+        echo "expected rejection of $invalid" >&2
+        exit 1
+    fi
+    case "$invalid" in
+        CREATE*) category="can't declare both .*TO .*POPULATE" ;;
+        ALTER*) category="NO_SUCH_COLUMN_IN_TABLE|Column missing does not exist" ;;
+        *) exit 1 ;;
+    esac
+    grep -Eq "$category" "$RESULT_DIR/history.err" || {
+        cat "$RESULT_DIR/history.err" >&2
+        exit 1
+    }
+done <"$HISTORY_CONTROL/invalid.sql"
+echo "PASS historical-materialized-views"
+
 # Consolidate the real owned tables between late and duplicate input blocks.
 SUMMING_CONTROL=$(cd -- "$VIEW_CONTROL/../summing" && pwd)
 sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$SUMMING_CONTROL/control.sql" |

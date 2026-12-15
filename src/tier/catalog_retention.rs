@@ -183,7 +183,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.verify_current_pointer()
     }
 
-    /// Select an owned view rewrite under the original CURRENT precondition.
+    /// Select a view consolidation or schema rewrite under the original CURRENT precondition.
     /// A consumed staging handle cannot expose the transient empty root.
     /// Existing snapshot owners can still follow their immutable pages.
     pub(crate) fn replace_view_rows(
@@ -191,11 +191,12 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         source: Option<TierGroupSource>,
         retired: Vec<String>,
     ) -> TelemetryResult<Self> {
-        if self
-            .view_positions
-            .as_ref()
-            .is_none_or(|map| map.is_empty())
-            || self.root.pages.is_empty()
+        if (self.projection_schema_revision.is_none()
+            && (self
+                .view_positions
+                .as_ref()
+                .is_none_or(|map| map.is_empty())
+                || self.root.pages.is_empty()))
             || self.checkpoint_override.is_some()
         {
             return Err(TelemetryError::CorruptTier(
@@ -225,7 +226,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             self.publish_transaction(source, None, true, None, retired)?
                 .expect("view consolidation is mandatory");
         } else {
-            // Every measure cancelled out. Publish an empty generation with
+            // No rows remain. Publish an empty generation with
             // the same source cursors using the page transaction path.
             self.reclaim_retired_objects()?;
             let _ = self.recover_pending_transaction()?;
@@ -254,10 +255,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         mut retired_keys: Vec<String>,
         log_marker: Option<String>,
     ) -> TelemetryResult<u64> {
-        let current_root_key = self.current_root_key.clone().ok_or_else(|| {
-            TelemetryError::CorruptTier("nonempty catalog has no selected root key".into())
-        })?;
-        retired_keys.push(current_root_key);
+        if let Some(key) = &self.current_root_key {
+            retired_keys.push(key.clone());
+        } else if self.root.generation != 0 || self.projection_schema_revision.is_none() {
+            return Err(TelemetryError::CorruptTier(
+                "nonempty catalog has no selected root key".into(),
+            ));
+        }
         retired_keys.sort_unstable();
         retired_keys.dedup();
         let window = (self.view_base_generation == Some(next_generation))
@@ -324,8 +328,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             checkpoint_override: self.checkpoint_override,
             view_positions: self.view_positions.clone(),
             view_base_generation: self.view_base_generation,
+            projection_schema_revision: self.projection_schema_revision,
         };
         let pointer = &selection.pointer;
+        self.check_projection_snapshot(&next_root, pointer)?;
         let pointer_bytes = selection.encode()?;
         let mut owned_objects = replacement_objects
             .iter()

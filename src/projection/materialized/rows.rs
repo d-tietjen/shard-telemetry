@@ -153,56 +153,99 @@ impl Bound {
         if view.owned() {
             return Ok(rows);
         }
-        let extra = self.layout.order.len() - self.output.columns.len();
-        // Empty states and other defaults fit the cell slot. Charge only
-        // additional owned buffers before expanding the destination.
-        let mut expansion = 0usize;
-        for row in &rows {
-            let slots = self.layout.order.len().max(row.capacity());
-            expansion =
-                expansion.saturating_add(slots.saturating_mul(size_of::<ProjectionValue>()));
-            for value in row {
-                expansion = expansion.saturating_add(match value {
-                    ProjectionValue::String(text) => text.capacity(),
-                    ProjectionValue::State(state) => state.heap_bytes(),
-                    _ => 0,
-                });
-            }
-        }
-        let fits = |slots: usize| {
-            expansion.saturating_add(slots.saturating_mul(size_of::<Vec<ProjectionValue>>()))
-                <= work.max_winner_bytes
-        };
-        // Scalar winners can reuse the heap allocation for the outer vector.
-        // Release spare slots only if doing so could make the target fit.
-        if !fits(rows.capacity()) && fits(rows.len()) {
-            rows.shrink_to_fit();
-        }
-        if !fits(rows.capacity()) {
-            return Err(api_error(invalid(
-                "view target rows exceed winner capacity",
-            )));
-        }
-        for row in &mut rows {
-            for (value, column) in row.iter_mut().zip(&self.output.columns) {
-                if *value == ProjectionValue::Null && !column.nullable {
-                    *value = column.default_value();
-                }
-            }
-            if extra != 0 {
-                row.reserve_exact(extra);
-                row.extend(self.extras().map(ProjectionColumn::default_value));
-            }
-        }
+        complete_rows(
+            &mut rows,
+            self.output.columns.iter().chain(self.extras()),
+            self.output.columns.len(),
+            &self.defaults,
+            work.max_winner_bytes,
+        )
+        .map_err(api_error)?;
         Ok(rows)
     }
 }
 
 impl ProjectionColumn {
-    fn default_value(&self) -> ProjectionValue {
+    pub(in crate::projection) fn default_value(&self) -> ProjectionValue {
         if self.nullable {
             return ProjectionValue::Null;
         }
         self.kind.default_value()
     }
+}
+
+/// Complete rows in SELECT order, followed by missing fields in storage order.
+/// Account for the entire batch before growing a row or copying a default.
+pub(in crate::projection) fn complete_rows<'a>(
+    rows: &mut Vec<Vec<ProjectionValue>>,
+    fields: impl Iterator<Item = &'a ProjectionColumn> + Clone,
+    provided: usize,
+    defaults: &ColumnDefaults,
+    limit: usize,
+) -> TelemetryResult<()> {
+    let width = fields.clone().count();
+    let extra = width.checked_sub(provided).ok_or_else(corrupt)?;
+    let mut retained = 0usize;
+    let mut added = 0usize;
+    for row in rows.iter() {
+        if row.len() != provided {
+            return Err(corrupt());
+        }
+        let slots = row.capacity().max(width);
+        retained = retained.saturating_add(slots.saturating_mul(size_of::<ProjectionValue>()));
+        for (i, field) in fields.clone().enumerate() {
+            match row.get(i) {
+                Some(ProjectionValue::String(text)) => {
+                    retained = retained.saturating_add(text.capacity());
+                    continue;
+                }
+                Some(ProjectionValue::State(state)) => {
+                    retained = retained.saturating_add(state.heap_bytes());
+                    continue;
+                }
+                Some(ProjectionValue::Null) if !field.nullable => {}
+                Some(_) => continue,
+                None => {}
+            }
+            added = added.saturating_add(match defaults.get(&field.name) {
+                Some(ProjectionValue::String(text)) => text.len(),
+                Some(ProjectionValue::State(state)) => state.heap_bytes(),
+                // Empty states and other implicit defaults fit their cell.
+                _ => 0,
+            });
+        }
+    }
+    let charged = |slots: usize| {
+        retained.saturating_add(slots.saturating_mul(size_of::<Vec<ProjectionValue>>()))
+    };
+    let fits = |slots| charged(slots).saturating_add(added) <= limit;
+    // Scalar winners can reuse the heap allocation for the outer vector.
+    // Release spare slots only if doing so could make the target fit.
+    if !fits(rows.capacity()) && fits(rows.len()) {
+        rows.shrink_to_fit();
+    }
+    let retained = charged(rows.capacity());
+    if retained > limit {
+        return Err(invalid("view target rows exceed winner capacity"));
+    }
+    if added > limit - retained {
+        return Err(invalid("view target defaults exceed winner capacity"));
+    }
+    for row in rows {
+        row.reserve_exact(extra);
+        for (i, field) in fields.clone().enumerate() {
+            if i >= provided || (row[i] == ProjectionValue::Null && !field.nullable) {
+                let value = defaults
+                    .get(&field.name)
+                    .cloned()
+                    .unwrap_or_else(|| field.default_value());
+                if i >= provided {
+                    row.push(value);
+                } else {
+                    row[i] = value;
+                }
+            }
+        }
+    }
+    Ok(())
 }

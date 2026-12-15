@@ -26,16 +26,22 @@ impl Definition {
 
 pub(in crate::projection) enum Intent<'a> {
     Manual(u64, &'a [String]),
+    Backfill(Option<&'a Bound>, &'a [String]),
+    Populate(&'a Bound),
     View {
         view: &'a Bound,
-        active: &'a [Bound],
+        catalog: &'a Catalog,
         ack: NativePartitionAck,
     },
 }
 
 impl Intent<'_> {
     pub(in crate::projection) fn owned(&self) -> bool {
-        matches!(self, Self::View { view, .. } if view.definition.view.owned())
+        match self {
+            Self::View { view, .. } | Self::Populate(view) => view.definition.view.owned(),
+            Self::Backfill(view, _) => view.is_some_and(|v| v.definition.view.owned()),
+            Self::Manual(..) => false,
+        }
     }
 
     pub(in crate::projection) fn advance(
@@ -43,7 +49,30 @@ impl Intent<'_> {
         positions: &mut Option<Arc<BTreeMap<String, Vec<u64>>>>,
         previous: ProjectionVersion,
     ) -> TelemetryResult<bool> {
-        let (view, active, ack) = match self {
+        let (view, catalog, ack) = match self {
+            Self::Backfill(view, _) => {
+                if let Some(view) = view
+                    && view.definition.view.owned()
+                {
+                    view.definition
+                        .check_cursor(previous.generation, positions.as_deref())?;
+                    Arc::make_mut(positions.get_or_insert_with(Default::default))
+                        .entry(view.definition.id.clone())
+                        .or_insert_with(|| view.definition.start.clone());
+                }
+                return Ok(true);
+            }
+            Self::Populate(view) => {
+                if previous != ProjectionVersion::default() || positions.is_some() || !self.owned()
+                {
+                    return Err(invalid("POPULATE requires a fresh owned target"));
+                }
+                *positions = Some(Arc::new(BTreeMap::from([(
+                    view.definition.id.clone(),
+                    view.definition.start.clone(),
+                )])));
+                return Ok(true);
+            }
             Self::Manual(generation, _) if *generation == previous.generation => return Ok(true),
             Self::Manual(..) => {
                 return Err(invalid(format!(
@@ -51,13 +80,13 @@ impl Intent<'_> {
                     previous.generation
                 )));
             }
-            Self::View { view, active, ack } => (view, active, ack),
+            Self::View { view, catalog, ack } => (view, catalog, ack),
         };
         view.definition
             .check_cursor(previous.generation, positions.as_deref())?;
         let positions = Arc::make_mut(positions.get_or_insert_with(Default::default));
         if !view.definition.view.consolidates() {
-            positions.retain(|id, _| active.iter().any(|v| v.definition.id == *id));
+            positions.retain(|id, _| catalog.owns_cursor(id));
         }
         // Existing cursors borrow their key. Allocate it only once.
         let next = if let Some(next) = positions.get_mut(&view.definition.id) {
@@ -302,7 +331,7 @@ impl Dispatch<'_> {
                 let _slot = self.storage.writer()?;
                 let intent = Intent::View {
                     view,
-                    active: &self.catalog.views,
+                    catalog: &self.catalog,
                     ack,
                 };
                 self.storage

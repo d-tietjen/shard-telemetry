@@ -3,6 +3,8 @@
 use super::*;
 use crate::{MaterializedView, MaterializedViewStatus, NativePartitionAck, ViewStatement};
 
+mod history;
+
 const MAX_REPLAY_BLOCKS: usize = 128;
 
 impl DurableTelemetryStore {
@@ -11,6 +13,9 @@ impl DurableTelemetryStore {
             && let Some(storage) = &self.service.projections
         {
             storage.load_views(self.tenant_partitions as usize)?;
+            for (tenant, name) in storage.views.temporary()? {
+                self.attach_materialized_view(&tenant, &name, false)?;
+            }
             if !storage.views.is_empty()? {
                 // An unavailable input does not prevent opening the last
                 // complete targets. The affected view records its position
@@ -31,14 +36,7 @@ impl DurableTelemetryStore {
     ) -> Result<bool, LokiApiError> {
         self.projection_writer()?
             .create_view(tenant, view, if_not_exists, || {
-                self.signal_partitions(view.topic())
-                    .map(|partition| {
-                        self.engine
-                            .watermarks(partition)
-                            .map(|m| m.last_stable_offset.get())
-                            .map_err(engine_error)
-                    })
-                    .collect()
+                self.materialized_positions(view.topic(), false)
             })
     }
 

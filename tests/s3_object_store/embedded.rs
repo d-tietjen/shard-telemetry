@@ -21,6 +21,8 @@ use shard_telemetry::{
 
 #[path = "aggregating.rs"]
 mod aggregating;
+#[path = "history.rs"]
+mod history;
 #[path = "materialized.rs"]
 mod materialized;
 #[path = "measure.rs"]

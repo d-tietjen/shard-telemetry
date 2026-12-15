@@ -1133,6 +1133,9 @@ struct CatalogSelection {
     // Predecessor of the first visible group after an owned view rewrite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     view_base_generation: Option<u64>,
+    // Select a revised immutable schema and its rewritten result together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    projection_schema_revision: Option<[u8; 32]>,
 }
 
 impl CatalogSelection {
@@ -1147,14 +1150,20 @@ impl CatalogSelection {
     }
 
     fn validate_checkpoint(&self, root: &CatalogRoot) -> TelemetryResult<()> {
+        if self.projection_schema_revision.is_some() && self.view_base_generation.is_none() {
+            return Err(TelemetryError::CorruptTier(
+                "missing schema revision boundary".into(),
+            ));
+        }
         if let Some(base) = self.view_base_generation
             && (base == 0
                 || base > root.generation
                 || self.checkpoint_override.is_some()
-                || self
-                    .view_positions
-                    .as_ref()
-                    .is_none_or(|map| map.is_empty())
+                || (self.projection_schema_revision.is_none()
+                    && self
+                        .view_positions
+                        .as_ref()
+                        .is_none_or(|map| map.is_empty()))
                 || match root.pages.first() {
                     Some(page) => {
                         page.page_sequence != 0
@@ -1470,6 +1479,7 @@ pub struct TelemetryObjectTier<S> {
     pub(crate) view_positions: Option<Arc<BTreeMap<String, Vec<u64>>>>,
     pub(crate) view_base_generation: Option<u64>,
     pub(crate) view_cleanup: Option<ViewCleanup>,
+    pub(crate) projection_schema_revision: Option<[u8; 32]>,
     retired_leases: HashMap<String, Weak<CatalogRoot>>,
     deferred_selection: Option<Box<CatalogSelection>>,
     // Only the owner of this exact resident group may finish a deferred

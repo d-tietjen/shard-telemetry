@@ -19,11 +19,14 @@ pub(super) struct Fixture {
     pub(super) backend: Arc<Backend>,
 }
 
+type DeferredSelection = (String, Option<String>, Vec<u8>);
+
 pub(super) struct Backend {
     local: LocalObjectStore,
     pub(super) fail_page: AtomicBool,
     pub(super) fail_pending_head: AtomicBool,
     pub(super) fail_payload_delete: AtomicBool,
+    pub(super) fail_directory: AtomicBool,
     pub(super) lose_ack: AtomicBool,
     pub(super) fail_readback: AtomicBool,
     pub(super) pause: Mutex<Option<(Sender<()>, Receiver<()>)>>,
@@ -34,12 +37,14 @@ pub(super) struct Backend {
     pub(super) damage: AtomicBool,
     pub(super) schema_requests: AtomicUsize,
     pub(super) directory: DirectoryFaults,
+    pub(super) defer_selection: Mutex<Option<Sender<DeferredSelection>>>,
 }
 
 pub(super) const DIRECTORY: &str = "catalog/materialized-v1/CURRENT";
 
 #[derive(Default)]
 pub(super) struct DirectoryFaults {
+    pub(super) lose_ack: AtomicBool,
     pub(super) fail_head: AtomicBool,
     pub(super) fail_get: AtomicBool,
     pub(super) defer: AtomicBool,
@@ -79,6 +84,7 @@ impl Fixture {
                 fail_page: false.into(),
                 fail_pending_head: false.into(),
                 fail_payload_delete: false.into(),
+                fail_directory: false.into(),
                 lose_ack: false.into(),
                 fail_readback: false.into(),
                 pause: Mutex::default(),
@@ -89,11 +95,16 @@ impl Fixture {
                 damage: false.into(),
                 schema_requests: 0.into(),
                 directory: DirectoryFaults::default(),
+                defer_selection: Mutex::default(),
             }),
         }
     }
 
     pub(super) fn open(&self, name: &str) -> Storage {
+        self.open_with_limits(name, NativeQueryWorkLimits::for_ram_budget(8 << 20, 1))
+    }
+
+    pub(super) fn open_with_limits(&self, name: &str, limits: NativeQueryWorkLimits) -> Storage {
         let dir = self.directory.join(name);
         let cache = SsdCacheConfig {
             max_bytes: 4 << 20,
@@ -125,7 +136,7 @@ impl Fixture {
             Arc::new(
                 SsdObjectCache::open(&tier.payload_cache_directory, cache).expect("payload cache"),
             ),
-            Some(NativeQueryWorkLimits::for_ram_budget(8 << 20, 1)),
+            Some(limits),
         )
     }
 }
@@ -151,7 +162,7 @@ impl TelemetryObjectStore for Backend {
         self.local.put_file_if_absent(key, path)
     }
     fn get(&self, key: &str, max: u64) -> TelemetryResult<Vec<u8>> {
-        if key.ends_with("/SCHEMA") {
+        if key.ends_with("/SCHEMA") || key.contains("/SCHEMA-") {
             self.schema_requests.fetch_add(1, Ordering::Relaxed);
         }
         if key == DIRECTORY {
@@ -197,7 +208,7 @@ impl TelemetryObjectStore for Backend {
         Ok(bytes)
     }
     fn head(&self, key: &str) -> TelemetryResult<Option<ObjectMetadata>> {
-        if key.ends_with("/SCHEMA") {
+        if key.ends_with("/SCHEMA") || key.contains("/SCHEMA-") {
             self.schema_requests.fetch_add(1, Ordering::Relaxed);
         }
         if key.ends_with("/PENDING") && self.fail_pending_head.load(Ordering::Relaxed) {
@@ -237,8 +248,19 @@ impl TelemetryObjectStore for Backend {
         expected: Option<&str>,
         bytes: &[u8],
     ) -> TelemetryResult<ObjectMetadata> {
+        if key.ends_with("/CURRENT")
+            && key != DIRECTORY
+            && let Some(send) = self.defer_selection.lock().expect("defer").take()
+        {
+            send.send((key.to_owned(), expected.map(str::to_owned), bytes.to_vec()))
+                .expect("defer selection");
+            return Err(unavailable());
+        }
         if key == DIRECTORY {
             self.directory.operations.fetch_add(1, Ordering::Relaxed);
+            if self.fail_directory.swap(false, Ordering::Relaxed) {
+                return Err(unavailable());
+            }
             if self.directory.defer.swap(false, Ordering::Relaxed) {
                 *self.directory.delayed.lock().expect("delayed") =
                     Some((expected.map(str::to_owned), bytes.to_vec()));
@@ -259,6 +281,9 @@ impl TelemetryObjectStore for Backend {
             }
         }
         let result = self.local.compare_and_swap(key, expected, bytes)?;
+        if key == DIRECTORY && self.directory.lose_ack.swap(false, Ordering::Relaxed) {
+            return Err(unavailable());
+        }
         if key.ends_with("/CURRENT") && self.lose_ack.swap(false, Ordering::Relaxed) {
             return Err(unavailable());
         }

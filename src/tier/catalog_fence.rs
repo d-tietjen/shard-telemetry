@@ -33,21 +33,26 @@ impl CatalogSelection {
             fence: Some(nonce),
             view_positions: None,
             view_base_generation: None,
+            projection_schema_revision: None,
         };
         Ok((selection, bytes))
     }
 
-    pub(super) fn selected_view(&self, partition: TopicPartition) -> bool {
+    pub(super) fn projection_partition(partition: TopicPartition) -> bool {
         partition.topic_id.get().to_be_bytes().starts_with(b"PROJ")
+    }
+
+    pub(super) fn selected_projection(&self, partition: TopicPartition) -> bool {
+        Self::projection_partition(partition)
             && !self.repacked
             && self.checkpoint_override.is_none()
             && self
                 .view_positions
                 .as_ref()
-                .is_some_and(|map| !map.is_empty())
+                .is_none_or(|map| !map.is_empty())
     }
 
-    /// A log fence can create a synthetic EMPTY anchor. A view's existing
+    /// A first fence can create a synthetic EMPTY anchor. A view's existing
     /// generation-zero root instead owns its selected input positions.
     pub(super) fn selected_root_key(&self) -> Option<&str> {
         (self.fence.is_none() || self.pointer.generation != 0 || self.view_positions.is_some())
@@ -121,11 +126,16 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// Reissue the verified selection with a different body *before* deleting
     /// any staged keys. A competing selection can win or be fenced, never both.
     pub(super) fn fence_expired_log(&mut self) -> TelemetryResult<()> {
+        let base = self.checked_current_metadata()?;
+        self.fence_log_or_empty(base.as_ref())
+    }
+
+    fn fence_log_or_empty(&mut self, base: Option<&ObjectMetadata>) -> TelemetryResult<()> {
         let key = format!("{}/CURRENT", self.namespace);
         let nonce = self.transaction_id(self.root.generation);
-        let (selection, empty_root) = if let Some(metadata) = self.checked_current_metadata()? {
+        let (selection, empty_root) = if let Some(metadata) = base {
             let (mut current, _) =
-                self.read_selection(&key, &metadata, self.control_budget()?.as_ref())?;
+                self.read_selection(&key, metadata, self.control_budget()?.as_ref())?;
             if current.pointer.generation != self.root.generation
                 || current.selected_root_key() != self.current_root_key.as_deref()
                 || current.checkpoint_override != self.checkpoint_override
@@ -172,7 +182,23 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
 
     /// The retry may have advanced its in-memory cursor or prepared a
     /// replacement root. Fence the durable selection exactly as we found it.
-    pub(super) fn fence_expired_view(&mut self, metadata: &ObjectMetadata) -> TelemetryResult<()> {
+    pub(super) fn fence_expired_projection(
+        &mut self,
+        base: Option<&ObjectMetadata>,
+    ) -> TelemetryResult<()> {
+        let Some(metadata) = base else {
+            if self.root.generation != 0
+                || self.current_root_key.is_some()
+                || self.current_version.is_some()
+            {
+                return Err(TelemetryError::CorruptTier(
+                    "missing projection fence base".into(),
+                ));
+            }
+            // Never select the retry's provisional schema or cursor. Only a
+            // conditional create of the canonical EMPTY root can win here.
+            return self.fence_log_or_empty(None);
+        };
         let key = format!("{}/CURRENT", self.namespace);
         let budget = self
             .recovery_reservation
@@ -180,18 +206,14 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             .map(CatalogRecoveryReservation::read_budget)
             .transpose()?;
         let (mut current, _) = self.read_selection(&key, metadata, budget.as_ref())?;
-        if !current.selected_view(self.partition) {
-            // A newly attached TO view may be preparing its first cursor
-            // against a pre-existing, manually written projection.
-            return Ok(());
-        }
         let nonce = self.transaction_id(self.root.generation);
-        if current.pointer.generation != self.root.generation
+        if !current.selected_projection(self.partition)
+            || current.pointer.generation != self.root.generation
             || current.selected_root_key() != self.current_root_key.as_deref()
             || current.fence.as_ref() == Some(&nonce)
         {
             return Err(TelemetryError::CorruptTier(
-                "view fence base changed".into(),
+                "projection fence base changed".into(),
             ));
         }
         current.fence = Some(nonce);

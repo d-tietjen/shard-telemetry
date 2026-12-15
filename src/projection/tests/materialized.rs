@@ -6,8 +6,9 @@ use crate::{AnalyticsRelation, NativePartitionAck, OtlpLogEvent, ViewTarget};
 use shard_stream_core::{LogicalPartitionId, TopicPartition};
 
 mod directory;
+mod edits;
 
-fn incremental(name: &str) -> MaterializedView {
+pub(super) fn incremental(name: &str) -> MaterializedView {
     MaterializedView {
         name: name.into(),
         target: ViewTarget::MergeTree {
@@ -363,4 +364,220 @@ fn cursor_metadata_is_admitted_before_owned_object_creation() {
     assert_eq!(storage.stats().put_requests, before.put_requests);
     assert_eq!(storage.stats().compare_and_swaps, before.compare_and_swaps);
     assert!(storage.views.list("demo").expect("empty").is_empty());
+}
+
+#[test]
+fn failed_directory_selection_keeps_staged_history_and_resumed_cursors_hidden() {
+    let f = Fixture::new();
+    let storage = f.open("writer");
+    let view = incremental("reported");
+    let seed = |value: &str| {
+        Some(ProjectionBatch {
+            columns: vec!["value".into()],
+            rows: vec![vec![V::String(value.into())]],
+        })
+    };
+    f.backend.fail_directory.store(true, Ordering::Relaxed);
+    storage
+        .create_with_rows("demo", &view, false, || Ok(vec![1]), seed("lost"))
+        .expect_err("directory write");
+    assert!(storage.views.list("demo").expect("catalog").is_empty());
+    assert!(storage.open("demo", "reported").is_err());
+    storage
+        .create_with_rows("demo", &view, false, || Ok(vec![1]), seed("kept"))
+        .expect("fresh scan");
+    let sql = "SELECT * FROM reported LIMIT 10";
+    assert_eq!(
+        storage.sql("demo", sql).expect("only selected seed").rows,
+        [vec![V::String("kept".into())]]
+    );
+    f.backend.fail_directory.store(true, Ordering::Relaxed);
+    storage
+        .detach_view("demo", "reported", true, false, |_| Ok(vec![1]))
+        .expect_err("failed detach");
+    publish(&storage, 1, &["live"], 5).expect("still attached");
+    storage
+        .detach_view("demo", "reported", true, false, |_| Ok(vec![2]))
+        .expect("detach");
+    f.backend.fail_directory.store(true, Ordering::Relaxed);
+    storage
+        .attach_view("demo", "reported", false, |_| Ok(vec![4]))
+        .expect_err("failed after cursor update");
+    assert!(storage.open("demo", "reported").is_err());
+    drop(storage);
+    let storage = f.open("fresh");
+    storage.load_views(1).expect("directory");
+    assert!(storage.open("demo", "reported").is_err());
+    storage
+        .attach_view("demo", "reported", false, |_| Ok(vec![6]))
+        .expect("resume later");
+    publish(&storage, 6, &["after"], 5).expect("active");
+    let status = storage.views.list("demo").expect("status").remove(0);
+    assert_eq!(status.activation_offsets, [6]);
+    assert_eq!(status.next_offsets, [7]);
+    assert_eq!(
+        storage.sql("demo", sql).expect("exact").rows,
+        ["kept", "live", "after"].map(|s| vec![V::String(s.into())])
+    );
+}
+
+#[test]
+fn temporary_detach_reserves_room_for_wider_offsets_until_owner_restart() {
+    use crate::{NativeQueryWorkLimits, TelemetryObjectStore};
+
+    let f = Fixture::new();
+    let mut limits = NativeQueryWorkLimits::for_ram_budget(8 << 20, 1);
+    limits.max_control_object_bytes = 64 << 10;
+    let storage = f.open_with_limits("owner", limits);
+    let start = || Ok(vec![0; 32]);
+    let filler = |name: &str, bytes| {
+        let mut view = incremental(name);
+        view.filters[0] = ProjectionFilter {
+            column: "message".into(),
+            op: ProjectionOp::Eq,
+            value: V::String("x".repeat(bytes)),
+        };
+        view
+    };
+    for view in [
+        incremental("restored"),
+        filler("a", 22_000),
+        filler("b", 22_000),
+        filler("c", 0),
+    ] {
+        storage
+            .create_view("demo", &view, false, start)
+            .expect("create");
+    }
+    let head = || {
+        f.backend
+            .head("catalog/materialized-v1/CURRENT")
+            .expect("head")
+            .expect("directory")
+    };
+    let free = limits.max_control_object_bytes - head().bytes as usize;
+    let modify = |bytes| {
+        storage.modify_view(
+            "demo",
+            "c",
+            ProjectionSelect::from(&filler("c", bytes)),
+            |_| start(),
+        )
+    };
+    let detach = || storage.detach_view("demo", "restored", false, false, |_| start());
+    modify(free - 32).expect("full active directory");
+    let before = head();
+    detach().expect_err("no room to reactivate at wider offsets");
+    assert_eq!(head(), before);
+    modify(free - 800).expect("make room for restart");
+    detach().expect("temporary detach");
+    let detached = head();
+    modify(free - 32).expect_err("other DDL must preserve the reservation");
+    assert_eq!(head(), detached);
+    drop(storage);
+
+    let owner = f.open_with_limits("restart", limits);
+    owner.load_views(32).expect("reopen");
+    let pending = owner.views.temporary().expect("temporary definitions");
+    assert_eq!(pending, [("demo".into(), "restored".into())]);
+    for (tenant, name) in pending {
+        owner
+            .attach_view(&tenant, &name, false, |_| Ok(vec![u64::MAX - 1; 32]))
+            .expect("reattach");
+    }
+    let fresh = f.open_with_limits("reader", limits);
+    fresh.load_views(32).expect("persisted directory fits");
+    let views = fresh.views.list("demo").expect("active");
+    let restored = views
+        .iter()
+        .find(|v| v.definition.name == "restored")
+        .expect("restored");
+    assert_eq!(restored.activation_offsets, [u64::MAX - 1; 32]);
+    assert_eq!(restored.next_offsets, restored.activation_offsets);
+}
+
+#[test]
+fn attaching_after_scalar_alter_rebinds_the_state_target_once() {
+    let fixture = Fixture::new();
+    let writer = fixture.open("writer");
+    let state = ProjectionColumn {
+        name: "n".into(),
+        kind: ProjectionType::AggregateFunction(
+            ProjectionStateType::new(ProjectionFunction::Count, None).expect("count"),
+        ),
+        nullable: false,
+    };
+    writer
+        .create(
+            "demo",
+            &ProjectionSchema {
+                name: "totals".into(),
+                columns: vec![state.clone()],
+            },
+        )
+        .expect("target");
+    let mut view = incremental("tally");
+    view.target = ViewTarget::To("totals".into());
+    view.columns = vec![ViewColumn::count_state("n")];
+    writer
+        .create_view("demo", &view, false, || Ok(vec![0]))
+        .expect("create");
+    publish(&writer, 0, &["a", "b"], 2).expect("original");
+    let alter = || {
+        writer.add_column(
+            "demo",
+            "totals",
+            ProjectionColumn {
+                name: "region".into(),
+                kind: ProjectionType::String,
+                nullable: false,
+            },
+            Some(V::String("north".into())),
+        )
+    };
+    alter().expect_err("active trigger");
+    writer
+        .detach_view("demo", "tally", true, false, |_| Ok(vec![2]))
+        .expect("detach");
+    writer
+        .add_column(
+            "demo",
+            "totals",
+            ProjectionColumn {
+                name: "extra".into(),
+                ..state
+            },
+            None,
+        )
+        .expect_err("scalar additions only");
+    alter().expect("scalar default");
+    let requests = &fixture.backend.schema_requests;
+    let before = requests.load(Ordering::Relaxed);
+    writer
+        .attach_view("demo", "tally", false, |_| Ok(vec![3]))
+        .expect("attach");
+    let rebound = requests.load(Ordering::Relaxed);
+    assert!(rebound > before);
+    publish(&writer, 3, &["c"], 2).expect("revised layout");
+    publish(&writer, 3, &["c"], 2).expect("duplicate");
+    assert_eq!(requests.load(Ordering::Relaxed), rebound);
+    let reader = fixture.open("cold");
+    reader.load_views(1).expect("restart");
+    let status = reader.views.list("demo").expect("status").remove(0);
+    assert_eq!(status.activation_offsets, [3]);
+    assert_eq!(status.next_offsets, [4]);
+    assert_eq!(
+        reader
+            .sql("demo", "SELECT countMerge(n) AS total FROM tally")
+            .expect("states")
+            .rows,
+        [vec![V::UInt64(3)]]
+    );
+    assert_eq!(
+        reader
+            .sql("demo", "SELECT region FROM totals LIMIT 4")
+            .expect("defaults")
+            .rows,
+        vec![vec![V::String("north".into())]; 2]
+    );
 }

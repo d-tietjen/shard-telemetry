@@ -6,6 +6,8 @@ publishes one generation in the configured object tier. A reader needs the
 tenant, exact target name and access to that same tier. Reading results never
 opens a log, trace or metric stripe. To populate one of these targets from
 incoming telemetry, use [incremental materialized views](materialized-views.md).
+For historical INSERT SELECT and ADD COLUMN, use the
+[view statement interface](materialized-view-history.md).
 
 ## Publish and read
 

@@ -4,19 +4,18 @@ use super::*;
 use crate::ObjectMetadata;
 
 impl Storage {
-    pub(super) fn select_directory(
+    pub(in crate::projection::materialized) fn select_directory(
         &self,
         catalog: &mut Catalog,
         revision: u64,
         bytes: Vec<u8>,
-        insert: Option<Bound>,
-        remove: Option<String>,
+        edit: Edit,
     ) -> Result<(), LokiApiError> {
         match self
             .objects
             .compare_and_swap(KEY, catalog.version.as_deref(), &bytes)
         {
-            Ok(meta) => catalog.install(meta, revision, insert, remove),
+            Ok(meta) => catalog.install(meta, revision, Some(edit)),
             Err(error) => {
                 // Even the confirmation read can fail. Record the operation
                 // before that read and clear it only at a known outcome.
@@ -25,8 +24,7 @@ impl Storage {
                     budget: self.directory_budget(),
                     revision,
                     bytes,
-                    insert,
-                    remove,
+                    edit,
                 }));
                 if !catalog.confirm()? {
                     return Err(api_error(error));
@@ -38,23 +36,35 @@ impl Storage {
 }
 
 impl Catalog {
-    fn install(
-        &mut self,
-        meta: ObjectMetadata,
-        revision: u64,
-        insert: Option<Bound>,
-        remove: Option<String>,
-    ) {
+    fn install(&mut self, meta: ObjectMetadata, revision: u64, edit: Option<Edit>) {
         self.version = Some(meta.version_token);
         self.revision = revision;
         self.loaded = true;
-        if let Some(id) = remove {
-            self.views.retain(|view| view.definition.id != id);
-        }
-        if let Some(bound) = insert {
-            self.views.push(bound);
-            self.sort();
-        }
+        let active = match edit {
+            None => return,
+            Some(Edit::Drop(id)) => {
+                self.views.retain(|view| view.definition.id != id);
+                return;
+            }
+            Some(Edit::Detach(record)) => {
+                self.views.retain(|view| view.definition.id != record.id);
+                self.detached.push(record);
+                return;
+            }
+            Some(Edit::Attach(view)) => {
+                self.detached
+                    .retain(|record| record.id != view.definition.id);
+                view
+            }
+            Some(Edit::Modify(view)) => {
+                self.views
+                    .retain(|old| old.definition.id != view.definition.id);
+                view
+            }
+            Some(Edit::Create(view)) => view,
+        };
+        self.views.push(active);
+        self.sort();
     }
 
     /// Return true if the proposed edit won, false if the prior definitions won.
@@ -62,11 +72,7 @@ impl Catalog {
         let pending = self.pending.as_ref().ok_or_else(|| api_error(corrupt()))?;
         let (meta, applied) = pending.selected(self)?;
         let pending = self.pending.take().ok_or_else(|| api_error(corrupt()))?;
-        if applied {
-            self.install(meta, pending.revision, pending.insert, pending.remove);
-        } else {
-            self.install(meta, pending.revision, None, None);
-        }
+        self.install(meta, pending.revision, applied.then_some(pending.edit));
         Ok(applied)
     }
 }
