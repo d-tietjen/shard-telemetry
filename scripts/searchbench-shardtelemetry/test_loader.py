@@ -83,7 +83,7 @@ def artifacts(arm="declared", observations=None, fragment=None):
                    completed_source_batches=1, submission_error=None, settlement_error=None,
                    submitted_batches=1, settings=settings, reads=None, through_last_ack_ns=10, through_flush_ns=20,
                    ack_boundary="otlp_acceptance" if protocol == "OTLP" else "durable_indexed",
-                   ack={"samples": 1, "p50_upper_ns": 4, "p99_upper_ns": 8})
+                   ack={"samples": 1, "p50_upper_ns": 4, "p99_upper_ns": 8, "maximum_ns": 8})
     witness["engine_bytes"] = 1 << 30
     if arm != "legacy-otlp":
         receipt["memory"] = dict(engine_bytes=1 << 30, loader_bytes=1 << 30, input_bytes=256 << 20,
@@ -148,7 +148,9 @@ def controls(arm):
 def reads(**kwargs):
     return dict({"interval_ms": 100, "successes": 1, "failures": 0, "nonempty": 1,
                  "nonempty_during_load": 1, "reads_spanning_an_ack": 1, "first_error": None,
-                 "elapsed_histogram": {"samples": 1}}, **kwargs)
+                 "reads_overlapping_ingest": 1, "nonempty_overlapping_ingest": 1,
+                 "reads_after_last_ack": 0, "nonempty_overlap_ns": 2,
+                 "elapsed_histogram": {"samples": 1, "maximum_ns": 3}}, **kwargs)
 
 
 def ledger(report):
@@ -302,7 +304,7 @@ class LoaderTest(unittest.TestCase):
 
             self.assertEqual(admit([auth, page], reads())["read_interval_ms"], 100)
             self.assertEqual(admit([auth, page, page], reads(
-                successes=2, elapsed_histogram={"samples": 2}))["read_interval_ms"], 100)
+                successes=2, elapsed_histogram={"samples": 2, "maximum_ns": 3}))["read_interval_ms"], 100)
             for probes in ([], [page], [auth], [auth, auth, page], [auth, page, page],
                            [auth, dict(page, failed=True)], [auth, dict(page, retry=True)],
                            [dict(auth, sent_bytes=0), page], [auth, dict(page, phase="query_cold")],
@@ -315,6 +317,42 @@ class LoaderTest(unittest.TestCase):
                             reads(elapsed_histogram={"samples": 2})):
                 with self.subTest(arm=arm, summary=summary), self.assertRaises(ValueError):
                     admit([auth, page], summary)
+
+    def test_only_a_nonempty_page_intersecting_delivery_proves_active_reads(self):
+        for arm in ("declared", "embedded"):
+            args = artifacts(arm)
+            receipt = args[1]
+
+            # A read can complete inside the very first call, before any ACK.
+            receipt["reads"] = reads(reads_spanning_an_ack=0, nonempty_during_load=0)
+            with self.subTest(arm=arm, case="inside first call"):
+                active = verify_loader.check(*args)["delivery"]["reads"]
+                self.assertEqual(active["nonempty_overlap_ns"], 2)
+                self.assertEqual(active["reads_spanning_an_ack"], 0)
+
+            receipt.update(submitted_batches=2, completed_source_batches=2)
+            receipt["ack"]["samples"] = receipt["transfers"]["confirmed_ranges"] = 2
+            gap = reads(reads_spanning_an_ack=0, reads_overlapping_ingest=0,
+                        nonempty_overlapping_ingest=0, nonempty_overlap_ns=0)
+            for case, result in (
+                    ("between calls", gap),
+                    ("only after final ACK", dict(gap, reads_after_last_ack=1, nonempty_during_load=0)),
+                    ("empty read overlaps and nonempty page in gap", dict(
+                        gap, successes=2, reads_overlapping_ingest=1,
+                        elapsed_histogram={"samples": 2, "maximum_ns": 3})),
+                    ("ACK crossing alone", dict(gap, reads_spanning_an_ack=1)),
+                    ("touching only", reads(nonempty_overlap_ns=0)),
+                    ("missing probe maximum", reads(elapsed_histogram={"samples": 1})),
+                    ("longer than read", reads(nonempty_overlap_ns=4)),
+                    ("longer than call", reads(nonempty_overlap_ns=9,
+                                              elapsed_histogram={"samples": 1, "maximum_ns": 12})),
+                    ("incompatible settled count", reads(reads_after_last_ack=1)),
+                    ("too many overlaps", reads(reads_overlapping_ingest=2)),
+                    ("no overlapping page", reads(nonempty_overlapping_ingest=0)),
+                    ("old receipt", {k: v for k, v in reads().items() if "overlap" not in k})):
+                receipt["reads"] = result
+                with self.subTest(arm=arm, case=case), self.assertRaises(ValueError):
+                    verify_loader.check(*args)
 
     def test_saved_control_and_probe_counts_are_checked_on_both_sides(self):
         def report(arm):
@@ -332,12 +370,21 @@ class LoaderTest(unittest.TestCase):
             delivery = item["delivery"]
             for data, key in ((delivery, "wire_controls"), (delivery, "reads"),
                               (delivery["wire_controls"], "wire/active_reads/authentication/NATIVE"),
-                              (delivery["reads"], "failures")):
+                              (delivery["reads"], "failures"), (delivery["reads"], "nonempty_overlap_ns"),
+                              (delivery["reads"], "nonempty_overlapping_ingest"),
+                              (delivery["reads"], "reads_after_last_ack")):
                 original = data.pop(key)
                 with self.subTest(key=key), self.assertRaises(ValueError):
                     verify_loader.compare(current, previous, False)
                 data[key] = original
             self.assertEqual(delivery["reads"]["failures"], 0)
+            for key, value in (("nonempty_overlap_ns", 0), ("max_read_ns", 1),
+                               ("max_ack_ns", 1), ("nonempty_overlapping_ingest", 0)):
+                saved = delivery["reads"][key]
+                delivery["reads"][key] = value
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    verify_loader.compare(current, previous, False)
+                delivery["reads"][key] = saved
             self.assertEqual(verify_loader.compare(current, previous, False)["baseline"], "other")
 
     def test_capture_requires_native_setup_and_reconnect_for_retried_slice(self):
@@ -587,7 +634,7 @@ class LoaderTest(unittest.TestCase):
         receipt["reads"] = reads()
         self.assertTrue(verify_loader.check(pin, receipt, cold, costs, witness)["typed_readback"])
         for obj, key, new in [(witness, "fresh_reader", False), (costs, "cold_verification_gets", 0),
-                              (receipt["reads"], "nonempty_during_load", 0), (receipt["reads"], "failures", 1),
+                              (receipt["reads"], "nonempty_overlapping_ingest", 0), (receipt["reads"], "failures", 1),
                               (receipt, "ordered_digest", "different"), (receipt["mapping"], "changed_rows", 1),
                               (receipt["mapping"], "transformed_fields", {"severity_text": 1}),
                               (receipt, "arm", "native"), (costs, "physical_attempts", {}),
@@ -726,6 +773,9 @@ class LoaderTest(unittest.TestCase):
             path.write_text(LEGACY_LOG)
             receipt = verify_loader.legacy(path, pin)
             report = verify_loader.check(pin, receipt, cold, costs, witness)
+            self.assertIsNone(report["read_interval_ms"])
+            with self.assertRaisesRegex(ValueError, "legacy hook has no concurrent reader"):
+                verify_loader.check(pin, dict(receipt, reads=reads()), cold, costs, witness)
             self.assertEqual(report["policy"]["ack_boundary"], "otlp_acceptance")
             self.assertEqual(report["delivery"]["through_flush_ns"], 500_000_000)
             self.assertEqual(report["delivery"]["p99_upper_ns"], 180)

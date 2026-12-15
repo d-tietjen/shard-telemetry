@@ -244,23 +244,41 @@ def payload_wire(attempts, receipt, pin, batches):
     return result
 
 
-def read_summary(probe, batches):
-    """The single reader records one sample per page, including failed reads."""
+def read_summary(probe, batches, through_ack, ack=None):
+    """Require a positive call intersection on a successful nonempty page."""
     if not isinstance(probe, dict):
         raise ValueError("missing read probe counters")
     counts = {key: natural(probe.get(key)) for key in (
-        "interval_ms", "successes", "failures", "nonempty", "nonempty_during_load", "reads_spanning_an_ack")}
+        "interval_ms", "successes", "failures", "nonempty", "nonempty_during_load", "reads_spanning_an_ack",
+        "reads_overlapping_ingest", "nonempty_overlapping_ingest", "reads_after_last_ack", "nonempty_overlap_ns")}
     successes = counts["successes"]
+    nonempty = counts["nonempty"]
+    during = counts["nonempty_during_load"]
+    spanning = counts["reads_spanning_an_ack"]
+    overlapping = counts["reads_overlapping_ingest"]
+    active = counts["nonempty_overlapping_ingest"]
     if (counts["failures"] or probe.get("first_error") is not None
             or not 1 <= counts["interval_ms"] <= 60_000
-            or not 0 < counts["nonempty_during_load"] <= counts["nonempty"] <= successes
-            or counts["reads_spanning_an_ack"] > min(batches, successes)
-            or (batches == 1 and counts["nonempty_during_load"] > counts["reads_spanning_an_ack"])):
+            or not during <= nonempty <= successes or spanning > batches
+            or max(overlapping, spanning, during) + counts["reads_after_last_ack"] > successes
+            or not 0 < active <= min(nonempty, overlapping)
+            or overlapping - active > successes - nonempty
+            or spanning > during + successes - nonempty
+            or (batches == 1 and during > spanning)):
         raise ValueError("invalid concurrent read counters or read failures observed")
-    if "elapsed_histogram" in probe:
-        histogram = probe["elapsed_histogram"]
+    if ack is not None:
+        histogram = probe.get("elapsed_histogram")
         if not isinstance(histogram, dict) or natural(histogram.get("samples")) != successes:
             raise ValueError("read timing samples differ from successful pages")
+        counts["max_read_ns"] = natural(histogram.get("maximum_ns"))
+        counts["max_ack_ns"] = natural(ack.get("maximum_ns"))
+    else:
+        # Saved admissions retain these bounds without the full histograms.
+        for key in ("max_read_ns", "max_ack_ns"):
+            counts[key] = natural(probe.get(key))
+    if (not 0 < counts["nonempty_overlap_ns"] <= min(counts["max_read_ns"], counts["max_ack_ns"])
+            or counts["max_ack_ns"] > natural(through_ack)):
+        raise ValueError("probe overlap outside measured read or submission")
     return counts
 
 
@@ -412,7 +430,10 @@ def check(pin, receipt, cold, costs, witness):
         if arm == "native" and natural(receipt["transfers"]["negotiated_columns"]) != receipt["submitted_batches"]:
             raise ValueError("unconfirmed native column transfer")
         if receipt["reads"] is not None:
-            probe = read_summary(receipt["reads"], receipt["submitted_batches"])
+            probe = read_summary(receipt["reads"], receipt["submitted_batches"],
+                                 receipt["through_last_ack_ns"], receipt["ack"])
+    elif receipt.get("reads") is not None:
+        raise ValueError("legacy hook has no concurrent reader")
     wire = physical(costs, receipt, pin)
     controls = control_counts(arm, receipt["submitted_batches"], wire, probe)
     wire_controls(costs["physical_attempts"], arm, controls)
@@ -519,7 +540,7 @@ def compare(run, baseline, protocol_only):
         batches = natural(delivery["submitted_batches"])
         probe = None
         if item["read_interval_ms"] is not None or "reads" in delivery:
-            probe = read_summary(delivery.get("reads"), batches)
+            probe = read_summary(delivery.get("reads"), batches, delivery["through_last_ack_ns"])
             if natural(item["read_interval_ms"]) != probe["interval_ms"]:
                 raise ValueError("saved probe interval differs")
         if item["arm"] in PROTOCOL:

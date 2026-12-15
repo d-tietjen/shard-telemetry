@@ -9,8 +9,10 @@ version or dependency requirements. Keep the exporter out of the engine.
 
 ## Offline correctness
 
-These checks use literal rows and synthetic receipts. Two tests open
-ephemeral loopback listeners to count native and HTTP bytes independently.
+The tests use literal rows and synthetic receipts. A temporary embedded
+store exercises reads between appends, during ingestion and after the last
+ACK under both memory profiles. Two tests open ephemeral loopback listeners
+to count native and HTTP bytes independently.
 They require Rust 1.93 and Python 3.10 or newer. After Cargo has cached the
 locked dependencies, add `--offline` to its test and lint commands. They
 need no external service, corpus, bucket or credentials.
@@ -308,9 +310,12 @@ allocations, peak memory and cgroup observations with the result.
 Run the embedded paths under both `--profile reader` and
 `--profile writer`. Repeat on fresh destinations with
 `--read-interval-ms 100` to start a separate one-row, 64 KiB reader.
-Inspect successful nonempty reads, failures and reads spanning an ACK.
-Admission requires a nonempty read that began before the last ACK and
-finished after at least one ACK. Any read failure disqualifies the run.
+Admission requires a successful nonempty page whose call interval overlaps
+an ingestion call for a positive duration. A page can finish entirely
+inside a call before its ACK. Reads in gaps between submissions or after
+the final ACK cannot establish overlap. Any read failure disqualifies the
+run. Keep the [probe counters](../verification.md#concurrent-reads)
+with the receipt. The unchanged legacy OTLP hook has no reader.
 On remote paths the server chooses its memory policy. A loader profile
 argument cannot change it. Account for the server configuration separately.
 The probe is independent of the 92 query pairs.

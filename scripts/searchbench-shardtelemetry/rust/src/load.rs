@@ -21,7 +21,7 @@ use crate::counters::{Clock, Stage, rate};
 use crate::input::{Pin, Row, Stream};
 use crate::mapping::{self, Coverage, Mapping, Output, Templates};
 use crate::memory::{Plan, SENDER_BYTES, producer_limits};
-use crate::reads::Probe;
+use crate::reads::{Ingestion, Probe};
 use crate::wire::Wire;
 
 #[derive(Default, Serialize)]
@@ -184,7 +184,14 @@ impl Destination {
         })
     }
 
-    fn submit(&self, cfg: &Config, rows: &[Row], id: u128, stats: &mut Stats) -> Result<()> {
+    fn submit(
+        &self,
+        cfg: &Config,
+        rows: &[Row],
+        id: u128,
+        stats: &mut Stats,
+        calls: &impl Ingestion,
+    ) -> Result<()> {
         let transfer = &mut stats.transfer;
         let expected = rows.len();
         if let Some(worker) = &self.worker {
@@ -196,10 +203,12 @@ impl Destination {
                 Ok(batch)
             })?;
             stats.ack.measure(|| {
-                batch.submit().map_err(|(e, _)| e)?;
-                let (returned, ack) = worker
-                    .receipts
-                    .recv_timeout(Duration::from_secs(cfg.timeout_seconds))?;
+                let (returned, ack) = calls.call(|| -> Result<_> {
+                    batch.submit().map_err(|(e, _)| e)?;
+                    Ok(worker
+                        .receipts
+                        .recv_timeout(Duration::from_secs(cfg.timeout_seconds))?)
+                })?;
                 if returned != id {
                     return Err("logger completion ID mismatch".into());
                 }
@@ -223,7 +232,7 @@ impl Destination {
                 .conversion
                 .measure(|| rows.iter().map(mapping::direct).collect())?;
             stats.ack.measure(|| {
-                let ack = db.append_log_events(&cfg.tenant, events, true)?;
+                let ack = calls.call(|| db.append_log_events(&cfg.tenant, events, true))?;
                 transfer.confirm(&ack.partitions, expected)
             })?;
         } else if let Some(wire) = &self.wire {
@@ -235,10 +244,10 @@ impl Destination {
                     Ok(batch)
                 })?;
                 stats.ack.measure(|| {
-                    let report = match wire
-                        .runtime
-                        .block_on(client.append_eden_batch(id, &batch, options))
-                    {
+                    let report = match calls.call(|| {
+                        wire.runtime
+                            .block_on(client.append_eden_batch(id, &batch, options))
+                    }) {
                         Ok(r) => r,
                         Err(e) => {
                             match &e {
@@ -271,7 +280,7 @@ impl Destination {
                     .conversion
                     .measure(|| mapping::otlp(rows, cfg.max_request_bytes))?;
                 transfer.observe_body(payload.len());
-                let bytes = stats.ack.measure(|| wire.send(payload))?;
+                let bytes = stats.ack.measure(|| calls.call(|| wire.send(payload)))?;
                 transfer.otlp_response_bytes += bytes as u64;
             }
         } else {
@@ -320,7 +329,7 @@ fn deliver<R: BufRead>(
     options: &crate::Load,
     target: &Destination,
     stats: &mut Stats,
-    clock: &Clock,
+    (clock, calls): (&Clock, &impl Ingestion),
 ) -> Result<()> {
     let arm = options.arm;
     while let Some(rows) = stats.input.measure(|| src.next(pin))? {
@@ -340,7 +349,7 @@ fn deliver<R: BufRead>(
             let id = batch_id(pin, first);
             stats.transfer.attempted_id = Some(format!("{id:032x}"));
             stats.submitted_batches += 1;
-            target.submit(cfg, group, id, stats)?;
+            target.submit(cfg, group, id, stats, calls)?;
             stats.through_last_ack_ns = clock.elapsed_ns();
             stats.transfer.attempted_id = None;
             if let Some(wire) = &target.wire {
@@ -383,7 +392,26 @@ pub fn run(options: &crate::Load, cfg: &Config, pin: &Pin) -> Result<()> {
         .transpose()?;
     let mut src = Stream::new(std::io::stdin().lock());
     let clock = Clock::start();
-    let delivered = deliver(&mut src, pin, cfg, options, &target, &mut stats, &clock);
+    let delivered = match &probe {
+        Some(reader) => deliver(
+            &mut src,
+            pin,
+            cfg,
+            options,
+            &target,
+            &mut stats,
+            (&clock, reader),
+        ),
+        None => deliver(
+            &mut src,
+            pin,
+            cfg,
+            options,
+            &target,
+            &mut stats,
+            (&clock, &()),
+        ),
+    };
     if let Err(e) = delivered {
         stats.submission_error = Some(e.to_string());
     }

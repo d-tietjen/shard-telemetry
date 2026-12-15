@@ -164,14 +164,6 @@ and one more negotiation. Supply these controls even without a sender
 fragment. Each control must have positive sent and received bytes, zero
 failures and zero retries.
 
-For `--read-interval-ms`, both remote Rust arms use a separate native
-client. Record one `wire/active_reads/authentication/NATIVE` and one
-`wire/active_reads/payload/NATIVE` per successful one-row page request,
-including pages with zero entries. These exchanges are outside the sender
-fragment. The gate checks read counters and requires a nonempty result
-during delivery without any read failures. Embedded reads use the local
-engine and have no wire exchanges. The legacy hook has no probe.
-
 Measure each successful OTLP data exchange at the HTTP boundary, including
 headers in both directions. Record the two protobuf lengths separately as
 `request_body_bytes` and `response_body_bytes`, including an explicit zero
@@ -358,6 +350,39 @@ Admission binds the exact SHA-256 and attempt count to `wire_capture` in
 the receipt, checks all controls and records `policy.sender_client`. A
 change in observed client precludes a protocol-only comparison. A fragment
 alone cannot establish billing, stored bytes or successful cold reads.
+
+## Concurrent reads
+
+With `--read-interval-ms`, the loader measures the wall time of each
+one-page query against the sender's monotonic call boundaries. These are
+`append_log_events`, declared submission through its callback receipt,
+`append_eden_batch` and the mapped OTLP send. Input, conversion, the
+gaps between batches and final flush are outside those boundaries.
+This measures concurrent calls as seen by the loader. It cannot establish
+simultaneous execution inside the engine.
+
+The sequential sender retains only its active and last completed call.
+The reader timestamps its return before sampling that state. A delayed
+reader can miss an older call. Each successful page counts at most once
+in `reads_overlapping_ingest`, even if it spans several submissions.
+`nonempty_overlapping_ingest` counts the subset returning data.
+`nonempty_overlap_ns` retains the largest observed positive intersection
+of one such page with one retained call. Admission requires that evidence,
+checks it against both measured duration maxima and rejects any read
+failure. Repeat older probe runs that lack these counters.
+
+`reads_spanning_an_ack` counts successful reads across which the confirmed
+row count grew. `reads_after_last_ack` counts successful reads that started
+after the last ACK. `nonempty_during_load` counts nonempty reads started
+before the last ACK and completed after at least one ACK. This includes
+gaps. None of these three diagnostics establishes concurrent pressure.
+
+Both remote Rust arms use a separate native client. Record one
+`wire/active_reads/authentication/NATIVE` per client and one
+`wire/active_reads/payload/NATIVE` per successful page, including empty
+pages. These exchanges are outside the sender fragment. Embedded reads
+use the local engine without wire exchanges. The unchanged legacy hook
+has no probe. Compare it only with runs that also have probing disabled.
 
 ## Admit query results
 
