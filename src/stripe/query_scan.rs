@@ -126,9 +126,9 @@ impl LogStripe {
 type Pull = dyn Fn(ScanRequest) -> TelemetryResult<ScanWindow> + Send;
 type Offer<'a> = &'a mut dyn FnMut(LogMatch, Option<f64>) -> TelemetryResult<()>;
 
-struct RankWindow<'a> {
-    candidates: RankedCandidates<'a>,
-    scores: &'a mut [f64; WINDOW],
+struct RankWindow<'callback, 'window> {
+    candidates: RankedCandidates<'callback>,
+    scores: &'window mut [f64; WINDOW],
 }
 
 pub(crate) struct LogScan {
@@ -237,7 +237,7 @@ impl LogScan {
         query: &LogQuery,
         typed: bool,
         fields: bool,
-        competitive: Option<RankWindow<'_>>,
+        competitive: Option<RankWindow<'_, '_>>,
         payload: &mut Vec<u8>,
         emit: Offer<'_>,
     ) -> TelemetryResult<()> {
@@ -445,7 +445,7 @@ struct Decoder<'a, 'c> {
     window: std::ops::RangeInclusive<u64>,
     typed: bool,
     fields: bool,
-    competitive: Option<RankWindow<'c>>,
+    competitive: Option<RankWindow<'c, 'a>>,
     indexed: bool,
     deadline: Option<std::time::Instant>,
     structural: Vec<u8>,
@@ -461,7 +461,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
         query: &'a LogQuery,
         typed: bool,
         fields: bool,
-        competitive: Option<RankWindow<'c>>,
+        competitive: Option<RankWindow<'c, 'a>>,
     ) -> Self {
         // Only a supported token shape may exclude entire payloads. Use the
         // original query here, before pinning a scan window's offset bounds.
