@@ -8,17 +8,23 @@ insert, see [incremental materialized views](materialized-views.md).
 
 ## Replace a complete result
 
-After `mark_ready()` on the embedded runtime, pass one statement at a time
-to `execute_materialized_view_sql("demo", sql)`. The same statements work
-on `DurableTelemetryStore`.
+Use an empty tenant. After `mark_ready()` on the embedded runtime, pass one
+statement at a time to `execute_materialized_view_sql("demo", sql)`. The
+same statements work on `DurableTelemetryStore`.
+
+The example uses fixed Unix nanoseconds from the [test fixture](../../tests/data/refresh/control.sql).
+For live inserts, supply event times inside your retention window. Omitting
+both timestamps gives the event a time of zero, so a refresh with time-based
+retention can return an empty result even after a successful insert.
 
 ~~~sql
-INSERT INTO logs (message) VALUES ('b'), ('a'), ('a');
+INSERT INTO logs (timestamp, message) VALUES
+    (2000000000000000001, 'b'), (2000000000000000002, 'a'), (2000000000000000003, 'a');
 CREATE MATERIALIZED VIEW snapshot REFRESH EVERY 1 DAY
 ENGINE = MergeTree ORDER BY tuple() AS SELECT message FROM logs;
 SYSTEM WAIT VIEW snapshot;
 SELECT message FROM snapshot ORDER BY message LIMIT 20;
-INSERT INTO logs (message) VALUES ('c');
+INSERT INTO logs (timestamp, message) VALUES (1999999999999999999, 'c');
 SELECT message FROM snapshot ORDER BY message LIMIT 20;
 SYSTEM REFRESH VIEW snapshot;
 SYSTEM WAIT VIEW snapshot;
@@ -30,7 +36,8 @@ The first two reads both return `a, a, b`. The last read returns
 next successful refresh. The view reads only published target data when
 you query it. It never rebuilds a missing result on a reader.
 
-The equivalent Rust API accepts a typed SELECT and a schedule.
+To create the same view with the Rust API, start with a fresh writer or
+drop the SQL example's `snapshot` view first.
 
 ~~~rust
 use shard_telemetry::{
