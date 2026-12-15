@@ -35,6 +35,8 @@ pub(super) struct Backend {
     pub(super) pause_payload: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     pub(super) pause_page: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     pub(super) pause_delete: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    pub(super) pause_upload: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    pub(super) pause_schema: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     pub(super) payloads: Mutex<Vec<Range<u64>>>,
     pub(super) damage: AtomicBool,
     pub(super) schema_requests: AtomicUsize,
@@ -49,6 +51,7 @@ pub(super) struct DirectoryFaults {
     pub(super) lose_ack: AtomicBool,
     pub(super) fail_head: AtomicBool,
     pub(super) fail_get: AtomicBool,
+    pub(super) failed_get: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     pub(super) defer: AtomicBool,
     pub(super) win_race: AtomicBool,
     pub(super) operations: AtomicUsize,
@@ -95,6 +98,8 @@ impl Fixture {
                 pause_payload: Mutex::default(),
                 pause_page: Mutex::default(),
                 pause_delete: Mutex::default(),
+                pause_upload: Mutex::default(),
+                pause_schema: Mutex::default(),
                 payloads: Mutex::default(),
                 damage: false.into(),
                 schema_requests: 0.into(),
@@ -102,6 +107,18 @@ impl Fixture {
                 defer_selection: Mutex::default(),
             }),
         }
+    }
+
+    pub(super) fn source(&self) -> crate::DurableTelemetryStore {
+        let mut config = crate::EmbeddedTelemetryConfig::bounded_local(
+            self.directory.join("source"),
+            Duration::from_secs(3600),
+        )
+        .store;
+        config.shard_count = 1;
+        config.tenant_partitions = 1;
+        config.retention = None;
+        crate::DurableTelemetryStore::open(config).expect("input owner")
     }
 
     pub(super) fn open(&self, name: &str) -> Storage {
@@ -166,7 +183,16 @@ impl TelemetryObjectStore for Backend {
         {
             return Err(unavailable());
         }
-        self.local.put_bytes_if_absent(key, bytes)
+        let stored = self.local.put_bytes_if_absent(key, bytes)?;
+        if key.contains("/roots/")
+            && let Some((signal, release)) = self.pause_upload.lock().expect("pause upload").take()
+        {
+            signal.send(()).expect("uploaded");
+            release
+                .recv_timeout(Duration::from_secs(10))
+                .expect("resume selection");
+        }
+        Ok(stored)
     }
     fn put_file_if_absent(&self, key: &str, path: &Path) -> TelemetryResult<ObjectMetadata> {
         self.local.put_file_if_absent(key, path)
@@ -178,6 +204,9 @@ impl TelemetryObjectStore for Backend {
         if key == DIRECTORY {
             self.directory.operations.fetch_add(1, Ordering::Relaxed);
             if self.directory.fail_get.load(Ordering::Relaxed) {
+                if let Some(event) = &*self.directory.failed_get.lock().expect("GET observer") {
+                    let _ = event.try_send(());
+                }
                 return Err(unavailable());
             }
         }
@@ -188,7 +217,17 @@ impl TelemetryObjectStore for Backend {
         {
             return Err(unavailable());
         }
-        self.local.get(key, max)
+        let bytes = self.local.get(key, max)?;
+        if key.ends_with("/SCHEMA") {
+            let pause = self.pause_schema.lock().expect("pause schema").take();
+            if let Some((signal, release)) = pause {
+                signal.send(()).expect("schema read");
+                release
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("resume discovery");
+            }
+        }
+        Ok(bytes)
     }
     fn get_range(&self, key: &str, range: Range<u64>) -> TelemetryResult<Vec<u8>> {
         let mut bytes = self.local.get_range(key, range.clone())?;

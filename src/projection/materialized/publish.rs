@@ -6,15 +6,15 @@ use super::*;
 use std::collections::BTreeMap;
 
 impl Definition {
-    /// An owned summing target has a single input cursor, even if its
-    /// measures cancelled to zero. Only a brand new target can start at
-    /// activation. Independent TO triggers can share a physical target.
+    /// A refresh or owned consolidation has one cursor, including when
+    /// the result is empty. Only a new target can start at activation.
+    /// Independent TO triggers can share a physical target.
     pub(super) fn check_cursor(
         &self,
         generation: u64,
         positions: Option<&BTreeMap<String, Vec<u64>>>,
     ) -> TelemetryResult<()> {
-        if self.view.consolidates()
+        if (self.refresh.is_some() || self.view.consolidates())
             && (generation != 0 || positions.is_some())
             && positions.is_none_or(|map| map.len() != 1 || !map.contains_key(&self.id))
         {
@@ -145,10 +145,9 @@ pub(crate) struct Dispatch<'a> {
 impl Storage {
     pub(crate) fn dispatch(&self, partition: TopicPartition) -> Result<Dispatch<'_>, LokiApiError> {
         let catalog = self.views.read()?;
-        let active = catalog
-            .views
-            .iter()
-            .any(|v| v.definition.view.source.topic() == Some(partition.topic_id));
+        let active = catalog.views.iter().any(|v| {
+            v.task.is_none() && v.definition.view.source.topic() == Some(partition.topic_id)
+        });
         let serial = if active {
             Some(self.views.applying.lock().map_err(poisoned)?)
         } else {
@@ -236,10 +235,9 @@ impl<'a> Dispatch<'a> {
     }
 
     fn views(&self) -> impl Iterator<Item = &Bound> {
-        self.catalog
-            .views
-            .iter()
-            .filter(|v| v.definition.view.source.topic() == Some(self.partition.topic_id))
+        self.catalog.views.iter().filter(|v| {
+            v.task.is_none() && v.definition.view.source.topic() == Some(self.partition.topic_id)
+        })
     }
 
     fn index(&self) -> usize {
@@ -292,7 +290,7 @@ impl<'a> Dispatch<'a> {
             .catalog
             .views
             .iter()
-            .any(|v| v.definition.view.source.topic().is_none())
+            .any(|v| v.task.is_none() && v.definition.view.source.topic().is_none())
         {
             return Ok(());
         }

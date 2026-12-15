@@ -45,6 +45,17 @@ impl Parser<'_> {
         }
         self.expect("ADD")?;
         self.expect("COLUMN")?;
+        let column = self.declared_column()?;
+        let default = if self.keyword("DEFAULT") {
+            Some(self.literal(column.kind)?)
+        } else {
+            None
+        };
+        self.end()?;
+        Ok(Command::Add(target, column, default))
+    }
+
+    pub(super) fn declared_column(&mut self) -> TelemetryResult<ProjectionColumn> {
         let name = self.name()?;
         let nullable = self.keyword("Nullable");
         if nullable {
@@ -63,20 +74,10 @@ impl Parser<'_> {
         if nullable {
             self.require_symbol(")")?;
         }
-        let default = if self.keyword("DEFAULT") {
-            Some(self.literal(kind)?)
-        } else {
-            None
-        };
-        self.end()?;
-        Ok(Command::Add(
-            target,
-            ProjectionColumn {
-                name,
-                kind,
-                nullable,
-            },
-            default,
-        ))
+        Ok(ProjectionColumn {
+            name,
+            kind,
+            nullable,
+        })
     }
 }

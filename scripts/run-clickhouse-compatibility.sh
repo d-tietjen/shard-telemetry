@@ -185,6 +185,14 @@ sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$JOIN_CONTROL/nested.sql" |
 diff -u "$JOIN_CONTROL/nested.jsonl" "$RESULT_DIR/nested.jsonl"
 echo "PASS joined-and-chained-materialized-views"
 
+# Exercise initial and manual replacement, EMPTY, a self-read and a corrected
+# source. An Atomic database permits ClickHouse to exchange whole results.
+REFRESH_CONTROL=$(cd -- "$VIEW_CONTROL/../refresh" && pwd)
+sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$REFRESH_CONTROL/control.sql" |
+    run_clickhouse local --multiquery | compact_json_rows >"$RESULT_DIR/refresh.jsonl"
+diff -u "$REFRESH_CONTROL/expected.jsonl" "$RESULT_DIR/refresh.jsonl"
+echo "PASS refreshable-materialized-views"
+
 queries=(
     "row-count|SELECT count() AS rows FROM __TABLE__"
     "group-map|SELECT labels['app'] AS app, count() AS rows FROM __TABLE__ GROUP BY app ORDER BY app"

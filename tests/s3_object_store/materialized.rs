@@ -439,6 +439,13 @@ fn materialized_uses_physical_signal_rows_including_new_span_versions() {
                 "CREATE MATERIALIZED VIEW visible_{name} ENGINE = MergeTree ORDER BY tuple() POPULATE AS SELECT {projection} FROM {relation}"
             ),
         );
+        execute(
+            &writer,
+            &format!(
+                "CREATE MATERIALIZED VIEW refreshed_{name} REFRESH EVERY 1 YEAR ENGINE = MergeTree ORDER BY tuple() AS SELECT {projection} FROM {relation}"
+            ),
+        );
+        execute(&writer, &format!("SYSTEM WAIT VIEW refreshed_{name}"));
     }
     writer.drain().expect("flush");
     drop(writer);
@@ -496,11 +503,13 @@ fn materialized_uses_physical_signal_rows_including_new_span_versions() {
         ("samples", 1),
     ] {
         let inserted = rows(name);
-        assert_eq!(
-            rows(&format!("visible_{name}")),
-            inserted[inserted.len() - retained..],
-            "{name}"
-        );
+        for prefix in ["visible", "refreshed"] {
+            assert_eq!(
+                rows(&format!("{prefix}_{name}")),
+                inserted[inserted.len() - retained..],
+                "{prefix}_{name}"
+            );
+        }
     }
     let mut actual = String::new();
     for sql in nested.lines().filter(|sql| sql.starts_with("SELECT ")) {

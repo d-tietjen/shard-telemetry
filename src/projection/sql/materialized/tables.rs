@@ -12,10 +12,21 @@ impl Parser<'_> {
         name: String,
         target: ViewTarget,
     ) -> TelemetryResult<MaterializedView<ViewSource>> {
+        self.table_selection(store, tenant, name, target, None)
+    }
+
+    pub(super) fn table_selection(
+        &mut self,
+        store: &DurableTelemetryStore,
+        tenant: &str,
+        name: String,
+        target: ViewTarget,
+        previous: Option<&ProjectionSchema>,
+    ) -> TelemetryResult<MaterializedView<ViewSource>> {
         let distinct = self.keyword("DISTINCT");
         let mut columns = self.fields()?;
         self.expect("FROM")?;
-        let (left, mut schema) = self.table_input(store, tenant)?;
+        let (left, mut schema) = self.table_input(store, tenant, previous)?;
         let kind = if self.keyword("LEFT") {
             self.keyword("OUTER");
             self.expect("JOIN")?;
@@ -29,7 +40,7 @@ impl Parser<'_> {
             None
         };
         let join = if let Some(kind) = kind {
-            let (right, rhs) = self.table_input(store, tenant)?;
+            let (right, rhs) = self.table_input(store, tenant, previous)?;
             schema.columns.extend(rhs.columns);
             let keys = if self.keyword("USING") {
                 self.require_symbol("(")?;
@@ -86,6 +97,7 @@ impl Parser<'_> {
         &mut self,
         store: &DurableTelemetryStore,
         tenant: &str,
+        previous: Option<&ProjectionSchema>,
     ) -> TelemetryResult<(ViewTable, ProjectionSchema)> {
         let derived = self.symbol("(");
         let mut columns = Vec::new();
@@ -99,6 +111,11 @@ impl Parser<'_> {
         let name = self.name()?;
         let schema = if let Some(signal) = AnalyticsRelation::parse(&name) {
             signal.scalar_schema()
+        } else if let Some(schema) = previous.filter(|s| s.name == name) {
+            if schema.columns.is_empty() {
+                return Err(invalid("self-read requires declared result columns"));
+            }
+            schema.clone()
         } else {
             store
                 .open_projection(tenant, &name)

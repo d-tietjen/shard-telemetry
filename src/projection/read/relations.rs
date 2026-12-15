@@ -355,6 +355,9 @@ impl Table {
         let mut visited = 0usize;
         let mut retained = 0usize;
         self.snapshot(ctx, historical, &mut |cells| {
+            if let Some(check) = ctx.check_refresh {
+                check()?;
+            }
             visited += 1;
             work.rows(visited).map_err(api_error)?;
             if !self.matches(cells) {
@@ -391,6 +394,22 @@ pub(in crate::projection) struct Evaluation<'a> {
     pub store: Option<&'a DurableTelemetryStore>,
     pub tenant: &'a str,
     pub work: NativeQueryWorkLimits,
+    pub check_refresh: Option<&'a dyn Fn() -> Result<(), LokiApiError>>,
+    pub previous: Option<&'a ProjectionSnapshot<'a>>,
+}
+
+impl Evaluation<'_> {
+    // The background worker is its own bounded lane. Never hold the single
+    // foreground read permit while evaluating an entire refresh.
+    pub(in crate::projection) fn reader(
+        &self,
+    ) -> Result<Option<SemaphorePermit<'_>>, LokiApiError> {
+        if self.check_refresh.is_some() {
+            Ok(None)
+        } else {
+            self.storage.reader().map(Some)
+        }
+    }
 }
 
 impl Relations {
@@ -422,6 +441,9 @@ impl Relations {
         let mut expanded = 0usize;
         plan.evaluate_cells(view, work, |_, offer| {
             self.left.inserted(block, &ctx, &mut |left| {
+                if let Some(check) = ctx.check_refresh {
+                    check()?;
+                }
                 visited += 1;
                 work.rows(visited).map_err(api_error)?;
                 if !self.left.matches(left) {

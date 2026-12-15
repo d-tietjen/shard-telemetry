@@ -411,13 +411,31 @@ impl DurableTelemetryConfig {
 /// Signal-native store whose acknowledged writes are durable shard-stream
 /// appends and whose reads execute on the owning ShardTelemetry stripe workers.
 pub struct DurableTelemetryStore {
+    // The public owner joins its worker before releasing the shared engine.
+    // A worker handle has no worker of its own and never owns the scheduler.
+    refresh: Mutex<Option<materialized::Worker>>,
+    detached_source: bool,
+    tenant_partitions: u32,
+    state: Arc<StoreState>,
+}
+
+impl std::ops::Deref for DurableTelemetryStore {
+    type Target = StoreState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+/// Shared handles of one opened store. The worker borrows the same engine,
+/// delete catalog, projection caches and admission budgets as the owner.
+#[doc(hidden)]
+pub struct StoreState {
     _data_directory_lease: Arc<DataDirectoryLease>,
     engine: EngineHandle,
     service: TelemetryService,
     append_durability: Durability,
     append_gate: Option<Arc<dyn TelemetryAppendGate>>,
-    detached_source: bool,
-    tenant_partitions: u32,
     physical_shard_count: Option<u32>,
     scan_readers: Option<loki::ScanReaders>,
     telemetry_router: crate::TelemetryRouter,

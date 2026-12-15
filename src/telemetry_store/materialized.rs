@@ -4,6 +4,8 @@ use super::*;
 use crate::{MaterializedView, MaterializedViewStatus, NativePartitionAck, ViewStatement};
 
 mod history;
+mod refresh;
+pub(super) use refresh::Worker;
 
 const MAX_REPLAY_BLOCKS: usize = 128;
 

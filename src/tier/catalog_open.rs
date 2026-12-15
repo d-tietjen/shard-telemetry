@@ -253,14 +253,13 @@ enum CatalogHead {
     Unpublished { pending: Option<ObjectMetadata> },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PendingAction {
+enum PendingAction<'a> {
     /// Check the transaction and lease without modifying the archive.
     Inspect,
     /// Recover the exact keys while holding writer ownership.
     Recover,
     /// Replace an already selected marker with a conditional write.
-    Replace,
+    Replace(Option<&'a mut RefreshReceipt>),
     /// A detached maintainer may only replace an already settled marker.
     Maintenance,
 }
@@ -1087,6 +1086,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     }
 
     pub(super) fn recover_pending_transaction(&mut self) -> TelemetryResult<Option<String>> {
+        self.recover_pending_with_receipt(None)
+    }
+
+    pub(super) fn recover_pending_with_receipt(
+        &mut self,
+        receipt: Option<&mut RefreshReceipt>,
+    ) -> TelemetryResult<Option<String>> {
         if self.sealed_retry.is_some() {
             return Err(TelemetryError::ObjectStoreUnavailable(
                 "the sealed group must reconcile its pending catalog selection first".into(),
@@ -1095,8 +1101,12 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.reconcile_deferred_selection()?;
         let pending_key = self.pending_key();
         let metadata = self.store.head(&pending_key)?;
-        let committed_version =
-            self.recover_pending_from_head(&pending_key, metadata, None, PendingAction::Replace)?;
+        let committed_version = self.recover_pending_from_head(
+            &pending_key,
+            metadata,
+            None,
+            PendingAction::Replace(receipt),
+        )?;
         if committed_version.is_none() || self.log_partition() {
             self.pending_on_open = false;
             if self.deferred_selection.is_some() {
@@ -1191,7 +1201,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         pending_key: &str,
         metadata: Option<ObjectMetadata>,
         recovery: Option<&CatalogRecoveryBudget>,
-        action: PendingAction,
+        action: PendingAction<'_>,
     ) -> TelemetryResult<Option<String>> {
         let Some(metadata) = metadata else {
             return Ok(None);
@@ -1211,10 +1221,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             self.committed_marker = Some(digest);
             return Ok(Some(metadata.version_token));
         }
-        if action == PendingAction::Maintenance {
+        if matches!(action, PendingAction::Maintenance) {
             return Ok(None);
         }
-        if committed && action == PendingAction::Replace {
+        if committed && matches!(action, PendingAction::Replace(_)) {
             // A later writer may already own PENDING. Replace only the version
             // that was observed for this committed transaction.
             if metadata.version_token.is_empty() {
@@ -1237,7 +1247,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         } else {
             None
         };
-        if action == PendingAction::Inspect {
+        if matches!(action, PendingAction::Inspect) {
             return Ok(None);
         }
         if !committed {
@@ -1254,7 +1264,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                         "projection transaction changed during recovery".into(),
                     ));
                 }
-                self.fence_expired_projection(base.as_ref())?;
+                let receipt = match action {
+                    PendingAction::Replace(receipt) => receipt,
+                    _ => None,
+                };
+                self.fence_expired_projection(base.as_ref(), receipt)?;
             }
             for key in &transaction.owned_objects {
                 self.store.delete(key)?;

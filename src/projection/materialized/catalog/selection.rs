@@ -43,7 +43,15 @@ impl Catalog {
         let active = match edit {
             None => return,
             Some(Edit::Drop(id)) => {
-                self.views.retain(|view| view.definition.id != id);
+                self.views.retain(|view| {
+                    if view.definition.id != id {
+                        return true;
+                    }
+                    if let Some(task) = &view.task {
+                        task.close("refreshable view dropped");
+                    }
+                    false
+                });
                 return;
             }
             Some(Edit::Detach(record)) => {

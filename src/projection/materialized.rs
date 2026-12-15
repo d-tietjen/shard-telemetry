@@ -21,6 +21,8 @@ mod history;
 mod lifecycle;
 mod merge;
 mod publish;
+mod refresh;
+pub use refresh::{RefreshEvery, RefreshSchedule};
 mod rows;
 pub(in crate::projection) use publish::Intent;
 pub(in crate::projection) use rows::Block;
@@ -131,9 +133,13 @@ impl<S> ProjectionSelect<S> {
 pub struct MaterializedViewStatus {
     /// Persisted, validated SELECT and target.
     pub definition: MaterializedView<ViewSource>,
-    /// First input offset at CREATE or the latest ATTACH, fixed while the trigger runs.
+    /// Periodic replacement policy. Absent for insert triggers.
+    pub refresh: Option<RefreshSchedule>,
+    /// First input offset at CREATE or the latest ATTACH for insert triggers.
+    /// Scheduled views report the initial generation and creation time in UTC seconds.
     pub activation_offsets: Vec<u64>,
     /// Exclusive source offsets by logical partition, or one selected parent generation.
+    /// Scheduled views report the selected generation and last start in UTC seconds.
     pub next_offsets: Vec<u64>,
     /// Generation and total rows at the last observed target publication.
     pub target: ProjectionVersion,
@@ -153,6 +159,12 @@ pub struct InsertSettings {
 pub enum ViewStatement {
     /// CREATE changed the catalog.
     Created(bool),
+    /// A full replacement was queued.
+    RefreshRequested,
+    /// The last successfully selected generation after SYSTEM WAIT VIEW.
+    Waited(ProjectionVersion),
+    /// Whether SYSTEM CANCEL VIEW interrupted a running refresh.
+    Cancelled(bool),
     /// DROP changed the catalog.
     Dropped(bool),
     /// DETACH changed visibility.
@@ -186,6 +198,8 @@ struct Definition {
     start: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detached: Option<DetachMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh: Option<RefreshSchedule>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -205,6 +219,7 @@ pub(in crate::projection) struct Bound {
     source: read::ViewPlan,
     relations: Option<read::Relations>,
     progress: Mutex<Progress>,
+    task: Option<Arc<refresh::Task>>,
 }
 
 #[derive(Debug)]
@@ -243,9 +258,7 @@ fn poisoned<T>(_: std::sync::PoisonError<T>) -> LokiApiError {
 
 impl Bound {
     pub(in crate::projection) fn cleanup(&self) -> Option<crate::tier::ViewCleanup> {
-        self.definition
-            .view
-            .consolidates()
+        (self.task.is_some() || self.definition.view.consolidates())
             .then(|| self.cleanup.get_or_init(Default::default).clone())
     }
 
@@ -304,7 +317,7 @@ impl Registry {
     }
 
     pub(crate) fn is_empty(&self) -> Result<bool, LokiApiError> {
-        Ok(self.read()?.views.is_empty())
+        Ok(self.read()?.views.iter().all(|v| v.task.is_some()))
     }
 
     pub(crate) fn list(&self, tenant: &str) -> Result<Vec<MaterializedViewStatus>, LokiApiError> {
@@ -316,6 +329,7 @@ impl Registry {
                 let state = view.progress()?;
                 Ok(MaterializedViewStatus {
                     definition: view.definition.view.clone(),
+                    refresh: view.definition.refresh.clone(),
                     activation_offsets: view.definition.start.clone(),
                     next_offsets: state.next.clone(),
                     target: state.target,
@@ -329,7 +343,10 @@ impl Registry {
         self.read()?
             .views
             .iter()
-            .filter(|view| view.definition.view.source.topic() == Some(partition.topic_id))
+            .filter(|view| {
+                view.task.is_none()
+                    && view.definition.view.source.topic() == Some(partition.topic_id)
+            })
             .try_fold(None, |minimum: Option<u64>, view| {
                 let next = *view
                     .progress()?

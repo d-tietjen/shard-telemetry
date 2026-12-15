@@ -5,7 +5,22 @@ use std::fmt::{self, Display, Formatter};
 
 impl<S: Clone + Into<ViewSource>> Display for MaterializedView<S> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.render(f, None)
+    }
+}
+
+impl Display for MaterializedViewStatus {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        self.definition.render(f, self.refresh.as_ref())
+    }
+}
+
+impl<S: Clone + Into<ViewSource>> MaterializedView<S> {
+    fn render(&self, f: &mut Formatter<'_>, schedule: Option<&RefreshSchedule>) -> fmt::Result {
         write!(f, "CREATE MATERIALIZED VIEW {} ", self.name)?;
+        if let Some(schedule) = schedule {
+            write!(f, "{schedule} ")?;
+        }
         match &self.target {
             ViewTarget::To(name) => write!(f, "TO {name}")?,
             ViewTarget::MergeTree { order_by }
@@ -25,6 +40,9 @@ impl<S: Clone + Into<ViewSource>> Display for MaterializedView<S> {
                     write!(f, "({})", order_by.join(", "))?;
                 }
             }
+        }
+        if schedule.is_some_and(|s| s.empty) {
+            write!(f, " EMPTY")?;
         }
         write!(f, " AS SELECT ")?;
         if self.distinct {
@@ -70,7 +88,9 @@ impl<S: Clone + Into<ViewSource>> Display for MaterializedView<S> {
                 .filter(|c| c.is_key())
                 .map(|c| c.name.as_str())
                 .collect::<Vec<_>>();
-            write!(f, " GROUP BY {}", keys.join(", "))?;
+            if !keys.is_empty() {
+                write!(f, " GROUP BY {}", keys.join(", "))?;
+            }
         }
         for (i, term) in self.order_by.iter().enumerate() {
             let prefix = if i == 0 { " ORDER BY " } else { ", " };

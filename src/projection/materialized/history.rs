@@ -8,30 +8,47 @@ use crate::{
 use shard_stream_core::{LogicalOffset, LogicalPartitionId};
 
 impl Storage {
-    fn historical_rows(
+    pub(super) fn selection<'a>(
+        &'a self,
+        store: &'a DurableTelemetryStore,
+        tenant: &'a str,
+    ) -> read::Evaluation<'a> {
+        read::Evaluation {
+            storage: self,
+            store: Some(store),
+            tenant,
+            work: self.work,
+            check_refresh: None,
+            previous: None,
+        }
+    }
+
+    pub(super) fn historical_rows(
         &self,
-        store: &DurableTelemetryStore,
-        tenant: &str,
+        ctx: read::Evaluation<'_>,
         view: &MaterializedView<ViewSource>,
         plan: &read::ViewPlan,
         relations: Option<&read::Relations>,
         cutoff: &[u64],
     ) -> Result<Vec<Vec<ProjectionValue>>, LokiApiError> {
         if let Some(relations) = relations {
-            let ctx = read::Evaluation {
-                storage: self,
-                store: Some(store),
-                tenant,
-                work: self.work,
-            };
             relations.execute(ctx, view, plan, read::InputBlock::History)
         } else {
             let ViewSource::Signal(signal) = view.source else {
                 return Err(api_error(corrupt()));
             };
-            let _slot = self.reader()?;
-            plan.evaluate(view, self.work, |columns, offer| {
-                self.visit_history(store, tenant, signal, columns, cutoff, offer)
+            let store = ctx.store.ok_or_else(|| api_error(corrupt()))?;
+            let _slot = ctx.reader()?;
+            plan.evaluate(view, ctx.work, |columns, offer| {
+                let mut count = 0;
+                self.visit_history(store, ctx.tenant, signal, columns, cutoff, &mut |row| {
+                    if let Some(check) = ctx.check_refresh {
+                        check()?;
+                        count += 1;
+                        ctx.work.rows(count).map_err(api_error)?;
+                    }
+                    offer(row)
+                })
             })
         }
     }
@@ -113,8 +130,13 @@ impl Storage {
             };
             (plan, output, relations, cutoff)
         };
-        let rows =
-            self.historical_rows(store, tenant, &view, &plan, relations.as_ref(), &cutoff)?;
+        let rows = self.historical_rows(
+            self.selection(store, tenant),
+            &view,
+            &plan,
+            relations.as_ref(),
+            &cutoff,
+        )?;
         Ok(Some(ProjectionBatch {
             columns: output.columns.into_iter().map(|c| c.name).collect(),
             rows,
@@ -160,6 +182,9 @@ impl Storage {
             return Err(api_error(invalid("unknown materialized view")));
         }
         let view = catalog.find(tenant, name);
+        if view.is_some_and(|v| v.task.is_some()) {
+            return Err(api_error(invalid("cannot backfill a refreshable view")));
+        }
         let physical = view.map_or(name, |v| &v.layout.schema.name);
         let owned = view.is_some_and(|v| v.definition.view.owned());
         let mut target = self.open_physical(tenant, physical, owned, None)?;
@@ -196,8 +221,13 @@ impl Storage {
         // allowance before scanning or waiting on the publication lock.
         let defaults = std::mem::take(&mut target.defaults);
         drop(target);
-        let mut rows =
-            self.historical_rows(store, tenant, &select, &plan, relations.as_ref(), &cutoff)?;
+        let mut rows = self.historical_rows(
+            self.selection(store, tenant),
+            &select,
+            &plan,
+            relations.as_ref(),
+            &cutoff,
+        )?;
         rows::complete_rows(
             &mut rows,
             fields.iter(),

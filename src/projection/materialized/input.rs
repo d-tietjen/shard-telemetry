@@ -119,7 +119,7 @@ impl ViewSource {
 }
 
 impl<S: Clone + Into<ViewSource>> MaterializedView<S> {
-    pub(super) fn registered(&self) -> MaterializedView<ViewSource> {
+    pub(in crate::projection) fn registered(&self) -> MaterializedView<ViewSource> {
         MaterializedView {
             name: self.name.clone(),
             target: self.target.clone(),

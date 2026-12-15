@@ -953,6 +953,8 @@ fn historical_chain_scan_holds_the_original_parts_until_its_last_row() {
                     store: None,
                     tenant: "demo",
                     work: reader.work,
+                    check_refresh: None,
+                    previous: None,
                 },
                 &view,
                 &plan,
