@@ -568,6 +568,68 @@ fn publication_cleanup_failure_does_not_retry_a_committed_prefix() {
     assert_eq!(tier.root().generation, 2);
 }
 
+fn discover_catalog(
+    store: SharedTelemetryObjectStore,
+) -> TelemetryResult<TelemetryObjectTier<SharedTelemetryObjectStore>> {
+    let startup = CatalogStartup::new(store, 1)?.with_recovery_limit(1 << 20, 1)?;
+    let partitions = [partition()];
+    let (_, tier) = startup
+        .open(ShardId::new(4), &partitions, tier_config(2))?
+        .next()
+        .expect("one partition")?;
+    Ok(tier)
+}
+
+#[test]
+fn catalog_discovery_leaves_expired_keys_for_the_writer() {
+    let directory = TestDirectory::new("tier-discovery-retirement");
+    let artifacts = directory.path.join("sources");
+    fs::create_dir_all(&artifacts).expect("artifact directory");
+    let backend = FaultingStore::open(&directory.path.join("objects"));
+    let store = SharedTelemetryObjectStore::new(Arc::new(backend.clone()));
+    let shard = ShardId::new(4);
+    let config = ObjectTierConfig {
+        retirement_grace: std::time::Duration::ZERO,
+        ..tier_config(2)
+    };
+    let mut writer =
+        TelemetryObjectTier::open(store.clone(), shard, partition(), config).expect("writer opens");
+    writer
+        .publish_group(group_source(&artifacts, 0, 0, 1_000))
+        .expect("first group");
+    // A committed root retains the exact keys even if cleanup has already succeeded.
+    writer
+        .publish_group(group_source(&artifacts, 1, 10, 2_000))
+        .expect("second group");
+    drop(writer);
+
+    for _ in 0..2 {
+        let before = store.stats();
+        let reader = discover_catalog(store.clone()).expect("discover");
+        let after = store.stats();
+        assert_eq!(after.head_requests - before.head_requests, 2);
+        assert_eq!(after.get_requests - before.get_requests, 2);
+        assert_eq!(after.delete_requests, before.delete_requests);
+        assert_eq!(after.compare_and_swaps, before.compare_and_swaps);
+        assert_eq!(after.put_requests, before.put_requests);
+        assert_eq!(
+            reader
+                .candidate_groups(TierQueryRange::default())
+                .expect("groups")
+                .len(),
+            2
+        );
+    }
+    let mut owner = discover_catalog(store).expect("discover writer");
+    backend.faults.fail_delete.store(true, Ordering::Relaxed);
+    assert!(owner.reclaim_retired_objects().is_err());
+    assert_eq!(owner.pending_retired_objects(), 1);
+    owner
+        .reclaim_retired_objects()
+        .expect("retry remaining key");
+    assert_eq!(owner.pending_retired_objects(), 0);
+}
+
 #[test]
 fn selected_root_replays_exact_retirements_after_delete_failure() {
     let directory = TestDirectory::new("tier-retirement-replay");
@@ -1005,6 +1067,28 @@ fn startup_relinquishes_every_uncommitted_transaction_key_without_listing() {
         .expect("root transaction object exists");
     drop(tier);
 
+    let mut owner = discover_catalog(store.clone().into()).expect("inspect expired transaction");
+    for key in [&first, &root, &pending_key] {
+        assert!(store.head(key).expect("before attachment").is_some());
+    }
+    owner.reclaim_retired_objects().expect("writer flush");
+    for key in [&first, &root, &pending_key] {
+        assert!(store.head(key).expect("after attachment").is_none());
+    }
+    // Restore the interrupted transaction to exercise direct writer recovery too.
+    store
+        .compare_and_swap(
+            &pending_key,
+            None,
+            &encode_json(&transaction, "test PENDING").expect("encode"),
+        )
+        .expect("restore");
+    store
+        .put_bytes_if_absent(&first, b"uncommitted payload")
+        .expect("restore payload");
+    store
+        .put_bytes_if_absent(&root, b"uncommitted root")
+        .expect("restore root");
     TelemetryObjectTier::open(store.clone(), ShardId::new(4), partition(), tier_config(2))
         .expect("startup replays PENDING cleanup");
     assert!(store.head(&first).expect("first head").is_none());
@@ -1052,6 +1136,10 @@ fn startup_preserves_every_key_owned_by_an_active_writer_lease() {
         .expect("active root exists");
     drop(tier);
 
+    assert!(matches!(
+        discover_catalog(store.clone().into()),
+        Err(TelemetryError::ObjectStoreUnavailable(message)) if message.contains("active writer lease")
+    ));
     assert!(matches!(
         TelemetryObjectTier::open(
             store.clone(),
@@ -1105,6 +1193,9 @@ fn startup_preserves_a_committed_transaction_when_pending_cleanup_was_interrupte
         .expect("interrupted committed PENDING is restored");
     drop(tier);
 
+    let reader = discover_catalog(store.clone().into()).expect("inspect committed marker");
+    assert_eq!(reader.root().generation, 1);
+    assert!(store.head(&pending_key).expect("marker").is_some());
     let recovered =
         TelemetryObjectTier::open(store.clone(), ShardId::new(4), partition(), tier_config(2))
             .expect("committed PENDING is recognized");

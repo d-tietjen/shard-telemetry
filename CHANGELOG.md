@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.9.7] - Unreleased
+
+### Fixed
+
+- Keep embedded and standalone archive discovery read-only after retirement
+  grace expires. Writers recover interrupted cleanup at their next flush,
+  publication or retention pass.
+
 ## [0.9.6] - Unreleased
 
 ### Changed

@@ -395,6 +395,10 @@ Appends, Fast Telemetry exporter creation and retention maintenance return a
 recovery error. Lifetime rollup queries use only the saved local summary, which
 can be older than the archive or empty. This applies to all memory profiles.
 The Reader profile can still write when the original source is intact.
+Catalog discovery checks pending transactions without cleaning them up.
+Expired root and page references require no extra requests on a detached
+reader. A writable store retries exact-key cleanup on flush, publication or
+retention. Use the original writer to finish cleanup after an interruption.
 The standalone server also
 keeps detached readers available with retention enabled. Queries respect the
 time window while scheduled flush and physical retention tasks stay off.

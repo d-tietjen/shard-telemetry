@@ -100,8 +100,8 @@ impl CatalogStartup {
         config: ObjectTierConfig,
     ) -> TelemetryResult<impl Iterator<Item = TelemetryResult<OpenedCatalog>> + 'a> {
         config.validate()?;
-        // Parallelize only metadata. Decode roots and recover pending writes in
-        // input order so startup keeps one recovery allocation in flight.
+        // Source attachment comes later. Validate one root and transaction at
+        // a time, leaving all object-store mutations to the admitted writer.
         Ok(partitions
             .chunks(MAX_STARTUP_PROBES)
             .flat_map(move |chunk| {
@@ -121,7 +121,7 @@ impl CatalogStartup {
                     .recovery
                     .as_ref()
                     .map(CatalogRecoveryBudget::begin_catalog);
-                let mut tier = TelemetryObjectTier::open_from_head(
+                let (mut tier, pending) = TelemetryObjectTier::open_from_head(
                     self.store.clone(),
                     shard_id,
                     partition,
@@ -130,6 +130,15 @@ impl CatalogStartup {
                     head,
                     self.recovery.as_ref(),
                 )?;
+                if let Some(metadata) = pending {
+                    tier.recover_pending_from_head(
+                        &tier.pending_key(),
+                        Some(metadata),
+                        self.recovery.as_ref(),
+                        PendingAction::Inspect,
+                    )?;
+                    tier.pending_on_open = true;
+                }
                 if let (Some(recovery), Some(budget), Some(before)) =
                     (&self.recovery, &self.publication_budget, before)
                 {
@@ -234,6 +243,16 @@ enum CatalogHead {
     Unpublished { pending: Option<ObjectMetadata> },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingAction {
+    /// Check the transaction and lease without modifying the archive.
+    Inspect,
+    /// Recover the exact keys while holding writer ownership.
+    Recover,
+    /// Replace an already selected marker with a conditional write.
+    Replace,
+}
+
 impl CatalogHead {
     fn read(
         namespace: &str,
@@ -251,8 +270,9 @@ impl CatalogHead {
 impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// Opens the current partition catalog without listing object storage.
     ///
-    /// Startup validates only `CURRENT` and its root. Catalog pages, group
-    /// manifests, and payloads are checked lazily as queries touch them.
+    /// This low-level writer open recovers `PENDING` and reclaims expired
+    /// objects. Embedded and standalone discovery defer that work until a
+    /// writer is attached. Pages, manifests and payloads are checked lazily.
     pub fn open(
         store: S,
         shard_id: ShardId,
@@ -262,7 +282,18 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         config.validate()?;
         let namespace = catalog_namespace(shard_id, partition);
         let head = CatalogHead::read(&namespace, |key| store.head(key))?;
-        Self::open_from_head(store, shard_id, partition, config, namespace, head, None)
+        let (mut tier, pending) =
+            Self::open_from_head(store, shard_id, partition, config, namespace, head, None)?;
+        if let Some(metadata) = pending {
+            tier.recover_pending_from_head(
+                &tier.pending_key(),
+                Some(metadata),
+                None,
+                PendingAction::Recover,
+            )?;
+        }
+        tier.reclaim_retired_objects()?;
+        Ok(tier)
     }
 
     fn open_from_head(
@@ -273,7 +304,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         namespace: String,
         head: CatalogHead,
         recovery: Option<&CatalogRecoveryBudget>,
-    ) -> TelemetryResult<Self> {
+    ) -> TelemetryResult<(Self, Option<ObjectMetadata>)> {
         let current_metadata = match head {
             CatalogHead::Published(current) => current,
             CatalogHead::Unpublished { pending } => {
@@ -285,6 +316,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     config,
                     max_published_page_bytes: None,
                     legacy_manifest_writes: false,
+                    pending_on_open: false,
                     root: Arc::new(CatalogRoot::empty(shard_id, partition)),
                     current_root_key: None,
                     current_version: None,
@@ -297,9 +329,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 if let Some(recovery) = recovery {
                     recovery.retain_root(&tier)?;
                 }
-                let _ =
-                    tier.recover_pending_from_head(&tier.pending_key(), pending, recovery, false)?;
-                return Ok(tier);
+                return Ok((tier, pending));
             }
         };
         let current_key = format!("{namespace}/CURRENT");
@@ -327,7 +357,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let root =
             Self::read_catalog_root(&store, shard_id, partition, config, &selection, recovery)?;
         let current_root_key = selection.pointer.root_key;
-        let mut tier = Self {
+        let tier = Self {
             store,
             shard_id,
             partition,
@@ -335,6 +365,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             config,
             max_published_page_bytes: None,
             legacy_manifest_writes: false,
+            pending_on_open: false,
             root: Arc::new(root),
             current_root_key: Some(current_root_key),
             current_version: Some(current_metadata.version_token),
@@ -347,9 +378,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if let Some(recovery) = recovery {
             recovery.retain_root(&tier)?;
         }
-        let pending_key = tier.pending_key();
-        let pending = tier.store.head(&pending_key)?;
-        let _ = tier.recover_pending_from_head(&pending_key, pending, recovery, false)?;
+        let pending = tier.store.head(&tier.pending_key())?;
         if let Some(recovery) = recovery
             && !tier.root.retired_objects.is_empty()
         {
@@ -363,8 +392,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 "catalog retirement scratch",
             )?;
         }
-        tier.reclaim_retired_objects()?;
-        Ok(tier)
+        Ok((tier, pending))
     }
 
     fn read_catalog_root(
@@ -513,6 +541,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             config: self.config,
             max_published_page_bytes: self.max_published_page_bytes,
             legacy_manifest_writes: self.legacy_manifest_writes,
+            pending_on_open: false,
             root: Arc::clone(&self.root),
             current_root_key: None,
             current_version: None,
@@ -545,9 +574,17 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     }
 
     pub(crate) fn reclaim_retired_objects(&mut self) -> TelemetryResult<()> {
-        // Reclaiming uses Arc::make_mut and could detach this generation from
-        // local read leases before they are transferred to a confirmed root.
-        if self.deferred_selection.is_some() || self.root.retired_objects.is_empty() {
+        // A deferred selection owns its marker until the writer settles it.
+        if self.deferred_selection.is_some() {
+            return Ok(());
+        }
+        if self.pending_on_open {
+            let key = self.pending_key();
+            let pending = self.store.head(&key)?;
+            self.recover_pending_from_head(&key, pending, None, PendingAction::Recover)?;
+            self.pending_on_open = false;
+        }
+        if self.root.retired_objects.is_empty() {
             return Ok(());
         }
         // Never copy-on-write a root that a reader still leases. Its Arc
@@ -699,7 +736,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             if unix_time_millis() >= retry.reclaim_after {
                 // The old transaction can no longer publish. Use the normal
                 // exact-key cleanup, rechecking CURRENT before deletion.
-                self.recover_pending_from_head(&key, Some(metadata), None, false)?;
+                self.recover_pending_from_head(&key, Some(metadata), None, PendingAction::Recover)?;
                 return self.restage_expired_selection(retry);
             }
             let selection = selection.clone();
@@ -854,8 +891,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let pending_key = self.pending_key();
         let metadata = self.store.head(&pending_key)?;
         let committed_version =
-            self.recover_pending_from_head(&pending_key, metadata, None, true)?;
+            self.recover_pending_from_head(&pending_key, metadata, None, PendingAction::Replace)?;
         if committed_version.is_none() {
+            self.pending_on_open = false;
             if self.deferred_selection.is_some() {
                 // Another opener may have removed PENDING after observing a
                 // late commit. Absence of PENDING cannot settle CURRENT.
@@ -879,7 +917,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         pending_key: &str,
         metadata: Option<ObjectMetadata>,
         recovery: Option<&CatalogRecoveryBudget>,
-        preserve_committed: bool,
+        action: PendingAction,
     ) -> TelemetryResult<Option<String>> {
         let Some(metadata) = metadata else {
             return Ok(None);
@@ -912,7 +950,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let committed = self.current_root_key.as_deref()
             == Some(transaction.target_root_key.as_str())
             && self.root.generation == transaction.target_generation;
-        if committed && preserve_committed {
+        if committed && action == PendingAction::Replace {
             // A later writer may already own PENDING. Replace only the version
             // that was observed for this committed transaction.
             if metadata.version_token.is_empty() {
@@ -932,6 +970,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             // A prefetched CURRENT can predate the commit of this transaction.
             // Recheck the selected generation before deleting its objects.
             self.verify_current_pointer()?;
+        }
+        if action == PendingAction::Inspect {
+            return Ok(None);
+        }
+        if !committed {
             for key in &transaction.owned_objects {
                 self.store.delete(key)?;
             }
