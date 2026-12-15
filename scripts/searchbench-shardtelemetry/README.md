@@ -1,5 +1,10 @@
 # ShardTelemetry SearchBench adapter
 
+The [Rust loader](rust/README.md) adds the public logger mapper, declared
+embedded batches, negotiated native transfer and a lossless typed control.
+It shares this adapter's Parquet reference and independent Arrow verifier.
+The original OTLP load hook and query definitions remain unchanged.
+
 Run the adapter from this directory with a pinned [SearchBench checkout](https://github.com/javisantana/searchbench)
 and the standalone release binary. The Python environment needs `pyarrow`,
 `opentelemetry-proto`, and the corpus fetcher's `requests`.

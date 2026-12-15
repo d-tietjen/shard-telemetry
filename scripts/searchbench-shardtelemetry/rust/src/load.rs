@@ -1,0 +1,389 @@
+//! A single ordered source and one acknowledged submission at a time.
+use std::io::BufRead;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
+use std::time::Duration;
+
+use eden_logger::declared::{Limits, Receiver, Sink};
+use serde::Serialize;
+use serde_json::{Value, json};
+use shard_telemetry::{
+    EdenLogAck, EdenLogger, EdenLoggerConfig, EmbeddedTelemetryRuntime, NativeLogTransferError,
+    NativeLogTransferFormat, NativePartitionAck,
+};
+
+use crate::Result;
+use crate::config::{Arm, Config};
+use crate::counters::{Clock, Stage, rate};
+use crate::input::{MIB, Pin, Row, Stream};
+use crate::mapping::{self, Mapping};
+use crate::reads::Probe;
+use crate::wire::Wire;
+
+#[derive(Default, Serialize)]
+struct Transfers {
+    confirmed_ranges: u64,
+    partial_confirmed_rows: u64,
+    otlp_body_bytes: u64,
+    otlp_response_bytes: u64,
+    negotiated_columns: u64,
+    negotiated_envelopes: u64,
+    typed_pages: u64,
+    native_retries: u64,
+    attempted_id: Option<String>,
+}
+
+#[derive(Default)]
+struct Stats {
+    startup: Stage,
+    input: Stage,
+    conversion: Stage,
+    ack: Stage,
+    stop_producer: Stage,
+    flush: Stage,
+    mapping: Mapping,
+    transfer: Transfers,
+    acknowledged: Arc<AtomicU64>,
+    read_results: Option<Value>,
+    storage: Option<Value>,
+    submitted_batches: u64,
+    completed_source_batches: u64,
+    through_last_ack_ns: u64,
+    through_flush_ns: u64,
+    submission_error: Option<String>,
+    settlement_error: Option<String>,
+}
+
+pub fn receipt_rows(ranges: impl Iterator<Item = (u64, u64)>) -> Result<u64> {
+    let mut rows = 0_u64;
+    for (first, last) in ranges {
+        rows = last
+            .checked_sub(first)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| rows.checked_add(n))
+            .ok_or("invalid or overflowing acknowledged range")?;
+    }
+    Ok(rows)
+}
+
+fn confirmed_rows(acks: &[NativePartitionAck]) -> Result<u64> {
+    receipt_rows(acks.iter().map(|ack| (ack.first_offset, ack.last_offset)))
+}
+
+impl Transfers {
+    fn confirm(&mut self, acks: &[NativePartitionAck], expected: usize) -> Result<()> {
+        self.confirmed_ranges += acks.len() as u64;
+        let rows = confirmed_rows(acks)?;
+        if rows != expected as u64 {
+            self.partial_confirmed_rows += rows;
+            return Err("receipt does not cover the submitted rows".into());
+        }
+        Ok(())
+    }
+
+    fn partial(&mut self, acks: &[NativePartitionAck]) -> Result<()> {
+        self.confirmed_ranges += acks.len() as u64;
+        self.partial_confirmed_rows += confirmed_rows(acks)?;
+        Ok(())
+    }
+}
+
+struct Worker {
+    logger: EdenLogger,
+    receipts: mpsc::Receiver<(u128, EdenLogAck)>,
+}
+
+struct Destination {
+    db: Option<Arc<EmbeddedTelemetryRuntime>>,
+    worker: Option<Worker>,
+    wire: Option<Wire>,
+    staging: Option<(Sink, Receiver)>,
+}
+
+fn batch_id(pin: &Pin, first: u64) -> u128 {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"shard-telemetry/submission/v1\0");
+    hash.update(pin.ordered_digest.as_bytes());
+    hash.update(&first.to_le_bytes());
+    let mut bytes = [0; 16];
+    hash.finalize_xof().fill(&mut bytes);
+    u128::from_le_bytes(bytes)
+}
+
+impl Destination {
+    fn open(cfg: &Config, arm: Arm, pin: &Pin) -> Result<Self> {
+        let limits = Limits {
+            templates: 0,
+            batches: 2,
+            records: pin.batch_rows,
+            values: 262_144,
+            bytes: cfg.max_request_bytes,
+        };
+        let db = (!arm.remote()).then(|| cfg.open()).transpose()?;
+        let mut worker = None;
+        if let Some(db) = &db {
+            if arm == Arm::Declared {
+                let options = EdenLoggerConfig {
+                    tenant: cfg.tenant.as_str().into(),
+                    limits,
+                    max_buffer_bytes: EdenLoggerConfig::buffer_bytes(limits)
+                        .ok_or("invalid pool size")?,
+                    max_batch_bytes: 32 * MIB,
+                    wait_for_index: true,
+                };
+                let (tx, receipts) = mpsc::sync_channel(1);
+                let logger = db.attach(|| {
+                    EdenLogger::start(db.clone(), options, move |key, _, ack| {
+                        let _ = tx.send((key, ack));
+                    })
+                })?;
+                worker = Some(Worker { logger, receipts });
+            }
+            db.mark_ready()?;
+        }
+        let wire = arm.remote().then(|| Wire::new(cfg, arm)).transpose()?;
+        let staging = (arm == Arm::Native)
+            .then(|| Sink::new(limits))
+            .transpose()?;
+        Ok(Self {
+            db,
+            worker,
+            wire,
+            staging,
+        })
+    }
+
+    fn submit(&self, cfg: &Config, rows: &[Row], id: u128, stats: &mut Stats) -> Result<()> {
+        let transfer = &mut stats.transfer;
+        let expected = rows.len();
+        if let Some(worker) = &self.worker {
+            let batch = stats.conversion.measure(|| {
+                let mut batch =
+                    mapping::with_source(&rows[0], |s| Ok(worker.logger.batch(id, s)?))?;
+                mapping::stage(rows, |l, a, c, s| batch.push_raw(l, a, c, s))?;
+                Ok(batch)
+            })?;
+            stats.ack.measure(|| {
+                batch.submit().map_err(|(e, _)| e)?;
+                let (returned, ack) = worker
+                    .receipts
+                    .recv_timeout(Duration::from_secs(cfg.timeout_seconds))?;
+                if returned != id {
+                    return Err("logger completion ID mismatch".into());
+                }
+                match ack {
+                    EdenLogAck::Indexed(ack) => transfer.confirm(&ack.partitions, expected),
+                    EdenLogAck::Wal(ack) => {
+                        transfer.partial(&ack.partitions)?;
+                        Err("expected an indexed durable acknowledgement".into())
+                    }
+                    EdenLogAck::Rejected(error) => Err(error.into()),
+                    EdenLogAck::Uncertain {
+                        confirmed, error, ..
+                    } => {
+                        transfer.partial(&confirmed.partitions)?;
+                        Err(format!("uncertain logger append: {error}").into())
+                    }
+                }
+            })?;
+        } else if let Some(db) = &self.db {
+            let events = stats
+                .conversion
+                .measure(|| rows.iter().map(mapping::direct).collect())?;
+            stats.ack.measure(|| {
+                let ack = db.append_log_events(&cfg.tenant, events, true)?;
+                transfer.confirm(&ack.partitions, expected)
+            })?;
+        } else if let Some(wire) = &self.wire {
+            if let (Some((sink, _)), Some((client, options))) = (&self.staging, &wire.native) {
+                let batch = stats.conversion.measure(|| {
+                    let mut batch = mapping::with_source(&rows[0], |s| Ok(sink.batch(s)?))?;
+                    mapping::stage(rows, |l, a, c, s| batch.push_raw(l, a, c, s))?;
+                    Ok(batch)
+                })?;
+                stats.ack.measure(|| {
+                    let report = match wire
+                        .runtime
+                        .block_on(client.append_eden_batch(id, &batch, options))
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            match &e {
+                                NativeLogTransferError::Setup(_) => (),
+                                NativeLogTransferError::RowTooLarge { confirmed, .. } => {
+                                    transfer.partial(confirmed)?
+                                }
+                                NativeLogTransferError::Interrupted {
+                                    confirmed,
+                                    attempted,
+                                    ..
+                                } => {
+                                    transfer.partial(confirmed)?;
+                                    transfer.attempted_id = attempted.map(|v| format!("{v:032x}"));
+                                }
+                            }
+                            return Err(e.into());
+                        }
+                    };
+                    match report.format {
+                        NativeLogTransferFormat::Columns => transfer.negotiated_columns += 1,
+                        NativeLogTransferFormat::Envelopes => transfer.negotiated_envelopes += 1,
+                    }
+                    transfer.typed_pages += report.typed_pages as u64;
+                    transfer.native_retries += report.retries as u64;
+                    transfer.confirm(&report.confirmed, expected)
+                })?;
+            } else {
+                let payload = stats
+                    .conversion
+                    .measure(|| mapping::otlp(rows, cfg.max_request_bytes))?;
+                transfer.otlp_body_bytes += payload.len() as u64;
+                let bytes = stats.ack.measure(|| wire.send(payload))?;
+                transfer.otlp_response_bytes += bytes as u64;
+            }
+        } else {
+            return Err("missing destination".into());
+        }
+        stats
+            .acknowledged
+            .fetch_add(expected as u64, Ordering::Release);
+        Ok(())
+    }
+
+    fn settle(&mut self, stats: &mut Stats) -> Result<()> {
+        if let Some(worker) = self.worker.take() {
+            stats
+                .stop_producer
+                .measure(|| Ok(worker.logger.shutdown()?))?;
+        }
+        if let Some(db) = &self.db {
+            stats.flush.measure(|| Ok(db.drain()?))?;
+        } else if let Some(wire) = &self.wire {
+            stats.flush.measure(|| wire.settle())?;
+        }
+        Ok(())
+    }
+
+    fn health(&self) -> Result<Option<Value>> {
+        let Some(db) = &self.db else { return Ok(None) };
+        let h = db.storage_health()?;
+        Ok(Some(json!({
+            "local_apparent_bytes":h.data_directory_bytes, "local_allocated_bytes":h.allocated_data_directory_bytes,
+            "retained_payload_bytes":h.retained_payload_bytes,"backlog_items":h.backlog_items,
+            "backlog_bytes":h.backlog_bytes,"maximum_append_bytes":db.maximum_append_bytes(),
+            "publication":db.publication_stats().map(|p| json!({
+                "published_groups":p.published_groups,"peak_jobs":p.peak_jobs,
+                "peak_handoff_bytes":p.peak_handoff_bytes,"peak_payload_bytes":p.peak_payload_bytes,
+                "failures":p.failures,"backpressure":p.backpressure,"pending_jobs":p.jobs,
+            })),
+        })))
+    }
+}
+
+fn deliver<R: BufRead>(
+    src: &mut Stream<R>,
+    pin: &Pin,
+    cfg: &Config,
+    options: &crate::Load,
+    target: &Destination,
+    stats: &mut Stats,
+    clock: &Clock,
+) -> Result<()> {
+    let arm = options.arm;
+    while let Some(rows) = stats.input.measure(|| src.next(pin))? {
+        if arm != Arm::Embedded {
+            stats.conversion.measure(|| {
+                stats
+                    .mapping
+                    .inspect(&rows, arm == Arm::LoggerOtlp, options.allow_mapped)
+            })?;
+        }
+        let mut first = src.rows - rows.len() as u64;
+        // Keep contiguous source runs intact. Do not sort by context or wait
+        // for another input batch before settling a declared batch.
+        for group in
+            rows.chunk_by(|a, b| !matches!(arm, Arm::Declared | Arm::Native) || a.same_context(b))
+        {
+            let id = batch_id(pin, first);
+            stats.transfer.attempted_id = Some(format!("{id:032x}"));
+            stats.submitted_batches += 1;
+            target.submit(cfg, group, id, stats)?;
+            stats.through_last_ack_ns = clock.elapsed_ns();
+            stats.transfer.attempted_id = None;
+            first += group.len() as u64;
+        }
+        stats.completed_source_batches += 1;
+    }
+    if stats.acknowledged.load(Ordering::Acquire) != pin.reference.rows {
+        return Err("unconfirmed rows at end of stream".into());
+    }
+    Ok(())
+}
+
+pub fn run(options: &crate::Load, cfg: &Config, pin: &Pin) -> Result<()> {
+    let mut stats = Stats::default();
+    let process = Clock::start();
+    let mut target = stats
+        .startup
+        .measure(|| Destination::open(cfg, options.arm, pin))?;
+    let probe = options
+        .read_interval_ms
+        .map(|ms| {
+            Probe::start(
+                ms,
+                &cfg.tenant,
+                pin.reference.rows,
+                stats.acknowledged.clone(),
+                target.db.clone(),
+            )
+        })
+        .transpose()?;
+    let mut src = Stream::new(std::io::stdin().lock());
+    let clock = Clock::start();
+    let delivered = deliver(&mut src, pin, cfg, options, &target, &mut stats, &clock);
+    if let Err(e) = delivered {
+        stats.submission_error = Some(e.to_string());
+    }
+    if let Some(probe) = probe {
+        match probe.finish() {
+            Ok(results) => stats.read_results = Some(results),
+            Err(e) => stats.submission_error = Some(e.to_string()),
+        }
+    }
+    if let Err(e) = target.settle(&mut stats) {
+        stats.settlement_error = Some(e.to_string());
+    }
+    stats.through_flush_ns = clock.elapsed_ns();
+    let process_result = process.report();
+    stats.storage = target.health()?;
+    let rows = stats.acknowledged.load(Ordering::Acquire);
+    let completed = stats.submission_error.is_none() && stats.settlement_error.is_none();
+    let exact =
+        completed && stats.mapping.changed_rows == 0 && stats.transfer.negotiated_envelopes == 0;
+    println!(
+        "{}",
+        json!({
+            "arm":options.arm,"settings":cfg,"source_id":pin.source_id,"reference":pin.reference,
+            "ordered_digest":src.digest(),"arrow_bytes":src.arrow_bytes,"stream_bytes":src.streamed_bytes,
+            "input_rows":src.rows,"acknowledged_rows":rows,"completed_source_batches":stats.completed_source_batches,
+            "submitted_batches":stats.submitted_batches,"mapping":stats.mapping,"transfers":stats.transfer,
+            "ack_boundary": if options.arm == Arm::LoggerOtlp { "otlp_acceptance" } else { "durable_indexed" },
+            "completed":completed,"eligible_for_cold_verification":exact,"cold_verified":false,
+            "submission_error":stats.submission_error,"settlement_error":stats.settlement_error,
+            "through_last_ack_ns":stats.through_last_ack_ns,"through_flush_ns":stats.through_flush_ns,
+            "ack_rows_per_second_per_core":rate(rows,stats.through_last_ack_ns,cfg.cores),
+            "settled_rows_per_second_per_core":completed.then(|| rate(rows,stats.through_flush_ns,cfg.cores)),
+            "process":process_result,"producer":src.producer,"startup":stats.startup.report(),
+            "input":stats.input.report(),"conversion":stats.conversion.report(),"ack":stats.ack.report(),
+            "stop_producer":stats.stop_producer.report(),"flush":stats.flush.report(),
+            "reads":stats.read_results,"storage":stats.storage
+        })
+    );
+    if !completed {
+        return Err("load failed, preserve the run report and source".into());
+    }
+    Ok(())
+}
