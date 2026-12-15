@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.15.0] - Unreleased
+
+### Added
+
+- Add typed, tenant-scoped projections with conditional appends and bounded
+  Rust and SQL queries. A detached reader can open a complete generation
+  without fetching source payloads or the writer's staging marker.
+  [#120](https://github.com/d-tietjen/shard-telemetry/pull/120)
+
 ## [0.14.0] - Unreleased
 
 ### Added

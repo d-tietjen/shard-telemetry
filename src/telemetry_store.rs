@@ -63,6 +63,7 @@ mod loki;
 mod native_query;
 #[cfg(all(test, unix))]
 mod owned_engine_attachment_qualification;
+mod projections;
 mod provider_status;
 #[cfg(test)]
 mod provider_status_qualification;

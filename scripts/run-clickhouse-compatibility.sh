@@ -78,6 +78,13 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# The Rust object-store contract consumes the same SELECTs and expected rows.
+PROJECTION_CONTROL=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../tests/data/named-projections" && pwd)
+sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$PROJECTION_CONTROL/control.sql" |
+    run_clickhouse local --multiquery >"$RESULT_DIR/named-projections.jsonl"
+diff -u "$PROJECTION_CONTROL/expected.jsonl" "$RESULT_DIR/named-projections.jsonl"
+echo "PASS named-projections"
+
 queries=(
     "row-count|SELECT count() AS rows FROM __TABLE__"
     "group-map|SELECT labels['app'] AS app, count() AS rows FROM __TABLE__ GROUP BY app ORDER BY app"

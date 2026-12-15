@@ -1,5 +1,7 @@
 use super::*;
 
+mod projections;
+
 #[cfg(test)]
 mod tests;
 

@@ -41,7 +41,7 @@ pub(crate) use catalog_open::CatalogStartup;
 pub(crate) use catalog_query::{GroupFilter, QueryGroupLayout};
 pub(crate) use catalog_startup_budget::CatalogRecoveryBudget;
 use io::*;
-pub(crate) use io::{hash_file, validate_object_key};
+pub(crate) use io::{catalog_namespace, hash_file, validate_object_key};
 pub use io::{mark_group_offloaded, write_staged_payload_pack};
 pub(crate) use signal_recovery::SignalRecovery;
 #[cfg(test)]

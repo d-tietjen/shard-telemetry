@@ -14,6 +14,11 @@ The compatibility target is ClickHouse `26.3.17.56` LTS. This design preserves
 the existing ClickHouse client and SQL surface without adding C++ to the
 ShardTelemetry product or requiring a custom ClickHouse binary.
 
+[Named projection targets](../guides/named-projections.md) expose a separate
+bounded SELECT and DESCRIBE interface for application-published results. The
+Rust reader and the pinned ClickHouse job check the same target queries and
+expected rows. The HTTP relations below retain their existing SQL behavior.
+
 ## Rust analytical source
 
 The v1 endpoint is:

@@ -1,0 +1,124 @@
+//! Borrow strings directly from the current decoded frame. Only a winning
+//! row needs owned output strings or sort keys.
+
+use std::cmp::Ordering;
+
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+pub(super) enum Cell<'a> {
+    Null,
+    Bool(bool),
+    Int32(i32),
+    UInt32(u32),
+    Int64(i64),
+    UInt64(u64),
+    Float64(f64),
+    String(&'a str),
+}
+
+impl ProjectionValue {
+    pub(super) fn cell(&self) -> Cell<'_> {
+        match self {
+            Self::Null => Cell::Null,
+            Self::Bool(v) => Cell::Bool(*v),
+            Self::Int32(v) => Cell::Int32(*v),
+            Self::UInt32(v) => Cell::UInt32(*v),
+            Self::Int64(v) => Cell::Int64(*v),
+            Self::UInt64(v) => Cell::UInt64(*v),
+            Self::Float64(v) => Cell::Float64(*v),
+            Self::String(v) => Cell::String(v),
+        }
+    }
+}
+
+fn take<'a, const N: usize>(bytes: &mut &'a [u8]) -> TelemetryResult<[u8; N]> {
+    let (value, tail) = bytes.split_first_chunk::<N>().ok_or_else(corrupt)?;
+    *bytes = tail;
+    Ok(*value)
+}
+
+impl<'a> Cell<'a> {
+    pub(super) fn decode(bytes: &mut &'a [u8], column: &ProjectionColumn) -> TelemetryResult<Self> {
+        match take::<1>(bytes)?[0] {
+            0 if column.nullable => return Ok(Self::Null),
+            1 => {}
+            _ => return Err(corrupt()),
+        }
+        Ok(match column.kind {
+            ProjectionType::Bool => Self::Bool(match take::<1>(bytes)?[0] {
+                0 => false,
+                1 => true,
+                _ => return Err(corrupt()),
+            }),
+            ProjectionType::Int32 => Self::Int32(i32::from_le_bytes(take(bytes)?)),
+            ProjectionType::UInt32 => Self::UInt32(u32::from_le_bytes(take(bytes)?)),
+            ProjectionType::Int64 => Self::Int64(i64::from_le_bytes(take(bytes)?)),
+            ProjectionType::UInt64 => Self::UInt64(u64::from_le_bytes(take(bytes)?)),
+            ProjectionType::Float64 => {
+                let value = f64::from_le_bytes(take(bytes)?);
+                if !value.is_finite() {
+                    return Err(corrupt());
+                }
+                Self::Float64(value)
+            }
+            ProjectionType::String => {
+                let length = u32::from_le_bytes(take(bytes)?) as usize;
+                let (value, rest) = bytes.split_at_checked(length).ok_or_else(corrupt)?;
+                *bytes = rest;
+                Self::String(std::str::from_utf8(value).map_err(|_| corrupt())?)
+            }
+        })
+    }
+
+    pub(super) fn matches(self, filter: &ProjectionFilter) -> bool {
+        let other = filter.value.cell();
+        match filter.op {
+            ProjectionOp::IsNull => self == Self::Null,
+            ProjectionOp::IsNotNull => self != Self::Null,
+            _ if self == Self::Null || other == Self::Null => false,
+            ProjectionOp::Eq => self == other,
+            ProjectionOp::Ne => self != other,
+            ProjectionOp::Lt => self < other,
+            ProjectionOp::Le => self <= other,
+            ProjectionOp::Gt => self > other,
+            ProjectionOp::Ge => self >= other,
+        }
+    }
+
+    pub(super) fn compare(self, other: Cell<'_>, order: &ProjectionOrder) -> Ordering {
+        let (left, right) = (self == Self::Null, other == Self::Null);
+        if left || right {
+            return if order.nulls_first {
+                right.cmp(&left)
+            } else {
+                left.cmp(&right)
+            };
+        }
+        // Both values passed the same type check and floats are finite.
+        let cmp = self.partial_cmp(&other).unwrap_or(Ordering::Equal);
+        if order.descending { cmp.reverse() } else { cmp }
+    }
+
+    pub(super) fn bytes(self) -> usize {
+        size_of::<ProjectionValue>()
+            + if let Self::String(s) = self {
+                s.len()
+            } else {
+                0
+            }
+    }
+
+    pub(super) fn owned(self) -> ProjectionValue {
+        match self {
+            Self::Null => ProjectionValue::Null,
+            Self::Bool(v) => ProjectionValue::Bool(v),
+            Self::Int32(v) => ProjectionValue::Int32(v),
+            Self::UInt32(v) => ProjectionValue::UInt32(v),
+            Self::Int64(v) => ProjectionValue::Int64(v),
+            Self::UInt64(v) => ProjectionValue::UInt64(v),
+            Self::Float64(v) => ProjectionValue::Float64(v),
+            Self::String(v) => ProjectionValue::String(v.into()),
+        }
+    }
+}

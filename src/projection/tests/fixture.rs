@@ -1,0 +1,158 @@
+//! Fault injection at the catalog commit boundary. HEAD deliberately omits
+//! the object digest just like the S3 adapter.
+
+use super::*;
+use crate::{
+    LocalObjectStore, NativeQueryWorkLimits, ObjectMetadata, ObjectTierConfig,
+    SharedTelemetryObjectStore, SinkObjectTierConfig, SsdCacheConfig, SsdObjectCache,
+    TelemetryObjectStore,
+};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::Duration;
+
+pub(super) struct Fixture {
+    directory: PathBuf,
+    pub(super) backend: Arc<Backend>,
+}
+
+pub(super) struct Backend {
+    local: LocalObjectStore,
+    pub(super) fail_page: AtomicBool,
+    pub(super) fail_pending_head: AtomicBool,
+    pub(super) lose_ack: AtomicBool,
+    pub(super) pause: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    pub(super) payloads: Mutex<Vec<Range<u64>>>,
+    pub(super) damage: AtomicBool,
+}
+
+impl Fixture {
+    pub(super) fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "projection-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&directory).expect("unique directory");
+        let local = LocalObjectStore::open(directory.join("objects")).expect("backend");
+        Self {
+            directory,
+            backend: Arc::new(Backend {
+                local,
+                fail_page: false.into(),
+                fail_pending_head: false.into(),
+                lose_ack: false.into(),
+                pause: Mutex::default(),
+                payloads: Mutex::default(),
+                damage: false.into(),
+            }),
+        }
+    }
+
+    pub(super) fn open(&self, name: &str) -> Storage {
+        let dir = self.directory.join(name);
+        let cache = SsdCacheConfig {
+            max_bytes: 4 << 20,
+            chunk_bytes: 4096,
+            max_read_bytes: 256 << 10,
+            memory_bytes: 0,
+            parsed_memory_bytes: 0,
+        };
+        let tier = SinkObjectTierConfig {
+            store: SharedTelemetryObjectStore::new(self.backend.clone()),
+            spool_directory: dir.join("staging"),
+            control_cache_directory: dir.join("control"),
+            payload_cache_directory: dir.join("payload"),
+            partitions: vec![],
+            tier: ObjectTierConfig {
+                retirement_grace: Duration::ZERO,
+                groups_per_page: 2,
+                ..Default::default()
+            },
+            control_cache: cache,
+            payload_cache: cache,
+            warm_local_cache_on_publish: false,
+        };
+        Storage::new(
+            &tier,
+            Arc::new(
+                SsdObjectCache::open(&tier.control_cache_directory, cache).expect("control cache"),
+            ),
+            Arc::new(
+                SsdObjectCache::open(&tier.payload_cache_directory, cache).expect("payload cache"),
+            ),
+            Some(NativeQueryWorkLimits::for_ram_budget(8 << 20, 1)),
+        )
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn unavailable() -> TelemetryError {
+    TelemetryError::ObjectStoreUnavailable("injected publication failure".into())
+}
+
+impl TelemetryObjectStore for Backend {
+    fn put_bytes_if_absent(&self, key: &str, bytes: &[u8]) -> TelemetryResult<ObjectMetadata> {
+        if key.contains("/pages/") && self.fail_page.swap(false, Ordering::Relaxed) {
+            return Err(unavailable());
+        }
+        self.local.put_bytes_if_absent(key, bytes)
+    }
+    fn put_file_if_absent(&self, key: &str, path: &Path) -> TelemetryResult<ObjectMetadata> {
+        self.local.put_file_if_absent(key, path)
+    }
+    fn get(&self, key: &str, max: u64) -> TelemetryResult<Vec<u8>> {
+        self.local.get(key, max)
+    }
+    fn get_range(&self, key: &str, range: Range<u64>) -> TelemetryResult<Vec<u8>> {
+        let mut bytes = self.local.get_range(key, range.clone())?;
+        if key.contains("/payload-columns-") {
+            self.payloads.lock().expect("reads").push(range);
+            if self.damage.swap(false, Ordering::Relaxed) {
+                bytes[0] ^= 1;
+            }
+        }
+        Ok(bytes)
+    }
+    fn head(&self, key: &str) -> TelemetryResult<Option<ObjectMetadata>> {
+        if key.ends_with("/PENDING") && self.fail_pending_head.load(Ordering::Relaxed) {
+            return Err(unavailable());
+        }
+        Ok(self.local.head(key)?.map(|mut meta| {
+            meta.content_digest.clear();
+            meta
+        }))
+    }
+    fn delete(&self, key: &str) -> TelemetryResult<()> {
+        self.local.delete(key)
+    }
+    fn compare_and_swap(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        bytes: &[u8],
+    ) -> TelemetryResult<ObjectMetadata> {
+        if key.ends_with("/CURRENT")
+            && let Some((signal, release)) = self.pause.lock().expect("pause").take()
+        {
+            signal.send(()).expect("notify reader");
+            release
+                .recv_timeout(Duration::from_secs(10))
+                .expect("unblock writer");
+        }
+        let result = self.local.compare_and_swap(key, expected, bytes)?;
+        if key.ends_with("/CURRENT") && self.lose_ack.swap(false, Ordering::Relaxed) {
+            return Err(unavailable());
+        }
+        Ok(result)
+    }
+}

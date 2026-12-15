@@ -572,7 +572,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.decode_page(reference, &bytes)
     }
 
-    pub(super) fn load_page_cached(
+    pub(crate) fn load_page_cached(
         &self,
         reference: &CatalogPageRef,
         cache: &SsdObjectCache,

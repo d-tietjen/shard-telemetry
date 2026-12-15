@@ -263,7 +263,7 @@ pub(crate) fn validate_object_key(key: &str) -> TelemetryResult<()> {
     Ok(())
 }
 
-pub(super) fn catalog_namespace(shard_id: ShardId, partition: TopicPartition) -> String {
+pub(crate) fn catalog_namespace(shard_id: ShardId, partition: TopicPartition) -> String {
     format!(
         "catalog/shard-{}/topic-{:032x}/partition-{}",
         shard_id.get(),

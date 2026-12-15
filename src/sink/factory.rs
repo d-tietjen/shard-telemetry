@@ -417,6 +417,19 @@ impl TelemetrySinkFactory {
     #[must_use]
     pub fn service(&self) -> TelemetryService {
         TelemetryService {
+            projections: self
+                .config
+                .object_tier
+                .as_ref()
+                .zip(self.tier_caches.as_ref())
+                .map(|(tier, caches)| {
+                    Arc::new(crate::projection::Storage::new(
+                        tier,
+                        Arc::clone(&caches.control),
+                        Arc::clone(&caches.payload),
+                        self.config.native_query_work,
+                    ))
+                }),
             max_ingest_bytes: self.config.native_resident.map_or(
                 self.config.signals.max_otlp_request_bytes,
                 |resident| {

@@ -247,6 +247,9 @@ fn missing_metric_recovery_index() -> TelemetryError {
 
 enum CatalogHead {
     Published(ObjectMetadata),
+    // Dynamic discovery needs only the selected generation. A writer
+    // checks the live transaction separately before publishing.
+    SelectedOnly(ObjectMetadata),
     Unpublished { pending: Option<ObjectMetadata> },
 }
 
@@ -305,6 +308,40 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         Ok(tier)
     }
 
+    /// Discover a dynamic namespace under the same catalog budget as startup.
+    /// Readers may observe CURRENT while a concurrent writer owns PENDING.
+    /// Only publication recovers that marker and reclaims retired objects.
+    pub(crate) fn open_bounded(
+        store: S,
+        shard_id: ShardId,
+        partition: TopicPartition,
+        config: ObjectTierConfig,
+        max_bytes: usize,
+    ) -> TelemetryResult<(Self, usize)> {
+        config.validate()?;
+        let recovery = CatalogRecoveryBudget::new(max_bytes, 1)?;
+        let budget = recovery.publication_budget();
+        let before = recovery.begin_catalog();
+        let namespace = catalog_namespace(shard_id, partition);
+        let head = match store.head(&format!("{namespace}/CURRENT"))? {
+            Some(current) => CatalogHead::SelectedOnly(current),
+            None => CatalogHead::Unpublished { pending: None },
+        };
+        let (mut tier, _) = Self::open_from_head(
+            store,
+            shard_id,
+            partition,
+            config,
+            namespace,
+            head,
+            Some(&recovery),
+        )?;
+        let charge = recovery.catalog_charge(before);
+        tier.recovery_reservation = Some(CatalogRecoveryReservation::new(budget, charge)?);
+        tier.max_published_page_bytes = Some(config.max_control_object_bytes);
+        Ok((tier, before.saturating_add(charge.retained)))
+    }
+
     fn open_from_head(
         store: S,
         shard_id: ShardId,
@@ -314,8 +351,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         head: CatalogHead,
         recovery: Option<&CatalogRecoveryBudget>,
     ) -> TelemetryResult<(Self, Option<ObjectMetadata>)> {
-        let current_metadata = match head {
-            CatalogHead::Published(current) => current,
+        let (current_metadata, probe_pending) = match head {
+            CatalogHead::Published(current) => (current, true),
+            CatalogHead::SelectedOnly(current) => (current, false),
             CatalogHead::Unpublished { pending } => {
                 let tier = Self {
                     store,
@@ -394,7 +432,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         }
         // Root decode and retention already account for the retired keys.
         // Discovery never builds a second list. The writer filters it in place.
-        let pending = tier.store.head(&tier.pending_key())?;
+        let pending = if probe_pending {
+            tier.store.head(&tier.pending_key())?
+        } else {
+            None
+        };
         Ok((tier, pending))
     }
 

@@ -929,6 +929,7 @@ impl DurableAppendSink for ShardTelemetryStripeSink {
 /// [`crate::ShardTelemetry`].
 #[derive(Debug, Clone)]
 pub struct TelemetryService {
+    pub(crate) projections: Option<Arc<crate::projection::Storage>>,
     workers: Arc<RwLock<QueryWorkerRegistry>>,
     correlation_buffers: Arc<Mutex<CorrelationBufferPool>>,
     active_log_partition_cache: Option<Arc<Mutex<ActiveLogPartitionCache>>>,
