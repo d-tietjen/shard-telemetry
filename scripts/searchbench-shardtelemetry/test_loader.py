@@ -64,7 +64,8 @@ def artifacts(arm="declared", observations=None, fragment=None):
     pin = dict(version=1, reference=ref, ordered_digest="c" * 64, source_id="a" * 64, query_sha256="d" * 64,
                batch_rows=4096, arrow_bytes=16 << 20, max_request_bytes=16 << 20,
                null_ids_as_absent={"trace_id": 0, "span_id": 0})
-    cold = {"reference": ref, "observed": dict(ref), "match": True, "arrow_streams": 1}
+    cold = {"reference": ref, "observed": dict(ref), "match": True, "arrow_streams": 1,
+            "conversion_limits": {"batch_rows": pin["batch_rows"], "arrow_bytes": pin["arrow_bytes"]}}
     settings = dict(run="fixture", revision="a" * 40, tenant="t", region="us", shards=1, partitions=1,
                     ram=1 << 31, cpu_set="0,1", cores=1, profile="writer", linger_micros=250,
                     max_request_bytes=16 << 20, s3=True)
@@ -556,6 +557,29 @@ class LoaderTest(unittest.TestCase):
                     attempt(retry=1), attempt(operation="LIST"), attempt()]:
             with self.assertRaises(ValueError):
                 inventory([row])
+
+    def test_readback_must_prove_conversions_fit_the_pin(self):
+        args = artifacts()
+        limits = args[2]["conversion_limits"]
+        for key, value in (("batch_rows", 4097), ("batch_rows", True), ("arrow_bytes", 32 << 20),
+                           ("arrow_bytes", 0)):
+            original, limits[key] = limits[key], value
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                verify_loader.check(*args)
+            limits[key] = original
+        args[0]["batch_rows"] = 1024
+        with self.assertRaisesRegex(ValueError, "exceeds pin"):
+            verify_loader.check(*args)
+        limits["batch_rows"] = 1024
+        run = verify_loader.check(*args)
+        saved = dict(run, run="other", scope_sha256="1" * 64)
+        self.assertEqual(verify_loader.compare(run, saved, False)["baseline"], "other")
+        for bad in (None, dict(limits, batch_rows=1), dict(limits, batch_rows=True)):
+            with self.subTest(limits=bad), self.assertRaises(ValueError):
+                verify_loader.compare(run, dict(saved, conversion_limits=bad), False)
+        del args[2]["conversion_limits"]
+        with self.assertRaises(ValueError):
+            verify_loader.check(*args)
 
     def test_gate_requires_independent_cold_service_and_exact_source(self):
         pin, receipt, cold, costs, witness = artifacts()

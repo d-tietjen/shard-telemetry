@@ -153,6 +153,10 @@ one contiguous buffer in chunks of at most 16 MiB. A request over the
 selected limit fails before allocation. The JSON report includes the
 limit and largest request in bytes. The verifier queues up to one serialized
 batch of at most 8 MiB per worker and decodes larger batches inline.
+Standalone verification converts up to 4,096 rows at once within the
+selected byte limit. For a [pinned loader run](verification.md#check-the-cold-reader),
+pass `--manifest pin.json` to apply the source pin's row and byte limits
+to both Parquet and result conversions independently of the IPC read limit.
 Allow additional client memory for Python objects, Arrow and Parquet buffers.
 The server cap excludes those processes. For the first 100,000 rows, use `--expected-rows 100000`
 and `--window-ns 20000000` to exercise ten windows.

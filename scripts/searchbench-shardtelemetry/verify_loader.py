@@ -352,6 +352,15 @@ def physical(costs, receipt, pin):
     return payload_wire(attempts, receipt, pin, batches)
 
 
+def readback_limits(report):
+    conversion = report.get("conversion_limits")
+    if (not isinstance(conversion, dict) or set(conversion) != {"batch_rows", "arrow_bytes"}
+            or not 1 <= natural(conversion["batch_rows"]) <= 4096
+            or natural(conversion["arrow_bytes"]) not in (16 * MIB, 32 * MIB, 64 * MIB)):
+        raise ValueError("missing or invalid readback conversion limits")
+    return conversion
+
+
 def check(pin, receipt, cold, costs, witness):
     ref = pin["reference"]
     hex_digest(ref["multiset_digest"], 128)
@@ -368,6 +377,9 @@ def check(pin, receipt, cold, costs, witness):
     if (cold["match"] is not True or cold["reference"] != ref or cold["observed"] != ref
             or not natural(cold["arrow_streams"])):
         raise ValueError("independent typed readback differs")
+    conversion = readback_limits(cold)
+    if any(conversion[key] > pin[key] for key in conversion):
+        raise ValueError("readback conversion exceeds pin")
     arm = receipt["arm"]
     policy = deployment(witness, receipt, pin)
     requested = flag(witness.get("declared_templates", False))
@@ -427,7 +439,7 @@ def check(pin, receipt, cold, costs, witness):
                      **({"payload_wire": wire, "wire_controls": controls} if wire is not None else {}),
                      **({"reads": probe} if probe is not None else {}),
                      **({"wire_capture": capture} if capture else {})},
-        "typed_readback": True, "ready_for_query_checks": True,
+        "typed_readback": True, "ready_for_query_checks": True, "conversion_limits": conversion,
         **({"template_input": templates} if templates is not None else {}),
         **({"request_limits": limits} if limits else {}),
     }
@@ -520,7 +532,8 @@ def compare(run, baseline, protocol_only):
     if (baseline["typed_readback"] is not True or baseline["ready_for_query_checks"] is not True
             or baseline["run"] == run["run"] or baseline["scope_sha256"] == run["scope_sha256"]
             or any(baseline[key] != run[key] for key in (
-                "manifest_sha256", "source_id", "rows", "query_sha256", "resources", "read_interval_ms"))):
+                "manifest_sha256", "source_id", "rows", "query_sha256", "resources", "read_interval_ms"))
+            or readback_limits(baseline) != readback_limits(run)):
         raise ValueError("comparison requires isolated runs with identical inputs and resources")
     prior, current = baseline["policy"], run["policy"]
     differences = {k: [prior.get(k), current.get(k)] for k in prior.keys() | current.keys()

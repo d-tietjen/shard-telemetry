@@ -22,9 +22,23 @@ Keep the host memory cap unchanged. Start each reader with the same
 checks this limit against the admission before sending any query.
 
 ~~~bash
-"$ST_PYTHON" verify_readback.py "$corpus" --expected-rows "$rows" \
+"$ST_PYTHON" verify_readback.py "$corpus" --manifest pin.json --expected-rows "$rows" \
   --window-ns "$window_ns" --arrow-read-mib 32 > readback.json
 ~~~
+
+Use the original loader pin on every arm. The verifier requests at most
+the smaller of 4,096 rows and the pinned batch size from Parquet. Before
+converting source or result columns into Python objects, each worker
+splits wide batches to fit the pinned Arrow byte allowance. The source
+also limits each conversion to 262,144 map entries. A single row that
+exceeds an allowance fails verification.
+
+The report records these row and byte bounds as `conversion_limits`.
+The admission check requires those bounds to fit the pin and compares
+only reports with matching limits. Repeat older cold checks if they lack
+this evidence. The `--arrow-read-mib` option independently bounds a
+single IPC read. Budget for native decoding buffers, Python object
+expansion and all workers under the external memory cap.
 
 This verifier reads Parquet separately, derives resource and scope identities,
 checks typed body, attributes, clocks, severity, flags, trace and span, and
@@ -40,7 +54,7 @@ same flag to `verify_readback.py` and set `"declared_templates": true` in
 reader continues to expect literal bodies for the raw controls.
 
 ~~~bash
-"$ST_PYTHON" verify_readback.py "$corpus" --expected-rows "$rows" \
+"$ST_PYTHON" verify_readback.py "$corpus" --manifest pin.json --expected-rows "$rows" \
   --declared-templates --window-ns "$window_ns" --arrow-read-mib 32 > readback.json
 ~~~
 
@@ -97,6 +111,11 @@ body unread.
   reducer checks sequence, retry balances by operation and the terminal
   record count. It streams records of at most 512 bytes and groups sizes
   by the same power-of-two upper bounds as physical accounting.
+
+Keep the build features fixed. Even with capture files disabled, builds
+with `s3-client-observations` still scope SDK operations and builds with
+`native-client-observations` still count frame bytes. The default product
+build omits both features.
 
 Capture time, memory and disk are part of the experiment. A failed recorder
 omits the trailer and leaves the storage result unchanged. This boundary

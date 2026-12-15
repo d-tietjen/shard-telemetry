@@ -17,12 +17,14 @@ import os
 from pathlib import Path
 import struct
 import time
+from typing import NamedTuple
 from urllib.parse import urlencode
 
 from blake3 import blake3
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from accounting import natural, read_json
 from declared_readback import Coverage
 
 
@@ -61,6 +63,48 @@ ENCODE_ROW = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False).encode
 ROW_DOMAIN = b"searchbench/shardtelemetry/typed-log-row/v1\x00"
 RESOURCE_DOMAIN = b"shard-telemetry/resource-context/v1"
 SCOPE_DOMAIN = b"shard-telemetry/scope-context/v1"
+
+
+class ConversionLimits(NamedTuple):
+    batch_rows: int = 4096
+    arrow_bytes: int = ARROW_READ_LIMIT
+
+
+def conversion_limits(manifest, expected_rows, read_limit):
+    if manifest is None:
+        return ConversionLimits(arrow_bytes=read_limit)
+    pin = read_json(manifest)
+    rows, size = natural(pin.get("batch_rows")), natural(pin.get("arrow_bytes"))
+    if (natural(pin.get("version")) != 1 or natural(pin["reference"]["rows"]) != expected_rows
+            or not 1 <= rows <= 65536 or size not in (16 << 20, 32 << 20, 64 << 20)):
+        raise ValueError("Invalid readback pin or Arrow allowance")
+    return ConversionLimits(min(rows, ConversionLimits().batch_rows), size)
+
+
+def conversion_batches(batch, limits, *, source=False):
+    """Slice before to_pylist. A server batch can be wider than its source rows."""
+    if limits.batch_rows <= 0 or limits.arrow_bytes <= 0:
+        raise ValueError("Invalid conversion limits")
+    offset = 0
+    while offset < batch.num_rows:
+        count = min(limits.batch_rows, batch.num_rows - offset)
+        while True:
+            part = batch.slice(offset, count)
+            # Match the producer's map allowance before expanding pairs into tuples.
+            pairs = 0
+            if source:
+                for name in SOURCE_COLUMNS[13:]:
+                    column = part.column(part.schema.get_field_index(name))
+                    if not pa.types.is_map(column.type):
+                        raise ValueError(f"{name} must be a Parquet map")
+                    pairs += column.offsets[-1].as_py() - column.offsets[0].as_py()
+            if part.nbytes <= limits.arrow_bytes and pairs <= 262144:
+                break
+            if count == 1:
+                raise ValueError("Readback single row exceeds the Arrow or map allowance")
+            count //= 2
+        yield part
+        offset += count
 
 
 def length_prefix(value):
@@ -246,13 +290,17 @@ class MultisetDigest:
             self.max_timestamp = other.max_timestamp
 
 
-def add_source_rows(reference, parquet, row_groups=None):
+def add_source_rows(reference, parquet, row_groups=None, limits=ConversionLimits()):
     # Each spawned worker decodes one batch at a time on its own CPU.
     for batch in parquet.iter_batches(
-        batch_size=4096, row_groups=row_groups, columns=SOURCE_COLUMNS, use_threads=row_groups is None
+        batch_size=limits.batch_rows, row_groups=row_groups,
+        columns=SOURCE_COLUMNS, use_threads=row_groups is None
     ):
-        for row in batch_rows(batch, SOURCE_COLUMNS, ("Timestamp", "TimestampTime")):
-            reference.add(source_row(row, keep_log_order=reference.coverage is not None))
+        for part in conversion_batches(batch, limits, source=True):
+            for row in batch_rows(part, SOURCE_COLUMNS, ("Timestamp", "TimestampTime")):
+                reference.add(source_row(row, keep_log_order=reference.coverage is not None))
+            del part, row
+        del batch
 
 
 def partition_source_groups(files, workers):
@@ -280,15 +328,15 @@ def partition_source_groups(files, workers):
     return partitions
 
 
-def digest_source_groups(ranges, declared_templates=False):
+def digest_source_groups(ranges, declared_templates=False, limits=ConversionLimits()):
     reference = MultisetDigest(declared_templates)
     for path, start, end in ranges:
         with pq.ParquetFile(path) as parquet:
-            add_source_rows(reference, parquet, range(start, end))
+            add_source_rows(reference, parquet, range(start, end), limits)
     return reference
 
 
-def parquet_reference(files, workers, expected_rows, declared_templates=False):
+def parquet_reference(files, workers, expected_rows, declared_templates=False, limits=ConversionLimits()):
     reference = MultisetDigest(declared_templates)
     metadata_rows = 0
     row_group_files = []
@@ -310,10 +358,11 @@ def parquet_reference(files, workers, expected_rows, declared_templates=False):
     if len(partitions) <= 1:
         for path in files:
             with pq.ParquetFile(path) as parquet:
-                add_source_rows(reference, parquet)
+                add_source_rows(reference, parquet, limits=limits)
     else:
         with ProcessPoolExecutor(max_workers=len(partitions), mp_context=multiprocessing.get_context("spawn")) as pool:
-            for partial in pool.map(digest_source_groups, partitions, [declared_templates] * len(partitions)):
+            for partial in pool.map(digest_source_groups, partitions, [declared_templates] * len(partitions),
+                                    [limits] * len(partitions)):
                 reference.merge(partial)
     if reference.rows != metadata_rows:
         raise ValueError(
@@ -374,23 +423,25 @@ class ArrowBody:
         self.closed = True
 
 
-def add_arrow_rows(batch, observed):
+def add_arrow_rows(batch, observed, limits=ConversionLimits()):
     # Limit expansion into Python objects even when a server emits larger batches.
     columns = DECLARED_SCHEMA.names if observed.coverage is not None else ARROW_TYPES
-    for offset in range(0, batch.num_rows, 4096):
-        for row in batch_rows(batch.slice(offset, 4096), columns, ("timestamp", "observed_timestamp")):
+    for part in conversion_batches(batch, limits):
+        for row in batch_rows(part, columns, ("timestamp", "observed_timestamp")):
             observed.add(arrow_row(row, observed.coverage))
 
 
-def digest_arrow_batch(serialized, declared_templates=False):
+def digest_arrow_batch(serialized, declared_templates=False, limits=ConversionLimits()):
     observed = MultisetDigest(declared_templates)
     schema = DECLARED_SCHEMA if declared_templates else ARROW_SCHEMA
     batch = pa.ipc.read_record_batch(pa.BufferReader(serialized), schema)
-    add_arrow_rows(batch, observed)
+    add_arrow_rows(batch, observed, limits)
     return observed
 
 
-def scan_arrow(window, observed, idle_timeout, pool=None, workers=1, read_limit=ARROW_READ_LIMIT):
+def scan_arrow(window, observed, idle_timeout, pool=None, workers=1, read_limit=ARROW_READ_LIMIT, limits=None):
+    if limits is None:
+        limits = ConversionLimits(arrow_bytes=read_limit)
     declared_templates = observed.coverage is not None
     schema = DECLARED_SCHEMA if declared_templates else ARROW_SCHEMA
     parameters = {"relation": "logs", "wire": "arrow", "columns": ",".join(schema.names)}
@@ -419,15 +470,16 @@ def scan_arrow(window, observed, idle_timeout, pool=None, workers=1, read_limit=
                     raise ValueError(f"Arrow readback schema mismatch: {reader.schema}")
                 for batch in reader:
                     if pool is None or batch.nbytes > ARROW_BATCH_IPC_LIMIT:
-                        add_arrow_rows(batch, observed)
+                        add_arrow_rows(batch, observed, limits)
                     else:
                         if len(pending) == workers:
                             observed.merge(pending.popleft().result())
                         serialized = batch.serialize()
                         if serialized.size > ARROW_BATCH_IPC_LIMIT:
-                            add_arrow_rows(batch, observed)
+                            add_arrow_rows(batch, observed, limits)
                         else:
-                            pending.append(pool.submit(digest_arrow_batch, serialized.to_pybytes(), declared_templates))
+                            pending.append(pool.submit(digest_arrow_batch, serialized.to_pybytes(),
+                                                       declared_templates, limits))
                         del serialized
                     del batch  # Release the previous body before requesting the next one.
             if body.tail != ARROW_END:
@@ -462,6 +514,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("corpus", type=Path, help="Parquet file or directory of part_*.parquet files")
     parser.add_argument("--expected-rows", type=positive_integer, required=True, help="scored input row count")
+    parser.add_argument("--manifest", type=Path, help="apply the loader pin's row and byte limits to conversion")
     parser.add_argument("--declared-templates", action="store_true",
                         help="check the registered logger forms, fallback rows and original attribute order")
     parser.add_argument("--source-workers", type=int, choices=range(1, 9), default=1,
@@ -479,12 +532,13 @@ def main():
         parser.error("No part_*.parquet files")
 
     source_started = time.monotonic()
-    reference = parquet_reference(files, args.source_workers, args.expected_rows, args.declared_templates)
+    read_limit = args.arrow_read_mib * 1024 * 1024
+    limits = conversion_limits(args.manifest, args.expected_rows, read_limit)
+    reference = parquet_reference(files, args.source_workers, args.expected_rows, args.declared_templates, limits)
     source_elapsed = time.monotonic() - source_started
 
     observed = MultisetDigest(args.declared_templates)
     window_count = 0
-    read_limit = args.arrow_read_mib * 1024 * 1024
     peak_read = 0
     arrow_started = time.monotonic()
     cpu_started = os.times()
@@ -496,7 +550,7 @@ def main():
     with worker_pool as pool:
         for window in windows(reference, args.window_ns):
             current = MultisetDigest(args.declared_templates)
-            peak = scan_arrow(window, current, args.idle_timeout, pool, args.arrow_workers, read_limit)
+            peak = scan_arrow(window, current, args.idle_timeout, pool, args.arrow_workers, read_limit, limits)
             peak_read = max(peak_read, peak)
             merge_window(observed, current, window)
             window_count += 1
@@ -515,6 +569,7 @@ def main():
         "arrow_client_cpu_seconds": (
             sum(cpu_finished[:4]) - sum(cpu_started[:4]) if os.name == "posix" else None
         ),
+        "conversion_limits": limits._asdict(),
         "arrow_read_limit_bytes": read_limit,
         "arrow_peak_read_bytes": peak_read,
         "source_reference_elapsed_seconds": source_elapsed,

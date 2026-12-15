@@ -79,6 +79,8 @@ class ReadbackTest(unittest.TestCase):
         path = Path(tmp.name) / "part_000.parquet"
         pq.write_table(table, path, row_group_size=1)
         pinned = verify.parquet_reference([path], 1, 2)
+        pin = Path(tmp.name) / "pin.json"
+        pin.write_text(json.dumps(dict(batch_rows=1, arrow_bytes=16 << 20, version=1, reference=pinned.result())))
         body = [{"String": ""}]
         values = []
         for key, kind, value, literal in (
@@ -96,7 +98,8 @@ class ReadbackTest(unittest.TestCase):
                 dict(key=k, key_strindex=0, value={"String": v}) for k, v in original
             ])
             argv = ["verify_readback.py", str(path), "--expected-rows", "2", "--declared-templates",
-                    "--source-workers", "2", "--arrow-workers", "2", "--window-ns", "4000000000"]
+                    "--manifest", str(pin), "--source-workers", "2", "--arrow-workers", "2",
+                    "--window-ns", "4000000000"]
             with (
                 patch.dict(os.environ, ST_TOKEN="fixture"),
                 patch("sys.argv", argv),
@@ -126,6 +129,78 @@ class ReadbackTest(unittest.TestCase):
         del values[0]
         with self.assertRaisesRegex(ValueError, "position"):
             observed(pairs, matches=True)
+
+    def test_small_pinned_batches_bound_both_readers_without_changing_the_digest(self):
+        with TemporaryDirectory() as root:
+            path, pin = Path(root) / "part_000.parquet", Path(root) / "pin.json"
+            pq.write_table(corpus(), path)
+            expected = verify.parquet_reference([path], 1, 2).result()
+            rows = [arrow_row(row) for row in expected_rows()]
+            limits = {"batch_rows": 1, "arrow_bytes": 16 << 20}
+            pin.write_text(json.dumps(dict(limits, version=1, reference=expected)))
+            argv = ["verify_readback.py", str(path), "--expected-rows", "2", "--manifest", str(pin),
+                    "--window-ns", "4000000000"]
+            with (
+                patch.dict(os.environ, ST_TOKEN="fixture"), patch("sys.argv", argv),
+                patch("sys.stdout", new_callable=io.StringIO) as output,
+                patch.object(pq.ParquetFile, "iter_batches", autospec=True,
+                             side_effect=pq.ParquetFile.iter_batches) as iterate,
+                patch.object(verify, "batch_rows", wraps=verify.batch_rows) as convert,
+                patch.object(verify.http.client, "HTTPConnection") as connection,
+            ):
+                connection.return_value.getresponse.return_value = Response(ipc(rows))
+                verify.main()
+            report = json.loads(output.getvalue())
+            self.assertEqual(iterate.call_args.kwargs["batch_size"], 1)
+            self.assertEqual(report["conversion_limits"], limits)
+            self.assertEqual(report["reference"], expected)
+            self.assertEqual(report["observed"], expected)
+            self.assertEqual([call.args[0].num_rows for call in convert.call_args_list], [1] * 4)
+
+    def test_invalid_pin_and_excessive_map_entries_are_rejected_before_conversion(self):
+        with TemporaryDirectory() as root:
+            pin, path = Path(root) / "pin.json", Path(root) / "part_000.parquet"
+            fields = dict(batch_rows=1, arrow_bytes=16 << 20, version=1, reference={"rows": 2})
+            for key, value in (("batch_rows", True), ("batch_rows", 0), ("batch_rows", 65537),
+                               ("arrow_bytes", 17 << 20), ("reference", {"rows": 3})):
+                pin.write_text(json.dumps(dict(fields, **{key: value})))
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    verify.conversion_limits(pin, 2, 32 << 20)
+            table = corpus()
+            field = table.schema.field("LogAttributes")
+            maps = pa.array([[("a", "b")] * 262145, []], type=field.type)
+            pq.write_table(table.set_column(table.schema.get_field_index(field.name), field, maps), path)
+            with patch.object(verify, "batch_rows", wraps=verify.batch_rows) as convert:
+                with self.assertRaisesRegex(ValueError, "single row"):
+                    verify.parquet_reference([path], 1, 2)
+                convert.assert_not_called()
+
+    def test_wide_batches_are_split_before_python_conversion(self):
+        table = pa.concat_tables([corpus()] * 16).combine_chunks()
+        message = "x" * (520 << 10)
+        table = table.set_column(table.schema.get_field_index("Body"), "Body", pa.array([message] * 32))
+        self.assertGreater(table.nbytes, 16 << 20)
+        rows = [arrow_row((*row[:7], message, *row[8:])) for row in expected_rows()]
+        batch = pa.RecordBatch.from_pylist(rows * 16, schema=verify.ARROW_SCHEMA)
+        with TemporaryDirectory() as root, patch.object(verify, "batch_rows", wraps=verify.batch_rows) as convert:
+            path = Path(root) / "part_000.parquet"
+            pq.write_table(table, path)
+            expected = verify.parquet_reference([path], 1, 32)
+            observed = verify.MultisetDigest()
+            verify.add_arrow_rows(batch, observed)
+            sizes = [call.args[0].nbytes for call in convert.call_args_list]
+        self.assertEqual(observed.result(), expected.result())
+        self.assertLessEqual(max(sizes), 16 << 20)
+
+    def test_single_oversize_arrow_row_is_rejected_before_conversion(self):
+        row = arrow_row(expected_rows()[0])
+        row["message"] = "x" * (8 << 20)
+        row["body_json"] = json.dumps({"String": row["message"]})
+        batch = pa.RecordBatch.from_pylist([row], schema=verify.ARROW_SCHEMA)
+        with patch.object(verify, "batch_rows", wraps=verify.batch_rows) as convert:
+            with self.assertRaisesRegex(ValueError, "single row"):
+                verify.add_arrow_rows(batch, verify.MultisetDigest())
+            convert.assert_not_called()
 
     def test_equal_after_reordering_but_not_after_substitution(self):
         first, second = map(arrow_row, expected_rows())
