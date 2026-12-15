@@ -48,7 +48,7 @@ jobs:
           cargo fmt --manifest-path rust/Cargo.toml --all -- --check
           cargo clippy --manifest-path rust/Cargo.toml --all-targets --locked -- -D warnings
           cargo test --manifest-path rust/Cargo.toml --all-targets --locked
-          python3 -B -m unittest -v test_loader.py test_pairs.py
+          python3 -B -m unittest -v test_inventory.py test_loader.py test_pairs.py
 
   supply-chain:
     name: Dependency and license gate
