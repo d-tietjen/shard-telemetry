@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use super::*;
 
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
-pub(super) enum Cell<'a> {
+pub(crate) enum Cell<'a> {
     Null,
     Bool(bool),
     Int32(i32),
@@ -18,7 +18,7 @@ pub(super) enum Cell<'a> {
 }
 
 impl ProjectionValue {
-    pub(super) fn cell(&self) -> Cell<'_> {
+    pub(in crate::projection) fn cell(&self) -> Cell<'_> {
         match self {
             Self::Null => Cell::Null,
             Self::Bool(v) => Cell::Bool(*v),
@@ -100,7 +100,7 @@ impl<'a> Cell<'a> {
         if order.descending { cmp.reverse() } else { cmp }
     }
 
-    pub(super) fn bytes(self) -> usize {
+    pub(in crate::projection) fn bytes(self) -> usize {
         size_of::<ProjectionValue>()
             + if let Self::String(s) = self {
                 s.len()

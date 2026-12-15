@@ -1,0 +1,307 @@
+//! Publish exactly one partition block at a time. Distinct views can succeed
+//! independently, including when their target happens to be shared.
+
+use super::rows::Block;
+use super::*;
+use std::collections::BTreeMap;
+
+pub(in crate::projection) enum Intent<'a> {
+    Manual(u64),
+    View {
+        view: &'a Bound,
+        active: &'a [Bound],
+        ack: NativePartitionAck,
+    },
+}
+
+impl Intent<'_> {
+    pub(in crate::projection) fn owned(&self) -> bool {
+        matches!(self, Self::View { view, .. } if view.definition.view.owned())
+    }
+
+    pub(in crate::projection) fn advance(
+        &self,
+        positions: &mut Option<Arc<BTreeMap<String, Vec<u64>>>>,
+        previous: ProjectionVersion,
+    ) -> TelemetryResult<bool> {
+        let (view, active, ack) = match self {
+            Self::Manual(generation) if *generation == previous.generation => return Ok(true),
+            Self::Manual(_) => {
+                return Err(invalid(format!(
+                    "projection generation changed to {}",
+                    previous.generation
+                )));
+            }
+            Self::View { view, active, ack } => (view, active, ack),
+        };
+        let positions = Arc::make_mut(positions.get_or_insert_with(Default::default));
+        positions.retain(|id, _| active.iter().any(|v| v.definition.id == *id));
+        let next = positions
+            .entry(view.definition.id.clone())
+            .or_insert_with(|| view.definition.start.clone());
+        let offset = next
+            .get_mut(ack.topic_partition.partition_id.get() as usize)
+            .ok_or_else(corrupt)?;
+        if *offset > ack.last_offset {
+            return Ok(false);
+        }
+        if *offset != ack.first_offset {
+            return Err(invalid(
+                "source block disagrees with materialized view position",
+            ));
+        }
+        *offset = ack.last_offset.checked_add(1).ok_or_else(corrupt)?;
+        Ok(true)
+    }
+}
+
+/// Hold DDL stable across the actual source append. Never allocate a second
+/// payload or inspect any rows if the signal has no active consumers.
+pub(crate) struct Dispatch<'a> {
+    storage: &'a Storage,
+    partition: TopicPartition,
+    catalog: RwLockReadGuard<'a, Catalog>,
+    serial: Option<MutexGuard<'a, ()>>,
+}
+
+impl Storage {
+    pub(crate) fn dispatch(&self, partition: TopicPartition) -> Result<Dispatch<'_>, LokiApiError> {
+        let catalog = self.views.read()?;
+        let active = catalog
+            .views
+            .iter()
+            .any(|v| v.definition.view.topic() == partition.topic_id);
+        let serial = if active {
+            Some(self.views.applying.lock().map_err(poisoned)?)
+        } else {
+            None
+        };
+        Ok(Dispatch {
+            storage: self,
+            partition,
+            catalog,
+            serial,
+        })
+    }
+
+    // Errors are advisory. An outage can also prevent persisting this marker,
+    // in which case WAL recovery still starts at the last selected cursor.
+    // A stale marker cannot turn a successfully advanced target into an error.
+    pub(super) fn load_view_errors(
+        &self,
+        id: &str,
+        next: &[u64],
+    ) -> Result<BTreeMap<usize, String>, LokiApiError> {
+        let key = format!("catalog/materialized-v1/errors/{id}");
+        let mut errors = BTreeMap::new();
+        if self.objects.head(&key).map_err(api_error)?.is_some() {
+            let body = self
+                .objects
+                .get(&key, self.work.max_control_object_bytes as u64)
+                .map_err(api_error)?;
+            let entries: Vec<(usize, u64, String)> =
+                serde_json::from_slice(&body).map_err(|_| api_error(corrupt()))?;
+            for (partition, offset, message) in entries {
+                if next.get(partition) == Some(&offset) {
+                    errors.insert(partition, message);
+                }
+            }
+        }
+        Ok(errors)
+    }
+
+    fn mark_failed(
+        &self,
+        view: &Bound,
+        partition: usize,
+        message: &str,
+    ) -> Result<(), LokiApiError> {
+        let state = &mut *view.progress()?;
+        let offset = state.next[partition];
+        let message = format!(
+            "partition {partition} at {offset}: {}",
+            message.chars().take(256).collect::<String>()
+        );
+        if state.errors.get(&partition) == Some(&message) {
+            return Ok(());
+        }
+        state.errors.insert(partition, message);
+        let key = format!("catalog/materialized-v1/errors/{}", view.definition.id);
+        let entries = state
+            .errors
+            .iter()
+            .map(|(&i, error)| (i, state.next[i], error))
+            .collect::<Vec<_>>();
+        if let Ok(body) = serde_json::to_vec(&entries)
+            && body.len() <= self.work.max_control_object_bytes
+            && let Ok(current) = self.objects.head(&key)
+        {
+            let _ = self.objects.compare_and_swap(
+                &key,
+                current.as_ref().map(|meta| meta.version_token.as_str()),
+                &body,
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Dispatch<'_> {
+    pub(crate) fn active(&self) -> bool {
+        self.serial.is_some()
+    }
+
+    fn views(&self) -> impl Iterator<Item = &Bound> {
+        self.catalog
+            .views
+            .iter()
+            .filter(|v| v.definition.view.topic() == self.partition.topic_id)
+    }
+
+    fn index(&self) -> usize {
+        self.partition.partition_id.get() as usize
+    }
+
+    /// Replay walks forward once under the same dispatch guard. A view
+    /// still at an attempted offset must wait for the next retry.
+    pub(crate) fn next_from(&self, floor: u64) -> Result<Option<u64>, LokiApiError> {
+        self.views().try_fold(None, |minimum: Option<u64>, view| {
+            let next = *view
+                .progress()?
+                .next
+                .get(self.index())
+                .ok_or_else(|| api_error(corrupt()))?;
+            Ok(if next < floor {
+                minimum
+            } else {
+                Some(minimum.map_or(next, |previous| previous.min(next)))
+            })
+        })
+    }
+
+    pub(crate) fn unavailable(&self, next: u64, reason: &str) -> LokiApiError {
+        for view in self.views() {
+            if view
+                .progress()
+                .is_ok_and(|state| state.next.get(self.index()) == Some(&next))
+            {
+                let _ = self.storage.mark_failed(view, self.index(), reason);
+            }
+        }
+        LokiApiError::backend_unavailable(format!(
+            "materialized view behind at source offset {next}: {reason}"
+        ))
+    }
+
+    pub(crate) fn encoded(
+        &self,
+        ack: NativePartitionAck,
+        bytes: &[u8],
+    ) -> Result<(), LokiApiError> {
+        let envelope = TelemetryEnvelope::decode_view(bytes)
+            .map_err(|_| self.unavailable(ack.first_offset, "invalid source envelope"))?;
+        self.apply(ack, envelope.tenant, envelope.item_count, envelope.payload)
+    }
+
+    pub(crate) fn apply(
+        &self,
+        ack: NativePartitionAck,
+        tenant: &str,
+        count: u32,
+        payload: &[u8],
+    ) -> Result<(), LokiApiError> {
+        self.apply_block::<false>(ack, tenant, count, payload)
+    }
+
+    pub(crate) fn replay(
+        &self,
+        ack: NativePartitionAck,
+        envelope: &TelemetryEnvelope,
+    ) -> Result<(), LokiApiError> {
+        self.apply_block::<true>(
+            ack,
+            &envelope.tenant,
+            envelope.item_count,
+            &envelope.payload,
+        )
+    }
+
+    fn apply_block<const REPLAY: bool>(
+        &self,
+        ack: NativePartitionAck,
+        tenant: &str,
+        count: u32,
+        payload: &[u8],
+    ) -> Result<(), LokiApiError> {
+        if ack.topic_partition != self.partition
+            || count == 0
+            || ack.last_offset.checked_add(1).is_none()
+            || ack.first_offset.checked_add(u64::from(count)) != ack.last_offset.checked_add(1)
+        {
+            return Err(self.unavailable(ack.first_offset, "invalid source block range"));
+        }
+        let mut decoded = None;
+        let mut failure = None;
+        for view in self.views() {
+            let position = *view
+                .progress()?
+                .next
+                .get(self.index())
+                .ok_or_else(|| api_error(corrupt()))?;
+            if position > ack.last_offset || (REPLAY && position != ack.first_offset) {
+                continue;
+            }
+            let matching = view.definition.tenant == tenant;
+            let mut publish = || -> Result<ProjectionVersion, LokiApiError> {
+                if position != ack.first_offset {
+                    return Err(LokiApiError::backend_unavailable(
+                        "waiting for an earlier source block",
+                    ));
+                }
+                let batch = if matching {
+                    let block = decoded.get_or_insert_with(|| {
+                        Block::decode(tenant, ack, count, payload, self.storage.work)
+                    });
+                    let block = block
+                        .as_ref()
+                        .map_err(|error| LokiApiError::internal(error.to_string()))?;
+                    view.evaluate(block, self.storage.work)?
+                } else {
+                    // A physical partition can interleave tenants. Advance only
+                    // the cursor, without exposing the other tenant's payload.
+                    view.empty()
+                };
+                let _slot = self.storage.writer()?;
+                let intent = Intent::View {
+                    view,
+                    active: &self.catalog.views,
+                    ack,
+                };
+                self.storage
+                    .publish(&view.definition.tenant, &view.physical, intent, &batch)
+                    .map_err(api_error)
+            };
+            match publish() {
+                Ok(version) => {
+                    let mut progress = view.progress()?;
+                    progress.next[self.index()] = ack.last_offset + 1;
+                    progress.target = version;
+                    progress.errors.remove(&self.index());
+                }
+                Err(error) => {
+                    self.storage
+                        .mark_failed(view, self.index(), &error.to_string())?;
+                    // A live append reports only its tenant's failures.
+                    // Recovery also owns cursor-only writes for other tenants.
+                    if (matching || REPLAY) && failure.is_none() {
+                        failure = Some(LokiApiError::backend_unavailable(format!(
+                            "source committed but materialized view {} failed: {error}",
+                            view.definition.view.name
+                        )));
+                    }
+                }
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+}

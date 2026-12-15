@@ -60,6 +60,7 @@ mod eden_logger;
 #[cfg(test)]
 mod log_query_qualification;
 mod loki;
+mod materialized;
 mod native_query;
 #[cfg(all(test, unix))]
 mod owned_engine_attachment_qualification;

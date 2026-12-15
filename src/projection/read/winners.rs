@@ -72,6 +72,16 @@ impl<'a> Winners<'a> {
         {
             return Ok(false);
         }
+        self.offer_matching(offset, cells)
+    }
+
+    /// Materialization filters before DISTINCT. Reuse those checks.
+    pub(super) fn offer_matching(
+        &mut self,
+        offset: u64,
+        cells: &[Cell<'_>],
+    ) -> TelemetryResult<bool> {
+        let plan = self.plan;
         let fields = &plan.retained;
         let previous = if self.heap.len() == plan.limit {
             let worst = self.heap.peek().ok_or_else(corrupt)?;

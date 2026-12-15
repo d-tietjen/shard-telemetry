@@ -4,7 +4,8 @@ Store a typed result set per tenant and read it from an independent process.
 The application supplies complete batches. A successful nonempty append
 publishes one generation in the configured object tier. A reader needs the
 tenant, exact target name and access to that same tier. Reading results never
-opens a log, trace or metric stripe.
+opens a log, trace or metric stripe. To populate one of these targets from
+incoming telemetry, use [incremental materialized views](materialized-views.md).
 
 ## Publish and read
 
@@ -103,7 +104,7 @@ SELECT service AS name FROM Counts WHERE hits >= 8 AND service IS NULL LIMIT 10;
 | Filtering | Conjunctions with `AND`. Compare a field to a typed literal using `=`, `!=`, `<>`, `<`, `<=`, `>` or `>=`. `IS NULL` and `IS NOT NULL` test presence. Comparisons involving NULL never match. Integer comparison preserves all 64 bits. Double a single quote inside a string. |
 | Ordering | `ORDER BY` stored fields, per-key `ASC` or `DESC`, and `NULLS FIRST` or `NULLS LAST`. Defaults are ascending and NULLs last. Text uses byte order. Equal keys and omitted ordering preserve batch and row order. |
 | Bounds | One statement up to 16 KiB with at most 64 filters and 64 order terms. `LIMIT` is required for SELECT. Zero returns only the output schema. The configured winner count and byte limits include hidden order keys. |
-| Unsupported | SQL writes, DDL, automatic source triggers, expressions, casts, joins, grouping, `OR`, offsets, settings and engine clauses fail on this interface. The [stock ClickHouse bridge](../compatibility/clickhouse.md) continues to support full SQL on its existing relations. |
+| Unsupported | SQL writes, DDL, expressions, casts, joins, grouping, `OR`, offsets, settings and engine clauses fail on this interface. The [stock ClickHouse bridge](../compatibility/clickhouse.md) continues to support full SQL on its existing relations. |
 
 A batch is staged under the writer's spool and published as one immutable
 payload pack and query index. Each row group spans up to 1,024 rows and

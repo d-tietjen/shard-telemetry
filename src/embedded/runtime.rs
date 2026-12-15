@@ -1,5 +1,6 @@
 use super::*;
 
+mod materialized;
 mod projections;
 
 #[cfg(test)]

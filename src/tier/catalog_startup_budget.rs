@@ -144,6 +144,16 @@ impl CatalogRecoveryBudget {
         let bytes = root.retired_objects.iter().fold(bytes, |sum, retired| {
             sum.saturating_add(retired.object_key.capacity())
         });
+        let bytes = tier
+            .view_positions
+            .iter()
+            .flat_map(|entries| entries.iter())
+            .fold(bytes, |size, (id, positions)| {
+                // Allow for a sparsely populated map node and its child pointers.
+                size.saturating_add(12 * size_of::<(String, Vec<u64>, usize)>())
+                    .saturating_add(id.capacity())
+                    .saturating_add(positions.capacity().saturating_mul(size_of::<u64>()))
+            });
         self.retain(bytes, "retained catalog roots")
     }
 

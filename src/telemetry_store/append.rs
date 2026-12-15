@@ -11,6 +11,21 @@ impl DurableTelemetryStore {
         batch: &crate::NativeTelemetryBatch,
         wait_for_index: bool,
     ) -> Result<crate::NativeTelemetryAppendAck, LokiApiError> {
+        self.append_telemetry_batch_with_settings(
+            batch,
+            wait_for_index,
+            crate::InsertSettings::default(),
+        )
+    }
+
+    /// Append a validated batch of any telemetry signal with a per-insert
+    /// view failure policy. Source admission and durability errors always fail.
+    pub fn append_telemetry_batch_with_settings(
+        &self,
+        batch: &crate::NativeTelemetryBatch,
+        wait_for_index: bool,
+        settings: crate::InsertSettings,
+    ) -> Result<crate::NativeTelemetryAppendAck, LokiApiError> {
         self.check_append_partition_sizes(&batch.partitions)?;
         let encoded = batch
             .encode()
@@ -18,11 +33,12 @@ impl DurableTelemetryStore {
         let (validated, wire_ranges) =
             crate::NativeTelemetryBatch::decode_with_envelope_ranges(&encoded)
                 .map_err(|error| LokiApiError::bad_request(error.to_string()))?;
-        self.append_validated_telemetry_batch_with_encoded_envelopes(
+        self.append_wire_batch(
             &validated,
             Bytes::from(encoded),
             &wire_ranges,
             wait_for_index,
+            settings,
         )
     }
 
@@ -150,6 +166,22 @@ impl DurableTelemetryStore {
         events: Vec<crate::OtlpLogEvent>,
         wait_for_index: bool,
     ) -> Result<crate::NativeTelemetryAppendAck, LokiApiError> {
+        self.append_log_events_with_settings(
+            tenant,
+            events,
+            wait_for_index,
+            crate::InsertSettings::default(),
+        )
+    }
+
+    /// Append log events with an explicit per-insert view failure policy.
+    pub fn append_log_events_with_settings(
+        &self,
+        tenant: &str,
+        events: Vec<crate::OtlpLogEvent>,
+        wait_for_index: bool,
+        settings: crate::InsertSettings,
+    ) -> Result<crate::NativeTelemetryAppendAck, LokiApiError> {
         if events.is_empty() {
             return Ok(crate::NativeTelemetryAppendAck {
                 partitions: Vec::new(),
@@ -183,7 +215,7 @@ impl DurableTelemetryStore {
                 })
                 .collect::<Result<Vec<_>, _>>()
         })?;
-        self.append_partitioned_envelopes(partitions, wait_for_index)
+        self.append_partitioned_envelopes_with_settings(partitions, wait_for_index, settings)
     }
 
     /// Directly appends normalized trace spans for an embedded producer.
@@ -323,8 +355,21 @@ impl DurableTelemetryStore {
 
     pub(super) fn append_partitioned_envelopes(
         &self,
+        partitions: Vec<crate::NativePartitionAppend>,
+        wait_for_index: bool,
+    ) -> Result<crate::NativeTelemetryAppendAck, LokiApiError> {
+        self.append_partitioned_envelopes_with_settings(
+            partitions,
+            wait_for_index,
+            crate::InsertSettings::default(),
+        )
+    }
+
+    fn append_partitioned_envelopes_with_settings(
+        &self,
         mut partitions: Vec<crate::NativePartitionAppend>,
         wait_for_index: bool,
+        settings: crate::InsertSettings,
     ) -> Result<crate::NativeTelemetryAppendAck, LokiApiError> {
         self.check_append_partitions(&partitions)?;
         // A storage engine partition has a single append order. Metric series
@@ -334,10 +379,12 @@ impl DurableTelemetryStore {
         // `prepare_*_envelope` already constructed self-validating envelopes
         // from typed in-process data.
         if partitions.len() == 1 {
-            let acknowledgement = self.append_telemetry_partition(
-                &partitions.pop().expect("one partition was checked above"),
-                wait_for_index,
-            )?;
+            let acknowledgement = self
+                .append_telemetry_partition(
+                    &partitions.pop().expect("one partition was checked above"),
+                    wait_for_index,
+                )
+                .or_else(|error| settings.resolve(error))?;
             return Ok(crate::NativeTelemetryAppendAck {
                 partitions: vec![acknowledgement],
             });
@@ -358,6 +405,7 @@ impl DurableTelemetryStore {
                             .into_iter()
                             .map(|partition| {
                                 self.append_telemetry_partition(&partition, wait_for_index)
+                                    .or_else(|error| settings.resolve(error))
                             })
                             .collect::<Result<Vec<_>, _>>()
                     })
@@ -402,6 +450,23 @@ impl DurableTelemetryStore {
         wire_ranges: &[(std::ops::Range<usize>, Option<std::ops::Range<usize>>)],
         wait_for_index: bool,
     ) -> Result<crate::NativeTelemetryAppendAck, LokiApiError> {
+        self.append_wire_batch(
+            batch,
+            wire,
+            wire_ranges,
+            wait_for_index,
+            crate::InsertSettings::default(),
+        )
+    }
+
+    fn append_wire_batch(
+        &self,
+        batch: &crate::NativeTelemetryBatch,
+        wire: Bytes,
+        wire_ranges: &[(std::ops::Range<usize>, Option<std::ops::Range<usize>>)],
+        wait_for_index: bool,
+        settings: crate::InsertSettings,
+    ) -> Result<crate::NativeTelemetryAppendAck, LokiApiError> {
         if batch.partitions.len() != wire_ranges.len() {
             return Err(LokiApiError::internal(
                 "validated native batch wire ranges do not match its partitions",
@@ -421,6 +486,7 @@ impl DurableTelemetryStore {
                     .map(|range| wire.slice(range.clone())),
                 wait_for_index,
             )
+            .or_else(|error| settings.resolve(error))
         };
         let acknowledgements = if batch.partitions.len() == 1 {
             vec![append((&batch.partitions[0], &wire_ranges[0]))?]
@@ -457,31 +523,19 @@ impl DurableTelemetryStore {
                 "retryable native v1 append requires exactly one partition",
             ));
         }
-        match self.append_receipts.reserve(retry_id, &payload_digest)? {
-            AppendReceiptReservation::Existing(acknowledgement) => return Ok(acknowledgement),
-            AppendReceiptReservation::Reserved => {}
-        }
-        let acknowledgement = match self.append_telemetry_partition_with_encoded_envelope(
-            &batch.partitions[0],
+        let partition = &batch.partitions[0];
+        self.append_retryable_partition(
+            partition.topic_partition,
+            partition.envelope.item_count,
             encoded_envelope,
+            partition
+                .transient_context
+                .as_deref()
+                .map(Bytes::copy_from_slice),
             wait_for_index,
-        ) {
-            Ok(acknowledgement) => crate::NativeTelemetryAppendAck {
-                partitions: vec![acknowledgement],
-            },
-            Err(error) => {
-                self.append_receipts.abandon(retry_id);
-                return Err(error);
-            }
-        };
-        if let Err(error) =
-            self.append_receipts
-                .complete(retry_id, payload_digest, acknowledgement.clone())
-        {
-            self.append_receipts.abandon(retry_id);
-            return Err(error);
-        }
-        Ok(acknowledgement)
+            retry_id,
+            payload_digest,
+        )
     }
 
     /// Appends one native retryable wire envelope without materializing an
@@ -504,33 +558,65 @@ impl DurableTelemetryStore {
             transient_context.as_deref(),
             true,
         )?;
-        match self.append_receipts.reserve(retry_id, &payload_digest)? {
-            AppendReceiptReservation::Existing(acknowledgement) => return Ok(acknowledgement),
-            AppendReceiptReservation::Reserved => {}
-        }
-        let acknowledgement = match self.append_telemetry_partition_with_fields(
+        self.append_retryable_partition(
             topic_partition,
             record_count,
             encoded_envelope,
             transient_context,
             wait_for_index,
-        ) {
-            Ok(acknowledgement) => crate::NativeTelemetryAppendAck {
-                partitions: vec![acknowledgement],
-            },
-            Err(error) => {
-                self.append_receipts.abandon(retry_id);
-                return Err(error);
-            }
-        };
-        if let Err(error) =
-            self.append_receipts
-                .complete(retry_id, payload_digest, acknowledgement.clone())
+            retry_id,
+            payload_digest,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_retryable_partition(
+        &self,
+        topic_partition: TopicPartition,
+        record_count: u32,
+        encoded_envelope: Bytes,
+        transient_context: Option<Bytes>,
+        wait_for_index: bool,
+        retry_id: u128,
+        payload_digest: String,
+    ) -> Result<crate::NativeTelemetryAppendAck, LokiApiError> {
+        if let AppendReceiptReservation::Existing(receipt) =
+            self.append_receipts.reserve(retry_id, &payload_digest)?
         {
-            self.append_receipts.abandon(retry_id);
-            return Err(error);
+            // The reservation checked the digest of these exact bytes. The
+            // committed offsets fence every target independently on a retry.
+            if let Some(storage) = &self.service.projections {
+                let dispatch = storage.dispatch(topic_partition)?;
+                if dispatch.active() {
+                    let ack = *receipt
+                        .partitions
+                        .first()
+                        .ok_or_else(|| LokiApiError::internal("empty append receipt"))?;
+                    dispatch
+                        .encoded(ack, &encoded_envelope)
+                        .map_err(|error| error.after_commit(ack))?;
+                }
+            }
+            return Ok(receipt);
         }
-        Ok(acknowledgement)
+        match self.append_with_receipt(
+            topic_partition,
+            record_count,
+            encoded_envelope,
+            transient_context,
+            wait_for_index,
+            Some((retry_id, payload_digest)),
+        ) {
+            Ok(ack) => Ok(crate::NativeTelemetryAppendAck {
+                partitions: vec![ack],
+            }),
+            Err(error) => {
+                // Only Pending reservations can be abandoned. A view failure
+                // occurs after completion, so its durable receipt survives.
+                self.append_receipts.abandon(retry_id);
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn append_validated_native_metadata_with_encoded_envelope(

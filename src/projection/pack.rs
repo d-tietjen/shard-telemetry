@@ -88,34 +88,63 @@ impl ProjectionValue {
     }
 }
 
+/// Grow a reusable buffer geometrically without letting a final doubling
+/// overshoot its allowance. Arguments are element counts, including the
+/// initialized prefix. A refusal leaves that prefix untouched.
+pub(super) fn reserve_bounded<T>(
+    buffer: &mut Vec<T>,
+    needed: usize,
+    limit: usize,
+) -> TelemetryResult<()> {
+    if needed > limit {
+        return Err(invalid("projection buffer exceeds its allowance"));
+    }
+    if buffer.capacity() < needed {
+        let target = buffer.capacity().saturating_mul(2).clamp(needed, limit);
+        buffer
+            .try_reserve_exact(target - buffer.len())
+            .map_err(|_| invalid("unable to reserve projection buffer"))?;
+    }
+    Ok(())
+}
+
+// Size the largest single column during validation. The writer reuses one
+// raw buffer and one compression buffer for every column in this group.
 fn row_group(
     rows: &[Vec<ProjectionValue>],
     schema: &ProjectionSchema,
     order: &[usize],
     limit: usize,
-) -> TelemetryResult<usize> {
+) -> TelemetryResult<(usize, usize)> {
     let mut bytes = 0usize;
+    let mut sizes = [0usize; MAX_COLUMNS];
+    let mut widest = 0;
     for (i, row) in rows.iter().enumerate() {
         if row.len() != order.len() {
             return Err(invalid("projection batch row has the wrong width"));
         }
-        for (column, &input) in schema.columns.iter().zip(order) {
+        let mut next = widest;
+        for ((column, &input), size) in schema.columns.iter().zip(order).zip(&mut sizes) {
             if !row[input].valid_for(column) {
                 return Err(invalid(format!(
                     "invalid projection value for {}",
                     column.name
                 )));
             }
-            bytes = bytes.saturating_add(row[input].encoded_size());
+            let n = row[input].encoded_size();
+            bytes = bytes.saturating_add(n);
+            *size = size.saturating_add(n);
+            next = next.max(*size);
         }
         if bytes > limit {
             if i == 0 {
                 return Err(invalid("projection row exceeds frame capacity"));
             }
-            return Ok(i);
+            return Ok((i, widest));
         }
+        widest = next;
     }
-    Ok(rows.len())
+    Ok((rows.len(), widest))
 }
 
 pub(super) fn stage(
@@ -155,7 +184,14 @@ pub(super) fn stage(
     let payload = files.0.join("pack");
     let index = files.0.join("index");
     let mut file = File::create(&payload).map_err(io)?;
-    let mut directory = Vec::from(*MAGIC);
+    let header = MAGIC.len() + digest.len();
+    let mut directory = Vec::new();
+    reserve_bounded(
+        &mut directory,
+        header + order.len() * 4,
+        work.max_control_object_bytes,
+    )?;
+    directory.extend_from_slice(MAGIC);
     directory.extend_from_slice(&digest);
     let mut compressor = zstd::bulk::Compressor::new(ZSTD_LEVEL).map_err(io)?;
     let mut raw = Vec::new();
@@ -165,14 +201,31 @@ pub(super) fn stage(
     let mut payload_offset = 0u64;
     while start < batch.rows.len() {
         let remaining = &batch.rows[start..];
-        let count = row_group(
+        let (count, widest) = row_group(
             &remaining[..remaining.len().min(max_rows)],
             schema,
             &order,
             max_bytes,
         )?;
-        if blocks.len().saturating_add(order.len()) > max_blocks {
+        let entries = blocks.len().saturating_add(order.len());
+        if entries > max_blocks {
             return Err(overflow());
+        }
+        reserve_bounded(&mut blocks, entries, max_blocks)?;
+        reserve_bounded(
+            &mut directory,
+            header + entries * 4,
+            work.max_control_object_bytes,
+        )?;
+        reserve_bounded(&mut raw, widest, max_bytes)?;
+        let bound = zstd::zstd_safe::compress_bound(widest);
+        if encoded.len() < bound {
+            reserve_bounded(
+                &mut encoded,
+                bound,
+                zstd::zstd_safe::compress_bound(max_bytes),
+            )?;
+            encoded.resize(bound, 0);
         }
         let first_offset = previous.rows + start as u64;
         for &input in &order {
@@ -184,10 +237,7 @@ pub(super) fn stage(
                 value.encode(&mut raw);
             }
             directory.extend_from_slice(&nulls.to_le_bytes());
-            let bound = zstd::zstd_safe::compress_bound(raw.len());
-            if encoded.len() < bound {
-                encoded.resize(bound, 0);
-            }
+            debug_assert!(raw.len() <= widest);
             let size = compressor
                 .compress_to_buffer(&raw, encoded.as_mut_slice())
                 .map_err(io)?;
@@ -259,4 +309,58 @@ pub(super) fn stage(
         ],
     };
     Ok(Some((source, files)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wider_following_group_does_not_grow_the_current_column_buffers() {
+        let schema = ProjectionSchema {
+            name: "output".into(),
+            columns: vec![
+                ProjectionColumn {
+                    name: "n".into(),
+                    kind: ProjectionType::UInt64,
+                    nullable: false,
+                },
+                ProjectionColumn {
+                    name: "label".into(),
+                    kind: ProjectionType::String,
+                    nullable: true,
+                },
+            ],
+        };
+        let row = |n, len| {
+            vec![
+                ProjectionValue::String("x".repeat(len)),
+                ProjectionValue::UInt64(n),
+            ]
+        };
+        let rows = [row(1, 3), row(2, 10), row(3, 37)];
+        let layout = |rows, limit| row_group(rows, &schema, &[1, 0], limit);
+        assert_eq!(layout(&rows, 17).expect("one row"), (1, 9));
+        assert_eq!(layout(&rows, 41).expect("two rows"), (2, 23));
+        assert_eq!(layout(&rows[2..], 51).expect("tail"), (1, 42));
+        assert!(layout(&rows[2..], 50).is_err());
+        assert_eq!(layout(&rows, 92).expect("all rows"), (3, 65));
+    }
+
+    #[test]
+    fn buffer_growth_reuses_capacity_and_clamps_the_last_doubling() {
+        let mut bytes = Vec::<u8>::new();
+        reserve_bounded(&mut bytes, 23, 41).expect("first");
+        bytes.extend([7; 23]);
+        let first = bytes.as_ptr();
+        reserve_bounded(&mut bytes, 18, 41).expect("reuse");
+        assert_eq!(bytes.as_ptr(), first);
+        reserve_bounded(&mut bytes, 30, 41).expect("grow");
+        assert_eq!(bytes.capacity(), 41);
+        let grown = bytes.as_ptr();
+        reserve_bounded(&mut bytes, 41, 41).expect("at limit");
+        assert!(reserve_bounded(&mut bytes, 42, 41).is_err());
+        assert_eq!(bytes.as_ptr(), grown);
+        assert_eq!(bytes, [7; 23]);
+    }
 }

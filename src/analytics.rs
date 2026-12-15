@@ -41,7 +41,8 @@ pub(crate) use relevance::RelevanceScorer;
 mod signal_rows;
 use signal_rows::*;
 pub(crate) use signal_rows::{
-    metric_rows, projected_metric_row, projected_span_row, projected_trace_row, span_rows,
+    event_row, exemplar_row, link_row, metric_rows, projected_metric_row, projected_span_row,
+    projected_trace_row, span_rows,
 };
 mod filter;
 pub(crate) use filter::row_matches;
@@ -140,7 +141,9 @@ pub enum AnalyticsWireFormat {
 }
 
 /// A stable telemetry relation exposed to ClickHouse.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize,
+)]
 pub enum AnalyticsRelation {
     /// One row per log record.
     Logs,
@@ -170,7 +173,7 @@ impl AnalyticsRelation {
         }
     }
 
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value {
             "logs" => Some(Self::Logs),
             "spans" => Some(Self::Spans),
@@ -963,5 +966,48 @@ fn interned_signal(signal: &'static str) -> Arc<str> {
         "traces" => TRACES.get_or_init(|| Arc::from("traces")).clone(),
         "metrics" => METRICS.get_or_init(|| Arc::from("metrics")).clone(),
         _ => Arc::from(signal),
+    }
+}
+
+impl AnalyticsColumn {
+    pub(crate) fn projected_field(self) -> Option<crate::ProjectionColumn> {
+        use crate::ProjectionType as Type;
+        let kind = match self.field().data_type() {
+            DataType::Timestamp(_, _) | DataType::Int64 => Type::Int64,
+            DataType::UInt32 => Type::UInt32,
+            DataType::UInt64 => Type::UInt64,
+            DataType::Int32 => Type::Int32,
+            DataType::Float64 if self != Self::Score => Type::Float64,
+            DataType::Utf8 => Type::String,
+            DataType::Boolean => Type::Bool,
+            // No synthetic relevance score is available on insert. Map
+            // fields are exposed through the existing JSON scalar columns.
+            _ => return None,
+        };
+        Some(crate::ProjectionColumn {
+            name: self.name().into(),
+            kind,
+            nullable: self.nullable(),
+        })
+    }
+
+    pub(crate) fn projected_cell(
+        self,
+        row: &AnalyticsRow,
+        kind: crate::ProjectionType,
+    ) -> crate::projection::read::Cell<'_> {
+        use crate::ProjectionType as Type;
+        use crate::projection::read::Cell;
+        match kind {
+            Type::String => string_value(row, self).map(Cell::String),
+            Type::UInt32 => u32_value(row, self).map(Cell::UInt32),
+            Type::UInt64 => u64_value(row, self).map(Cell::UInt64),
+            Type::Int32 => i32_value(row, self).map(Cell::Int32),
+            Type::Int64 if self == Self::ScalarInteger => row.scalar_integer.map(Cell::Int64),
+            Type::Int64 => timestamp_value(row, self).map(Cell::Int64),
+            Type::Float64 => f64_value(row, self).map(Cell::Float64),
+            Type::Bool => row.monotonic.map(Cell::Bool),
+        }
+        .unwrap_or(Cell::Null)
     }
 }

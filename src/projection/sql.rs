@@ -2,6 +2,8 @@
 //! the pinned schema, then use the exact same scanner as typed queries.
 
 use super::*;
+mod materialized;
+pub(crate) use materialized::{execute, mutating};
 
 impl Storage {
     pub(crate) fn sql(&self, tenant: &str, sql: &str) -> Result<ProjectionResult, LokiApiError> {
@@ -20,7 +22,7 @@ impl ProjectionSnapshot<'_> {
 
     fn describe(&self) -> TelemetryResult<ProjectionResult> {
         let work = self.storage.work;
-        work.winners(self.schema.columns.len())?;
+        work.winners(self.schema().columns.len())?;
         let columns = ["name", "type"]
             .map(|name| ProjectionColumn {
                 name: name.into(),
@@ -30,7 +32,7 @@ impl ProjectionSnapshot<'_> {
             .to_vec();
         let mut bytes = 0usize;
         let mut rows = Vec::new();
-        for field in &self.schema.columns {
+        for field in &self.schema().columns {
             let kind = match field.kind {
                 ProjectionType::Bool => "Bool",
                 ProjectionType::Int32 => "Int32",
@@ -123,7 +125,7 @@ impl<'a> Statement<'a> {
         mut self,
         snapshot: &ProjectionSnapshot<'_>,
     ) -> Result<ProjectionResult, LokiApiError> {
-        if snapshot.schema.name != self.name {
+        if snapshot.schema().name != self.name {
             return Err(api_error(invalid("query does not name the pinned target")));
         }
         if self.describe {
@@ -133,7 +135,7 @@ impl<'a> Statement<'a> {
         for (source, output) in self.columns.iter().zip(&self.output) {
             if source != output
                 && snapshot
-                    .schema
+                    .schema()
                     .columns
                     .iter()
                     .any(|field| field.name == *output)
@@ -145,7 +147,7 @@ impl<'a> Statement<'a> {
         }
         let query = self
             .tail
-            .query(&snapshot.schema, self.columns)
+            .query(snapshot.schema(), self.columns)
             .map_err(api_error)?;
         let mut result = snapshot.select(&query)?;
         for (field, name) in result.columns.iter_mut().zip(self.output) {
@@ -163,6 +165,20 @@ impl Parser<'_> {
         schema: &ProjectionSchema,
         columns: Vec<String>,
     ) -> TelemetryResult<ProjectionQuery> {
+        let (filters, order_by, limit) = self.clauses(schema)?;
+        let limit = limit.ok_or_else(|| invalid("expected LIMIT in projection query"))?;
+        Ok(ProjectionQuery {
+            columns,
+            filters,
+            order_by,
+            limit,
+        })
+    }
+
+    fn clauses(
+        &mut self,
+        schema: &ProjectionSchema,
+    ) -> TelemetryResult<(Vec<ProjectionFilter>, Vec<ProjectionOrder>, Option<usize>)> {
         let mut filters = Vec::new();
         if self.keyword("WHERE") {
             loop {
@@ -236,7 +252,10 @@ impl Parser<'_> {
                 }
             }
         }
-        self.expect("LIMIT")?;
+        if !self.keyword("LIMIT") {
+            self.end()?;
+            return Ok((filters, order_by, None));
+        }
         self.0 = self.0.trim_start();
         let digits = self.0.bytes().take_while(u8::is_ascii_digit).count();
         let limit = self.0[..digits]
@@ -244,12 +263,7 @@ impl Parser<'_> {
             .map_err(|_| invalid("expected an unsigned projection LIMIT"))?;
         self.0 = &self.0[digits..];
         self.end()?;
-        Ok(ProjectionQuery {
-            columns,
-            filters,
-            order_by,
-            limit,
-        })
+        Ok((filters, order_by, Some(limit)))
     }
 
     fn symbol(&mut self, symbol: &str) -> bool {

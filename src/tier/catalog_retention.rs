@@ -203,6 +203,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 root_checksum: root_metadata.content_digest.clone(),
             },
             checkpoint_override: self.checkpoint_override,
+            view_positions: self.view_positions.clone(),
         };
         let pointer = &selection.pointer;
         let pointer_bytes = selection.encode()?;

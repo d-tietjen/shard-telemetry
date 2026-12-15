@@ -1,48 +1,21 @@
 //! The same public contract runs locally on every test invocation and against
 //! a disposable S3-compatible bucket in the object-store CI job.
 
+use super::measure::*;
 use super::*;
 use shard_telemetry::{
-    ObjectStoreStats, ProjectionBatch, ProjectionColumn, ProjectionFilter, ProjectionOp,
-    ProjectionOrder, ProjectionQuery, ProjectionSchema, ProjectionType, ProjectionValue as V,
-    ProjectionVersion,
+    ProjectionBatch, ProjectionColumn, ProjectionFilter, ProjectionOp, ProjectionOrder,
+    ProjectionQuery, ProjectionSchema, ProjectionType, ProjectionValue as V, ProjectionVersion,
 };
-use std::path::PathBuf;
 use std::time::Instant;
 
 const SQL: &str = "SELECT host AS service, detail FROM Errors WHERE active = true AND hits >= 9007199254740993 ORDER BY hits DESC LIMIT 3";
 const HIGH: u64 = 9_007_199_254_740_993;
 
-struct Local(PathBuf);
-
-impl Drop for Local {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn directory() -> PathBuf {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("time")
-        .as_nanos();
-    std::env::temp_dir().join(format!("projection-{}-{now}", std::process::id()))
-}
-
 #[test]
 fn projection_local_reader() {
     let fixture = Local(directory());
-    contract(|name, profile| {
-        let mut config =
-            EmbeddedTelemetryConfig::bounded_local(fixture.0.join(name), Duration::from_secs(3600))
-                .with_memory_profile(profile, 256 << 20);
-        config.store.object_store_directory = Some(fixture.0.join("objects"));
-        config.object_tier.retirement_grace = Duration::ZERO;
-        config.object_tier.target_group_payload_bytes = 1;
-        let runtime = EmbeddedTelemetryRuntime::open(config).expect("open");
-        runtime.mark_ready().expect("ready");
-        runtime
-    })
+    contract(|name, profile| fixture.open(name, profile))
 }
 
 #[test]
@@ -75,39 +48,6 @@ fn batch(rows: Vec<Vec<V>>) -> ProjectionBatch {
             .to_vec(),
         rows,
     }
-}
-
-fn stats(runtime: &EmbeddedTelemetryRuntime) -> (ObjectStoreStats, ObjectStoreStats) {
-    (
-        runtime.object_store_stats().expect("tier"),
-        runtime.projection_object_stats().expect("targets"),
-    )
-}
-
-fn record(
-    label: &str,
-    before: (ObjectStoreStats, ObjectStoreStats),
-    after: (ObjectStoreStats, ObjectStoreStats),
-    start: Instant,
-) {
-    let delta = |a: ObjectStoreStats, b: ObjectStoreStats| {
-        [
-            b.get_requests - a.get_requests,
-            b.range_requests - a.range_requests,
-            b.head_requests - a.head_requests,
-            b.get_bytes - a.get_bytes,
-            b.range_bytes - a.range_bytes,
-        ]
-    };
-    let target = delta(before.1, after.1);
-    assert_eq!(delta(before.0, after.0), target, "zero source reads");
-    assert_eq!(after.0.put_requests, before.0.put_requests);
-    assert_eq!(after.0.compare_and_swaps, before.0.compare_and_swaps);
-    assert_eq!(after.0.delete_requests, before.0.delete_requests);
-    eprintln!(
-        "{label} {:?} GET/range/HEAD/bytes/range_bytes={target:?} source_GET=0 writes=0",
-        start.elapsed()
-    );
 }
 
 fn contract(open: impl Fn(&str, EmbeddedMemoryProfile) -> EmbeddedTelemetryRuntime) {
@@ -211,7 +151,25 @@ fn contract(open: impl Fn(&str, EmbeddedMemoryProfile) -> EmbeddedTelemetryRunti
 
     let reader = open("empty-reader", EmbeddedMemoryProfile::Reader);
     assert!(reader.is_read_only());
+    let startup = stats(&reader);
+    assert_eq!(startup.0.head_requests, 6);
+    assert_eq!(startup.1, Default::default());
+    assert!(
+        reader
+            .materialized_views("demo")
+            .expect("absent")
+            .is_empty()
+    );
     let before = stats(&reader);
+    assert_eq!((before.1.head_requests, before.1.get_requests), (1, 0));
+    assert_eq!(before.0.head_requests - before.1.head_requests, 6);
+    assert!(
+        reader
+            .materialized_views("demo")
+            .expect("cached")
+            .is_empty()
+    );
+    assert_eq!(stats(&reader), before);
     let start = Instant::now();
     let snapshot = reader.open_projection("demo", "Errors").expect("discover");
     assert_eq!(snapshot.schema(), &schema);
@@ -222,34 +180,7 @@ fn contract(open: impl Fn(&str, EmbeddedMemoryProfile) -> EmbeddedTelemetryRunti
     let result = snapshot.select_sql(SQL).expect("cold SQL");
     let cold = stats(&reader);
     record("cold SELECT", discovered, cold, start);
-    let mut buffers = 2 + result.columns.len() + result.rows.len();
-    let mut allocated = result.rows.capacity() * size_of::<Vec<V>>()
-        + result.columns.capacity() * size_of::<ProjectionColumn>()
-        + result
-            .columns
-            .iter()
-            .map(|column| column.name.capacity())
-            .sum::<usize>();
-    let mut useful = 0;
-    for row in &result.rows {
-        allocated += row.capacity() * size_of::<V>();
-        for value in row {
-            if let V::String(text) = value {
-                buffers += usize::from(text.capacity() != 0);
-                allocated += text.capacity();
-                useful += text.len();
-            }
-        }
-    }
-    eprintln!(
-        "returned_utf8_bytes={useful} owned_result_buffers={buffers} result_capacity_bytes={allocated}"
-    );
-    #[cfg(target_os = "linux")]
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status")
-        && let Some(peak) = status.lines().find(|line| line.starts_with("VmHWM:"))
-    {
-        eprintln!("contract process high-water {peak}");
-    }
+    output(&result);
     assert!(cold.1.range_requests > discovered.1.range_requests);
     assert_eq!(
         result

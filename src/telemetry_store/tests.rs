@@ -17,6 +17,7 @@ use shard_stream_protocol::{FetchMode, FetchRequest};
 use super::*;
 use crate::ingest_pack::{decode_ingest_pack, validate_ingest_pack};
 
+mod materialized;
 mod ranked;
 
 #[test]

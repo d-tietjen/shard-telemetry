@@ -1,0 +1,14 @@
+CREATE TABLE logs (timestamp Int64, message String, severity_number Int32) ENGINE = Memory;
+CREATE TABLE destination (level Int32, label String, missing UInt32, detail Nullable(String)) ENGINE = Memory;
+INSERT INTO logs (timestamp, message, severity_number) VALUES (2000000000000000000, 'before', 9);
+CREATE MATERIALIZED VIEW reported TO destination AS SELECT DISTINCT message AS label, severity_number AS level FROM logs WHERE severity_number >= 3 ORDER BY level DESC, label ASC LIMIT 2;
+CREATE MATERIALIZED VIEW IF NOT EXISTS reported TO destination AS SELECT DISTINCT message AS label, severity_number AS level FROM logs WHERE severity_number >= 3 ORDER BY level DESC, label ASC LIMIT 2;
+CREATE MATERIALIZED VIEW owned ENGINE = MergeTree ORDER BY tuple() AS SELECT message AS body, severity_number AS weight FROM logs WHERE severity_number >= 3 ORDER BY weight DESC, body ASC LIMIT 1;
+INSERT INTO logs (timestamp, message, severity_number) VALUES (2000000000000000001, 'filtered', 1);
+INSERT INTO logs (timestamp, message, severity_number) VALUES (2000000000000000002, 'bravo', 4), (2000000000000000003, 'alpha', 5), (2000000000000000004, 'alpha', 5), (2000000000000000005, 'extra', 3);
+INSERT INTO logs (timestamp, message, severity_number) VALUES (1999999999999999990, 'late', 7), (1999999999999999991, 'alpha', 5), (1999999999999999992, 'another', 3);
+SELECT label, level, missing, detail FROM destination ORDER BY level DESC, label ASC LIMIT 10;
+SELECT label, level FROM reported ORDER BY level DESC, label ASC LIMIT 10;
+SELECT body, weight FROM owned ORDER BY weight DESC, body ASC LIMIT 10;
+DROP VIEW reported;
+SELECT label, level FROM destination ORDER BY level DESC, label ASC LIMIT 10;

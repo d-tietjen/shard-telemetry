@@ -30,6 +30,7 @@ impl CatalogSelection {
             checkpoint_override: None,
             repacked: false,
             fence: Some(nonce),
+            view_positions: None,
         };
         Ok((selection, bytes))
     }

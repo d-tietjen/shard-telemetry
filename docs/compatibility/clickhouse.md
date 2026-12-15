@@ -19,6 +19,11 @@ bounded SELECT and DESCRIBE interface for application-published results. The
 Rust reader and the pinned ClickHouse job check the same target queries and
 expected rows. The HTTP relations below retain their existing SQL behavior.
 
+For a native block-local SELECT on durable inserts, use
+[incremental materialized views](../guides/materialized-views.md). The guide
+lists supported clauses and the shared explicit-insert controls. These
+triggers run on the writer behind the typed ingestion methods.
+
 ## Rust analytical source
 
 The v1 endpoint is:

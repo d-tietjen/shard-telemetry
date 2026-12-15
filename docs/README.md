@@ -12,6 +12,8 @@ Use the [repository README](../README.md) to build and run ShardTelemetry.
   and recovery through the embedded log store.
 - [Named projection targets](guides/named-projections.md) covers typed batch publication,
   schema discovery and bounded Rust and SQL reads from a fresh object-tier reader.
+- [Incremental materialized views](guides/materialized-views.md) covers new
+  source blocks, named destinations, ownership, failure handling and retries.
 - [Embedded usage ledger](guides/embedded-usage.md) covers offline product usage
   under a hard file quota.
 - [Host engine integration](guides/host-integration.md) covers attachment,

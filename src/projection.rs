@@ -8,9 +8,13 @@ use tokio::sync::SemaphorePermit;
 
 use crate::{CatalogPage, LokiApiError, TelemetryError, TelemetryObjectTier, TelemetryResult};
 
+pub(crate) mod materialized;
+pub use materialized::{
+    InsertSettings, MaterializedView, MaterializedViewStatus, ViewColumn, ViewStatement, ViewTarget,
+};
 mod pack;
-mod read;
-mod sql;
+pub(crate) mod read;
+pub(crate) mod sql;
 mod target;
 #[cfg(test)]
 mod tests;
@@ -64,7 +68,7 @@ pub struct ProjectionSchema {
 }
 
 /// Exactly typed input, predicate literal or output cell. No implicit casts.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ProjectionValue {
     /// SQL NULL.
     Null,
@@ -120,7 +124,7 @@ pub struct ProjectionVersion {
 }
 
 /// Comparison operator for a projected field. Ordinary comparisons reject NULL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProjectionOp {
     /// Equal.
     Eq,
@@ -141,7 +145,7 @@ pub enum ProjectionOp {
 }
 
 /// One typed comparison. The tested column can be absent from the output.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectionFilter {
     /// Stored field name.
     pub column: String,
@@ -152,7 +156,7 @@ pub struct ProjectionFilter {
 }
 
 /// One ORDER BY term. Ties across all terms retain append order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionOrder {
     /// Stored field name, independent of the result column list.
     pub column: String,
@@ -194,6 +198,7 @@ pub struct ProjectionResult {
 pub struct ProjectionSnapshot<'a> {
     storage: &'a Storage,
     schema: ProjectionSchema,
+    logical: Option<ProjectionSchema>,
     digest: [u8; 32],
     version: ProjectionVersion,
     tier: TelemetryObjectTier<TargetStore<'a>>,
@@ -205,7 +210,7 @@ impl ProjectionSnapshot<'_> {
     /// Stored columns and their original names.
     #[must_use]
     pub fn schema(&self) -> &ProjectionSchema {
-        &self.schema
+        self.logical.as_ref().unwrap_or(&self.schema)
     }
 
     /// Position selected at open, unaffected by later appends.
@@ -217,6 +222,25 @@ impl ProjectionSnapshot<'_> {
     /// Run a bounded typed query on this snapshot.
     pub fn select(&self, query: &ProjectionQuery) -> Result<ProjectionResult, LokiApiError> {
         let _slot = self.storage.reader()?;
+        if let Some(logical) = &self.logical {
+            for name in query
+                .columns
+                .iter()
+                .chain(query.filters.iter().map(|term| &term.column))
+                .chain(query.order_by.iter().map(|term| &term.column))
+            {
+                logical.index(name).map_err(api_error)?;
+            }
+            if query.columns.is_empty() {
+                let mut query = query.clone();
+                query.columns = logical
+                    .columns
+                    .iter()
+                    .map(|field| field.name.clone())
+                    .collect();
+                return self.scan(&query).map_err(api_error);
+            }
+        }
         self.scan(query).map_err(api_error)
     }
 }

@@ -44,7 +44,36 @@ impl DurableTelemetryStore {
         transient_context: Option<Bytes>,
         wait_for_index: bool,
     ) -> Result<crate::NativePartitionAck, LokiApiError> {
+        self.append_with_receipt(
+            topic_partition,
+            record_count,
+            payload,
+            transient_context,
+            wait_for_index,
+            None,
+        )
+    }
+
+    pub(super) fn append_with_receipt(
+        &self,
+        topic_partition: TopicPartition,
+        record_count: u32,
+        payload: Bytes,
+        transient_context: Option<Bytes>,
+        wait_for_index: bool,
+        receipt: Option<(u128, String)>,
+    ) -> Result<crate::NativePartitionAck, LokiApiError> {
         self.check_append_encoded_sizes(std::iter::once(payload.len()))?;
+        let dispatch = self
+            .service
+            .projections
+            .as_ref()
+            .map(|storage| storage.dispatch(topic_partition))
+            .transpose()?;
+        let block = dispatch
+            .as_ref()
+            .filter(|guard| guard.active())
+            .map(|guard| (guard, payload.clone()));
         let leader_epoch = self.append_gate.as_ref().map_or(Ok(None), |gate| {
             gate.append_leader_epoch(topic_partition)
                 .map_err(LokiApiError::unavailable)
@@ -92,11 +121,30 @@ impl DurableTelemetryStore {
                 .wait_for_durable_sink_checkpoint(target)
                 .map_err(engine_error)?;
         }
-        Ok(crate::NativePartitionAck {
+        let ack = crate::NativePartitionAck {
             topic_partition,
             first_offset: appended.first_offset.get(),
             last_offset: appended.last_offset.get(),
-        })
+        };
+        // Persist the retry identity before dispatch. Even interruption during
+        // a target PUT must never turn an authenticated retry into a new insert.
+        if let Some((id, digest)) = receipt {
+            self.append_receipts
+                .complete(
+                    id,
+                    digest,
+                    crate::NativeTelemetryAppendAck {
+                        partitions: vec![ack],
+                    },
+                )
+                .map_err(|error| error.after_commit(ack))?;
+        }
+        if let Some((dispatch, bytes)) = block {
+            dispatch
+                .encoded(ack, &bytes)
+                .map_err(|error| error.after_commit(ack))?;
+        }
+        Ok(ack)
     }
 
     pub(super) fn check_append_partitions(

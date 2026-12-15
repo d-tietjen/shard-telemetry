@@ -498,6 +498,7 @@ struct BoundedLivePush {
 /// HTTP-boundary failure with a stable response status and safe message.
 #[derive(Debug)]
 pub struct LokiApiError {
+    committed_source: Option<Box<crate::NativePartitionAck>>,
     status: StatusCode,
     message: String,
 }
@@ -511,6 +512,18 @@ impl std::fmt::Display for LokiApiError {
 impl std::error::Error for LokiApiError {}
 
 impl LokiApiError {
+    /// Source offsets already committed before a downstream view failed.
+    /// Retrying with a new insert identity would append the source again.
+    #[must_use]
+    pub fn committed_source(&self) -> Option<crate::NativePartitionAck> {
+        self.committed_source.as_deref().copied()
+    }
+
+    pub(crate) fn after_commit(mut self, ack: crate::NativePartitionAck) -> Self {
+        self.committed_source = Some(Box::new(ack));
+        self
+    }
+
     /// Returns whether invalid input must be rejected without retrying it.
     #[must_use]
     pub fn is_bad_request(&self) -> bool {
@@ -531,6 +544,7 @@ impl LokiApiError {
 
     pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self {
+            committed_source: None,
             status: StatusCode::BAD_REQUEST,
             message: message.into(),
         }
@@ -538,6 +552,7 @@ impl LokiApiError {
 
     pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self {
+            committed_source: None,
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: message.into(),
         }
@@ -545,6 +560,7 @@ impl LokiApiError {
 
     fn unauthorized(message: impl Into<String>) -> Self {
         Self {
+            committed_source: None,
             status: StatusCode::UNAUTHORIZED,
             message: message.into(),
         }
@@ -552,6 +568,7 @@ impl LokiApiError {
 
     pub(crate) fn forbidden(message: impl Into<String>) -> Self {
         Self {
+            committed_source: None,
             status: StatusCode::FORBIDDEN,
             message: message.into(),
         }
@@ -559,6 +576,7 @@ impl LokiApiError {
 
     pub(crate) fn too_many_requests(message: impl Into<String>) -> Self {
         Self {
+            committed_source: None,
             status: StatusCode::TOO_MANY_REQUESTS,
             message: message.into(),
         }
@@ -566,6 +584,7 @@ impl LokiApiError {
 
     pub(crate) fn unavailable(message: impl Into<String>) -> Self {
         Self {
+            committed_source: None,
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: message.into(),
         }
@@ -573,6 +592,7 @@ impl LokiApiError {
 
     fn timeout(message: impl Into<String>) -> Self {
         Self {
+            committed_source: None,
             status: StatusCode::GATEWAY_TIMEOUT,
             message: message.into(),
         }
@@ -580,6 +600,7 @@ impl LokiApiError {
 
     fn not_found(message: impl Into<String>) -> Self {
         Self {
+            committed_source: None,
             status: StatusCode::NOT_FOUND,
             message: message.into(),
         }

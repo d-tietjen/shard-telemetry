@@ -19,6 +19,10 @@ use shard_telemetry::{
     TelemetrySignal, TraceId, TraceQuery,
 };
 
+#[path = "materialized.rs"]
+mod materialized;
+#[path = "measure.rs"]
+mod measure;
 #[path = "projection.rs"]
 mod projection;
 
@@ -142,6 +146,7 @@ fn independent_readers_leave_expired_catalog_cleanup_to_the_writer() {
             .expect("startup stats");
         // Three signals, one shard and one partition. Only CURRENT and PENDING.
         assert_eq!(startup.head_requests, 6);
+        assert_eq!(reader.projection_object_stats(), Some(Default::default()));
         let rows = reader
             .query_native(&NativeQuery {
                 tenant: "demo".into(),
@@ -158,6 +163,7 @@ fn independent_readers_leave_expired_catalog_cleanup_to_the_writer() {
             ["line 0", "line 1", "line 2"]
         );
         reader.flush(timeout).expect("reader flush");
+        assert_eq!(reader.projection_object_stats(), Some(Default::default()));
         let ops = reader
             .operational_metrics()
             .object_store

@@ -6,35 +6,11 @@ pub(crate) fn span_rows(
 ) -> Result<Vec<AnalyticsRow>, LokiApiError> {
     match relation {
         AnalyticsRelation::Spans => Ok(vec![span_row(span)?]),
-        AnalyticsRelation::SpanEvents => span
-            .events
-            .iter()
-            .enumerate()
-            .map(|(ordinal, event)| {
-                let mut row = span_base_row(span, event.timestamp_unix_nanos)?;
-                row.parent_timestamp_unix_nanos = Some(timestamp_i64(span.start_time_unix_nanos)?);
-                row.ordinal = Some(u32::try_from(ordinal).unwrap_or(u32::MAX));
-                row.name = Some(Arc::clone(&event.name));
-                row.dropped_attributes_count = Some(event.dropped_attributes_count);
-                set_record_attributes(&mut row, &event.attributes)?;
-                Ok(row)
-            })
+        AnalyticsRelation::SpanEvents => (0..span.events.len())
+            .map(|ordinal| event_row(span, ordinal, None))
             .collect(),
-        AnalyticsRelation::SpanLinks => span
-            .links
-            .iter()
-            .enumerate()
-            .map(|(ordinal, link)| {
-                let mut row = span_base_row(span, span.start_time_unix_nanos)?;
-                row.ordinal = Some(u32::try_from(ordinal).unwrap_or(u32::MAX));
-                row.linked_trace_id = Some(Arc::from(link.trace_id.to_string()));
-                row.linked_span_id = Some(Arc::from(link.span_id.to_string()));
-                row.trace_state = Some(Arc::clone(&link.trace_state));
-                row.flags = Some(link.flags);
-                row.dropped_attributes_count = Some(link.dropped_attributes_count);
-                set_record_attributes(&mut row, &link.attributes)?;
-                Ok(row)
-            })
+        AnalyticsRelation::SpanLinks => (0..span.links.len())
+            .map(|ordinal| link_row(span, ordinal, None))
             .collect(),
         _ => Err(LokiApiError::internal(
             "span scanner received a non-trace relation",
@@ -211,20 +187,8 @@ pub(crate) fn metric_rows(
 ) -> Result<Vec<AnalyticsRow>, LokiApiError> {
     match relation {
         AnalyticsRelation::MetricPoints => Ok(vec![metric_row(point)?]),
-        AnalyticsRelation::MetricExemplars => point
-            .exemplars
-            .iter()
-            .enumerate()
-            .map(|(ordinal, exemplar)| {
-                let mut row = metric_base_row(point, exemplar.timestamp_unix_nanos)?;
-                row.parent_timestamp_unix_nanos = Some(timestamp_i64(point.timestamp_unix_nanos)?);
-                row.ordinal = Some(u32::try_from(ordinal).unwrap_or(u32::MAX));
-                row.trace_id = exemplar.trace_id.map(|value| Arc::from(value.to_string()));
-                row.span_id = exemplar.span_id.map(|value| Arc::from(value.to_string()));
-                set_number(&mut row, exemplar.value);
-                set_record_attributes(&mut row, &exemplar.filtered_attributes)?;
-                Ok(row)
-            })
+        AnalyticsRelation::MetricExemplars => (0..point.exemplars.len())
+            .map(|ordinal| exemplar_row(point, ordinal, None))
             .collect(),
         _ => Err(LokiApiError::internal(
             "metric scanner received a non-metric relation",
@@ -620,4 +584,112 @@ pub(super) fn timestamp_i64(value: u64) -> Result<i64, LokiApiError> {
 
 pub(super) fn nonzero_timestamp(value: u64) -> Result<Option<i64>, LokiApiError> {
     (value != 0).then(|| timestamp_i64(value)).transpose()
+}
+
+pub(crate) fn event_row(
+    span: &DurableSpan,
+    ordinal: usize,
+    columns: Option<&[AnalyticsColumn]>,
+) -> Result<AnalyticsRow, LokiApiError> {
+    let event = &span.events[ordinal];
+    let mut row = if let Some(columns) = columns {
+        let mut row = AnalyticsRow::empty(
+            Arc::clone(&span.tenant),
+            "traces",
+            event.timestamp_unix_nanos,
+            span.record_ref.topic_partition.partition_id.get(),
+            span.record_ref.offset.get(),
+        )?;
+        populate_projected_context(&mut row, columns, span)?;
+        row
+    } else {
+        span_base_row(span, event.timestamp_unix_nanos)?
+    };
+    row.parent_timestamp_unix_nanos = Some(timestamp_i64(span.start_time_unix_nanos)?);
+    row.ordinal = Some(u32::try_from(ordinal).unwrap_or(u32::MAX));
+    row.name = Some(Arc::clone(&event.name));
+    row.dropped_attributes_count = Some(event.dropped_attributes_count);
+    if let Some(columns) = columns {
+        populate_projected_attributes(
+            &mut row,
+            columns,
+            &event.attributes,
+            &span.resource.attributes,
+            &span.scope.attributes,
+        )?;
+    } else {
+        set_record_attributes(&mut row, &event.attributes)?;
+    }
+    Ok(row)
+}
+
+pub(crate) fn link_row(
+    span: &DurableSpan,
+    ordinal: usize,
+    columns: Option<&[AnalyticsColumn]>,
+) -> Result<AnalyticsRow, LokiApiError> {
+    let link = &span.links[ordinal];
+    let mut row = if let Some(columns) = columns {
+        let mut row = AnalyticsRow::empty(
+            Arc::clone(&span.tenant),
+            "traces",
+            span.start_time_unix_nanos,
+            span.record_ref.topic_partition.partition_id.get(),
+            span.record_ref.offset.get(),
+        )?;
+        populate_projected_context(&mut row, columns, span)?;
+        row
+    } else {
+        span_base_row(span, span.start_time_unix_nanos)?
+    };
+    row.ordinal = Some(u32::try_from(ordinal).unwrap_or(u32::MAX));
+    row.linked_trace_id = Some(Arc::from(link.trace_id.to_string()));
+    row.linked_span_id = Some(Arc::from(link.span_id.to_string()));
+    row.trace_state = Some(Arc::clone(&link.trace_state));
+    row.flags = Some(link.flags);
+    row.dropped_attributes_count = Some(link.dropped_attributes_count);
+    if let Some(columns) = columns {
+        populate_projected_attributes(
+            &mut row,
+            columns,
+            &link.attributes,
+            &span.resource.attributes,
+            &span.scope.attributes,
+        )?;
+    } else {
+        set_record_attributes(&mut row, &link.attributes)?;
+    }
+    Ok(row)
+}
+
+pub(crate) fn exemplar_row(
+    point: &DurableMetricPoint,
+    ordinal: usize,
+    columns: Option<&[AnalyticsColumn]>,
+) -> Result<AnalyticsRow, LokiApiError> {
+    let exemplar = &point.exemplars[ordinal];
+    let mut row = if let Some(columns) = columns {
+        let mut row = projected_metric_row(point, columns)?;
+        row.timestamp_unix_nanos = timestamp_i64(exemplar.timestamp_unix_nanos)?;
+        row.scalar_double_bits = None;
+        row.scalar_integer = None;
+        populate_projected_attributes(
+            &mut row,
+            columns,
+            &exemplar.filtered_attributes,
+            &point.identity.resource.attributes,
+            &point.identity.scope.attributes,
+        )?;
+        row
+    } else {
+        let mut row = metric_base_row(point, exemplar.timestamp_unix_nanos)?;
+        set_record_attributes(&mut row, &exemplar.filtered_attributes)?;
+        row
+    };
+    row.parent_timestamp_unix_nanos = Some(timestamp_i64(point.timestamp_unix_nanos)?);
+    row.ordinal = Some(u32::try_from(ordinal).unwrap_or(u32::MAX));
+    row.trace_id = exemplar.trace_id.map(|value| Arc::from(value.to_string()));
+    row.span_id = exemplar.span_id.map(|value| Arc::from(value.to_string()));
+    set_number(&mut row, exemplar.value);
+    Ok(row)
 }

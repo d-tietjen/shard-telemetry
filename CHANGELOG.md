@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.16.0] - Unreleased
+
+### Added
+
+- Apply incremental materialized views to newly inserted blocks. Store
+  the input position with each selected target, support owned and external
+  targets and recover interrupted publication.
+  [#121](https://github.com/d-tietjen/shard-telemetry/pull/121)
+
 ## [0.15.0] - Unreleased
 
 ### Added

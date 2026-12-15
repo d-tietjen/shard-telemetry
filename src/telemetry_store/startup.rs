@@ -509,7 +509,7 @@ impl DurableTelemetryStore {
         // Recovering a duplicate-only tail can fill the index journal. Its
         // checkpoint-only publication requires the source ownership proof above.
         let detached_source = !resume_local_source(&engine, &factory, config.tenant_partitions)?;
-        Ok(Self {
+        let store = Self {
             _data_directory_lease: data_directory_lease,
             engine: engine.into(),
             service,
@@ -546,7 +546,9 @@ impl DurableTelemetryStore {
             retired_object_groups: AtomicU64::new(0),
             retired_object_payload_bytes: AtomicU64::new(0),
             retired_object_keys: AtomicU64::new(0),
-        })
+        };
+        store.load_materialized_views()?;
+        Ok(store)
     }
 
     /// Attaches ShardTelemetry's Loki/query surface to a stream engine opened by an
