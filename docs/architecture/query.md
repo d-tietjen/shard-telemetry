@@ -49,8 +49,29 @@ The response keeps its read reservation while encoded bytes are in flight.
 Output pages contain at most 8,192 rows and can be smaller under a read
 budget. Multiple compression cohorts in one append may require a bounded
 sort by source offset. If a single row or the reorder buffer exceeds the
-configured allowance, the scan returns an error. Timestamp top-K and relevance
-lookups retain their separate ordering paths.
+configured allowance, the scan returns an error.
+
+### Limited analytical log pages
+
+A limited unordered or newest-first request opens each partition once. Each
+cursor continues from the same snapshot across batches, including after a
+partial batch. Logical deletes and typed resource, scope and record filters
+are checked before a row counts toward the limit. Distinct offsets containing
+identical messages remain distinct rows.
+
+An unordered request accepts any qualifying rows and stops at the requested
+count. Newest-first requests retain the best rows in descending order of
+event timestamp, durable offset and, for equal offsets, partition ID. Once
+the page is full, the reader skips a partition, catalog page, group or frame
+only if its upper bound cannot beat the current last row. A frame uses its
+append's last offset because compression cohorts can interleave. A later
+append may have an older timestamp, so encountering an old group alone
+cannot end the search.
+
+Both modes fetch candidate payloads individually. A short page exhausts all
+eligible input. Cancellation releases the snapshot cursors without starting
+additional payload reads. A newest-first result that cannot fit the configured
+winner count or byte allowance returns an error.
 
 ### Ranked logs with projected fields
 

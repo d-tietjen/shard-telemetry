@@ -8,6 +8,13 @@ use std::time::Instant;
 
 use crate::structural::pack::summary::{Dimensions, LayoutMask, READ_BYTES};
 
+/// A limited reader fetches a single winning candidate at a time. The
+/// callback compares conservative time/offset bounds with the current page.
+pub(in crate::stripe) enum ProjectedRead<'a> {
+    Forward(&'a mut Vec<u8>),
+    Page(Option<&'a dyn Fn(u64, u64) -> bool>),
+}
+
 pub(in crate::stripe) enum FrameInput<'a> {
     Payload(IndexedIngestFrame),
     Aggregate(Dimensions<'a>, u64, u64),
@@ -110,6 +117,7 @@ impl Selected {
 
 struct Window<'a> {
     selection: Option<IndexedScan<'a>>,
+    newest: Option<&'a dyn Fn(u64, u64) -> bool>,
     scan: bool,
     buffer: &'a mut Vec<u8>,
     frames: Vec<Selected>,
@@ -125,6 +133,7 @@ impl<'a> Window<'a> {
         cache: &SsdObjectCache,
         work: NativeQueryWorkLimits,
         selection: Option<IndexedScan<'a>>,
+        newest: Option<&'a dyn Fn(u64, u64) -> bool>,
         scan: bool,
         buffer: &'a mut Vec<u8>,
     ) -> Self {
@@ -145,6 +154,7 @@ impl<'a> Window<'a> {
         let scan = scan && room >= 16 << 20;
         Self {
             selection,
+            newest,
             scan,
             buffer,
             frames: Vec::new(),
@@ -161,6 +171,17 @@ impl<'a> Window<'a> {
         payloads: &mut Payloads<'_, SharedTelemetryObjectStore>,
         visit: &mut Visitor<'_>,
     ) -> TelemetryResult<()> {
+        // The index is streamed in storage order. Sort just this admitted
+        // window of descriptors and recheck the cutoff before each fetch.
+        // Frames can interleave, so use the entire append's last offset.
+        if self.newest.is_some() {
+            self.frames.sort_unstable_by_key(|frame| {
+                Reverse((
+                    frame.cold.max_timestamp_unix_nanos,
+                    frame.append.last_offset,
+                ))
+            });
+        }
         let ranked = matches!(self.selection, Some(IndexedScan::Ranked));
         let span = if self.scan
             && self.ranges.len() > 1
@@ -195,7 +216,17 @@ impl<'a> Window<'a> {
                     "cold log read deadline exceeded".into(),
                 ));
             }
-            let bytes = if let Some((base, data)) = &dense {
+            let bytes = if let Some(competitive) = self.newest {
+                if !competitive(
+                    frame.cold.max_timestamp_unix_nanos,
+                    frame.append.last_offset.get(),
+                ) {
+                    continue;
+                }
+                let start = frame.cold.payload_offset;
+                // The addition was checked before admitting this descriptor.
+                payloads.single(start..start + frame.cold.payload_bytes)?
+            } else if let Some((base, data)) = &dense {
                 let range = &self.ranges[i];
                 data.slice((range.start - base) as usize..(range.end - base) as usize)
             } else {
@@ -246,6 +277,14 @@ impl<'a> Window<'a> {
             self.used += bridge;
         }
         if self.slots < 2 || charge > self.budget {
+            if self.newest.is_some_and(|competitive| {
+                !competitive(
+                    frame.cold.max_timestamp_unix_nanos,
+                    frame.append.last_offset.get(),
+                )
+            }) {
+                return Ok(());
+            }
             *self.buffer = Vec::new();
             return frame.deliver(payloads.single(range)?, visit);
         }
@@ -254,12 +293,18 @@ impl<'a> Window<'a> {
             self.frames
                 .try_reserve_exact(reserve)
                 .map_err(|_| TelemetryError::RecordTooLarge)?;
-            self.ranges
-                .try_reserve_exact(reserve)
-                .map_err(|_| TelemetryError::RecordTooLarge)?;
+            if self.newest.is_none() {
+                self.ranges
+                    .try_reserve_exact(reserve)
+                    .map_err(|_| TelemetryError::RecordTooLarge)?;
+            }
         }
         self.frames.push(frame);
-        self.ranges.push(range);
+        // A newest-first window reads the winning descriptors in time order.
+        // Only forward reads need a second vector of ranges in file order.
+        if self.newest.is_none() {
+            self.ranges.push(range);
+        }
         self.used += charge;
         Ok(())
     }
@@ -271,7 +316,7 @@ pub(in crate::stripe) fn visit_cold_frames(
     payload_cache: &SsdObjectCache,
     query: &LogQuery,
     work: NativeQueryWorkLimits,
-    buffer: &mut Vec<u8>,
+    projection: &mut ProjectedRead<'_>,
     mut visit: impl FnMut(
         &IndexedFrameAppend,
         Option<(IndexedIngestFrame, LayoutMask)>,
@@ -284,7 +329,10 @@ pub(in crate::stripe) fn visit_cold_frames(
         payload_cache,
         query,
         work,
-        ReadMode::Projected(buffer),
+        match projection {
+            ProjectedRead::Forward(buffer) => ReadMode::Projected(buffer),
+            ProjectedRead::Page(newest) => ReadMode::Page(*newest),
+        },
         &mut |append, frame, last, _, layouts| match frame {
             Some(FrameInput::Payload(frame)) => visit(append, Some((frame, layouts)), last),
             None => visit(append, None, last),
@@ -318,12 +366,13 @@ pub(in crate::stripe) fn visit_indexed_cold_frames(
 
 enum ReadMode<'a> {
     Projected(&'a mut Vec<u8>),
+    Page(Option<&'a dyn Fn(u64, u64) -> bool>),
     Indexed(IndexedScan<'a>),
 }
 
 fn read(
     tier: &TelemetryObjectTier<SharedTelemetryObjectStore>,
-    control_cache: &SsdObjectCache,
+    control: &SsdObjectCache,
     payload_cache: &SsdObjectCache,
     query: &LogQuery,
     work: NativeQueryWorkLimits,
@@ -331,9 +380,11 @@ fn read(
     visit: &mut Visitor<'_>,
 ) -> TelemetryResult<()> {
     let mut scratch = Vec::new();
-    let (selection, buffer) = match mode {
-        ReadMode::Projected(buffer) => (None, buffer),
-        ReadMode::Indexed(selection) => (Some(selection), &mut scratch),
+    let unordered_page = matches!(mode, ReadMode::Page(None));
+    let (selection, newest, buffer) = match mode {
+        ReadMode::Projected(buffer) => (None, None, buffer),
+        ReadMode::Page(newest) => (None, newest, &mut scratch),
+        ReadMode::Indexed(selection) => (Some(selection), None, &mut scratch),
     };
     let indexed = selection.is_some();
     let range = TierQueryRange {
@@ -369,9 +420,9 @@ fn read(
             .iter()
             .all(|field| field.key.as_ref() != "resource.loki.tenant");
     let scan = indexed || query.limit.is_none() && query.after.is_none() && !filtered;
-    let mut window = Window::new(payload_cache, work, selection, scan, buffer);
-    for_each_admitted_log_group(tier, control_cache, range, work, |group, key, metadata| {
-        let mut payloads = payload_cache.payloads(tier.object_store(), key, metadata);
+    let mut window = Window::new(payload_cache, work, selection, newest, scan, buffer);
+    for_each_admitted_log_group(tier, control, range, work, newest, |group, key, meta| {
+        let mut payloads = payload_cache.payloads(tier.object_store(), key, meta);
         group.frames(|append, cold, last, summary| {
             if window
                 .deadline
@@ -380,6 +431,11 @@ fn read(
                 return Err(TelemetryError::QueryWorkerUnavailable(
                     "cold log read deadline exceeded".into(),
                 ));
+            }
+            if newest.is_some_and(|competitive| {
+                !competitive(cold.max_timestamp_unix_nanos, append.last_offset.get())
+            }) {
+                return Ok(());
             }
             if !append_matches_query_bounds(query, &append)
                 || !timestamp_bounds_overlap(
@@ -481,9 +537,13 @@ fn read(
                 ordinals,
                 layouts,
             };
+            if unordered_page {
+                // The next match may complete the page. Never queue suffix reads.
+                return frame.deliver(payloads.single(range)?, visit);
+            }
             if full && !window.scan {
                 let bytes =
-                    payload_cache.read_block(tier.object_store(), key, metadata, range, true)?;
+                    payload_cache.read_block(tier.object_store(), key, meta, range, true)?;
                 return frame.deliver(bytes, visit);
             }
             window.push(frame, range, &mut payloads, visit)

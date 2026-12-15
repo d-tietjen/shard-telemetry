@@ -10,7 +10,9 @@ use crate::tier_ingest::{DecodedTierIngestFrame, TierIngestIndexReader};
 use std::cmp::Ordering;
 
 mod payload;
-pub(super) use payload::{FrameInput, IndexedScan, visit_cold_frames, visit_indexed_cold_frames};
+pub(super) use payload::{
+    FrameInput, IndexedScan, ProjectedRead, visit_cold_frames, visit_indexed_cold_frames,
+};
 
 pub(super) struct AdmittedLogGroup<'a> {
     tier: &'a TelemetryObjectTier<SharedTelemetryObjectStore>,
@@ -27,12 +29,14 @@ pub(super) fn for_each_admitted_log_group(
     cache: &SsdObjectCache,
     range: TierQueryRange,
     work: NativeQueryWorkLimits,
+    newest: Option<&dyn Fn(u64, u64) -> bool>,
     mut visit: impl FnMut(AdmittedLogGroup<'_>, &str, &ObjectMetadata) -> TelemetryResult<()>,
 ) -> TelemetryResult<()> {
     let deadline = ReadAdmission::current()
         .as_deref()
         .map(ReadAdmission::deadline);
-    tier.for_each_query_group_cached_until(range, cache, None, Some(work), deadline, |group| {
+    let filter = newest.map(crate::tier::GroupFilter::Newest);
+    tier.for_each_query_group_cached_until(range, cache, filter, Some(work), deadline, |group| {
         let layout = tier.query_group_layout(
             group,
             cache,
@@ -394,7 +398,7 @@ impl LogStripe {
             &state.payload_cache,
             query,
             work,
-            &mut Vec::new(),
+            &mut ProjectedRead::Forward(&mut Vec::new()),
             |bounds, frame, _| {
                 if let Some((frame, layouts)) = frame {
                     self.visit_bounded_log_frame(

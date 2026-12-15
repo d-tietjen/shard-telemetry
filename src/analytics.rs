@@ -75,7 +75,7 @@ const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 pub enum AnalyticsScanOrder {
     /// Oldest timestamp first, with durable offset as the stable tie-breaker.
     TimestampAscending,
-    /// Newest timestamp first, with durable offset as the stable tie-breaker.
+    /// Newest timestamp first, then descending durable offset and partition ID.
     TimestampDescending,
     /// Highest relevance score first, with newest timestamp and durable offset
     /// as stable tie-breakers.

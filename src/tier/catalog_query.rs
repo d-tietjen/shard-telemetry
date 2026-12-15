@@ -8,6 +8,31 @@ use super::legacy_catalog::LegacyQueryManifest;
 use super::legacy_control::{LegacyControlLimits, VerifiedLegacyControl};
 use super::*;
 
+/// Coarse catalog tests run before opening either a page or a group manifest.
+#[derive(Clone, Copy)]
+pub(crate) enum GroupFilter<'a> {
+    Correlation(&'a CorrelationQuery, TelemetrySignal),
+    Newest(&'a dyn Fn(u64, u64) -> bool),
+}
+
+impl GroupFilter<'_> {
+    fn accepts(
+        self,
+        max_timestamp: u64,
+        last_offset: u64,
+        filter: Option<&CorrelationBlockFilter>,
+        min_identity: Option<u128>,
+        max_identity: Option<u128>,
+    ) -> bool {
+        match self {
+            Self::Correlation(query, signal) => {
+                catalog_correlation_may_match(filter, min_identity, max_identity, query, signal)
+            }
+            Self::Newest(competitive) => competitive(max_timestamp, last_offset),
+        }
+    }
+}
+
 pub(crate) enum QueryGroupLayout<'a, S> {
     Cached(Arc<TierGroupManifest>),
     Prepared(Arc<compact_manifest::Prepared>),
@@ -77,7 +102,8 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             &TierBlockEntry,
         ) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
-        self.for_each_query_group_cached_until(range, cache, correlation, work, deadline, |group| {
+        let filter = correlation.map(|(query, signal)| GroupFilter::Correlation(query, signal));
+        self.for_each_query_group_cached_until(range, cache, filter, work, deadline, |group| {
             self.query_group_layout(group, cache, work, deadline, None)?
                 .visit_blocks(|artifacts, block| visit(group, artifacts, block))
         })
@@ -184,13 +210,21 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         &self,
         range: TierQueryRange,
         cache: &SsdObjectCache,
-        correlation: Option<(&CorrelationQuery, TelemetrySignal)>,
+        filter: Option<GroupFilter<'_>>,
         work: Option<crate::NativeQueryWorkLimits>,
         deadline: Option<Instant>,
         mut visit: impl FnMut(&CatalogGroupEntry) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         range.validate()?;
-        for page_ref in &self.root.pages {
+        // Reverse append order is a useful starting point, never proof of
+        // time order. Check every remaining bound, including any late data.
+        let newest = matches!(filter, Some(GroupFilter::Newest(_)));
+        let mut pages = self.root.pages.iter();
+        while let Some(page_ref) = if newest {
+            pages.next_back()
+        } else {
+            pages.next()
+        } {
             if !range.overlaps(
                 page_ref.first_offset,
                 page_ref.last_offset,
@@ -198,13 +232,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 page_ref.max_timestamp_unix_nanos,
                 page_ref.min_signal_identity,
                 page_ref.max_signal_identity,
-            ) || correlation.is_some_and(|(query, signal)| {
-                !catalog_correlation_may_match(
+            ) || filter.is_some_and(|filter| {
+                !filter.accepts(
+                    page_ref.max_timestamp_unix_nanos,
+                    page_ref.last_offset,
                     page_ref.correlation_filter.as_ref(),
                     page_ref.min_signal_identity,
                     page_ref.max_signal_identity,
-                    query,
-                    signal,
                 )
             }) {
                 continue;
@@ -217,13 +251,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     group.max_timestamp_unix_nanos,
                     group.min_signal_identity,
                     group.max_signal_identity,
-                ) || correlation.is_some_and(|(query, signal)| {
-                    !catalog_correlation_may_match(
+                ) || filter.is_some_and(|filter| {
+                    !filter.accepts(
+                        group.max_timestamp_unix_nanos,
+                        group.last_offset,
                         group.correlation_filter.as_ref(),
                         group.min_signal_identity,
                         group.max_signal_identity,
-                        query,
-                        signal,
                     )
                 }) {
                     return Ok(());
@@ -239,10 +273,12 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 if let Some(work) = work {
                     work.control(page_ref.page_bytes)?;
                 }
-                self.load_page_cached(page_ref, cache)?
-                    .groups
-                    .iter()
-                    .try_for_each(matching)?;
+                let page = self.load_page_cached(page_ref, cache)?;
+                if newest {
+                    page.groups.iter().rev().try_for_each(matching)?;
+                } else {
+                    page.groups.iter().try_for_each(matching)?;
+                }
             }
         }
         Ok(())

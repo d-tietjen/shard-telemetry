@@ -150,7 +150,7 @@ impl Reader {
                                 )
                                 .map(Some)
                             };
-                            let result = batch.visit(scan, &query, project, |rows| {
+                            let result = batch.visit(scan, &query, None, project, |rows| {
                                 output
                                     .send(Ok(Some(std::mem::take(rows))))
                                     .map_err(|_| stopped())?;
@@ -330,6 +330,7 @@ impl Output {
         &mut self,
         scan: LogScan,
         query: &LogQuery,
+        page: Option<&Page>,
         mut project: impl FnMut(LogMatch) -> Result<Option<AnalyticsRow>, LokiApiError>,
         mut send: impl FnMut(&mut Rows) -> Result<(), LokiApiError>,
     ) -> Result<bool, LokiApiError> {
@@ -363,24 +364,29 @@ impl Output {
             Ok(self.remaining > 0)
         };
         let mut stopped = None;
-        let result = scan.visit(
-            query,
-            self.typed,
-            self.fields,
-            &mut self.payload,
-            &mut |matched| {
-                match consume(matched) {
-                    Ok(true) => Ok(()),
-                    outcome => {
-                        // Preserve the consumer's status across the object visitor.
-                        stopped = Some(outcome);
-                        Err(crate::TelemetryError::InvalidQuery(
-                            "scan consumer finished".into(),
-                        ))
-                    }
+        let mut receiver = |matched| {
+            match consume(matched) {
+                Ok(true) => Ok(()),
+                outcome => {
+                    // Preserve the consumer's status across the object visitor.
+                    stopped = Some(outcome);
+                    Err(crate::TelemetryError::InvalidQuery(
+                        "scan consumer finished".into(),
+                    ))
                 }
-            },
-        );
+            }
+        };
+        let result = if let Some(page) = page {
+            page.visit(scan, query, self.typed, self.fields, &mut receiver)
+        } else {
+            scan.visit(
+                query,
+                self.typed,
+                self.fields,
+                &mut self.payload,
+                &mut receiver,
+            )
+        };
         if let Some(outcome) = stopped {
             return outcome;
         }

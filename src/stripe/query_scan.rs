@@ -2,7 +2,9 @@
 //! Only bounded handoffs run on the ingestion worker. Decoding, object reads
 //! and any wait for the consumer happen on the reader's threads.
 
-use super::query_bounded::{visit_cold_frames, visit_indexed_cold_frames};
+mod page;
+
+use super::query_bounded::{ProjectedRead, visit_cold_frames, visit_indexed_cold_frames};
 use super::*;
 use crate::NativeQueryWorkLimits;
 use crate::production::ReadAdmission;
@@ -206,7 +208,14 @@ impl LogScan {
         payload: &mut Vec<u8>,
         emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
-        self.visit_inner(query, typed, fields, None, payload, &mut |row, _| emit(row))
+        self.visit_inner(
+            query,
+            typed,
+            fields,
+            None,
+            ProjectedRead::Forward(payload),
+            &mut |row, _| emit(row),
+        )
     }
 
     /// Ranking compares durable positions explicitly and consumes matches
@@ -227,7 +236,7 @@ impl LogScan {
                 candidates: competitive,
                 scores: &mut [0.0; WINDOW],
             }),
-            &mut Vec::new(),
+            ProjectedRead::Forward(&mut Vec::new()),
             emit,
         )
     }
@@ -238,7 +247,7 @@ impl LogScan {
         typed: bool,
         fields: bool,
         competitive: Option<RankWindow<'_, '_>>,
-        payload: &mut Vec<u8>,
+        mut payload: ProjectedRead<'_>,
         emit: Offer<'_>,
     ) -> TelemetryResult<()> {
         debug_assert_eq!(query.topic_partition, self.partition);
@@ -256,7 +265,7 @@ impl LogScan {
         row_query
             .exact_fields
             .retain(|f| f.key.as_ref() != "resource.loki.tenant");
-        let ordered = competitive.is_none();
+        let ordered = competitive.is_none() && matches!(payload, ProjectedRead::Forward(_));
         let mut decoder = Decoder::new(
             self.shard,
             self.work,
@@ -264,6 +273,7 @@ impl LogScan {
             typed,
             fields,
             competitive,
+            ordered,
         );
         let mut offer = |matched: LogMatch, score| {
             if ordered {
@@ -324,7 +334,7 @@ impl LogScan {
                             &snapshot.payload,
                             &range,
                             self.work,
-                            payload,
+                            &mut payload,
                             |append, frame, last| {
                                 decoder.frame(
                                     append,
@@ -353,6 +363,14 @@ impl LogScan {
                             continue;
                         }
                         for (i, frame) in append.frames.iter().enumerate() {
+                            if let ProjectedRead::Page(Some(competitive)) = &payload
+                                && !competitive(
+                                    frame.max_timestamp_unix_nanos,
+                                    append.last_offset.get(),
+                                )
+                            {
+                                continue;
+                            }
                             decoder.frame(
                                 append,
                                 frame_matches_query_bounds(query, frame)
@@ -446,6 +464,7 @@ struct Decoder<'a, 'c> {
     typed: bool,
     fields: bool,
     competitive: Option<RankWindow<'c, 'a>>,
+    ordered: bool,
     indexed: bool,
     deadline: Option<std::time::Instant>,
     structural: Vec<u8>,
@@ -462,6 +481,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
         typed: bool,
         fields: bool,
         competitive: Option<RankWindow<'c, 'a>>,
+        ordered: bool,
     ) -> Self {
         // Only a supported token shape may exclude entire payloads. Use the
         // original query here, before pinning a scan window's offset bounds.
@@ -479,6 +499,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
             window: 0..=u64::MAX,
             typed,
             competitive,
+            ordered,
             fields: fields
                 || typed
                 || !query.exact_fields.is_empty()
@@ -573,8 +594,8 @@ impl<'a, 'c> Decoder<'a, 'c> {
                 "invalid scan frame positions",
             ));
         }
-        let reorder = self.competitive.is_none()
-            && (frame.record_count() != append.record_count || !offsets.is_sorted());
+        let reorder =
+            self.ordered && (frame.record_count() != append.record_count || !offsets.is_sorted());
         let n = if let Some(indices) = &mut ordinals {
             normalize_structural_candidate_ordinals(indices);
             if indices.last().is_some_and(|&i| i as usize >= offsets.len()) {
