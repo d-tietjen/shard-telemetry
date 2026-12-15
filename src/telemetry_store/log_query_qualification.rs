@@ -14,6 +14,7 @@ mod pages;
 mod parallel;
 mod pruning;
 mod summaries;
+mod trace_join;
 
 fn now() -> u64 {
     u64::try_from(

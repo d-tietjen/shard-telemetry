@@ -34,7 +34,7 @@ pub(crate) use parse::parse_scan_request;
 mod log_rows;
 pub(crate) use log_rows::{
     log_columns_need_structural_fields, log_columns_need_typed_metadata, log_row,
-    projected_log_row, scan_entries,
+    matches_trace_service, projected_log_row, scan_entries,
 };
 mod relevance;
 pub(crate) use relevance::RelevanceScorer;

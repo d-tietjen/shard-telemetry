@@ -1,5 +1,31 @@
 use super::*;
 
+/// Recheck the service predicate against the same values as a row scan.
+/// A normalized resource search field alone is not a typed OTLP attribute.
+/// Like the row maps, use the last visible value for a repeated key.
+pub(crate) fn matches_trace_service(record: &DurableLog, service: &str) -> bool {
+    if record
+        .fields
+        .iter()
+        .rev()
+        .find(|field| field.key.as_ref() == "resource.loki.label.service_name")
+        .is_some_and(|field| field.value.as_ref() == service)
+    {
+        return true;
+    }
+    record
+        .resource
+        .attributes
+        .iter()
+        .rev()
+        .filter(|attribute| attribute.key.as_ref() == "service.name")
+        .find_map(|attribute| attribute.value.as_ref())
+        .is_some_and(|value| match value {
+            TelemetryValue::String(text) => text.as_ref() == service,
+            other => render_value(other) == service,
+        })
+}
+
 pub(crate) fn scan_entries(
     entries: Vec<crate::LokiEntry>,
     request: &AnalyticsScanRequest,

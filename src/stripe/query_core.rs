@@ -9,9 +9,45 @@ mod legacy_tests;
 const MESSAGE_WINNER_BYTES: usize = 4 * size_of::<MessageRelevanceTopKItem>()
     + size_of::<LogMessageMatch>()
     + 2 * size_of::<usize>();
-// Account for hash-table spare buckets and rehashing alongside the output
-// vector. One qualifying trace ID occupies this charge exactly once per owner.
-const TRACE_ID_WINNER_BYTES: usize = 4 * (size_of::<TraceId>() + 1) + size_of::<TraceId>();
+
+/// Charge an exact ID once, whether collected for an owner projection or
+/// for the whole join. Include spare buckets, control bytes, the old table
+/// during growth, and room for an output ID on the projection path.
+pub(super) fn insert_bounded_trace_id(
+    ids: &mut HashSet<TraceId>,
+    id: TraceId,
+    work: NativeQueryWorkLimits,
+) -> TelemetryResult<()> {
+    if ids.contains(&id) {
+        return Ok(());
+    }
+    let count = ids.len().saturating_add(1);
+    work.winners(count)?;
+    let check_bytes = |slots: usize| {
+        let bytes = slots
+            .saturating_mul(size_of::<TraceId>() + 1)
+            .saturating_add(count.saturating_mul(size_of::<TraceId>()))
+            .saturating_add(64);
+        if bytes > work.max_winner_bytes {
+            return Err(TelemetryError::InvalidQuery(
+                "native query capacity exceeded for the exact log trace ID set".into(),
+            ));
+        }
+        Ok(())
+    };
+    // Reserve the conservative growth allowance before allocating, then
+    // verify the table's actual capacity in case it granted more slots.
+    check_bytes(count.saturating_mul(4))?;
+    let previous = ids.capacity();
+    if count > previous {
+        ids.try_reserve(1).map_err(|_| {
+            TelemetryError::InvalidQuery("exact log trace ID allocation refused".into())
+        })?;
+        check_bytes(previous.saturating_add(ids.capacity()))?;
+    }
+    ids.insert(id);
+    Ok(())
+}
 
 impl LogStripe {
     /// Performs one exact Boolean lookup over normalized log records.
@@ -352,62 +388,14 @@ impl LogStripe {
         })
     }
 
-    pub(crate) fn query_partitions_checked_trace_id_intersection(
-        &self,
-        outer_queries: &[LogQuery],
-        inner_queries: &[LogQuery],
-    ) -> TelemetryResult<Vec<TraceId>> {
-        if let Some(work) = self.native_query_work {
-            let mut outer = self.bounded_trace_id_set(outer_queries, work)?;
-            let mut matches = trace_id_output(outer.len())?;
-            self.visit_bounded_trace_ids(inner_queries, work, &mut |trace_id| {
-                if outer.remove(&trace_id) {
-                    matches.push(trace_id);
-                }
-                Ok(())
-            })?;
-            return Ok(matches);
-        }
-        let outer = self
-            .query_partitions_checked_trace_ids(outer_queries)?
-            .into_iter()
-            .collect::<HashSet<_>>();
-        let inner = self
-            .query_partitions_checked_trace_ids(inner_queries)?
-            .into_iter()
-            .collect::<HashSet<_>>();
-        Ok(outer
-            .into_iter()
-            .filter(|trace_id| inner.contains(trace_id))
-            .collect())
-    }
-
     fn bounded_trace_id_set(
         &self,
         queries: &[LogQuery],
         work: NativeQueryWorkLimits,
     ) -> TelemetryResult<HashSet<TraceId>> {
         let mut ids = HashSet::new();
-        self.visit_bounded_trace_ids(queries, work, &mut |trace_id| {
-            if ids.contains(&trace_id) {
-                return Ok(());
-            }
-            let count = ids.len().saturating_add(1);
-            work.winners(count)?;
-            if count
-                .saturating_mul(TRACE_ID_WINNER_BYTES)
-                .saturating_add(64)
-                > work.max_winner_bytes
-            {
-                return Err(TelemetryError::InvalidQuery(
-                    "native query capacity exceeded for the exact log trace ID set".into(),
-                ));
-            }
-            ids.try_reserve(1).map_err(|_| {
-                TelemetryError::InvalidQuery("exact log trace ID allocation refused".into())
-            })?;
-            ids.insert(trace_id);
-            Ok(())
+        self.visit_bounded_trace_ids(queries, work, &mut |id| {
+            insert_bounded_trace_id(&mut ids, id, work)
         })?;
         Ok(ids)
     }

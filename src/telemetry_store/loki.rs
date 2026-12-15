@@ -832,71 +832,89 @@ impl LokiStore for DurableTelemetryStore {
             && request.scope_attributes.is_empty()
             && request.series_id.is_none()
             && request.name.is_none();
-        if !can_use_projected_ids {
+        if !can_use_projected_ids && request.trace_join_service.is_none() {
             return crate::loki_api::scan_distinct_trace_cardinality_by_rows(self, request, emit);
         }
 
-        let mut outer_request = request.clone();
-        let join_service = outer_request.trace_join_service.take();
-        outer_request.cardinality_only = false;
-        outer_request.distinct_trace_id = false;
-        outer_request.columns = vec![crate::AnalyticsColumn::TraceId];
-
-        let queries_for = |scan_request: &AnalyticsScanRequest| {
-            self.tenant_partitions(&scan_request.tenant)?
-                .into_iter()
-                .map(|partition| {
-                    let mut query = LogQuery::new(partition)
-                        .with_field(TENANT_FIELD, scan_request.tenant.as_ref());
-                    query.start_timestamp_unix_nanos =
-                        self.retained_query_start(scan_request.start_timestamp_unix_nanos);
-                    query.end_timestamp_unix_nanos = scan_request.end_timestamp_unix_nanos;
-                    Ok(apply_analytics_log_filters(query, scan_request))
-                })
-                .collect::<Result<Vec<_>, LokiApiError>>()
+        let partitions = self.tenant_partitions(&request.tenant)?;
+        let Some(&first) = partitions.first() else {
+            return emit(0);
         };
-
-        let outer_queries = queries_for(&outer_request)?;
-        if let Some(service) = join_service {
-            // The joined service is an independent log set in the same
-            // tenant and time range. It may be stored as a Loki label or as
-            // the native OTLP resource service name.
-            let mut inner_request = AnalyticsScanRequest::new(Arc::clone(&request.tenant));
-            inner_request.start_timestamp_unix_nanos = outer_request.start_timestamp_unix_nanos;
-            inner_request.end_timestamp_unix_nanos = outer_request.end_timestamp_unix_nanos;
-            inner_request.labels = vec![crate::MetadataField::new(
-                "service_name",
-                Arc::clone(&service),
-            )];
-            let loki_queries = queries_for(&inner_request)?;
-            inner_request.labels.clear();
-            inner_request.resource_attributes =
-                vec![crate::MetadataField::new("service.name", service)];
-            let otlp_queries = queries_for(&inner_request)?;
-            let mut trace_ids = self
-                .service
-                .query_partitions_trace_ids_intersection_unordered(&outer_queries, &loki_queries)
-                .map_err(|error| LokiApiError::internal(error.to_string()))?;
-            trace_ids.extend(
-                self.service
-                    .query_partitions_trace_ids_intersection_unordered(
-                        &outer_queries,
-                        &otlp_queries,
-                    )
-                    .map_err(|error| LokiApiError::internal(error.to_string()))?,
-            );
-            emit(
-                u64::try_from(trace_ids.into_iter().collect::<HashSet<_>>().len())
-                    .unwrap_or(u64::MAX),
+        let mut scope = LogQuery::new(first).with_field(TENANT_FIELD, request.tenant.as_ref());
+        scope.start_timestamp_unix_nanos =
+            self.retained_query_start(request.start_timestamp_unix_nanos);
+        scope.end_timestamp_unix_nanos = request.end_timestamp_unix_nanos;
+        let outer = apply_analytics_log_filters(scope.clone(), request);
+        if let Some(service) = &request.trace_join_service {
+            // The service is independent of all outer filters. Freeze the
+            // partition set, retention cutoff and log frontiers only once.
+            let inner = scope.with_predicate(LogPredicate::or(vec![
+                LogPredicate::field_equals("resource.loki.label.service_name", Arc::clone(service)),
+                LogPredicate::field_equals("resource.service.name", Arc::clone(service)),
+            ]));
+            self.service
+                .admit_log_snapshots(partitions.len())
+                .map_err(|e| LokiApiError::too_many_requests(e.to_string()))?;
+            let scans = partitions
+                .into_iter()
+                .map(|partition| self.service.log_scan(partition))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| LokiApiError::internal(e.to_string()))?;
+            // Check any row-level residual before admitting the ID. A delete
+            // on a service row must also prevent it consuming a pending ID.
+            let invalid_row = |error: LokiApiError| {
+                crate::TelemetryError::InvalidNativePayload(error.to_string())
+            };
+            let count = crate::stripe::LogScan::count_trace_id_intersection(
+                scans,
+                outer,
+                inner,
+                |matched| {
+                    if can_use_projected_ids {
+                        return Ok(true);
+                    }
+                    let row = if delete_filter.is_empty() {
+                        analytics_row_from_match(&request.tenant, matched).map_err(invalid_row)?
+                    } else {
+                        let (row, entry) = analytics_row_and_entry(&request.tenant, matched)
+                            .map_err(invalid_row)?;
+                        if delete_filter.matches(&entry) {
+                            return Ok(false);
+                        }
+                        row
+                    };
+                    Ok(crate::analytics::row_matches(&row, request))
+                },
+                |matched| {
+                    if !crate::analytics::matches_trace_service(&matched.record, service) {
+                        return Ok(false);
+                    }
+                    Ok(delete_filter.is_empty()
+                        || !delete_filter
+                            .matches(&log_match_to_entry(matched).map_err(invalid_row)?))
+                },
             )
-        } else {
-            let trace_ids = self
-                .service
-                .query_partitions_trace_ids_unordered(&outer_queries)
-                .map_err(|error| LokiApiError::internal(error.to_string()))?;
-            let distinct = trace_ids.into_iter().collect::<HashSet<_>>();
-            emit(u64::try_from(distinct.len()).unwrap_or(u64::MAX))
+            .map_err(|e| match e {
+                crate::TelemetryError::InvalidQuery(_) => {
+                    LokiApiError::too_many_requests(e.to_string())
+                }
+                _ => LokiApiError::internal(e.to_string()),
+            })?;
+            return emit(count);
         }
+        let queries = partitions
+            .into_iter()
+            .map(|topic_partition| LogQuery {
+                topic_partition,
+                ..outer.clone()
+            })
+            .collect::<Vec<_>>();
+        let trace_ids = self
+            .service
+            .query_partitions_trace_ids_unordered(&queries)
+            .map_err(|error| LokiApiError::internal(error.to_string()))?;
+        let distinct = trace_ids.into_iter().collect::<HashSet<_>>();
+        emit(u64::try_from(distinct.len()).unwrap_or(u64::MAX))
     }
 
     fn scan_analytics_cardinality(

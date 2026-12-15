@@ -153,8 +153,7 @@ impl OwnerCommand {
             SinkCommand::QueryMessagesTopK { response, .. } => {
                 let _ = response.send((shard_id, expired()));
             }
-            SinkCommand::QueryTraceIds { response, .. }
-            | SinkCommand::QueryTraceIdIntersection { response, .. } => {
+            SinkCommand::QueryTraceIds { response, .. } => {
                 let _ = response.send((shard_id, expired()));
             }
             SinkCommand::CountQueries { response, .. }
@@ -696,16 +695,6 @@ pub(super) fn run_sink_worker(
             }
             SinkCommand::QueryTraceIds { queries, response } => {
                 let result = stripe.logs.query_partitions_checked_trace_ids(&queries);
-                let _ = response.send((stripe.stream_shard_id, result));
-            }
-            SinkCommand::QueryTraceIdIntersection {
-                outer_queries,
-                inner_queries,
-                response,
-            } => {
-                let result = stripe
-                    .logs
-                    .query_partitions_checked_trace_id_intersection(&outer_queries, &inner_queries);
                 let _ = response.send((stripe.stream_shard_id, result));
             }
             SinkCommand::CountQueries { queries, response } => {
