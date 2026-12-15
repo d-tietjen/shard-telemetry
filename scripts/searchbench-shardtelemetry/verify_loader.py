@@ -121,10 +121,13 @@ def resources(witness, receipt):
         logger = natural(plan.get("logger_bytes"))
         projection = natural(plan.get("projection_bytes"))
         reserve = natural(plan.get("headroom_bytes"))
+        observer = natural(plan.get("observation_bytes", 0))
+        if observer != (512 << 10 if "wire_capture" in receipt else 0):
+            raise ValueError("unexpected or missing sender observation reservation")
         producer = receipt["template_input"] or {}
         fixed = producer.get("producer_pool_bytes", 0) + producer.get("registry_handle_bytes", 0)
         if (not input_bytes or not projection or logger <= fixed
-                or input_bytes + max(logger, projection) + reserve != plan["loader_bytes"]):
+                or input_bytes + max(logger, projection) + reserve + observer != plan["loader_bytes"]):
             raise ValueError("inconsistent loader reservation components")
     result["engine_bytes"] = engine
     return result
@@ -241,6 +244,47 @@ def payload_wire(attempts, receipt, pin, batches):
     return result
 
 
+def sender_capture(costs, receipt, payload):
+    """Match the exact producer fragment and account for every setup and control."""
+    capture = receipt.get("wire_capture")
+    if receipt.get("wire_capture_error") is not None:
+        raise ValueError("failed sender observation")
+    if capture is None:
+        if "wire_capture" in costs:
+            raise ValueError("unexpected sender fragment")
+        return None
+    arm = receipt["arm"]
+    clients = {"native": "native+hyper-http1", "logger-otlp": "hyper-http1"}
+    if (arm not in clients or not isinstance(capture, dict) or capture.get("client") != clients[arm]
+            or "template_input" not in receipt):
+        raise ValueError("unexpected sender client")
+    count = natural(capture.get("records"))
+    digest = hex_digest(capture.get("sha256"))
+    recorded = costs.get("wire_capture")
+    if (not isinstance(recorded, dict) or natural(recorded.get("records")) != count
+            or recorded.get("sha256") != digest):
+        raise ValueError("sender fragment differs from the loader receipt")
+    controls = {"wire/flush/control/HTTP": 1}
+    if arm == "native":
+        retries = payload["retries"]
+        controls["wire/startup/authentication/NATIVE"] = 1
+        controls["wire/startup/describe/NATIVE"] = 1
+        controls["wire/ingest/negotiation/NATIVE"] = receipt["submitted_batches"] + retries
+        if retries:
+            controls["wire/ingest/authentication/NATIVE"] = retries
+    attempts = costs["physical_attempts"]
+    expected = {f"wire/ingest/payload/{PROTOCOL[arm]}", *controls}
+    if (count != payload["attempts"] + sum(controls.values())
+            or {k for k in attempts if k.startswith("wire/") and k.split("/")[1] in INGESTION_PHASES} != expected):
+        raise ValueError("unexpected or missing sender controls")
+    for key, required in controls.items():
+        series = attempts[key]
+        if (natural(series.get("attempts")) != required or natural(series.get("wire_exchanges")) != required
+                or natural(series.get("retries")) or natural(series.get("failures"))):
+            raise ValueError("incomplete sender setup or flush")
+    return {"client": clients[arm], "records": count, "sha256": digest}
+
+
 def physical(costs, receipt, pin):
     """An error body, catalog refresh or unrelated query is not a payload transfer."""
     attempts = costs["physical_attempts"]
@@ -314,6 +358,9 @@ def check(pin, receipt, cold, costs, witness):
                                   or not natural(probe["interval_ms"])):
             raise ValueError("no successful concurrent read during ingestion or read failures observed")
     wire = physical(costs, receipt, pin)
+    capture = sender_capture(costs, receipt, wire)
+    if capture:
+        policy["sender_client"] = capture["client"]
     ack_ns = natural(receipt["through_last_ack_ns"])
     settled_ns = natural(receipt["through_flush_ns"])
     p50, p99 = (natural(receipt["ack"][f"p{p}_upper_ns"]) for p in (50, 99))
@@ -330,7 +377,8 @@ def check(pin, receipt, cold, costs, witness):
         "policy": policy, "read_interval_ms": None if probe is None else probe["interval_ms"],
         "delivery": {"through_last_ack_ns": ack_ns, "through_flush_ns": settled_ns,
                      "p50_upper_ns": p50, "p99_upper_ns": p99, "submitted_batches": receipt["submitted_batches"],
-                     **({"payload_wire": wire} if wire is not None else {})},
+                     **({"payload_wire": wire} if wire is not None else {}),
+                     **({"wire_capture": capture} if capture else {})},
         "typed_readback": True, "ready_for_query_checks": True,
         **({"template_input": templates} if templates is not None else {}),
         **({"request_limits": limits} if limits else {}),

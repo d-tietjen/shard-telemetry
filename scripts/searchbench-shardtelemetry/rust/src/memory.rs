@@ -10,6 +10,9 @@ use crate::input::{MAX_PAIRS, MAX_STREAM_BATCH, MIB, Pin, Row};
 use crate::mapping::TEMPLATE_COUNT;
 
 pub const SENDER_BYTES: usize = 32 * MIB;
+// Reserve the same allowance on every arm for the observer's bounded file
+// buffer, record scratch, HTTP/1 connection and limited response buffer.
+pub const OBSERVATION_BYTES: u64 = 512 << 10;
 
 pub fn producer_limits(pin: &Pin, declared: bool) -> Limits {
     Limits {
@@ -29,6 +32,7 @@ pub struct Plan {
     logger_bytes: u64,
     projection_bytes: u64,
     headroom_bytes: u64,
+    observation_bytes: u64,
 }
 
 impl Plan {
@@ -66,7 +70,8 @@ impl Plan {
             + (MAX_PAIRS + 12 * pin.batch_rows) * size_of::<MetadataField>())
             as u64;
         let loader_bytes = headroom_bytes
-            .checked_add(input_bytes)
+            .checked_add(OBSERVATION_BYTES)
+            .and_then(|bytes| bytes.checked_add(input_bytes))
             .and_then(|bytes| bytes.checked_add(logger_bytes.max(projection_bytes)))
             .ok_or("loader reservation overflow")?;
         let engine_bytes = ram
@@ -80,6 +85,7 @@ impl Plan {
             logger_bytes,
             projection_bytes,
             headroom_bytes,
+            observation_bytes: OBSERVATION_BYTES,
         })
     }
 }
@@ -121,7 +127,7 @@ mod tests {
             );
         }
         for path in [plan.logger_bytes, plan.projection_bytes] {
-            assert!(plan.loader_bytes >= plan.input_bytes + path + headroom);
+            assert!(plan.loader_bytes >= plan.input_bytes + path + headroom + OBSERVATION_BYTES);
         }
         assert!(Plan::split(&pin, host, request - 1, headroom).is_err());
         assert!(Plan::split(&pin, plan.loader_bytes, request, headroom).is_err());

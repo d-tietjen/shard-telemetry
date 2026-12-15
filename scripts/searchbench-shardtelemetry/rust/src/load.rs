@@ -126,7 +126,12 @@ fn batch_id(pin: &Pin, first: u64) -> u128 {
 }
 
 impl Destination {
-    fn open(cfg: &Config, arm: Arm, pin: &Pin, declared: bool) -> Result<Self> {
+    fn open(cfg: &Config, options: &crate::Load, pin: &Pin) -> Result<Self> {
+        let arm = options.arm;
+        let declared = options.declared_templates;
+        if options.wire_observations.is_some() && !arm.remote() {
+            return Err("--wire-observations requires a native or logger-otlp sender".into());
+        }
         if declared && !matches!(arm, Arm::Declared | Arm::Native) {
             return Err("--declared-templates requires --arm declared or native".into());
         }
@@ -158,7 +163,10 @@ impl Destination {
             }
             db.mark_ready()?;
         }
-        let wire = arm.remote().then(|| Wire::new(cfg, arm)).transpose()?;
+        let wire = arm
+            .remote()
+            .then(|| Wire::new(cfg, arm, options.wire_observations.as_deref()))
+            .transpose()?;
         let staging = (arm == Arm::Native)
             .then(|| Sink::new(limits))
             .transpose()?;
@@ -335,6 +343,9 @@ fn deliver<R: BufRead>(
             target.submit(cfg, group, id, stats)?;
             stats.through_last_ack_ns = clock.elapsed_ns();
             stats.transfer.attempted_id = None;
+            if let Some(wire) = &target.wire {
+                wire.check_observer()?;
+            }
             first += group.len() as u64;
         }
         stats.completed_source_batches += 1;
@@ -350,7 +361,7 @@ pub fn run(options: &crate::Load, cfg: &Config, pin: &Pin) -> Result<()> {
     let process = Clock::start();
     let mut target = stats
         .startup
-        .measure(|| Destination::open(cfg, options.arm, pin, options.declared_templates))?;
+        .measure(|| Destination::open(cfg, options, pin))?;
     stats.transfer.otlp_body_limit_bytes =
         (options.arm == Arm::LoggerOtlp).then_some(cfg.max_request_bytes);
     stats.transfer.native_frame_limit_bytes = target
@@ -386,10 +397,17 @@ pub fn run(options: &crate::Load, cfg: &Config, pin: &Pin) -> Result<()> {
         stats.settlement_error = Some(e.to_string());
     }
     stats.through_flush_ns = clock.elapsed_ns();
+    let (capture, capture_error) =
+        match target.wire.as_ref().map_or(Ok(None), Wire::finish_observer) {
+            Ok(capture) => (capture, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
     let process_result = process.report();
     stats.storage = target.health()?;
     let rows = stats.acknowledged.load(Ordering::Acquire);
-    let completed = stats.submission_error.is_none() && stats.settlement_error.is_none();
+    let completed = stats.submission_error.is_none()
+        && stats.settlement_error.is_none()
+        && capture_error.is_none();
     let exact =
         completed && stats.mapping.changed_rows == 0 && stats.transfer.negotiated_envelopes == 0;
     println!(
@@ -399,6 +417,7 @@ pub fn run(options: &crate::Load, cfg: &Config, pin: &Pin) -> Result<()> {
             "ordered_digest":src.digest(),"arrow_bytes":src.arrow_bytes,"stream_bytes":src.streamed_bytes,
             "input_rows":src.rows,"acknowledged_rows":rows,"completed_source_batches":stats.completed_source_batches,
             "submitted_batches":stats.submitted_batches,"mapping":stats.mapping,"transfers":stats.transfer,
+            "wire_capture":capture,"wire_capture_error":capture_error,
             "template_input":target.templates.receipt(&stats.coverage),
             "memory":target.memory,
             "ack_boundary": if options.arm == Arm::LoggerOtlp { "otlp_acceptance" } else { "durable_indexed" },

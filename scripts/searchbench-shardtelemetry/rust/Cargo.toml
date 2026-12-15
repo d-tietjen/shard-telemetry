@@ -11,19 +11,25 @@ publish = false
 [workspace]
 
 [dependencies]
-shard-telemetry = { path = "../../..", features = ["eden-logger", "fast-telemetry"] }
+shard-telemetry = { path = "../../..", features = ["eden-logger", "fast-telemetry", "native-client-observations"] }
 eden_logger = { git = "https://github.com/eden-dev-inc/eden-logger.git", rev = "3a125a70b3474d45690d21a2a36de5c94d15944b", version = "=0.2.0", default-features = false, features = ["declared", "log-trace", "log-debug", "log-info", "log-warn", "log-error", "log-internal"] }
 eden_logger_export = { git = "https://github.com/eden-dev-inc/eden-logger.git", rev = "3a125a70b3474d45690d21a2a36de5c94d15944b", version = "=0.1.0" }
 fast-telemetry = { version = "=0.9.0", default-features = false, features = ["runtime", "otlp-logs"] }
 blake3 = "1"
+bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4.5", features = ["derive"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 prost = "0.13"
 reqwest = { version = "0.13", default-features = false }
 rustix = { version = "1.1", features = ["time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1.48", features = ["rt", "time", "net"] }
+sha2 = "0.11"
+tokio = { version = "1.48", features = ["rt", "time", "net", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
 
 [lints.rust]
 unsafe_code = "deny"

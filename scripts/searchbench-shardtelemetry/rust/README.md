@@ -9,10 +9,11 @@ version or dependency requirements. Keep the exporter out of the engine.
 
 ## Offline correctness
 
-These checks use literal rows and synthetic receipts. They require Rust
-1.93 and Python 3.10 or newer. After Cargo has cached the locked dependencies,
-add `--offline` to its test and lint commands. No listener, corpus, bucket or
-credentials are needed.
+These checks use literal rows and synthetic receipts. Two tests open
+ephemeral loopback listeners to count native and HTTP bytes independently.
+They require Rust 1.93 and Python 3.10 or newer. After Cargo has cached the
+locked dependencies, add `--offline` to its test and lint commands. They
+need no external service, corpus, bucket or credentials.
 
 ~~~bash
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
@@ -95,6 +96,10 @@ decoded rows, then the larger of the two conversion allowances.
 * `projection_bytes` allows for owned event and metadata projections and
   a serialized request on the direct and OTLP paths.
 
+The plan adds `observation_bytes` of 512 KiB on every arm, including the
+controls. This covers the sender's 64 KiB file buffer, record scratch,
+HTTP/1 connection buffers and bounded response under the same host cap.
+
 `ST_LOAD_HEADROOM_BYTES` adds 128 MiB by default for process overhead,
 Python materialization, codec scratch and other untracked allocations.
 Set it from measured peaks for the intended deployment. This split is a
@@ -173,6 +178,22 @@ taskset -c "$ST_CPU_SET" "$ST_PYTHON" stream.py emit "$corpus" pin.json |
   taskset -c "$ST_CPU_SET" "$loader" --cores "$PHYSICAL_CORES" --profile writer \
   load --arm "$arm" --manifest pin.json > receipt.json
 ~~~
+
+For an observed `native` or `logger-otlp` run, add
+`--wire-observations sender.jsonl` to the load command. Choose a fresh
+file outside the data directory. The loader uses the public native client
+with a frame observer and a dedicated Hyper HTTP/1 client for observed
+HTTP exchanges. The mapped arm still sends the same mapper output with
+one request in flight, validates the OTLP response and flushes separately.
+Without capture, the Rust loader keeps its reqwest client. The original
+OTLP hook stays separate. Label observed runs by `wire_capture.client`
+and include the file and [independent evidence](../verification.md#join-a-sender-fragment)
+in the run record.
+
+Recording is synchronous. Setup, ACK and settlement include observation
+work in each stage. The process counters also include a final file flush
+after settlement. Record the file's disk usage separately. A capture
+failure invalidates the run and never triggers a resubmission.
 
 The two logger destinations use `push_raw` for the original text control.
 Each preserves the input string attributes, resource, scope, both clocks,

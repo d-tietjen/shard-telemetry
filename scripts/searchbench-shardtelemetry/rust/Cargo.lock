@@ -2911,18 +2911,24 @@ name = "shard-telemetry-loader"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bytes",
  "chrono",
  "clap",
  "eden_logger",
  "eden_logger_export",
  "fast-telemetry",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "prost 0.13.5",
  "reqwest",
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "shard-telemetry",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]

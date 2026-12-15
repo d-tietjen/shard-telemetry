@@ -64,6 +64,9 @@ struct Load {
     /// Permit transformed fields for an explicitly unscored comparison.
     #[arg(long)]
     allow_mapped: bool,
+    /// Stream redacted sender frame lengths to a new file on a remote Rust arm.
+    #[arg(long)]
+    wire_observations: Option<PathBuf>,
     /// Issue a one-row, 64 KiB read on an independent worker during delivery.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..=60_000))]
     read_interval_ms: Option<u64>,

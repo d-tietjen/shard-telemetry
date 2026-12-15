@@ -1,7 +1,9 @@
 """Fold bounded, redacted provider observations without opening a bucket."""
 import argparse
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from decimal import Decimal
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,6 +23,12 @@ S3_OPERATIONS = {
     "GET", "HEAD", "PUT", "POST", "COPY", "LIST", "DELETE",
     "MULTIPART_START", "MULTIPART_PART", "MULTIPART_COMPLETE", "MULTIPART_ABORT",
 }
+SENDER_OPERATIONS = {
+    ("startup", "authentication", "NATIVE"), ("startup", "describe", "NATIVE"),
+    ("ingest", "authentication", "NATIVE"), ("ingest", "negotiation", "NATIVE"),
+    ("ingest", "payload", "NATIVE"), ("ingest", "payload", "OTLP"),
+    ("flush", "control", "HTTP"),
+}
 
 
 def unique_fields(pairs):
@@ -38,10 +46,12 @@ def read_json(path, limit=MIB):
     return json.loads(data, object_pairs_hook=unique_fields)
 
 
-def records(source):
+def records(source, digest=None):
     while raw := source.readline(65537):
         if len(raw) > 65536 or not raw.endswith(b"\n"):
             raise ValueError("oversize or incomplete observation")
+        if digest is not None:
+            digest.update(raw)
         yield json.loads(raw, object_pairs_hook=unique_fields)
 
 
@@ -122,7 +132,40 @@ def otlp_payload(series, row, sent, received):
     series["otlp_peak_body_bytes"] = max(series["otlp_peak_body_bytes"], body)
 
 
-def fold(source, rates, rows):
+class Sender:
+    """Join independent billing and useful-byte evidence to one ordered capture."""
+
+    def __init__(self, fragment):
+        self.digest = hashlib.sha256()
+        self.rows = records(fragment, self.digest)
+        self.count = 0
+
+    def merge(self, witness):
+        self.count += 1
+        row = next(self.rows, None)
+        if (set(witness) != {"kind", "sender_index", "billable_request", "billable_transfer_bytes", "useful_bytes"}
+                or natural(witness["sender_index"]) != self.count or not isinstance(row, dict)
+                or row.get("kind") != "wire" or natural(row.get("sender_index")) != self.count):
+            raise ValueError("missing or mismatched sender observation")
+        fields = {"kind", "sender_index", "operation", "phase", "component", "sent_bytes",
+                  "received_bytes", "failed", "retry"}
+        op = row.get("operation")
+        if op in {"HTTP", "OTLP"} and not flag(row.get("failed")):
+            fields.update(("request_body_bytes", "response_body_bytes"))
+        if set(row) != fields or (row["phase"], row["component"], op) not in SENDER_OPERATIONS:
+            raise ValueError("invalid sender fields or operation")
+        if op == "HTTP" and not row["failed"] and (
+                natural(row["request_body_bytes"]) or natural(row["response_body_bytes"])):
+            raise ValueError("unexpected flush body")
+        return {**witness, **row}
+
+    def finish(self):
+        if not self.count or next(self.rows, None) is not None:
+            raise ValueError("incomplete independent sender evidence")
+        return {"records": self.count, "sha256": self.digest.hexdigest()}
+
+
+def fold(source, rates, rows, fragment=None):
     """Physical attempts include all retries. An object inventory is a separate snapshot."""
     if not natural(rows):
         raise ValueError("missing denominator")
@@ -141,9 +184,17 @@ def fold(source, rates, rows):
     end = None
     count = 0
     failed_frame = None
+    sender = Sender(fragment) if fragment is not None else None
     for row in records(source):
         if end is not None:
             raise ValueError("data after observation trailer")
+        if row["kind"] == "sender":
+            if sender is None:
+                raise ValueError("missing sender fragment")
+            row = sender.merge(row)
+        elif "sender_index" in row or (
+                sender and row["kind"] == "wire" and row["phase"] in INGESTION_PHASES):
+            raise ValueError("duplicate or unbound sender observation")
         kind = row["kind"]
         if kind == "end":
             end = row
@@ -158,7 +209,8 @@ def fold(source, rates, rows):
             continue
         phase = row["phase"]
         op = row["operation"]
-        valid = (kind == "wire" and op in {"NATIVE", "OTLP"}) or (kind == "s3" and op in S3_OPERATIONS)
+        wire = op in {"NATIVE", "OTLP"} or (phase, component, op) == ("flush", "control", "HTTP")
+        valid = (kind == "wire" and wire) or (kind == "s3" and op in S3_OPERATIONS)
         if phase not in PHASES or not valid:
             raise ValueError("unsupported physical operation or phase")
         bucket = f"{kind}/{phase}/{component}/{op}"
@@ -224,6 +276,7 @@ def fold(source, rates, rows):
         "run": end["run"], "source_id": end["source_id"], "rows": rows,
         "scope_sha256": end["scope_sha256"], "arm": end["arm"], "receipt_sha256": end["receipt_sha256"],
         "cold_verification_gets": cold["useful_gets"], "rates": rates,
+        **({"wire_capture": sender.finish()} if sender else {}),
         "inventory": dict(components), "physical_attempts": dict(attempts),
         "transfer_counts_by_byte_upper_bound": dict(histograms),
         "by_phase": {phase: totals([phase]) for phase in sorted(phases)},
@@ -242,10 +295,12 @@ def main():
     parser.add_argument("observations", type=Path)
     parser.add_argument("rates", type=Path)
     parser.add_argument("--local-data", type=Path)
+    parser.add_argument("--wire-fragment", type=Path)
     args = parser.parse_args()
     pin = read_json(args.manifest)
-    with args.observations.open("rb") as source:
-        report = fold(source, read_json(args.rates), pin["reference"]["rows"])
+    wire = args.wire_fragment.open("rb") if args.wire_fragment else nullcontext()
+    with args.observations.open("rb") as source, wire as fragment:
+        report = fold(source, read_json(args.rates), pin["reference"]["rows"], fragment)
     if report["source_id"] != pin["source_id"]:
         raise ValueError("observations are for a different source")
     if args.local_data is not None:

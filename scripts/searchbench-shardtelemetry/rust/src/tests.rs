@@ -8,7 +8,7 @@ use shard_telemetry::{OtlpLogDecoder, TelemetryValue};
 
 const ROW: &str = r#"[1234567891,1234,"0123456789abcdef0123456789abcdef","0102030405060708",0,9,"INFO","hello α","api","resource/1","scope/2","app","v1",[["service.name","api"],["zone","west"]],[["tag","scope"]],[["eden.audience","INTERNAL"],["key","value"]]]"#;
 
-fn row() -> Row {
+pub(super) fn row() -> Row {
     serde_json::from_str(ROW).expect("literal input")
 }
 

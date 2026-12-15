@@ -39,6 +39,7 @@ default = []
 dial9 = ["dep:dial9"]
 eden-logger = ["dep:eden_logger"]
 fast-telemetry = ["dep:fast-telemetry"]
+native-client-observations = []
 
 [dependencies]
 arrow-array = "60.0"

@@ -9,6 +9,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, MutexGuard};
 
+#[cfg(feature = "native-client-observations")]
+mod observation;
+#[cfg(feature = "native-client-observations")]
+pub use observation::{NativeExchange, NativeExchangeKind, NativeExchangeObserver};
+
 #[cfg(feature = "eden-logger")]
 mod transfer;
 #[cfg(feature = "eden-logger")]
@@ -186,6 +191,8 @@ impl From<NativeProtocolError> for NativeClientError {
 /// consuming a stale frame.
 #[derive(Debug)]
 pub struct ShardTelemetryClient {
+    #[cfg(feature = "native-client-observations")]
+    observer: Option<Arc<dyn NativeExchangeObserver>>,
     config: NativeClientConfig,
     connections: Box<[Mutex<Option<TcpStream>>]>,
     request_id_prefix: u64,
@@ -238,6 +245,8 @@ impl ShardTelemetryClient {
             .map(|_| Mutex::new(None))
             .collect();
         Ok(Self {
+            #[cfg(feature = "native-client-observations")]
+            observer: None,
             request_id_prefix: request_id_prefix(&config),
             config,
             connections,
@@ -458,8 +467,13 @@ impl ShardTelemetryClient {
         if connection.connection.is_none() {
             *connection.connection = Some(self.open_connection().await?);
         }
+        let stream = connection.stream_mut();
+        #[cfg(feature = "native-client-observations")]
+        let mut attempt = self.observe(stream, NativeExchangeKind::Request);
+        #[cfg(feature = "native-client-observations")]
+        let stream = &mut attempt;
         let exchange = exchange(
-            connection.stream_mut(),
+            stream,
             request,
             if opcode == NativeOpcode::ProviderStatus {
                 self.config
@@ -469,7 +483,10 @@ impl ShardTelemetryClient {
                 self.config.max_frame_bytes
             },
         );
-        match tokio::time::timeout(self.config.request_timeout, exchange).await {
+        let result = tokio::time::timeout(self.config.request_timeout, exchange).await;
+        #[cfg(feature = "native-client-observations")]
+        attempt.finish(matches!(result, Ok(Ok(_))));
+        match result {
             Ok(Ok(response)) => {
                 connection.preserve();
                 Ok(response)
@@ -504,9 +521,15 @@ impl ShardTelemetryClient {
                 self.next_request_id(),
                 token.as_bytes().to_vec(),
             )?;
+            #[cfg(feature = "native-client-observations")]
+            let mut attempt = self.observe(&mut stream, NativeExchangeKind::Authentication);
+            #[cfg(feature = "native-client-observations")]
+            let stream = &mut attempt;
+            #[cfg(not(feature = "native-client-observations"))]
+            let stream = &mut stream;
             let response = tokio::time::timeout(
                 self.config.request_timeout,
-                exchange(&mut stream, request, limit),
+                exchange(stream, request, limit),
             )
             .await
             .map_err(|_| NativeClientError::new("native authentication deadline exceeded"))??;
@@ -515,6 +538,8 @@ impl ShardTelemetryClient {
                     "native authentication returned an unexpected payload",
                 ));
             }
+            #[cfg(feature = "native-client-observations")]
+            attempt.finish(true);
         }
         Ok(stream)
     }
@@ -546,7 +571,7 @@ fn request_id_prefix(config: &NativeClientConfig) -> u64 {
 }
 
 async fn exchange(
-    stream: &mut TcpStream,
+    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
     request: NativeFrame,
     max_frame_bytes: usize,
 ) -> Result<Vec<u8>, NativeClientError> {
@@ -554,7 +579,7 @@ async fn exchange(
 }
 
 async fn exchange_frame(
-    stream: &mut TcpStream,
+    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
     request: &NativeFrame,
     max_frame_bytes: usize,
 ) -> Result<Vec<u8>, NativeClientError> {

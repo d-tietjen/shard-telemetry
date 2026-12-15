@@ -30,6 +30,20 @@ still advertise append-only service. This check does not create indexed-replay
 ownership or a complete query replica; the product gate must validate those
 actual dependencies.
 
+### Count client exchanges
+
+Enable the optional `native-client-observations` feature and attach a
+`NativeExchangeObserver` with `ShardTelemetryClient::with_exchange_observer`.
+Each attempted frame emits its operation class, retry flag for log slices,
+socket bytes written and read, and failure status. Counts include partial
+frames and cancellations. They exclude connection setup before any frame
+and TCP overhead. No IDs, tokens or payloads reach the observer. An OK frame
+still requires its normal typed acknowledgement checks.
+
+Callbacks run synchronously while the client holds the connection. Keep
+them bounded and independent of the client. The default build excludes
+the listener and byte counters.
+
 ## Signal-aware append
 
 The ordinary `STB1` payload carries exactly one partition for retryable append, or 1–256 for untracked append. Its header contains the partition count and reserved zero bytes. Each partition stores the following fields.

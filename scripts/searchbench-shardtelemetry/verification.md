@@ -178,6 +178,49 @@ admission reconciles them with a successful receipt. For remote senders,
 counts and sizes. Rebuild older admissions from the original observations
 before comparison. Missing observations leave the comparison incomplete.
 
+### Join a sender fragment
+
+The optional [Rust capture](rust/README.md#run-one-isolated-arm) writes
+one redacted JSON line per attempted exchange to a new file, with mode
+`0600` on Unix. The file contains a one-based `sender_index`, `kind=wire`,
+operation, phase, component, actual sent and received bytes, failure and
+retry flags. Successful HTTP messages also include the two body lengths.
+The file contains no billing fields or completion trailer.
+
+For `native+hyper-http1`, the native client's first authentication and
+describe belong to `startup`. Each submission negotiates once. A retry
+adds a replacement authentication and negotiation during `ingest`.
+Native frame success still depends on subsequent receipt validation.
+For `hyper-http1`, the Rust mapper sends OTLP over HTTP/1 with keep-alive.
+Both observed arms use `wire/flush/control/HTTP` for the final empty POST.
+Counts include application framing and HTTP headers, exclude TCP overhead,
+and keep any bytes transferred before an error. Use separate evidence for
+concurrent readers, recovery and the unchanged legacy hook.
+
+Keep the fragment byte for byte. In `observations.jsonl`, include one
+`sender` row per attempt in the same order, in place of each corresponding
+wire row. Supply the measured useful and billable subsets independently.
+The following row illustrates the format with synthetic sizes.
+
+~~~json
+{"kind":"sender","sender_index":1,"useful_bytes":54,"billable_transfer_bytes":0,"billable_request":false}
+~~~
+
+Count each sender row once in the observation trailer. Keep all provider
+requests, prices and inventory evidence. Omit the completion trailer until
+the evidence is complete. The reducer joins one pair at a time and rejects
+missing, extra or reordered indexes and duplicate ingestion traffic.
+
+~~~bash
+"$ST_PYTHON" accounting.py pin.json observations.jsonl rates.json \
+  --wire-fragment sender.jsonl --local-data "$writer_data_path" > costs.json
+~~~
+
+Admission binds the exact SHA-256 and attempt count to `wire_capture` in
+the receipt, checks all controls and records `policy.sender_client`. A
+change in observed client precludes a protocol-only comparison. A fragment
+alone cannot establish billing, stored bytes or successful cold reads.
+
 ## Admit query results
 
 Bind each receipt to the independent launch evidence in a private
@@ -200,7 +243,8 @@ attestations. It cannot observe the remote processes or bucket itself.
 
 Check that `memory.engine_bytes` and `memory.loader_bytes` in the Rust
 receipt add up to `ram`. The loader reservation includes `input_bytes`,
-`headroom_bytes` and the larger of `logger_bytes` and `projection_bytes`.
+`headroom_bytes`, `observation_bytes` (512 KiB for capture-capable loaders)
+and the larger of `logger_bytes` and `projection_bytes`.
 The producer pool and template handles must fit within `logger_bytes`.
 Verify the actual engine cap independently for
 each launch. Runs without a recorded engine cap can only be compared with

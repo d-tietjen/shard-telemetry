@@ -1,5 +1,6 @@
 """Deterministic literal fixtures. No corpus, server, cloud, clock or listener."""
 from collections import Counter
+import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
@@ -37,7 +38,7 @@ def payload(protocol, **options):
     return dict(row, **options)
 
 
-def inventory(observations, minimum=0, arm="declared", rows=1_000_000):
+def inventory(observations, minimum=0, arm="declared", rows=1_000_000, fragment=None):
     rates = {
         "minimum_object_bytes": minimum, "bytes_per_unit": 1000,
         "per_1000": {"GET": "0.001", "PUT": "0.002", "HEAD": "0.001",
@@ -47,10 +48,10 @@ def inventory(observations, minimum=0, arm="declared", rows=1_000_000):
     return accounting.fold(lines(observations + [{
         "kind": "end", "run": "fixture", "source_id": "a" * 64, "complete": True,
         "records": len(observations), "scope_sha256": "b" * 64, "arm": arm, "receipt_sha256": "f" * 64,
-    }]), rates, rows)
+    }]), rates, rows, fragment)
 
 
-def artifacts(arm="declared", observations=None):
+def artifacts(arm="declared", observations=None, fragment=None):
     ref = {"rows": 1000, "multiset_digest": "a" * 128, "min_timestamp_ns": 1, "max_timestamp_ns": 1}
     pin = dict(version=1, reference=ref, ordered_digest="c" * 64, source_id="a" * 64, query_sha256="d" * 64,
                batch_rows=4096, arrow_bytes=16 << 20, max_request_bytes=16 << 20,
@@ -95,9 +96,36 @@ def artifacts(arm="declared", observations=None):
         if protocol:
             observations.append(payload(protocol))
     costs = inventory(observations + [{"kind": "object", "component": "payload", "bytes": 7}],
-                      arm=arm, rows=ref["rows"])
+                      arm=arm, rows=ref["rows"], fragment=fragment)
     costs["settled_local"] = {"log": {"allocated_bytes": 4096}}
     return pin, receipt, cold, costs, witness
+
+
+def sender(rows):
+    evidence, fragment = [], []
+    for index, row in enumerate(rows, 1):
+        item = dict(row, sender_index=index)
+        witness = {k: item.pop(k) for k in ("useful_bytes", "billable_request", "billable_transfer_bytes")}
+        evidence.append(dict(witness, kind="sender", sender_index=index))
+        fragment.append(item)
+    return evidence, fragment
+
+
+def observed(arm, rows, client):
+    evidence, fragment = sender(rows)
+    raw = lines(fragment)
+    args = artifacts(arm, [attempt(), upload(), *evidence, payload("NATIVE", phase="active_reads")], raw)
+    receipt = args[1]
+    receipt.update(wire_capture={"client": client, "records": len(rows),
+                                 "sha256": hashlib.sha256(raw.getvalue()).hexdigest()}, wire_capture_error=None)
+    if "memory" in receipt:
+        receipt["memory"]["headroom_bytes"] -= 512 << 10
+        receipt["memory"]["observation_bytes"] = 512 << 10
+    return args
+
+
+def flush():
+    return payload("HTTP", phase="flush", component="control", request_body_bytes=0, response_body_bytes=0)
 
 
 def ledger(report):
@@ -108,6 +136,86 @@ def ledger(report):
 
 
 class LoaderTest(unittest.TestCase):
+    def test_sender_fragments_need_independent_evidence_for_each_exact_attempt(self):
+        evidence, fragment = sender([payload("OTLP"), flush()])
+        first, last = evidence
+        for extra, raw in [
+            ([], fragment), (fragment, None), (evidence, None), (evidence, fragment[:1]),
+            ([first], fragment), ([last, first], fragment), ([first, first], fragment),
+            ([dict(first, sent_bytes=9), last], fragment),
+            ([first, last, payload("OTLP")], fragment),
+            (evidence, [dict(fragment[0], billable_transfer_bytes=1), fragment[1]]),
+            (evidence, [dict(fragment[0], sender_index=True), fragment[1]]),
+            (evidence, [dict(fragment[0], component="unknown"), fragment[1]]),
+            (evidence, [fragment[0], dict(fragment[1], request_body_bytes=1)]),
+            (evidence, [fragment[0], dict(fragment[1], phase="active_reads")]),
+        ]:
+            with self.subTest(extra=extra, raw=raw), self.assertRaises(ValueError):
+                artifacts("logger-otlp", [attempt(), upload(), *extra], lines(raw) if raw else None)
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            inventory(evidence, fragment=lines(fragment))
+        with self.assertRaisesRegex(ValueError, "publication"):
+            verify_loader.check(*artifacts("logger-otlp", evidence, lines(fragment)))
+
+    def test_observed_mapper_binds_exact_file_client_and_observer_memory(self):
+        rows = [payload("OTLP"), flush()]
+        args = observed("logger-otlp", rows, "hyper-http1")
+        _, receipt, _, costs, _ = args
+        result = verify_loader.check(*args)
+        self.assertEqual(result["delivery"]["wire_capture"], receipt["wire_capture"])
+        self.assertEqual(result["policy"]["sender_client"], "hyper-http1")
+        original = dict(verify_loader.check(*artifacts("logger-otlp")), run="other", scope_sha256="0" * 64)
+        self.assertIn("sender_client", verify_loader.compare(result, original, False)["policy_differences"])
+        with self.assertRaisesRegex(ValueError, "protocol-only"):
+            verify_loader.compare(result, original, True)
+        for item, key, value in [
+            (receipt["wire_capture"], "client", "reqwest"),
+            (receipt["wire_capture"], "records", 1), (receipt["wire_capture"], "sha256", "4" * 64),
+            (receipt, "wire_capture_error", "write failed"), (receipt, "wire_capture", None),
+            (costs, "wire_capture", None), (receipt["memory"], "observation_bytes", 0),
+        ]:
+            saved, item[key] = item[key], value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                verify_loader.check(*args)
+            item[key] = saved
+        with self.assertRaisesRegex(ValueError, "sender client"):
+            legacy = observed("legacy-otlp", rows, "hyper-http1")
+            legacy[1]["legacy_limits"] = "fixture"
+            verify_loader.check(*legacy)
+
+        for arm in ("logger-otlp", "native", "embedded", "declared"):
+            plain = artifacts(arm)
+            plain[1].update(wire_capture=None, wire_capture_error=None)
+            plan = plain[1]["memory"]
+            plan["observation_bytes"] = 512 << 10
+            plan["headroom_bytes"] -= plan["observation_bytes"]
+            self.assertNotIn("sender_client", verify_loader.check(*plain)["policy"])
+            plan["headroom_bytes"] += plan.pop("observation_bytes")
+            with self.assertRaisesRegex(ValueError, "reservation"):
+                verify_loader.check(*plain)
+
+    def test_capture_requires_native_setup_and_reconnect_for_retried_slice(self):
+        auth = payload("NATIVE", component="authentication", phase="startup")
+        describe = dict(auth, component="describe")
+        offer = payload("NATIVE", component="negotiation")
+        lost = payload("NATIVE", failed=True, received_bytes=7)
+        rows = [auth, describe, offer, lost, dict(auth, phase="ingest"), offer,
+                payload("NATIVE", retry=True), flush()]
+
+        def admit(events):
+            args = observed("native", events, "native+hyper-http1")
+            args[1]["transfers"]["native_retries"] = 1
+            return verify_loader.check(*args)
+
+        result = admit(rows)
+        self.assertEqual(result["delivery"]["wire_capture"]["records"], 8)
+        self.assertEqual(result["delivery"]["payload_wire"]["received"], 83)
+        for index in (0, 1, 2, 4, 5, 7):
+            for replacement in ([], [rows[index]] * 2, [dict(rows[index], failed=True)],
+                                [dict(rows[index], retry=True)], [dict(rows[index], sent_bytes=0)]):
+                with self.subTest(index=index, replacement=replacement), self.assertRaises(ValueError):
+                    admit([*rows[:index], *replacement, *rows[index + 1:]])
+
     def test_declared_body_checks_signed_bits_exact_slots_and_source_collisions(self):
         body = {"Array": [
             {"String": ""},

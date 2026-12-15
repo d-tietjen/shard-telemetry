@@ -170,12 +170,14 @@ impl ShardTelemetryClient {
             self.next_request_id(),
             compact::PROBE.to_vec(),
         )?;
+        let stream = lease.stream_mut();
+        #[cfg(feature = "native-client-observations")]
+        let mut attempt = self.observe(stream, NativeExchangeKind::LogNegotiation);
+        #[cfg(feature = "native-client-observations")]
+        let stream = &mut attempt;
         let response = timeout_at(
             deadline,
-            tokio::time::timeout(
-                self.config.request_timeout,
-                exchange(lease.stream_mut(), probe, limit),
-            ),
+            tokio::time::timeout(self.config.request_timeout, exchange(stream, probe, limit)),
         )
         .await
         .map_err(|_| expired())?
@@ -191,6 +193,8 @@ impl ShardTelemetryClient {
         }
         let partitions = NonZeroU16::new(caps.logical_partitions[0])
             .ok_or_else(|| NativeClientError::new("peer offered zero log partitions"))?;
+        #[cfg(feature = "native-client-observations")]
+        attempt.finish(true);
         Ok(Peer {
             partitions,
             indexed: caps.append_queryable,
@@ -400,7 +404,17 @@ impl ShardTelemetryClient {
             if Instant::now() >= deadline {
                 return Err(expired());
             }
-            let exchange = exchange_frame(lease.stream_mut(), frame, limit);
+            let stream = lease.stream_mut();
+            #[cfg(feature = "native-client-observations")]
+            let mut observed = self.observe(
+                stream,
+                NativeExchangeKind::LogSlice {
+                    retry: attempt != 0,
+                },
+            );
+            #[cfg(feature = "native-client-observations")]
+            let stream = &mut observed;
+            let exchange = exchange_frame(stream, frame, limit);
             let result = timeout_at(
                 deadline,
                 tokio::time::timeout(self.config.request_timeout, exchange),
@@ -408,6 +422,8 @@ impl ShardTelemetryClient {
             .await
             .map_err(|_| expired())?
             .unwrap_or_else(|_| Err(expired()));
+            #[cfg(feature = "native-client-observations")]
+            observed.finish(result.is_ok());
             match result {
                 Err(error) if attempt == 0 && error.status.is_none() => {
                     *lease.connection = None;
