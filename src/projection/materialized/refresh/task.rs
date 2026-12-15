@@ -16,7 +16,8 @@ pub(in crate::projection::materialized) struct Task {
 
 #[derive(Debug)]
 struct State {
-    due: u64,
+    upcoming: Upcoming,
+    manual: bool,
     requested: bool,
     running: bool,
     attempts: u64,
@@ -27,49 +28,54 @@ struct State {
 }
 
 impl Task {
-    pub(in crate::projection::materialized) fn new(
-        schedule: &RefreshSchedule,
-        progress: &Progress,
-    ) -> Result<Arc<Self>, LokiApiError> {
-        let [generation, last] = progress.next.as_slice() else {
-            return Err(api_error(corrupt()));
-        };
-        if *generation != progress.target.generation {
-            return Err(api_error(corrupt()));
-        }
-        let due = schedule.every.next(*last).map_err(api_error)?;
-        let result = progress
-            .errors
-            .get(&0)
-            .map_or(Ok(progress.target), |e| Err(e.clone()));
-        let requested = !schedule.empty && *generation == 0 && result.is_ok() || due <= now();
-        Ok(Arc::new(Self {
+    pub(super) fn new(
+        upcoming: Option<Upcoming>,
+        now: u64,
+        result: Result<ProjectionVersion, String>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
             state: Mutex::new(State {
-                requested,
-                due,
+                upcoming: upcoming.unwrap_or_default(),
+                manual: false,
+                requested: upcoming.is_some_and(|next| next.due <= now),
                 running: false,
                 attempts: 0,
                 selecting: false,
                 pending: None,
-                closed: None,
+                closed: upcoming.is_none().then_some(DEADLINE_ERROR),
                 result,
             }),
             completion: Condvar::new(),
             cancelled: AtomicBool::new(false),
-        }))
+        })
     }
 
-    pub(super) fn start(&self, at: u64, every: RefreshEvery) -> Result<Option<u64>, LokiApiError> {
+    pub(super) fn start(&self, at: u64) -> Result<Poll, LokiApiError> {
         let mut state = self.state.lock().map_err(poisoned)?;
-        if !state.requested && state.due > at {
-            return Ok(Some(state.due));
+        if state.running || state.closed.is_some() {
+            return Ok(Poll::Busy);
         }
-        state.due = every.next(at).map_err(api_error)?;
+        if !state.requested && state.upcoming.due > at {
+            return Ok(Poll::Due(state.upcoming.due));
+        }
+        let manual = state.manual && state.upcoming.slot != 0;
+        let attempt = Attempt {
+            at,
+            anchor: if manual {
+                at
+            } else {
+                at.max(state.upcoming.slot)
+            },
+            failures: state.upcoming.failures,
+            manual_slot: manual.then_some(state.upcoming.slot),
+            manual_due: state.upcoming.due,
+        };
         state.requested = false;
+        state.manual = false;
         state.running = true;
         state.selecting = state.pending.is_some();
         self.cancelled.store(false, Ordering::Release);
-        Ok(None)
+        Ok(Poll::Ready(attempt))
     }
 
     pub(super) fn pending(&self) -> Result<Option<crate::tier::RefreshReceipt>, LokiApiError> {
@@ -95,10 +101,13 @@ impl Task {
         &self,
         stop: &AtomicBool,
         receipt: crate::tier::RefreshReceipt,
+        partial: bool,
     ) -> TelemetryResult<()> {
         let mut state = self.state.lock().map_err(|_| corrupt())?;
         self.check(stop)?;
-        state.selecting = true;
+        // An in-flight prefix may commit, but cancellation can still
+        // prevent all subsequent blocks.
+        state.selecting = !partial;
         state.pending = Some(receipt);
         Ok(())
     }
@@ -114,6 +123,7 @@ impl Task {
 
     pub(super) fn finish(
         &self,
+        upcoming: Option<Upcoming>,
         result: Result<ProjectionVersion, String>,
     ) -> Result<(), LokiApiError> {
         let mut state = self.state.lock().map_err(poisoned)?;
@@ -124,6 +134,13 @@ impl Task {
             state.pending = None;
         }
         state.result = result;
+        if let Some(next) = upcoming {
+            state.upcoming = next;
+        } else {
+            // Wake even callers queued behind this attempt. No further poll
+            // can safely advance this view, including a manual request.
+            state.closed = Some(DEADLINE_ERROR);
+        }
         self.completion.notify_all();
         Ok(())
     }
@@ -171,6 +188,7 @@ impl Registry {
             return Err(LokiApiError::backend_unavailable(reason));
         }
         state.requested = true;
+        state.manual = true;
         Ok(())
     }
 

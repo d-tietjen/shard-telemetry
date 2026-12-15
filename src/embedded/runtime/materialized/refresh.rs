@@ -4,7 +4,7 @@ use super::*;
 use crate::{ProjectionVersion, RefreshSchedule, ViewSource};
 
 impl EmbeddedTelemetryRuntime {
-    /// Create an owned scheduled replacement. The shared worker starts the
+    /// Create an owned scheduled replacement or append history. The worker starts the
     /// first SELECT immediately unless the schedule specifies EMPTY.
     pub fn create_refreshable_view<S: Clone + Into<ViewSource>>(
         &self,
@@ -18,7 +18,7 @@ impl EmbeddedTelemetryRuntime {
             .create_refreshable_view(tenant, view, schedule, if_not_exists)
     }
 
-    /// Queue one immediate full replacement without waiting for publication.
+    /// Queue one immediate full SELECT without waiting for publication.
     pub fn refresh_materialized_view(&self, tenant: &str, name: &str) -> Result<(), LokiApiError> {
         let _lease = self.begin_ingest()?;
         self.store.refresh_materialized_view(tenant, name)
