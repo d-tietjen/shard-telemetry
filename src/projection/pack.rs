@@ -75,8 +75,8 @@ pub(super) fn bind(
 }
 
 impl ProjectionValue {
-    // One presence byte followed by a little-endian fixed value or UTF-8
-    // prefixed by its byte length. Validate before growing the staging buffer.
+    // One presence byte followed by a little-endian fixed value or a
+    // length-prefixed string or state. Validate before growing the staging buffer.
     fn encoded_size(&self) -> usize {
         match self {
             Self::Null => 1,
@@ -84,6 +84,7 @@ impl ProjectionValue {
             Self::Int32(_) | Self::UInt32(_) => 5,
             Self::Int64(_) | Self::UInt64(_) | Self::Float64(_) => 9,
             Self::String(value) => 5usize.saturating_add(value.len()),
+            Self::State(value) => 5usize.saturating_add(value.as_bytes().len()),
         }
     }
 
@@ -99,6 +100,10 @@ impl ProjectionValue {
             Self::Float64(value) => bytes.extend_from_slice(&value.to_le_bytes()),
             Self::String(value) => {
                 bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(value.as_bytes());
+            }
+            Self::State(value) => {
+                bytes.extend_from_slice(&(value.as_bytes().len() as u32).to_le_bytes());
                 bytes.extend_from_slice(value.as_bytes());
             }
         }

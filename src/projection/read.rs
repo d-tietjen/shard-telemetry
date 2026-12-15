@@ -74,6 +74,12 @@ impl<'a> Plan<'a> {
         let mut order = Vec::new();
         for term in order_by {
             let index = schema.index(&term.column)?;
+            if matches!(
+                schema.columns[index].kind,
+                ProjectionType::AggregateFunction(_)
+            ) {
+                return Err(invalid("ORDER BY requires a scalar"));
+            }
             let slot = retained
                 .iter()
                 .position(|&c| c == index)
@@ -88,6 +94,12 @@ impl<'a> Plan<'a> {
         let mut literal_bytes = 0usize;
         for filter in predicates {
             let index = schema.index(&filter.column)?;
+            if matches!(
+                schema.columns[index].kind,
+                ProjectionType::AggregateFunction(_)
+            ) {
+                return Err(invalid("WHERE requires a scalar"));
+            }
             let null_test = matches!(filter.op, ProjectionOp::IsNull | ProjectionOp::IsNotNull);
             if filter.value != ProjectionValue::Null
                 && (null_test || !filter.value.valid_for(&schema.columns[index]))

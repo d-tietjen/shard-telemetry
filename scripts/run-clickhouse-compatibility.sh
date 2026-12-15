@@ -122,6 +122,19 @@ sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$SUMMING_CONTROL/control.sql"
 diff -u "$SUMMING_CONTROL/expected.jsonl" "$RESULT_DIR/summing.jsonl"
 echo "PASS summing-materialized-views"
 
+# Compare final scalars, including empty global reductions. The state bytes
+# are engine-specific and never appear in the expected output.
+AGGREGATING_CONTROL=$(cd -- "$VIEW_CONTROL/../aggregating" && pwd)
+sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$AGGREGATING_CONTROL/control.sql" |
+    run_clickhouse local --multiquery --output_format_json_quote_64bit_integers=1 --output_format_json_quote_denormals=0 |
+    compact_json_rows >"$RESULT_DIR/aggregating.jsonl"
+diff -u "$AGGREGATING_CONTROL/expected.jsonl" "$RESULT_DIR/aggregating.jsonl"
+sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$AGGREGATING_CONTROL/order.sql" |
+    run_clickhouse local --multiquery --output_format_json_quote_denormals=0 |
+    compact_json_rows >"$RESULT_DIR/aggregate-order.jsonl"
+diff -u "$AGGREGATING_CONTROL/order.jsonl" "$RESULT_DIR/aggregate-order.jsonl"
+echo "PASS aggregating-materialized-views"
+
 queries=(
     "row-count|SELECT count() AS rows FROM __TABLE__"
     "group-map|SELECT labels['app'] AS app, count() AS rows FROM __TABLE__ GROUP BY app ORDER BY app"

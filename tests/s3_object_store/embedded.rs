@@ -19,6 +19,8 @@ use shard_telemetry::{
     TelemetrySignal, TraceId, TraceQuery,
 };
 
+#[path = "aggregating.rs"]
+mod aggregating;
 #[path = "materialized.rs"]
 mod materialized;
 #[path = "measure.rs"]

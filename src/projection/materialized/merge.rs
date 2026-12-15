@@ -27,9 +27,11 @@ impl Storage {
         let view = catalog
             .find(tenant, name)
             .ok_or_else(|| api_error(invalid("unknown materialized view")))?;
-        let ViewTarget::SummingMergeTree { order_by } = &view.definition.view.target else {
+        let (ViewTarget::SummingMergeTree { order_by }
+        | ViewTarget::AggregatingMergeTree { order_by }) = &view.definition.view.target
+        else {
             return Err(api_error(invalid(
-                "OPTIMIZE requires an owned SummingMergeTree view",
+                "OPTIMIZE requires an owned SummingMergeTree or AggregatingMergeTree view",
             )));
         };
         let mut target = self.open_physical(tenant, &view.layout.schema.name, true, None)?;
@@ -86,6 +88,8 @@ impl Storage {
             .map(|c| {
                 if order_by.contains(&c.name) {
                     ViewColumn::key(&c.name)
+                } else if let ProjectionType::AggregateFunction(signature) = c.kind {
+                    ViewColumn::merge(signature.function(), &c.name, &c.name)
                 } else {
                     ViewColumn::sum(&c.name, &c.name)
                 }

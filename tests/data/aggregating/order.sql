@@ -1,0 +1,15 @@
+SET aggregate_functions_null_for_empty = 0;
+SET empty_result_for_aggregation_by_empty_set = 0;
+CREATE TABLE samples (g Int32, i Int64, v Nullable(Int64)) ENGINE = Memory;
+INSERT INTO samples VALUES (1,2,2), (1,3,3), (3,1,1), (3,2,2);
+CREATE TABLE partials (g Int32, a AggregateFunction(avg, Int64), b AggregateFunction(avg, Nullable(Int64))) ENGINE = Memory;
+INSERT INTO partials SELECT 1, avgState(i), avgState(v) FROM samples WHERE g=1;
+INSERT INTO partials SELECT 2, avgState(i), avgState(v) FROM samples WHERE g=2;
+INSERT INTO partials SELECT 3, avgState(i), avgState(v) FROM samples WHERE g=3;
+SELECT g, avgMerge(a) AS mean, avgMerge(b) AS opt FROM partials GROUP BY g ORDER BY mean LIMIT 1;
+SELECT g, avgMerge(a) AS mean, avgMerge(b) AS opt FROM partials GROUP BY g ORDER BY mean DESC LIMIT 1;
+SELECT g, avgMerge(a) AS mean, avgMerge(b) AS opt FROM partials GROUP BY g ORDER BY mean ASC NULLS FIRST;
+SELECT g, avgMerge(a) AS mean, avgMerge(b) AS opt FROM partials GROUP BY g ORDER BY mean DESC NULLS FIRST;
+SELECT g, avgMerge(a) AS mean, avgMerge(b) AS opt FROM partials GROUP BY g ORDER BY mean DESC NULLS LAST;
+SELECT g, avgMerge(a) AS mean, avgMerge(b) AS opt FROM partials GROUP BY g ORDER BY opt ASC NULLS LAST;
+SELECT g, avgMerge(a) AS mean, avgMerge(b) AS opt FROM partials GROUP BY g ORDER BY opt DESC NULLS FIRST;

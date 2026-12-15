@@ -72,6 +72,7 @@ pub(super) fn output(result: &ProjectionResult) {
                 V::Bool(_) => 1,
                 V::UInt32(_) | V::Int32(_) => 4,
                 V::UInt64(_) | V::Int64(_) | V::Float64(_) => 8,
+                V::State(_) => panic!("measure finalized scalars only"),
                 V::String(text) => {
                     buffers += usize::from(text.capacity() != 0);
                     allocated += text.capacity();

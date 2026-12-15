@@ -98,13 +98,13 @@ SELECT service AS name FROM Counts WHERE hits >= 8 AND service IS NULL LIMIT 10;
 | Feature | Supported behavior |
 | --- | --- |
 | Destination | One case-sensitive identifier per tenant. Tenant strings occupy 1–1024 bytes. Names match `[A-Za-z_][A-Za-z0-9_]{0,127}`, including when quoted with backticks or double quotes. |
-| Schema | 1–64 unique fields. `Bool`, `Int32`, `UInt32`, `Int64`, `UInt64`, finite `Float64` and UTF-8 `String`, each optionally nullable. `DESCRIBE [TABLE] name` returns `name` and `type`. |
+| Schema | 1–64 unique fields. `Bool`, `Int32`, `UInt32`, `Int64`, `UInt64`, finite `Float64` and UTF-8 `String`, each optionally nullable. [Aggregate states](aggregate-states.md) have a non-nullable signature. `DESCRIBE [TABLE] name` returns `name` and `type`. |
 | Publication | Create and append through Rust. Each batch supplies every field by exact name. Duplicate, missing, unknown, non-finite and mistyped values fail. Repeating an identical creation is safe. Empty batches keep the same generation. |
 | Projection | `SELECT *` or distinct stored column names with optional `AS` output names, followed by `FROM name`. Name and output collisions are rejected. Refer to stored names in predicates and sort keys. |
 | Filtering | Conjunctions with `AND`. Compare a field to a typed literal using `=`, `!=`, `<>`, `<`, `<=`, `>` or `>=`. `IS NULL` and `IS NOT NULL` test presence. Comparisons involving NULL never match. Integer comparison preserves all 64 bits. Double a single quote inside a string. |
 | Ordering | `ORDER BY` stored fields, per-key `ASC` or `DESC`, and `NULLS FIRST` or `NULLS LAST`. Defaults are ascending and NULLs last. Text uses byte order. Equal keys and omitted ordering preserve batch and row order. |
-| Bounds | One statement up to 16 KiB with at most 64 filters and 64 order terms. `LIMIT` is required for ungrouped SELECT. Zero returns only the output schema. The configured winner count and byte limits include hidden order keys. |
-| Grouping | [Grouped SELECT](hourly-totals.md) and `ProjectionSnapshot::aggregate` support UTC buckets, count and integer sum within the configured winner limits. |
+| Bounds | One statement up to 16 KiB with at most 64 filters and 64 order terms. `LIMIT` is required for non-aggregate SELECT. Zero returns only the output schema. The configured winner count and byte limits include hidden order keys. |
+| Grouping | [Grouped SELECT](hourly-totals.md) and `ProjectionSnapshot::aggregate` support UTC buckets, count and integer sum. [State and Merge](aggregate-states.md) also support keyless reductions. Use scalar fields for group keys, filters and ordering. |
 | Unsupported | SQL writes, DDL, other expressions, casts, joins, `OR`, offsets, settings and engine clauses fail on this interface. The [stock ClickHouse bridge](../compatibility/clickhouse.md) continues to support full SQL on its existing relations. |
 
 A batch is staged under the writer's spool and published as one immutable

@@ -113,7 +113,10 @@ impl Registry {
 
 impl MaterializedView {
     pub(super) fn consolidates(&self) -> bool {
-        matches!(&self.target, ViewTarget::SummingMergeTree { .. })
+        matches!(
+            &self.target,
+            ViewTarget::SummingMergeTree { .. } | ViewTarget::AggregatingMergeTree { .. }
+        )
     }
 
     pub(super) fn owned(&self) -> bool {
@@ -196,7 +199,9 @@ impl Storage {
         let owned = view.owned();
         let physical = match &view.target {
             ViewTarget::To(name) => name.clone(),
-            ViewTarget::MergeTree { .. } | ViewTarget::SummingMergeTree { .. } => {
+            ViewTarget::MergeTree { .. }
+            | ViewTarget::SummingMergeTree { .. }
+            | ViewTarget::AggregatingMergeTree { .. } => {
                 format!("part_{}", definition.id)
             }
         };

@@ -154,15 +154,31 @@ impl Bound {
             return Ok(rows);
         }
         let extra = self.layout.order.len() - self.output.columns.len();
-        let defaults = size_of::<Vec<ProjectionValue>>()
-            .saturating_add(extra.saturating_mul(size_of::<ProjectionValue>()));
-        let expansion = rows
-            .iter()
-            .flatten()
-            .fold(rows.len().saturating_mul(defaults), |bytes, value| {
-                bytes.saturating_add(value.cell().bytes())
-            });
-        if expansion > work.max_winner_bytes {
+        // Empty states and other defaults fit the cell slot. Charge only
+        // additional owned buffers before expanding the destination.
+        let mut expansion = 0usize;
+        for row in &rows {
+            let slots = self.layout.order.len().max(row.capacity());
+            expansion =
+                expansion.saturating_add(slots.saturating_mul(size_of::<ProjectionValue>()));
+            for value in row {
+                expansion = expansion.saturating_add(match value {
+                    ProjectionValue::String(text) => text.capacity(),
+                    ProjectionValue::State(state) => state.heap_bytes(),
+                    _ => 0,
+                });
+            }
+        }
+        let fits = |slots: usize| {
+            expansion.saturating_add(slots.saturating_mul(size_of::<Vec<ProjectionValue>>()))
+                <= work.max_winner_bytes
+        };
+        // Scalar winners can reuse the heap allocation for the outer vector.
+        // Release spare slots only if doing so could make the target fit.
+        if !fits(rows.capacity()) && fits(rows.len()) {
+            rows.shrink_to_fit();
+        }
+        if !fits(rows.capacity()) {
             return Err(api_error(invalid(
                 "view target rows exceed winner capacity",
             )));
@@ -187,14 +203,6 @@ impl ProjectionColumn {
         if self.nullable {
             return ProjectionValue::Null;
         }
-        match self.kind {
-            ProjectionType::Bool => ProjectionValue::Bool(false),
-            ProjectionType::Int32 => ProjectionValue::Int32(0),
-            ProjectionType::UInt32 => ProjectionValue::UInt32(0),
-            ProjectionType::Int64 => ProjectionValue::Int64(0),
-            ProjectionType::UInt64 => ProjectionValue::UInt64(0),
-            ProjectionType::Float64 => ProjectionValue::Float64(0.0),
-            ProjectionType::String => ProjectionValue::String(String::new()),
-        }
+        self.kind.default_value()
     }
 }

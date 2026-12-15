@@ -7,7 +7,8 @@ SELECT result to a [named projection](named-projections.md). An application
 can read the result from an empty local directory using the same object prefix.
 A query opens the target catalog and packed columns without reading source rows.
 
-For per-insert aggregation and consolidation, see [hourly totals](hourly-totals.md).
+For per-insert aggregation and consolidation, see [hourly totals](hourly-totals.md)
+and [mergeable aggregate states](aggregate-states.md).
 
 ## Run a view
 
@@ -30,7 +31,8 @@ SELECT label, level FROM Alerts ORDER BY level DESC, label ASC LIMIT 10;
 The four rows are `('late', 7)`, `('a', 5)`, `('a', 5)` and `('b', 4)`.
 DISTINCT and LIMIT start over with the second block. An empty append skips
 dispatch. A nonempty block whose rows all fail WHERE advances the source
-cursor without creating a target generation.
+cursor without creating a target generation for this SELECT. A keyless
+State reduction produces one empty partial in that case.
 
 For an independent destination, use `create_projection` to define its schema.
 The following example uses a destination whose field order differs from that
@@ -147,13 +149,13 @@ SQL. Reading a URL relation does not deliver an inserted block.
 | Clause or feature | Native behavior |
 | --- | --- |
 | CREATE | `CREATE MATERIALIZED VIEW [IF NOT EXISTS] name` followed by exactly one destination and `AS SELECT`. Names are case-sensitive tenant-local identifiers. |
-| TO | One existing named projection. Exact scalar types, aliases by name. Missing and NULL fields receive NULL for nullable destinations or the type default for required fields. User-defined defaults and casts are unsupported. |
-| ENGINE | Owned `MergeTree` or [SummingMergeTree](hourly-totals.md) with optional empty parentheses. `ORDER BY tuple()`, one key or a parenthesized identifier list. Stable ascending order within each selected output part. Other engines, partition keys and engine settings are unsupported. |
+| TO | One existing named projection. Exact scalar types or state signatures, aliases by name. Missing and NULL fields receive NULL for nullable destinations or the type default for required fields. User-defined defaults and casts are unsupported. |
+| ENGINE | Owned `MergeTree`, [SummingMergeTree](hourly-totals.md) or [AggregatingMergeTree](aggregate-states.md) with optional empty parentheses. `ORDER BY tuple()`, one key or a parenthesized identifier list. Stable ascending order within each selected output part. Other engines, partition keys and engine settings are unsupported. |
 | FROM | `logs`, `spans`, `span_events`, `span_links`, `metric_points`, `metric_exemplars`. Timestamp fields use signed Unix nanoseconds. Map fields and query-dependent relevance scores are unsupported. |
-| SELECT | Explicit unique scalar fields with optional `AS` aliases. `DISTINCT`, conjunctive typed WHERE predicates, `ORDER BY` input fields or aliases, ASC/DESC, NULLS FIRST/LAST, optional LIMIT. [Grouped SELECT](hourly-totals.md) supports UTC buckets, count and integer sum. No other expressions, joins, subqueries or chained views. |
+| SELECT | Explicit unique scalar fields with optional `AS` aliases. `DISTINCT`, conjunctive typed WHERE predicates, `ORDER BY` input fields or aliases, ASC/DESC, NULLS FIRST/LAST, optional LIMIT. [Grouped SELECT](hourly-totals.md) supports UTC buckets, count and integer sum. [State expressions](aggregate-states.md) also support keyless reductions. No other expressions, joins, subqueries or chained views. |
 | Lifecycle | `SHOW TABLES` lists this tenant's materialized views. `SHOW CREATE TABLE`, `SHOW CREATE VIEW`, `DROP VIEW [IF EXISTS]` and `DROP TABLE [IF EXISTS]` operate on view names. No POPULATE, ALTER, REFRESH, schedules, replication, ON CLUSTER, COMMENT, DEFINER or SQL SECURITY. |
 | INSERT | Explicit `INSERT INTO logs (columns) [SETTINGS materialized_views_ignore_errors=0\|1] VALUES ...` accepts message, timestamp, observed_timestamp, severity_number, severity_text, event_name and flags. Other signals use typed ingestion. Other settings, INSERT SELECT and SQL CREATE TABLE are unsupported. |
-| Reads | [Named projection SQL](named-projections.md) requires LIMIT on ungrouped result queries. Grouped reads enforce both distinct row and byte limits. Rust and SQL share the same bounded scanner. No fallback to the telemetry source. |
+| Reads | [Named projection SQL](named-projections.md) requires LIMIT on non-aggregate result queries. Aggregations enforce both distinct row and byte limits. Rust and SQL share the same bounded scanner. No fallback to the telemetry source. |
 
 Writers probe the optional directory on startup so triggers are active before
 the first insert. Detached readers defer this lookup to the first projection

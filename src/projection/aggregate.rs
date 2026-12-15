@@ -28,7 +28,8 @@ impl ProjectionBucket {
 /// The row and byte limits bound distinct groups even with a small LIMIT.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProjectionAggregate {
-    /// Keys, buckets and at least one count or integer sum, in output order.
+    /// Keys, buckets and aggregates in output order. State and Merge can also
+    /// reduce the entire filtered input without keys.
     pub columns: Vec<ViewColumn>,
     /// Conjunctive predicates on the stored columns, before grouping.
     pub filters: Vec<ProjectionFilter>,
@@ -43,6 +44,8 @@ pub(super) enum Expression<'a> {
     Bucket(ProjectionBucket, &'a str),
     Count(Option<&'a str>),
     Sum(&'a str),
+    State(ProjectionFunction, Option<&'a str>),
+    Merge(ProjectionFunction, &'a str),
 }
 
 impl ViewColumn {
@@ -96,6 +99,33 @@ impl ViewColumn {
         }
     }
 
+    /// Accumulate every row, including rows with NULL fields.
+    #[must_use]
+    pub fn count_state(name: &str) -> Self {
+        Self {
+            source: "countState()".into(),
+            name: name.into(),
+        }
+    }
+
+    /// Produce one mergeable partial from the present values of a scalar field.
+    #[must_use]
+    pub fn state(function: ProjectionFunction, field: &str, name: &str) -> Self {
+        Self {
+            source: format!("{}State({field})", function.name()),
+            name: name.into(),
+        }
+    }
+
+    /// Finalize a field of matching aggregate states.
+    #[must_use]
+    pub fn merge(function: ProjectionFunction, field: &str, name: &str) -> Self {
+        Self {
+            source: format!("{}Merge({field})", function.name()),
+            name: name.into(),
+        }
+    }
+
     pub(super) fn expression(&self) -> TelemetryResult<Expression<'_>> {
         use Expression::*;
         let Some((function, argument)) = self.source.split_once('(') else {
@@ -108,7 +138,16 @@ impl ViewColumn {
         if function == "count" && argument.is_empty() {
             return Ok(Count(None));
         }
+        if function == "countState" && argument.is_empty() {
+            return Ok(State(ProjectionFunction::Count, None));
+        }
         validate_name(argument)?;
+        if let Some(name) = function.strip_suffix("State") {
+            return Ok(State(ProjectionFunction::parse(name)?, Some(argument)));
+        }
+        if let Some(name) = function.strip_suffix("Merge") {
+            return Ok(Merge(ProjectionFunction::parse(name)?, argument));
+        }
         match function {
             "count" => Ok(Count(Some(argument))),
             "sum" => Ok(Sum(argument)),
