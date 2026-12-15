@@ -10,7 +10,7 @@ and protocol interfaces when called out in release notes.
 
 - Keep embedded and standalone archive discovery read-only after retirement
   grace expires. Writers recover interrupted cleanup at their next flush,
-  publication or retention pass.
+  publication or retention pass. [#110](https://github.com/d-tietjen/shard-telemetry/pull/110)
 
 ## [0.9.6] - Unreleased
 
