@@ -78,10 +78,16 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# JSONCompactEachRow prints a space after each separator. Match entire
+# quoted strings first so embedded commas and escapes remain byte-exact.
+compact_json_rows() {
+    sed -E 's/("([^"\\]|\\.)*"|,)[[:blank:]]*/\1/g'
+}
+
 # The Rust object-store contract consumes the same SELECTs and expected rows.
 PROJECTION_CONTROL=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../tests/data/named-projections" && pwd)
 sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$PROJECTION_CONTROL/control.sql" |
-    run_clickhouse local --multiquery >"$RESULT_DIR/named-projections.jsonl"
+    run_clickhouse local --multiquery | compact_json_rows >"$RESULT_DIR/named-projections.jsonl"
 diff -u "$PROJECTION_CONTROL/expected.jsonl" "$RESULT_DIR/named-projections.jsonl"
 echo "PASS named-projections"
 
