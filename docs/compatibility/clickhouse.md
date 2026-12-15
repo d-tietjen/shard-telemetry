@@ -22,7 +22,9 @@ expected rows. The HTTP relations below retain their existing SQL behavior.
 For a native block-local SELECT on durable inserts, use
 [incremental materialized views](../guides/materialized-views.md). The guide
 lists supported clauses and the shared explicit-insert controls. These
-triggers run on the writer behind the typed ingestion methods.
+triggers run on the writer behind the typed ingestion methods. The
+[view compatibility matrix](materialized-views.md) also covers scheduled
+replacement, APPEND history, refresh controls and known differences.
 
 ## Rust analytical source
 

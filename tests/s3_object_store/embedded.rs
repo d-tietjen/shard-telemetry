@@ -33,6 +33,8 @@ mod measure;
 mod projection;
 #[path = "refresh.rs"]
 mod refresh;
+#[path = "refresh_controls.rs"]
+mod refresh_controls;
 #[path = "refresh_history.rs"]
 mod refresh_history;
 #[path = "summing.rs"]
@@ -48,6 +50,12 @@ pub(super) struct Fixture {
 
 impl Fixture {
     fn open(&self, name: &str, profile: EmbeddedMemoryProfile) -> EmbeddedTelemetryRuntime {
+        let runtime = self.open_unready(name, profile);
+        runtime.mark_ready().expect("ready");
+        runtime
+    }
+
+    fn open_unready(&self, name: &str, profile: EmbeddedMemoryProfile) -> EmbeddedTelemetryRuntime {
         let mut config = EmbeddedTelemetryConfig::bounded(
             self.directory.join(name),
             Duration::from_secs(3600),
@@ -56,9 +64,7 @@ impl Fixture {
         .with_memory_profile(profile, 256 << 20);
         config.object_tier.target_group_payload_bytes = 1;
         measure::wait_for_publisher(&config.store.data_directory);
-        let runtime = EmbeddedTelemetryRuntime::open(config).expect("open");
-        runtime.mark_ready().expect("ready");
-        runtime
+        EmbeddedTelemetryRuntime::open(config).expect("open")
     }
 }
 

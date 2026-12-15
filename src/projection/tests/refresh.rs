@@ -5,6 +5,7 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
 
+mod controls;
 mod first;
 mod retirement;
 mod schedule;

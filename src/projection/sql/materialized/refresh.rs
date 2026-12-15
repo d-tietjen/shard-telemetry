@@ -11,8 +11,14 @@ impl Parser<'_> {
             Command::Wait
         } else if self.keyword("CANCEL") {
             Command::Cancel
+        } else if self.keyword("STOP") {
+            Command::Stop
+        } else if self.keyword("START") {
+            Command::Start
         } else {
-            return Err(invalid("expected SYSTEM REFRESH, WAIT or CANCEL VIEW"));
+            return Err(invalid(
+                "expected SYSTEM STOP, START, REFRESH, WAIT or CANCEL VIEW",
+            ));
         };
         self.expect("VIEW")?;
         let name = self.name()?;
@@ -42,6 +48,18 @@ impl Parser<'_> {
         if self.keyword("RANDOMIZE") {
             self.expect("FOR")?;
             schedule.randomize_for = self.refresh_interval()?;
+        }
+        if self.keyword("DEPENDS") {
+            self.expect("ON")?;
+            loop {
+                if schedule.depends_on.len() == crate::projection::materialized::MAX_VIEWS {
+                    return Err(invalid("too many refresh dependencies"));
+                }
+                schedule.depends_on.push(self.name()?);
+                if !self.symbol(",") {
+                    break;
+                }
+            }
         }
         if self.keyword("SETTINGS") {
             schedule.settings = self.refresh_settings()?;
@@ -173,6 +191,9 @@ impl Display for RefreshSchedule {
         }
         if self.randomize_for != RefreshInterval::default() {
             write!(f, " RANDOMIZE FOR {}", self.randomize_for)?;
+        }
+        if !self.depends_on.is_empty() {
+            write!(f, " DEPENDS ON {}", self.depends_on.join(", "))?;
         }
         if self.settings != RefreshSettings::default() {
             let settings = self.settings;

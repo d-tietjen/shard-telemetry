@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 mod recovery;
 pub(super) use recovery::POSITION_WIDTH;
-use recovery::{Position, Upcoming};
+pub(super) use recovery::Upcoming;
+use recovery::{Outcome, Position};
 mod schedule;
 pub use schedule::{RefreshEvery, RefreshInterval, RefreshSchedule, RefreshSettings};
 mod task;
@@ -23,6 +24,7 @@ struct Attempt {
     failures: u64,
     manual_slot: Option<u64>,
     manual_due: u64,
+    manual_origin: Option<u64>,
 }
 
 const DEADLINE_ERROR: &str = "next refresh deadline is out of range";
@@ -76,7 +78,7 @@ impl Storage {
             let (Some(task), Some(schedule)) = (&view.task, &view.definition.refresh) else {
                 continue;
             };
-            let attempt = match task.start(at)? {
+            let attempt = match task.start(at, &catalog, &view.definition.tenant, schedule)? {
                 Poll::Busy => continue,
                 Poll::Due(due) => {
                     deadline = Some(deadline.map_or(due, |next: u64| next.min(due)));
@@ -150,6 +152,7 @@ impl Storage {
                 }
             }
             task.clear_pending()?;
+            check()?;
         }
         let mut position = {
             let progress = view.progress()?;
@@ -186,11 +189,17 @@ impl Storage {
             Vec::new()
         };
         let mut ctx = self.selection(store, tenant);
-        ctx.check_refresh = Some(&check);
+        let observe = |bytes| {
+            check()?;
+            task.read_row(bytes);
+            Ok(())
+        };
+        ctx.check_refresh = Some(&observe);
         ctx.previous = Some(&target);
         let rows =
             self.historical_rows(ctx, query, &view.source, view.relations.as_ref(), &cutoff)?;
         check()?;
+        task.scanned()?;
         // Only a replacement retires data. APPEND keeps every prior group.
         let retired = if append {
             Vec::new()
@@ -233,6 +242,11 @@ impl Storage {
             )
             .map_err(api_error)?;
             let (source, files) = staged.unzip();
+            let bytes = source
+                .iter()
+                .flat_map(|s| &s.blocks)
+                .map(|block| block.source_bytes)
+                .sum();
             check()?;
             version = ProjectionVersion {
                 generation: base
@@ -262,6 +276,7 @@ impl Storage {
                 drop(files);
                 drop(slot);
                 view.selected_refresh(next, version)?;
+                task.published((end - start) as u64, bytes)?;
                 task.clear_pending()?;
                 tier.reclaim_refresh().map_err(api_error)?;
                 start = end;
@@ -284,6 +299,7 @@ impl Storage {
             drop(files);
             drop(slot);
             view.selected_refresh(next, version)?;
+            task.published((end - start) as u64, bytes)?;
             tier.reclaim_after_selection();
             return Ok(version);
         }

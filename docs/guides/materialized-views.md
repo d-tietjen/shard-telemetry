@@ -145,6 +145,9 @@ snapshot of a known view selects the latest published target generation.
 
 ## Native compatibility
 
+The [view compatibility matrix](../compatibility/materialized-views.md) covers
+both view families, operational controls and recovery after failed publication.
+
 The reference is [ClickHouse 26.3.17.56 LTS incremental views](https://github.com/ClickHouse/ClickHouse/blob/v26.3.17.56-lts/docs/en/sql-reference/statements/create/view.md#materialized-view).
 The [stock bridge](../compatibility/clickhouse.md) remains available for full
 SQL. Reading a URL relation does not deliver an inserted block.

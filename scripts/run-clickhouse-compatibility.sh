@@ -205,6 +205,33 @@ sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$HISTORY_REFRESH_CONTROL/cont
 diff -u "$HISTORY_REFRESH_CONTROL/expected.jsonl" "$RESULT_DIR/refresh-history.jsonl"
 echo "PASS refresh-history"
 
+# Parse the pinned server's executable contract. The documentation mentions
+# AFTER dependencies and altering APPEND, both rejected by this release.
+CONTROL_REFRESH=$(cd -- "$VIEW_CONTROL/../refresh-controls" && pwd)
+sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$CONTROL_REFRESH/control.sql" |
+    run_clickhouse local --multiquery --output_format_json_quote_64bit_integers=0 |
+    compact_json_rows >"$RESULT_DIR/refresh-controls.jsonl"
+diff -u "$CONTROL_REFRESH/expected.jsonl" "$RESULT_DIR/refresh-controls.jsonl"
+while IFS= read -r invalid; do
+    if {
+        sed -n '1,11p' "$CONTROL_REFRESH/control.sql"
+        printf '%s\n' "$invalid"
+    } | run_clickhouse local --multiquery >"$RESULT_DIR/refresh-invalid.out" 2>"$RESULT_DIR/refresh-invalid.err"; then
+        echo "expected rejection of $invalid" >&2
+        exit 1
+    fi
+    case "$invalid" in
+        CREATE*) category='DEPENDS ON is allowed only for REFRESH EVERY' ;;
+        ALTER*) category='Adding or removing APPEND is not supported' ;;
+        *) exit 1 ;;
+    esac
+    grep -Fq "$category" "$RESULT_DIR/refresh-invalid.err" || {
+        cat "$RESULT_DIR/refresh-invalid.err" >&2
+        exit 1
+    }
+done <"$CONTROL_REFRESH/invalid.sql"
+echo "PASS dependent-refresh-controls"
+
 queries=(
     "row-count|SELECT count() AS rows FROM __TABLE__"
     "group-map|SELECT labels['app'] AS app, count() AS rows FROM __TABLE__ GROUP BY app ORDER BY app"

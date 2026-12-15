@@ -356,7 +356,12 @@ impl Table {
         let mut retained = 0usize;
         self.snapshot(ctx, historical, &mut |cells| {
             if let Some(check) = ctx.check_refresh {
-                check()?;
+                check(
+                    cells[..self.fields.len()]
+                        .iter()
+                        .map(|c| c.encoded_bytes())
+                        .sum(),
+                )?;
             }
             visited += 1;
             work.rows(visited).map_err(api_error)?;
@@ -394,7 +399,7 @@ pub(in crate::projection) struct Evaluation<'a> {
     pub store: Option<&'a DurableTelemetryStore>,
     pub tenant: &'a str,
     pub work: NativeQueryWorkLimits,
-    pub check_refresh: Option<&'a dyn Fn() -> Result<(), LokiApiError>>,
+    pub check_refresh: Option<ObserveRefresh<'a>>,
     pub previous: Option<&'a ProjectionSnapshot<'a>>,
 }
 
@@ -442,7 +447,12 @@ impl Relations {
         plan.evaluate_cells(view, work, |_, offer| {
             self.left.inserted(block, &ctx, &mut |left| {
                 if let Some(check) = ctx.check_refresh {
-                    check()?;
+                    check(
+                        left[..self.left.fields.len()]
+                            .iter()
+                            .map(|c| c.encoded_bytes())
+                            .sum(),
+                    )?;
                 }
                 visited += 1;
                 work.rows(visited).map_err(api_error)?;

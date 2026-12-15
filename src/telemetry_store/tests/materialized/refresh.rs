@@ -2,6 +2,8 @@
 //! cursor advancement. Exercise the ordinary standalone owner and its worker.
 
 use super::*;
+
+mod controls;
 use crate::{
     MaterializedView, ProjectionVersion, RefreshEvery, RefreshInterval, RefreshSchedule,
     RefreshSettings, ViewColumn, ViewTarget,

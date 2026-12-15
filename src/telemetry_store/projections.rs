@@ -8,14 +8,25 @@ use crate::{
 };
 
 impl DurableTelemetryStore {
-    pub(super) fn projections(&self) -> Result<&Storage, LokiApiError> {
+    // Hand the caller a lazy discovery request. Inspection has a fixed
+    // schema and can refuse invalid queries before opening an archive.
+    pub(super) fn projection_reader(&self) -> Result<(&Storage, Option<usize>), LokiApiError> {
         let storage = self.service.projections.as_deref().ok_or_else(|| {
             LokiApiError::configuration("named projections require an object tier")
         })?;
+        Ok((
+            storage,
+            self.is_read_only()
+                .then_some(self.tenant_partitions as usize),
+        ))
+    }
+
+    pub(super) fn projections(&self) -> Result<&Storage, LokiApiError> {
+        let (storage, detached) = self.projection_reader()?;
         // Detached archives cannot dispatch source inserts. Defer optional
         // directory discovery until a caller actually names or lists a target.
-        if self.is_read_only() {
-            storage.load_views(self.tenant_partitions as usize)?;
+        if let Some(partitions) = detached {
+            storage.load_views(partitions)?;
         }
         Ok(storage)
     }
@@ -72,7 +83,8 @@ impl DurableTelemetryStore {
         tenant: &str,
         sql: &str,
     ) -> Result<ProjectionResult, LokiApiError> {
-        self.projections()?.sql(tenant, sql)
+        let (storage, detached) = self.projection_reader()?;
+        storage.query_sql(tenant, sql, detached)
     }
 
     /// All operations on the shared object tier, including named projections.

@@ -125,6 +125,16 @@ impl Local {
         name: &str,
         profile: EmbeddedMemoryProfile,
     ) -> EmbeddedTelemetryRuntime {
+        let runtime = self.open_unready(name, profile);
+        runtime.mark_ready().expect("ready");
+        runtime
+    }
+
+    pub(super) fn open_unready(
+        &self,
+        name: &str,
+        profile: EmbeddedMemoryProfile,
+    ) -> EmbeddedTelemetryRuntime {
         let mut config =
             EmbeddedTelemetryConfig::bounded_local(self.0.join(name), Duration::from_secs(3600))
                 .with_memory_profile(profile, 256 << 20);
@@ -132,9 +142,7 @@ impl Local {
         config.object_tier.retirement_grace = Duration::ZERO;
         config.object_tier.target_group_payload_bytes = 1;
         wait_for_publisher(&config.store.data_directory);
-        let runtime = EmbeddedTelemetryRuntime::open(config).expect("open");
-        runtime.mark_ready().expect("ready");
-        runtime
+        EmbeddedTelemetryRuntime::open(config).expect("open")
     }
 }
 

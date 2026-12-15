@@ -15,6 +15,9 @@ enum Command {
     Refresh(String),
     Wait(String),
     Cancel(String),
+    Stop(String),
+    Start(String),
+    ModifyRefresh(String, RefreshSchedule),
     Tables(String, ViewTarget, bool, bool, String),
     Values(String, Vec<String>, String),
     Detach(String, bool, bool),
@@ -85,6 +88,14 @@ pub(crate) fn execute(
         Command::Refresh(name) => {
             store.refresh_materialized_view(tenant, &name)?;
             ViewStatement::RefreshRequested
+        }
+        Command::Stop(name) => ViewStatement::Stopped(store.stop_materialized_view(tenant, &name)?),
+        Command::Start(name) => {
+            ViewStatement::Started(store.start_materialized_view(tenant, &name)?)
+        }
+        Command::ModifyRefresh(name, schedule) => {
+            store.modify_materialized_view_refresh(tenant, &name, &schedule)?;
+            ViewStatement::Altered
         }
         Command::Wait(name) => ViewStatement::Waited(store.wait_materialized_view(tenant, &name)?),
         Command::Cancel(name) => {

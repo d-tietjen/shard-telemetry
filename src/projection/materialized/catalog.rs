@@ -27,10 +27,16 @@ pub(super) enum Edit {
     Detach(Definition),
     Attach(Bound),
     Modify(Bound),
+    Refresh {
+        index: usize,
+        definition: Definition,
+        task: Arc<refresh::Task>,
+        upcoming: refresh::Upcoming,
+        due: bool,
+    },
 }
 
 const KEY: &str = "catalog/materialized-v1/CURRENT";
-const VIEWS: usize = 64;
 const MAX_CATALOG: usize = 256 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -236,7 +242,7 @@ impl Storage {
         }
         let directory: Directory =
             serde_json::from_slice(bytes).map_err(|_| api_error(corrupt()))?;
-        if directory.definitions.len() > VIEWS || directory.revision == 0 {
+        if directory.definitions.len() > MAX_VIEWS || directory.revision == 0 {
             return Err(api_error(corrupt()));
         }
         for i in directory.ordered()? {
@@ -285,7 +291,7 @@ impl Storage {
     }
 
     pub(super) fn directory_bytes(&self, directory: &Directory) -> Result<Vec<u8>, LokiApiError> {
-        if directory.definitions.len() > VIEWS {
+        if directory.definitions.len() > MAX_VIEWS {
             return Err(api_error(invalid("materialized view catalog is full")));
         }
         directory.ordered()?;
@@ -422,7 +428,7 @@ impl Storage {
             errors: Default::default(),
         };
         let task = if let Some(schedule) = &definition.refresh {
-            Some(self.load_refresh(&definition.id, schedule, &mut progress)?)
+            Some(self.load_refresh(&definition, schedule, &mut progress)?)
         } else {
             progress.errors = self.load_view_errors(&definition.id, next)?;
             None
@@ -483,6 +489,9 @@ impl Storage {
         // The typed caller owns these fields. Bound them before cloning a
         // schedule or looking up its target in object storage.
         schedule.validate_columns().map_err(api_error)?;
+        schedule
+            .validate(self.views.clock_ms())
+            .map_err(api_error)?;
         self.register_view(
             tenant,
             view,
@@ -586,6 +595,7 @@ impl Storage {
             start,
             detached: None,
             refresh,
+            refresh_completion: None,
         };
         let directory = catalog.changed(Some(record.clone()), None)?;
         let bytes = self.directory_bytes(&directory)?;

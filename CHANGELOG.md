@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.23.0] - Unreleased
+
+### Added
+
+- Coordinate dependent view refreshes, change schedules, stop or cancel work
+  and inspect progress with `system.view_refreshes`.
+  [#128](https://github.com/d-tietjen/shard-telemetry/pull/128)
+
 ## [0.22.0] - Unreleased
 
 ### Added

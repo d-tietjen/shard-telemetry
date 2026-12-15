@@ -15,7 +15,9 @@ Use the [repository README](../README.md) to build and run ShardTelemetry.
 - [Incremental materialized views](guides/materialized-views.md) covers new
   source blocks, named destinations, ownership, failure handling and retries.
 - [Refreshable materialized views](guides/refreshable-views.md) covers scheduled
-  replacement, append history, retry timing, self-reads and the lifetime of old generations.
+  replacement, dependencies, append history, retry timing and safe controls.
+- [Materialized view compatibility](compatibility/materialized-views.md) compares
+  the native view families with ClickHouse and lists recovery limits.
 - [Embedded usage ledger](guides/embedded-usage.md) covers offline product usage
   under a hard file quota.
 - [Host engine integration](guides/host-integration.md) covers attachment,

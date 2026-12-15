@@ -199,4 +199,49 @@ impl DurableTelemetryStore {
     pub fn cancel_materialized_view(&self, tenant: &str, name: &str) -> Result<bool, LokiApiError> {
         self.projection_writer()?.views.cancel_refresh(tenant, name)
     }
+
+    /// Install a new interval, dependency list and retry policy. The current
+    /// data, APPEND mode and declared output schema stay unchanged.
+    pub fn modify_materialized_view_refresh(
+        &self,
+        tenant: &str,
+        name: &str,
+        schedule: &RefreshSchedule,
+    ) -> Result<(), LokiApiError> {
+        self.projection_writer()?
+            .modify_refresh(tenant, name, schedule, || self.wake_refreshes())
+    }
+
+    /// Temporarily disable scheduling and cancel a running refresh before
+    /// final selection. False means the schedule was already disabled.
+    pub fn stop_materialized_view(&self, tenant: &str, name: &str) -> Result<bool, LokiApiError> {
+        self.projection_writer()?
+            .views
+            .set_refresh_enabled(tenant, name, false)
+    }
+
+    /// Re-enable periodic work. Only overdue or explicitly queued work can
+    /// start immediately. False means the schedule was already enabled.
+    pub fn start_materialized_view(&self, tenant: &str, name: &str) -> Result<bool, LokiApiError> {
+        let changed = self
+            .projection_writer()?
+            .views
+            .set_refresh_enabled(tenant, name, true)?;
+        if changed {
+            self.wake_refreshes()?;
+        }
+        Ok(changed)
+    }
+
+    /// Inspect this tenant's scheduled views using the same bounded query
+    /// as SELECT from system.view_refreshes. Detached readers see recovered
+    /// state, without live owner progress.
+    pub fn view_refreshes(
+        &self,
+        tenant: &str,
+        query: &crate::ProjectionQuery,
+    ) -> Result<crate::ProjectionResult, LokiApiError> {
+        let (storage, detached) = self.projection_reader()?;
+        storage.view_refreshes(tenant, query, detached)
+    }
 }

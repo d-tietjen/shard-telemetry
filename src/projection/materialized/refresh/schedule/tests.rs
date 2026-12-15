@@ -13,6 +13,8 @@ fn check(schedule: &RefreshSchedule, from: &str, to: &str) {
     assert_eq!(slot, ms(to), "{schedule}");
     assert_eq!(schedule.next_slot(slot - 1).expect("just before"), slot);
     assert!(schedule.next_slot(slot).expect("at") > slot);
+    assert_eq!(schedule.current_slot(slot).expect("current"), slot);
+    assert!(schedule.current_slot(slot - 1).expect("prior") <= ms(from));
 }
 
 #[test]

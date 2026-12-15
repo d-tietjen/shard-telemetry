@@ -184,7 +184,9 @@ Other views continue on their own schedules.
 Each subsequent delay doubles up to the cap. Exhaustion skips to the next
 regular slot. Zero delay permits immediate retries. Use a positive delay
 when retries are unlimited. A failed manual request leaves the scheduled
-retry budget and deadline intact. An idle WAIT reports the latest failure
+retry budget and deadline intact. If the child is still waiting for its
+first parent result, the initial automatic run remains pending across a
+restart. An idle WAIT reports the latest failure
 during backoff. Once a retry is running, WAIT includes that attempt. The settings belong before `APPEND`
 or the engine clause. Query settings at the end of the SELECT have a
 different meaning and are unsupported here.
@@ -240,11 +242,147 @@ requires reopening the writer.
 `SYSTEM CANCEL VIEW snapshot` cancels an active
 scan or upload before that switch. An in-flight store operation can finish
 first. Once the final selection begins, cancellation returns false.
-Cancelling an append between blocks preserves all selected blocks. Issuing
+Cancelling an append between blocks preserves all selected blocks. During
+recovery of an unconfirmed prefix, STOP or CANCEL lets the writer confirm
+that prefix and prevents a new SELECT in the same attempt. Issuing
 `SYSTEM WAIT VIEW snapshot` waits for work queued or running at the
 start of the call. Later slots cannot extend this wait. When idle it
 returns the latest selected generation immediately or reports the
 latest failure. Use a manual refresh to request an immediate new attempt.
+
+## Control dependent refreshes
+
+Create both views on the writer. Use a fresh tenant with the two input rows
+from the history example. The source runs on UTC hours. The dependent
+query waits for the matching source selection before taking its own pin.
+
+~~~sql
+CREATE MATERIALIZED VIEW origin REFRESH EVERY 1 HOUR
+ENGINE = MergeTree ORDER BY tuple() AS SELECT message FROM logs;
+SYSTEM WAIT VIEW origin;
+CREATE MATERIALIZED VIEW daily REFRESH EVERY 1 DAY DEPENDS ON origin
+SETTINGS refresh_retries = 2
+ENGINE = MergeTree ORDER BY tuple() AS SELECT message FROM origin;
+SYSTEM WAIT VIEW daily;
+SYSTEM STOP VIEW daily;
+SYSTEM WAIT VIEW daily;
+ALTER TABLE daily MODIFY REFRESH EVERY 1 DAY OFFSET 10 MINUTE DEPENDS ON origin;
+SYSTEM START VIEW daily;
+SELECT view, status, retry, exception, next_refresh_time
+FROM system.view_refreshes ORDER BY view LIMIT 8;
+~~~
+
+The new schedule runs at 00:10 UTC. A source refresh still in progress
+at 00:10 delays the dependent. A failed parent keeps the child waiting
+through backoff and retry exhaustion. A later successful parent can release
+the child. A successful zero-row APPEND also qualifies, even when the
+data generation stays at zero. A never-run `EMPTY` parent, an empty
+pointer installed to recover a timed-out first write, and a prefix from
+an interrupted APPEND cannot release a child.
+
+Each dependency must be an existing scheduled view of this tenant.
+Its next nominal slot after success must be strictly later than the
+dependent slot. Jitter and retry deadlines do not establish freshness.
+For a delayed child, the comparison includes the latest period its next
+publication would cover. A retry within that period requires the same
+parent slot, even if the failed attempt started late. The worker skips
+earlier missed periods. A child with a shorter period may read the same
+completed parent result in several slots. A one-hour child of a two-hour
+parent can use the 00:00 parent result at 01:00 and needs the 02:00
+parent result at 02:00.
+Validation checks both SELECT inputs and scheduling edges for cycles
+and the shared depth bound of eight stages.
+
+`ALTER TABLE ... MODIFY REFRESH` replaces the entire interval, offset,
+randomization, dependency list and retry settings. Omitted settings return
+to defaults. Omitting `DEPENDS ON` clears all scheduling dependencies.
+An already-running attempt finishes before the definition changes.
+The operator keeps the data, generation, declared schema, queued manual
+work and disabled flag. If the directory write and its confirmation both
+lose their replies, check the visible definition once storage recovers.
+The owner resolves the pending change before serving the next lookup.
+The scheduler also wakes for an unconfirmed change. If recovery succeeds
+within its retry window, an enabled view that was waiting on a removed
+dependency can run without `SYSTEM START VIEW` or
+`SYSTEM REFRESH VIEW`.
+The new policy applies to pending retries. When changing `EVERY` to
+`AFTER`, the writer saves the last observed completion time in the same
+catalog update. A restart then preserves the deadline for that result.
+If an earlier owner recorded only the start time, that is the available
+time reference. Include `APPEND` again when
+altering an append view. The pinned release rejects changing APPEND mode
+and rejects a dependency list on an AFTER schedule. See the
+[compatibility matrix](../compatibility/materialized-views.md).
+
+| Command | Observable effect |
+| --- | --- |
+| `SYSTEM STOP VIEW v` | Disable dispatch and request cancellation of running work. An in-flight final selection may still commit. Wait for the outcome before changing data. The disabled flag expires on owner restart. |
+| `SYSTEM START VIEW v` | Re-enable the worker. Due work and previously queued manual requests can start. A future deadline stays in place. |
+| `SYSTEM CANCEL VIEW v` | Request cancellation of active work only. The periodic schedule remains enabled. Does nothing while idle. |
+| `SYSTEM REFRESH VIEW v` | Queue an immediate out-of-schedule SELECT, bypassing dependency timing. This can read stale or partially appended data. While disabled the request waits for START. |
+| `SYSTEM WAIT VIEW v` | Wait for active or queued runnable work and return its selection or error. During a dependency wait, disabled state or retry delay, return the latest result immediately. A failed last attempt still raises an error. |
+
+Use the same methods on `EmbeddedTelemetryRuntime` or `DurableTelemetryStore`.
+The following code uses the two definitions above.
+
+~~~rust
+use shard_telemetry::{
+    EmbeddedTelemetryRuntime, LokiApiError, ProjectionQuery, RefreshEvery, RefreshSchedule,
+};
+
+fn adjust(writer: &EmbeddedTelemetryRuntime) -> Result<(), LokiApiError> {
+    writer.stop_materialized_view("demo", "daily")?;
+    writer.wait_materialized_view("demo", "daily")?;
+    let mut policy = RefreshSchedule::new(RefreshEvery::Seconds(7_200));
+    policy.depends_on.push("origin".into());
+    policy.settings.refresh_retries = 2;
+    writer.modify_materialized_view_refresh("demo", "daily", &policy)?;
+    writer.start_materialized_view("demo", "daily")?;
+    let result = writer.view_refreshes("demo", &ProjectionQuery {
+        columns: vec!["view".into(), "status".into(), "exception".into()],
+        limit: 8,
+        ..Default::default()
+    })?;
+    assert_eq!(result.rows.len(), 2);
+    Ok(())
+}
+~~~
+
+## Inspect system.view_refreshes
+
+`SELECT` and `DESCRIBE TABLE system.view_refreshes` use the native typed
+projection interface. SELECT supports aliases, predicates, ordering and
+LIMIT. Without a LIMIT, inspection reserves room for the 64-view directory
+ceiling. Give an explicit smaller LIMIT under a tighter budget. Both the
+typed and SQL interfaces reject an oversized LIMIT before a detached
+reader fetches the catalog. The result version identifies the directory
+revision and tenant-local count. Each row samples one task, so running
+counters can advance during inspection.
+
+| Columns | Native representation |
+| --- | --- |
+| `database`, `view`, `uuid` | Tenant and view name, then a stable UUID string derived from the definition ID. |
+| `status` | `Scheduling`, `Scheduled`, `WaitingForDependencies`, `Running` or `Disabled`. |
+| `last_success_time`, `last_success_duration_ms` | Start of the last successful refresh in UTC seconds and its duration in milliseconds. Unknown values are NULL. |
+| `last_refresh_time`, `last_refresh_replica` | Completion or active start time, plus an empty replica name for the single writer. After recovery, timing may be limited to the persisted selection or error metadata. |
+| `next_refresh_time` | Deadline in UTC seconds while Scheduled, including backoff. Milliseconds are truncated for display. |
+| `exception`, `retry` | Latest error or empty string and failed scheduled attempts. Exhaustion remains visible until the next attempt. |
+| `progress`, `read_rows`, `read_bytes`, `total_rows` | Live read counts across inputs, including join dimensions. Progress and total stay NULL until the complete input count is known. Progress is 1 for a completed nonempty scan and 0 for an empty scan. |
+| `written_rows`, `written_bytes` | Rows and uncompressed projection bytes in this attempt's selected groups, including visible APPEND prefixes. |
+
+The read and write byte counters include a presence byte per cell.
+Strings and aggregate states also include the four-byte length and the
+encoded payload. For example, a 12-byte count state contributes 17 bytes
+even when it fits entirely in the result slot. Use the separate
+[object-store measurements](../compatibility/materialized-views.md#interpret-the-measurements)
+for transferred bytes.
+
+Time and count columns use UInt64. Progress uses Float64. A fresh owner
+recovers durable positions and errors. Live counts and durations are
+available after a local attempt. A detached reader reports `Disabled` and
+no live counters. Its definitions and recovered status describe the
+directory opened on first access. Reopen it for updated definitions.
+A new target query can discover newer published data independently.
 
 ## Reading the previous generation
 
@@ -304,11 +442,11 @@ restart it uses the full durable list of exact keys.
 
 | Area | Native behavior |
 | --- | --- |
-| CREATE | `CREATE MATERIALIZED VIEW [IF NOT EXISTS] name REFRESH EVERY interval [OFFSET interval] [RANDOMIZE FOR interval] [SETTINGS ...] [APPEND] [(columns)] ENGINE = MergeTree ORDER BY ... [EMPTY] AS SELECT ...`. Use `AFTER interval` in place of `EVERY interval [OFFSET interval]` for a relative schedule. Declared fields must match inferred names, types, nullability and order. |
+| CREATE | `CREATE MATERIALIZED VIEW [IF NOT EXISTS] name REFRESH EVERY interval [OFFSET interval] [RANDOMIZE FOR interval] [DEPENDS ON name, ...] [SETTINGS ...] [APPEND] [(columns)] ENGINE = MergeTree ORDER BY ... [EMPTY] AS SELECT ...`. Use `AFTER interval` in place of `EVERY interval [OFFSET interval]` for a relative schedule. Declared fields must match inferred names, types, nullability and order. |
 | Schedule | Positive seconds, minutes, hours, days and weeks align to Monday 1969-12-29 UTC. Months and years align to January 1970. `EMPTY` defers the first run until its next deadline or a manual request. |
 | Query | The [bounded SELECT](materialized-views.md) includes scalar fields, filters, DISTINCT, ORDER BY, LIMIT and grouped totals. [Named inputs and joins](materialized-view-joins.md) include the previous generation. Grouping and ordering apply once across the selection. |
-| Access | The owning writer runs `SYSTEM REFRESH VIEW`, `SYSTEM WAIT VIEW` and `SYSTEM CANCEL VIEW`. Detached archives can inspect and query selected results. `SHOW CREATE` renders the schedule. `DROP VIEW` removes discovery. |
-| Exclusions | No TO, POPULATE, DEPENDS ON, ALTER, DETACH, cluster DDL, replication, all_replicas, trigger dispatch from scheduled publication, direct target writes or arbitrary ClickHouse expressions. |
+| Access | The owner runs `ALTER TABLE ... MODIFY REFRESH` and `SYSTEM STOP`, `START`, `REFRESH`, `WAIT` and `CANCEL VIEW`. Detached archives can inspect and query selected results. `SHOW CREATE` renders the schedule. `DROP VIEW` removes discovery. |
+| Exclusions | No TO, POPULATE, changing APPEND mode, DETACH, cluster DDL, replication, all_replicas, trigger dispatch from scheduled publication, direct target writes or arbitrary ClickHouse expressions. |
 
 The [ClickHouse reference](https://github.com/ClickHouse/ClickHouse/blob/v26.3.17.56-lts/docs/en/sql-reference/statements/create/view.md#refreshable-materialized-view)
 and [SYSTEM controls](https://github.com/ClickHouse/ClickHouse/blob/v26.3.17.56-lts/docs/en/sql-reference/statements/system.md#refreshable-materialized-views)

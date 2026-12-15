@@ -7,13 +7,13 @@ use crate::DurableTelemetryStore;
 mod empty;
 mod overflow;
 
-const JAN: u64 = 1_704_067_200_000; // 2024-01-01 00:00 UTC
+pub(super) const JAN: u64 = 1_704_067_200_000; // 2024-01-01 00:00 UTC
 
-fn at(storage: &Storage, elapsed: u64) {
+pub(super) fn at(storage: &Storage, elapsed: u64) {
     storage.views.set_refresh_time(JAN + elapsed);
 }
 
-fn due(storage: &Storage, store: &DurableTelemetryStore) -> Option<u64> {
+pub(super) fn due(storage: &Storage, store: &DurableTelemetryStore) -> Option<u64> {
     storage
         .run_refresh(store, &mut 0, &AtomicBool::new(false))
         .expect("scheduler poll")
@@ -235,7 +235,7 @@ fn refresh_append_admission_failure_preserves_history_and_exposes_the_last_posit
     );
 }
 
-fn wide(fixture: &Fixture, name: &str) -> Storage {
+pub(super) fn wide(fixture: &Fixture, name: &str) -> Storage {
     let mut storage = fixture.open(name);
     storage.work.max_decoded_records = 8192;
     storage.work.max_winner_records = 8192;
@@ -483,6 +483,16 @@ fn refresh_unmodified_every_replacements_keep_the_original_catalog_shape() {
         prior,
         vec![(0, 1, latest.last_error.expect("last failure"))]
     );
+    let fresh = f.open("legacy-reader");
+    at(&fresh, 35_000);
+    fresh.load_views(1).expect("reopen legacy failure");
+    let recovered = fresh
+        .sql(
+            "demo",
+            "SELECT last_success_time, last_refresh_time FROM system.view_refreshes LIMIT 1",
+        )
+        .expect("legacy times");
+    assert_eq!(recovered.rows, [vec![V::UInt64(JAN / 1000), V::Null]]);
 }
 
 #[test]

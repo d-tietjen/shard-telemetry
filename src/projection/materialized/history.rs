@@ -39,11 +39,10 @@ impl Storage {
             };
             let store = ctx.store.ok_or_else(|| api_error(corrupt()))?;
             let _slot = ctx.reader()?;
-            plan.evaluate(view, ctx.work, |columns, offer| {
+            plan.evaluate(view, ctx.work, ctx.check_refresh, |columns, offer| {
                 let mut count = 0;
                 self.visit_history(store, ctx.tenant, signal, columns, cutoff, &mut |row| {
-                    if let Some(check) = ctx.check_refresh {
-                        check()?;
+                    if ctx.check_refresh.is_some() {
                         count += 1;
                         ctx.work.rows(count).map_err(api_error)?;
                     }
