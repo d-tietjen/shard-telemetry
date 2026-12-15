@@ -19,7 +19,7 @@ need no external service, corpus, bucket or credentials.
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
 cargo test --manifest-path rust/Cargo.toml --locked --all-targets
-python3 -B -m unittest -v test_loader.py test_pairs.py
+python3 -B -m unittest -v test_inventory.py test_loader.py test_pairs.py
 ~~~
 
 ## Prepare a comparison

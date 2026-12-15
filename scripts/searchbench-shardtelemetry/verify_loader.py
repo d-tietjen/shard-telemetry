@@ -297,8 +297,17 @@ def physical(costs, receipt, pin):
         successes("MULTIPART_PART", "successful_uploads")
         and successes("MULTIPART_COMPLETE", "attempts") > successes("MULTIPART_COMPLETE", "failures"))
     gets = attempts.get("s3/cold_verify/payload/GET", {}).get("useful_gets", 0)
+    payload = costs["inventory"].get("payload", {})
+    if "inventory_coverage" in costs or "current_bytes" in payload:
+        coverage = costs.get("inventory_coverage")
+        if (not isinstance(coverage, dict) or coverage.get("pricing_complete") is not True
+                or natural(coverage.get("delete_markers")) or natural(coverage.get("unpriced_versions"))
+                or costs["usd_per_million_rows"].get("settled_storage_per_month") is None
+                or not 0 < natural(payload.get("current_bytes", 0)) <= natural(payload.get("physical_bytes", 0))):
+            raise ValueError("incomplete storage pricing or missing current payload")
+        hex_digest(coverage.get("sha256"))
     if (not uploaded or not natural(gets) or gets != natural(costs["cold_verification_gets"])
-            or not natural(costs["inventory"]["payload"]["physical_bytes"]) or not costs.get("settled_local")):
+            or not natural(payload.get("physical_bytes", 0)) or not costs.get("settled_local")):
         raise ValueError("missing writer publication, settled storage or cold payload evidence")
     batches = natural(receipt["submitted_batches"])
     if not batches <= costs["rows"] <= batches * pin["batch_rows"]:

@@ -5,9 +5,10 @@ from contextlib import nullcontext
 from decimal import Decimal
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
+
+from inventory import local_bytes, version_rows
 
 MIB = 1 << 20
 # One STNP header, STM1 prefix and single partition receipt.
@@ -46,9 +47,9 @@ def read_json(path, limit=MIB):
     return json.loads(data, object_pairs_hook=unique_fields)
 
 
-def records(source, digest=None):
-    while raw := source.readline(65537):
-        if len(raw) > 65536 or not raw.endswith(b"\n"):
+def records(source, digest=None, limit=65536):
+    while raw := source.readline(limit + 1):
+        if len(raw) > limit or not raw.endswith(b"\n"):
             raise ValueError("oversize or incomplete observation")
         if digest is not None:
             digest.update(raw)
@@ -77,32 +78,6 @@ def name(value):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", value):
         raise ValueError("invalid redacted component name")
     return value
-
-
-def local_bytes(path):
-    """One pass over a settled, dedicated directory. Reject shared files."""
-    totals = defaultdict(Counter)
-
-    def visit(directory, group, depth):
-        if depth > 64:
-            raise ValueError("local directory exceeds depth limit")
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                if entry.is_symlink():
-                    raise ValueError("unexpected symlink in local directory")
-                key = group or (name(entry.name) if entry.is_dir() else "root_files")
-                if entry.is_dir():
-                    visit(entry.path, key, depth + 1)
-                elif entry.is_file():
-                    file = entry.stat()
-                    if file.st_nlink != 1:
-                        raise ValueError("shared local file requires independent block accounting")
-                    totals[key].update(files=1, apparent_bytes=file.st_size, allocated_bytes=512 * file.st_blocks)
-                    if len(totals) > 128:
-                        raise ValueError("too many local components")
-
-    visit(path, None, 0)
-    return totals
 
 
 def native_payload(series, failed_frame, sent, received, failed, retry):
@@ -165,7 +140,7 @@ class Sender:
         return {"records": self.count, "sha256": self.digest.hexdigest()}
 
 
-def fold(source, rates, rows, fragment=None):
+def fold(source, rates, rows, fragment=None, versions=None):
     """Physical attempts include all retries. An object inventory is a separate snapshot."""
     if not natural(rows):
         raise ValueError("missing denominator")
@@ -177,6 +152,14 @@ def fold(source, rates, rows, fragment=None):
     transfer_price = price(rates["per_transfer_unit"])
     monthly = price(rates["per_storage_unit_month"])
     components = defaultdict(Counter)
+
+    def add_object(component, size):
+        item = components[component]
+        item.update(objects=1, physical_bytes=size, billed_bytes=max(size, minimum))
+        if len(components) > 128:
+            raise ValueError("too many physical components")
+        return item
+
     attempts = defaultdict(Counter)
     histograms = defaultdict(Counter)
     phases = defaultdict(Counter)
@@ -202,10 +185,9 @@ def fold(source, rates, rows, fragment=None):
         count += 1
         component = name(row["component"])
         if kind == "object":
-            size = natural(row["bytes"])
-            components[component].update(objects=1, physical_bytes=size, billed_bytes=max(size, minimum))
-            if len(components) > 128:
-                raise ValueError("too many physical components")
+            if versions is not None:
+                raise ValueError("use one settled inventory source")
+            add_object(component, natural(row["bytes"]))
             continue
         phase = row["phase"]
         op = row["operation"]
@@ -250,12 +232,32 @@ def fold(source, rates, rows, fragment=None):
         for direction, size in (("sent", sent), ("received", received)):
             bound = 0 if size == 0 else 1 << (size - 1).bit_length()
             histograms[f"{bucket}/{direction}"][bound] += 1
-    if (not end or not flag(end["complete"]) or natural(end["records"]) != count
-            or not attempts or not components):
+    if not end or not flag(end["complete"]) or natural(end["records"]) != count or not attempts:
         raise ValueError("incomplete attempt log or settled object inventory")
-    billed = sum(item["billed_bytes"] for item in components.values())
-    storage_cost = Decimal(billed) * monthly / unit
+    coverage = {}
+    if versions is not None:
+        digest = hashlib.sha256()
+        pages = records(versions, digest, limit=4 * MIB)
+        objects = version_rows(pages, end["scope_sha256"], rates.get("storage_class"), coverage)
+        for component, size, current in objects:
+            item = add_object(component, natural(size))
+            item.update(current_bytes=size if current else 0, noncurrent_bytes=0 if current else size,
+                        current_objects=int(current), noncurrent_objects=int(not current))
+        coverage["sha256"] = digest.hexdigest()
+        coverage["classification_complete"] = bool(components) and "unknown" not in components
+        coverage["pricing_complete"] = not (coverage["delete_markers"] or coverage["unpriced_versions"])
+        for field in ("physical_bytes", "current_bytes", "noncurrent_bytes"):
+            coverage[field] = sum(item[field] for item in components.values())
+    if not components and not coverage:
+        raise ValueError("missing settled object inventory")
     per_million = Decimal(1_000_000) / rows
+    storage_cost = None
+    if not coverage or coverage["pricing_complete"]:
+        billed = sum(item["billed_bytes"] for item in components.values())
+        storage_cost = str(Decimal(billed) * monthly / unit * per_million)
+    else:
+        for item in components.values():
+            item["billed_bytes"] = None
 
     def totals(selected):
         if not selected:
@@ -277,6 +279,7 @@ def fold(source, rates, rows, fragment=None):
         "scope_sha256": end["scope_sha256"], "arm": end["arm"], "receipt_sha256": end["receipt_sha256"],
         "cold_verification_gets": cold["useful_gets"], "rates": rates,
         **({"wire_capture": sender.finish()} if sender else {}),
+        **({"inventory_coverage": coverage} if coverage else {}),
         "inventory": dict(components), "physical_attempts": dict(attempts),
         "transfer_counts_by_byte_upper_bound": dict(histograms),
         "by_phase": {phase: totals([phase]) for phase in sorted(phases)},
@@ -284,7 +287,7 @@ def fold(source, rates, rows, fragment=None):
         "all_phases": all_phases,
         "usd_per_million_rows": {
             **all_phases["usd_per_million_rows"],
-            "settled_storage_per_month": str(storage_cost * per_million),
+            "settled_storage_per_month": storage_cost,
         },
     }
 
@@ -295,16 +298,29 @@ def main():
     parser.add_argument("observations", type=Path)
     parser.add_argument("rates", type=Path)
     parser.add_argument("--local-data", type=Path)
+    parser.add_argument("--s3-versions", type=Path)
     parser.add_argument("--wire-fragment", type=Path)
     args = parser.parse_args()
-    pin = read_json(args.manifest)
-    wire = args.wire_fragment.open("rb") if args.wire_fragment else nullcontext()
-    with args.observations.open("rb") as source, wire as fragment:
-        report = fold(source, read_json(args.rates), pin["reference"]["rows"], fragment)
+
+    def optional(path):
+        return path.open("rb") if path else nullcontext()
+
+    try:
+        pin = read_json(args.manifest)
+        with (args.observations.open("rb") as source, optional(args.wire_fragment) as fragment,
+              optional(args.s3_versions) as versions):
+            report = fold(source, read_json(args.rates), pin["reference"]["rows"], fragment, versions)
+    except OSError:
+        parser.error("could not read the observation inputs")
     if report["source_id"] != pin["source_id"]:
         raise ValueError("observations are for a different source")
     if args.local_data is not None:
-        report["settled_local"] = local_bytes(args.local_data)
+        files = local_bytes(args.local_data)
+        report["settled_local"] = files
+        report["local_coverage"] = {
+            **{k: sum(c[k] for c in files.values()) for k in ("files", "apparent_bytes", "allocated_bytes")},
+            "classification_complete": bool(files) and "unknown" not in files,
+        }
     print(json.dumps(report, sort_keys=True))
 
 

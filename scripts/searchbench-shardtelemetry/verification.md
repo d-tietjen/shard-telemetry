@@ -132,7 +132,8 @@ Use `startup` for writer startup and `recovery` for reader startup.
 Keep verification traffic outside ingestion totals. Select stable component
 names for catalogs, schema, dictionaries, payloads, indexes, journals and
 other retained artifacts. Include superseded or overlapping versions that
-are still billed. Use one inventory entry per retained object at settlement.
+are still billed. Use one inventory entry per retained version at settlement,
+or supply the [offline version pages](#measure-retained-files-and-object-versions).
 
 ~~~json
 {"kind":"object","component":"dictionary","bytes":160}
@@ -161,7 +162,7 @@ appropriate. Split observations by class when prices or object floors differ.
 ~~~
 
 The output keeps physical and billable storage separate, summarizes local
-file blocks by top-level component, and reports attempt, retry, failure and
+file blocks by component, and reports attempt, retry, failure and
 power-of-two transfer histograms. The per-million denominator is the pinned
 row count. Each `by_phase` entry includes physical counts and one-time
 request and transfer costs per million rows. `ingestion` sums writer
@@ -177,6 +178,67 @@ admission reconciles them with a successful receipt. For remote senders,
 `delivery.payload_wire` in the admission contains the reconciled payload
 counts and sizes. Rebuild older admissions from the original observations
 before comparison. Missing observations leave the comparison incomplete.
+
+### Measure retained files and object versions
+
+Stop the settled writer and preserve its dedicated data directory and prefix.
+The existing `data-size` hook reports current S3 bytes only. For the retained
+inventory, supply a private JSONL file with one complete, compact
+`ListObjectVersions` response per line. Keep the listing stable across
+pages. Use the exact bucket and run prefix with one trailing slash. Keep
+raw inputs private. The reducer reads files offline and exports fixed
+component labels, counters and digests.
+
+~~~bash
+"$ST_PYTHON" accounting.py pin.json observations.jsonl rates.json \
+  --local-data "$ST_ENGINE_DATA_DIR/data" --s3-versions versions.jsonl > costs.json
+~~~
+
+Keep all request observations, including actual inventory requests. Remove
+inline `kind=object` rows when using `--s3-versions`. The trailer counts
+only rows in `observations.jsonl` before the trailer. The page file supplies
+no request counts. The optional `--wire-fragment` can accompany either
+inventory format.
+
+* Each page must include `Name`, `Prefix`, `IsTruncated` and one or both
+  of `Versions` and `DeleteMarkers`. Preserve key order and the exact
+  `Key`, `VersionId` and `IsLatest` fields, including the literal string
+  `"null"` for an unversioned object. Keep `Size` and `StorageClass` on
+  versions. The scope hash must match the trailer. Use decoded keys
+  and no delimiter, grouped prefixes or current-only listing.
+* Start with empty or absent markers. Each truncated page's
+  `NextKeyMarker` and `NextVersionIdMarker` must identify a page tail and
+  match the following page's `KeyMarker` and `VersionIdMarker`. Finish with
+  one terminal page and a newline. The reducer rejects duplicates, missing
+  or repeated current versions, ordering gaps in this chain, and trailing
+  data. Keep each page within 4 MiB and 1,000 entries. The reducer tracks
+  at most 65,536 version identities for the active key. Exceeding a limit
+  fails the inventory. An internally consistent listing still requires
+  independent evidence that the source supplied every page.
+* Use a single explicit `storage_class` in `rates.json` that matches every
+  version, with the applicable per-object floor and monthly rate. The
+  reducer applies the floor to each version separately. Mixed or missing
+  classes and delete markers leave `billed_bytes` and the monthly storage
+  estimate null and prevent admission. Marker counts remain visible.
+  Version bytes exclude markers and incomplete multipart uploads. Account
+  for any other retained charges independently before declaring completeness.
+
+`inventory_coverage` binds the exact file SHA-256 and reports page, key,
+version and marker counts, observed bytes and pricing and classification
+coverage. `inventory` separates current and noncurrent objects and bytes
+by [catalog role](../../docs/architecture/tiered-storage.md#namespace-and-artifacts).
+Shared payload packs count once as payload. A definition or dictionary
+inside a pack has no separately observed physical size. Unrecognized
+objects count under `unknown`. Admission requires positive current payload
+bytes even when historical versions remain.
+
+`settled_local` groups regular files in the writer's data directory by
+stream, spool, journal, caches, receipts, known metadata and local object
+role. `local_coverage` reports file counts, apparent bytes and allocated
+bytes from 512-byte block counts. Unrecognized files remain under
+`unknown`. The walk excludes directory metadata and rejects linked files,
+special entries, filesystem crossings and depths beyond 64 directories.
+It cannot measure shared physical extents on a deduplicating filesystem.
 
 ### Join a sender fragment
 
