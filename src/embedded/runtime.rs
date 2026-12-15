@@ -62,6 +62,7 @@ impl EmbeddedTelemetryRuntime {
             s3_publication_limits,
             (catalog != 0).then(|| usize_from_u64(catalog)),
             config.memory_profile != EmbeddedMemoryProfile::Writer,
+            false,
         )?;
         let runtime = Self {
             store: Arc::new(store),
@@ -111,6 +112,9 @@ impl EmbeddedTelemetryRuntime {
             .lifecycle_gate
             .lock()
             .map_err(|_| LokiApiError::internal("embedded telemetry lifecycle gate poisoned"))?;
+        if self.state() == EmbeddedTelemetryState::AwaitingAttachment {
+            self.store.resume_refreshes()?;
+        }
         self.state
             .compare_exchange(
                 EmbeddedTelemetryState::AwaitingAttachment as u8,
@@ -423,6 +427,7 @@ impl EmbeddedTelemetryRuntime {
             .ingestion_gate
             .write()
             .map_err(|_| LokiApiError::internal("embedded telemetry ingestion gate poisoned"))?;
+        self.store.stop_refreshes()?;
         LokiStore::flush(self.store.as_ref(), self.shutdown_flush_timeout)?;
         #[cfg(test)]
         self.successful_drain_flushes

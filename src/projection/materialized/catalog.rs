@@ -61,11 +61,28 @@ impl Directory {
     }
 }
 
+enum Activation<'a> {
+    Trigger(Option<ProjectionBatch>),
+    Scheduled(
+        &'a RefreshSchedule,
+        &'a dyn Fn() -> Result<(), LokiApiError>,
+    ),
+}
+
 impl Catalog {
     // A detached trigger still owns the last selected offset. Only DROP
     // releases its identity for removal from a shared target.
     pub(super) fn owns_cursor(&self, id: &str) -> bool {
         self.views.iter().any(|v| v.definition.id == id) || self.detached.iter().any(|v| v.id == id)
+    }
+
+    // A lost directory reply can leave a new refresh task outside `views`.
+    // It may still become visible to a waiter after worker shutdown.
+    pub(super) fn pending_creation(&self) -> Option<&Bound> {
+        match &self.pending.as_ref()?.edit {
+            Edit::Create(view) => Some(view),
+            _ => None,
+        }
     }
 
     pub(super) fn find(&self, tenant: &str, name: &str) -> Option<&Bound> {
@@ -204,7 +221,9 @@ impl Storage {
         for i in directory.ordered()? {
             let record = directory.definitions[i].clone();
             if record.start.len()
-                != if record.view.source.topic().is_some() {
+                != if record.refresh.is_some() {
+                    2
+                } else if record.view.source.topic().is_some() {
                     partitions
                 } else {
                     1
@@ -221,6 +240,9 @@ impl Storage {
                     .iter()
                     .any(|old| old.definition.id == record.id)
             {
+                return Err(api_error(corrupt()));
+            }
+            if record.refresh.is_some() && (record.detached.is_some() || record.start[0] != 0) {
                 return Err(api_error(corrupt()));
             }
             if record.detached.is_some() {
@@ -272,16 +294,46 @@ impl Storage {
         create: bool,
     ) -> Result<(Bound, TelemetryObjectTier<TargetStore<'_>>), LokiApiError> {
         let view = &definition.view;
-        let (source, mut output, relations) =
-            self.bind_inputs(catalog, &definition.tenant, view)?;
         let owned = view.owned();
         let physical = match &view.target {
             ViewTarget::To(name) => name.clone(),
             ViewTarget::MergeTree { .. }
             | ViewTarget::SummingMergeTree { .. }
             | ViewTarget::AggregatingMergeTree { .. } => {
-                format!("part_{}", definition.id)
+                let prefix = if definition.refresh.is_some() {
+                    "refresh"
+                } else {
+                    "part"
+                };
+                format!("{prefix}_{}", definition.id)
             }
+        };
+        let (source, mut output, relations) = if let Some(schedule) = &definition.refresh {
+            if !matches!(view.target, ViewTarget::MergeTree { .. }) {
+                return Err(api_error(invalid(
+                    "REFRESH requires an owned MergeTree target",
+                )));
+            }
+            schedule
+                .every
+                .next(definition.start[1])
+                .map_err(api_error)?;
+            // Recheck persisted declarations before binding a self-read.
+            schedule.validate_columns().map_err(api_error)?;
+            let result = self.bind_relations(
+                catalog,
+                &definition.tenant,
+                view,
+                Some((&physical, &schedule.columns)),
+            )?;
+            if !schedule.columns.is_empty() && schedule.columns != result.1.columns {
+                return Err(api_error(invalid(
+                    "declared refresh columns must match SELECT exactly",
+                )));
+            }
+            result
+        } else {
+            self.bind_inputs(catalog, &definition.tenant, view)?
         };
         if create && owned {
             let mut schema = output.clone();
@@ -348,11 +400,16 @@ impl Storage {
             return Err(api_error(corrupt()));
         }
         let errors = self.load_view_errors(&definition.id, next)?;
-        let progress = Mutex::new(Progress {
+        let progress = Progress {
             next: next.clone(),
             target: target.version(),
             errors,
-        });
+        };
+        let task = definition
+            .refresh
+            .as_ref()
+            .map(|schedule| refresh::Task::new(schedule, &progress))
+            .transpose()?;
         let bound = Bound {
             definition,
             cleanup: Default::default(),
@@ -365,7 +422,8 @@ impl Storage {
             output,
             source,
             relations,
-            progress,
+            progress: Mutex::new(progress),
+            task,
         };
         Ok((bound, target.tier))
     }
@@ -388,6 +446,43 @@ impl Storage {
         position: impl FnOnce() -> Result<Vec<u64>, LokiApiError>,
         seed: Option<ProjectionBatch>,
     ) -> Result<bool, LokiApiError> {
+        self.register_view(
+            tenant,
+            view,
+            if_not_exists,
+            position,
+            Activation::Trigger(seed),
+        )
+    }
+
+    pub(crate) fn create_scheduled<S: Clone + Into<ViewSource>>(
+        &self,
+        tenant: &str,
+        view: &MaterializedView<S>,
+        schedule: &RefreshSchedule,
+        if_not_exists: bool,
+        wake: impl Fn() -> Result<(), LokiApiError>,
+    ) -> Result<bool, LokiApiError> {
+        // The typed caller owns these fields. Bound them before cloning a
+        // schedule or looking up its target in object storage.
+        schedule.validate_columns().map_err(api_error)?;
+        self.register_view(
+            tenant,
+            view,
+            if_not_exists,
+            || Ok(vec![0, refresh::now()]),
+            Activation::Scheduled(schedule, &wake),
+        )
+    }
+
+    fn register_view<S: Clone + Into<ViewSource>>(
+        &self,
+        tenant: &str,
+        view: &MaterializedView<S>,
+        if_not_exists: bool,
+        position: impl FnOnce() -> Result<Vec<u64>, LokiApiError>,
+        activation: Activation<'_>,
+    ) -> Result<bool, LokiApiError> {
         validate_name(&view.name).map_err(api_error)?;
         let view = view.registered();
         let mut catalog = self.views.fence()?;
@@ -406,7 +501,14 @@ impl Storage {
         }
         // Capture the end while appends are fenced for this DDL. A later
         // retry on the same name after DROP must never adopt an old cursor.
-        let start = self.input_position(&catalog, tenant, &view.source, |_| position())?;
+        let (start, refresh, seed) = match &activation {
+            Activation::Scheduled(schedule, _) => (position()?, Some((*schedule).clone()), None),
+            Activation::Trigger(seed) => (
+                self.input_position(&catalog, tenant, &view.source, |_| position())?,
+                None,
+                seed.as_ref(),
+            ),
+        };
         // Leave room for a full-width u64 in every partition, even if the
         // initial vector consists entirely of zeros. A shared target stores
         // each trigger's cursor in the same 64 KiB selection.
@@ -438,7 +540,7 @@ impl Storage {
         let mut hash = blake3::Hasher::new();
         serde_json::to_writer(&mut hash, &(tenant, &view, catalog.revision, &start))
             .map_err(|_| api_error(corrupt()))?;
-        if seed.is_some() {
+        if seed.is_some() || refresh.is_some() {
             // A failed directory selection may leave a complete hidden
             // result. A later SELECT may see different retained source rows.
             static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -457,6 +559,7 @@ impl Storage {
             view,
             start,
             detached: None,
+            refresh,
         };
         let directory = catalog.changed(Some(record.clone()), None)?;
         let bytes = self.directory_bytes(&directory)?;
@@ -471,6 +574,10 @@ impl Storage {
                 )
                 .map_err(api_error)?;
             bound.progress()?.target = selected;
+        }
+        // The worker cannot inspect this catalog until the DDL fence drops.
+        if let Activation::Scheduled(_, wake) = activation {
+            wake()?;
         }
         self.select_directory(&mut catalog, directory.revision, bytes, Edit::Create(bound))?;
         Ok(true)
@@ -497,7 +604,7 @@ impl Storage {
             .iter()
             .map(|v| &v.definition)
             .chain(&catalog.detached)
-            .any(|d| d.reads(tenant, name))
+            .any(|d| d.id != bound.definition.id && d.reads(tenant, name))
         {
             return Err(api_error(invalid(
                 "remove dependent views before dropping their input",

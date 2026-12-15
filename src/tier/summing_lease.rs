@@ -17,14 +17,19 @@ struct Reader {
     root: Weak<CatalogRoot>,
     tail: Arc<CatalogPage>,
     count: usize,
+    // A refresh owns exactly one transaction, including the selected root.
+    // Other consolidations can share groups across many transactions.
+    refresh_root: Option<blake3::Hash>,
 }
 
 pub(crate) struct SummingLease(Pin);
 
 impl SummingLease {
+    // Cover a sparsely occupied map node including its child pointers.
+    pub(crate) const BYTES: usize = 12 * size_of::<(Pin, Reader, usize)>();
+
     pub(crate) fn charge(&self) -> usize {
-        // Cover a sparsely occupied map node including its child pointers.
-        12 * size_of::<(Pin, Reader, usize)>()
+        Self::BYTES
     }
 }
 
@@ -91,6 +96,14 @@ impl SummingPins {
                 .range(..=sequence)
                 .next_back()
                 .is_some_and(|(_, &last)| sequence <= last),
+            None if key.contains("/roots/") => {
+                let digest = blake3::hash(key.as_bytes());
+                READERS
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .range((self.namespace, 0)..=(self.namespace, usize::MAX))
+                    .any(|(_, reader)| reader.refresh_root == Some(digest))
+            }
             None => false,
         }
     }
@@ -110,6 +123,37 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     pub(crate) fn pin_summing(
         &self,
         tail: Option<&Arc<CatalogPage>>,
+    ) -> TelemetryResult<Option<SummingLease>> {
+        self.pin_replacement(tail, None)
+    }
+
+    pub(crate) fn pin_refresh(
+        &self,
+        tail: Option<&Arc<CatalogPage>>,
+    ) -> TelemetryResult<Option<SummingLease>> {
+        if self.root.pages.is_empty() {
+            return Ok(None);
+        }
+        let [page] = self.root.pages.as_slice() else {
+            return Err(bad());
+        };
+        let [group] = tail.ok_or_else(bad)?.groups.as_slice() else {
+            return Err(bad());
+        };
+        let root = self.current_root_key.as_deref().ok_or_else(bad)?;
+        let (transaction, _) = root.rsplit_once("/roots/").ok_or_else(bad)?;
+        let (page_tx, _) = page.page_key.rsplit_once("/pages/").ok_or_else(bad)?;
+        let (group_tx, _) = group.manifest_key.rsplit_once("/groups/").ok_or_else(bad)?;
+        if transaction != page_tx || transaction != group_tx {
+            return Err(bad());
+        }
+        self.pin_replacement(tail, Some(blake3::hash(root.as_bytes())))
+    }
+
+    fn pin_replacement(
+        &self,
+        tail: Option<&Arc<CatalogPage>>,
+        refresh_root: Option<blake3::Hash>,
     ) -> TelemetryResult<Option<SummingLease>> {
         let Some(page) = self.root.pages.last() else {
             return Ok(None);
@@ -133,6 +177,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     root: Arc::downgrade(&self.root),
                     tail: Arc::clone(tail),
                     count: 0,
+                    refresh_root,
                 })
                 .count += 1;
         }

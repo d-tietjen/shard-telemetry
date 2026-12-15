@@ -14,6 +14,8 @@ Use the [repository README](../README.md) to build and run ShardTelemetry.
   schema discovery and bounded Rust and SQL reads from a fresh object-tier reader.
 - [Incremental materialized views](guides/materialized-views.md) covers new
   source blocks, named destinations, ownership, failure handling and retries.
+- [Refreshable materialized views](guides/refreshable-views.md) covers scheduled
+  replacement, self-reads and the lifetime of old generations.
 - [Embedded usage ledger](guides/embedded-usage.md) covers offline product usage
   under a hard file quota.
 - [Host engine integration](guides/host-integration.md) covers attachment,

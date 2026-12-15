@@ -10,8 +10,9 @@ use crate::{CatalogPage, LokiApiError, TelemetryError, TelemetryObjectTier, Tele
 
 pub(crate) mod materialized;
 pub use materialized::{
-    InsertSettings, MaterializedView, MaterializedViewStatus, ProjectionSelect, ViewColumn,
-    ViewJoin, ViewJoinKind, ViewSource, ViewStatement, ViewTable, ViewTarget,
+    InsertSettings, MaterializedView, MaterializedViewStatus, ProjectionSelect, RefreshEvery,
+    RefreshSchedule, ViewColumn, ViewJoin, ViewJoinKind, ViewSource, ViewStatement, ViewTable,
+    ViewTarget,
 };
 mod aggregate;
 pub use aggregate::{ProjectionAggregate, ProjectionBucket};
@@ -322,10 +323,14 @@ fn validate_field(name: &str) -> TelemetryResult<()> {
 impl ProjectionSchema {
     fn validate(&self) -> TelemetryResult<()> {
         validate_name(&self.name)?;
-        if self.columns.is_empty() || self.columns.len() > MAX_COLUMNS {
+        Self::validate_columns(&self.columns)
+    }
+
+    fn validate_columns(columns: &[ProjectionColumn]) -> TelemetryResult<()> {
+        if columns.is_empty() || columns.len() > MAX_COLUMNS {
             return Err(invalid("expected 1 to 64 projection columns"));
         }
-        for (i, col) in self.columns.iter().enumerate() {
+        for (i, col) in columns.iter().enumerate() {
             validate_name(&col.name)?;
             if let ProjectionType::AggregateFunction(signature) = col.kind {
                 signature.validate()?;
@@ -333,7 +338,7 @@ impl ProjectionSchema {
                     return Err(invalid("only the aggregate input may be Nullable"));
                 }
             }
-            if self.columns[..i].iter().any(|other| other.name == col.name) {
+            if columns[..i].iter().any(|other| other.name == col.name) {
                 return Err(invalid("duplicate projection column"));
             }
         }

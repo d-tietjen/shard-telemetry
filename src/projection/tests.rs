@@ -39,6 +39,7 @@ mod fixture;
 mod history;
 mod joins;
 mod materialized;
+mod refresh;
 mod summing;
 
 use fixture::Fixture;

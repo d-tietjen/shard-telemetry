@@ -6,10 +6,15 @@ use crate::{AnalyticsRelation, DurableTelemetryStore, OtlpLogEvent};
 
 mod display;
 mod lifecycle;
+mod refresh;
 mod tables;
 
 enum Command {
     Create(MaterializedView, bool, bool),
+    Scheduled(String, ViewTarget, bool, RefreshSchedule, String),
+    Refresh(String),
+    Wait(String),
+    Cancel(String),
     Tables(String, ViewTarget, bool, bool, String),
     Values(String, Vec<String>, String),
     Detach(String, bool, bool),
@@ -28,7 +33,7 @@ enum Command {
 
 pub(crate) fn mutating(sql: &str) -> bool {
     [
-        "CREATE", "DROP", "INSERT", "OPTIMIZE", "DETACH", "ATTACH", "ALTER",
+        "CREATE", "DROP", "INSERT", "OPTIMIZE", "DETACH", "ATTACH", "ALTER", "SYSTEM",
     ]
     .iter()
     .any(|verb| Parser(sql).keyword(verb))
@@ -57,6 +62,33 @@ pub(crate) fn execute(
             } else {
                 store.create_materialized_view(tenant, &view, if_not_exists)?
             })
+        }
+        Command::Scheduled(name, target, if_not_exists, schedule, sql) => {
+            let view = if let Ok(query) = Parser(&sql).selection() {
+                query.bind(name, target).registered()
+            } else {
+                let previous = ProjectionSchema {
+                    name: name.clone(),
+                    columns: schedule.columns.clone(),
+                };
+                Parser(&sql)
+                    .table_selection(store, tenant, name, target, Some(&previous))
+                    .map_err(api_error)?
+            };
+            ViewStatement::Created(store.create_refreshable_view(
+                tenant,
+                &view,
+                &schedule,
+                if_not_exists,
+            )?)
+        }
+        Command::Refresh(name) => {
+            store.refresh_materialized_view(tenant, &name)?;
+            ViewStatement::RefreshRequested
+        }
+        Command::Wait(name) => ViewStatement::Waited(store.wait_materialized_view(tenant, &name)?),
+        Command::Cancel(name) => {
+            ViewStatement::Cancelled(store.cancel_materialized_view(tenant, &name)?)
         }
         Command::Values(name, columns, values) => {
             ViewStatement::Appended(Parser(&values).values(store, tenant, &name, columns)?)
@@ -115,7 +147,7 @@ pub(crate) fn execute(
                 .into_iter()
                 .find(|status| status.definition.name == name)
                 .ok_or_else(|| api_error(invalid("unknown materialized view")))?;
-            ViewStatement::Definition(status.definition.to_string())
+            ViewStatement::Definition(status.to_string())
         }
         Command::Optimize(name) => {
             ViewStatement::Optimized(store.optimize_materialized_view(tenant, &name)?)
@@ -131,6 +163,9 @@ impl Parser<'_> {
     fn command(&mut self) -> TelemetryResult<Command> {
         if self.keyword("CREATE") {
             return self.create();
+        }
+        if self.keyword("SYSTEM") {
+            return self.system();
         }
         if self.keyword("ALTER") {
             return self.alter();
@@ -195,6 +230,10 @@ impl Parser<'_> {
             self.expect("EXISTS")?;
         }
         let name = self.name()?;
+        let schedule = self
+            .keyword("REFRESH")
+            .then(|| self.schedule())
+            .transpose()?;
         let target = if self.keyword("TO") {
             ViewTarget::To(self.name()?)
         } else {
@@ -227,6 +266,21 @@ impl Parser<'_> {
                 ViewTarget::MergeTree { order_by }
             }
         };
+        if let Some(mut schedule) = schedule {
+            if !matches!(target, ViewTarget::MergeTree { .. }) {
+                return Err(invalid("REFRESH requires an owned MergeTree target"));
+            }
+            schedule.empty = self.keyword("EMPTY");
+            self.expect("AS")?;
+            self.expect("SELECT")?;
+            return Ok(Command::Scheduled(
+                name,
+                target,
+                if_not_exists,
+                schedule,
+                self.0.to_owned(),
+            ));
+        }
         let populate = self.keyword("POPULATE");
         if populate && matches!(&target, ViewTarget::To(_)) {
             return Err(invalid("TO and POPULATE are incompatible"));

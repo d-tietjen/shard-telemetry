@@ -119,11 +119,25 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         source: TierGroupSource,
         metric_state: Option<&SignalRecovery>,
         sealed: bool,
-        mut replacement: Option<Replacement<'_>>,
+        replacement: Option<Replacement<'_>>,
         retired: Vec<String>,
     ) -> TelemetryResult<Option<SelectedGroup>> {
+        self.publish_with_selection(source, metric_state, sealed, replacement, retired, None)
+    }
+
+    pub(super) fn publish_with_selection(
+        &mut self,
+        source: TierGroupSource,
+        metric_state: Option<&SignalRecovery>,
+        sealed: bool,
+        mut replacement: Option<Replacement<'_>>,
+        retired: Vec<String>,
+        before_select: Option<refresh::BeforeSelect<'_>>,
+    ) -> TelemetryResult<Option<SelectedGroup>> {
         let append_marker = if replacement.is_none() {
-            self.reclaim_retired_objects()?;
+            if before_select.is_none() {
+                self.reclaim_retired_objects()?;
+            }
             self.reconcile_deferred_selection()?;
             let _ = self.current_write_base()?;
             self.recover_pending_transaction()?
@@ -326,7 +340,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         // Other processes can still acquire the original snapshot during
         // staging. Protect its full grace even if uploads use the lease.
         let lease = u64::try_from(self.config.transaction_lease.as_millis()).unwrap_or(u64::MAX);
-        let view_rewrite = !retired.is_empty();
+        // A first refresh and a replacement of an empty result can have
+        // no old groups. Both must still finish uploading within the lease.
+        let view_rewrite = before_select.is_some() || !retired.is_empty();
         let (deadline, delete_after_unix_millis) = if view_rewrite {
             let (until, after) = self.config.view_retirement_window();
             (Some(until), after)
@@ -538,7 +554,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 .store
                 .put_bytes_if_absent(&pointer.root_key, &root_bytes)?;
             verify_object_metadata(&stored_root, &root_metadata, "catalog root")?;
-
+            if let Some(check) = before_select {
+                check(self.refresh_receipt(&pointer_bytes))?;
+            }
             Ok(())
         })();
         if let Err(error) = staged {

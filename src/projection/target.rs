@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use shard_stream_core::{LogicalPartitionId, ShardId, TopicId, TopicPartition};
 use tokio::sync::Semaphore;
@@ -55,14 +56,20 @@ impl ProjectionSchema {
                 bytes = bytes.saturating_add(text.capacity());
             }
         }
-        if tier.projection_schema_revision.is_some() {
+        let refresh = tier.object_store().opening.is_some();
+        if tier.projection_schema_revision.is_some() || refresh {
             // A TO alias can expose every stored field. Its name and fields
             // are independent of the physical definition in the reader.
             let alias = self.columns.iter().fold(MAX_NAME, |size, column| {
                 size.saturating_add(size_of::<ProjectionColumn>())
                     .saturating_add(column.name.len())
             });
-            tier.reserve_projection_snapshot(bytes.saturating_add(alias));
+            let lease = if refresh {
+                crate::tier::SummingLease::BYTES
+            } else {
+                0
+            };
+            tier.reserve_projection_snapshot(bytes.saturating_add(alias).saturating_add(lease));
         }
         bytes
     }
@@ -236,6 +243,7 @@ impl Storage {
         let prefix = format!("{}/", crate::tier::catalog_namespace(SHARD, partition));
         Ok(TargetStore {
             inner: &self.objects,
+            opening: (owned && name.starts_with("refresh_")).then(OnceLock::new),
             prefix,
             partition,
         })
@@ -353,8 +361,8 @@ impl Storage {
         )
     }
 
-    // The caller holds reader admission. Charge both logical and physical
-    // scans for any lease needed to keep the selected parts alive.
+    // The caller holds a foreground permit or the single refresh slot.
+    // Both logical and physical scans charge the leases they retain.
     pub(super) fn pin_physical(
         &self,
         tenant: &str,
@@ -364,6 +372,7 @@ impl Storage {
         summing: bool,
     ) -> Result<ProjectionSnapshot<'_>, LokiApiError> {
         let target = self.target(tenant, name, owned).map_err(api_error)?;
+        let refresh = target.opening.is_some();
         let pin = || -> TelemetryResult<_> {
             let (tier, retained) = TelemetryObjectTier::open_bounded(
                 target.clone(),
@@ -383,13 +392,15 @@ impl Storage {
                 .last()
                 .map(|page| tier.load_page_cached(page, &self.control))
                 .transpose()?;
-            let lease = if summing {
+            let (definition, digest) =
+                target.definition(tenant, name, tier.projection_schema_revision)?;
+            let lease = if refresh {
+                tier.pin_refresh(tail.as_ref())?
+            } else if summing {
                 tier.pin_summing(tail.as_ref())?
             } else {
                 None
             };
-            let (definition, digest) =
-                target.definition(tenant, name, tier.projection_schema_revision)?;
             Ok((tier, version, tail, retained, lease, definition, digest))
         };
         // A concurrent publish can replace CURRENT between HEAD and GET, or
@@ -495,11 +506,16 @@ fn version(
 #[derive(Clone)]
 pub(super) struct TargetStore<'a> {
     inner: &'a SharedTelemetryObjectStore,
+    opening: Option<OnceLock<blake3::Hash>>,
     prefix: String,
     partition: TopicPartition,
 }
 
 impl TargetStore<'_> {
+    pub(super) fn opening_digest(&self) -> Option<blake3::Hash> {
+        self.opening.as_ref()?.get().copied()
+    }
+
     pub(super) fn check(&self, key: &str) -> TelemetryResult<()> {
         crate::tier::validate_object_key(key)?;
         if !key.starts_with(&self.prefix) {
@@ -570,7 +586,15 @@ impl TelemetryObjectStore for TargetStore<'_> {
 
     fn get(&self, key: &str, max: u64) -> TelemetryResult<Vec<u8>> {
         self.check(key)?;
-        self.inner.get(key, max)
+        let bytes = self.inner.get(key, max)?;
+        // A fresh tier verifies these bytes during discovery. Keep its exact
+        // selection for receipt checks, even across later CAS readbacks.
+        if let Some(opening) = &self.opening
+            && key.ends_with("/CURRENT")
+        {
+            opening.get_or_init(|| blake3::hash(&bytes));
+        }
+        Ok(bytes)
     }
 
     fn get_range(&self, key: &str, range: Range<u64>) -> TelemetryResult<Vec<u8>> {

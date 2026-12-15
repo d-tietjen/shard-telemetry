@@ -160,12 +160,12 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         }
 
         report.retired_objects = self.install_pages(
-            next_generation,
-            transaction_id,
+            (next_generation, transaction_id),
             next_pages,
             replacement_objects,
             retired_keys,
             log_marker,
+            None,
         )?;
         self.reclaim_retired_objects()?;
         Ok(report)
@@ -187,11 +187,40 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// A consumed staging handle cannot expose the transient empty root.
     /// Existing snapshot owners can still follow their immutable pages.
     pub(crate) fn replace_view_rows(
-        mut self,
+        self,
         source: Option<TierGroupSource>,
         retired: Vec<String>,
     ) -> TelemetryResult<Self> {
-        if (self.projection_schema_revision.is_none()
+        self.replace_rows(source, retired, None)
+    }
+
+    pub(crate) fn replace_refresh_rows(
+        self,
+        source: Option<TierGroupSource>,
+        retired: Vec<String>,
+        before_select: refresh::BeforeSelect<'_>,
+    ) -> TelemetryResult<Self> {
+        if self
+            .view_positions
+            .as_ref()
+            .is_none_or(|map| map.len() != 1)
+            || self.projection_schema_revision.is_some()
+        {
+            return Err(TelemetryError::CorruptTier(
+                "missing refresh position".into(),
+            ));
+        }
+        self.replace_rows(source, retired, Some(before_select))
+    }
+
+    fn replace_rows(
+        mut self,
+        source: Option<TierGroupSource>,
+        retired: Vec<String>,
+        before_select: Option<refresh::BeforeSelect<'_>>,
+    ) -> TelemetryResult<Self> {
+        if (before_select.is_none()
+            && self.projection_schema_revision.is_none()
             && (self
                 .view_positions
                 .as_ref()
@@ -222,25 +251,36 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             let root = Arc::make_mut(&mut self.root);
             root.pages.clear();
             root.latest_checkpoint = None;
-            self.view_base_generation = Some(generation);
-            self.view_rewrite_generation = Some(next);
-            self.publish_transaction(source, None, true, None, retired)?
-                .expect("view consolidation is mandatory");
+            if generation != 0 {
+                self.view_base_generation = Some(generation);
+                self.view_rewrite_generation = Some(next);
+            }
+            self.publish_with_selection(
+                source,
+                None,
+                before_select.is_none(),
+                None,
+                retired,
+                before_select,
+            )?
+            .expect("view consolidation is mandatory");
         } else {
             // No rows remain. Publish an empty generation with
             // the same source cursors using the page transaction path.
-            self.reclaim_retired_objects()?;
+            if before_select.is_none() {
+                self.reclaim_retired_objects()?;
+            }
             let _ = self.recover_pending_transaction()?;
             self.verify_current_pointer()?;
             self.view_base_generation = Some(next);
             self.view_rewrite_generation = Some(next);
             self.install_pages(
-                next,
-                self.transaction_id(next),
+                (next, self.transaction_id(next)),
                 Vec::new(),
                 Vec::new(),
                 retired,
                 None,
+                before_select,
             )?;
         }
         // The caller can now release the publication permit before deleting
@@ -250,16 +290,18 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
 
     fn install_pages(
         &mut self,
-        next_generation: u64,
-        transaction_id: String,
+        (next_generation, transaction_id): (u64, String),
         next_pages: Vec<CatalogPageRef>,
         replacement_objects: Vec<(String, Vec<u8>, ObjectMetadata)>,
         mut retired_keys: Vec<String>,
         log_marker: Option<String>,
+        before_select: Option<refresh::BeforeSelect<'_>>,
     ) -> TelemetryResult<u64> {
         if let Some(key) = &self.current_root_key {
             retired_keys.push(key.clone());
-        } else if self.root.generation != 0 || self.projection_schema_revision.is_none() {
+        } else if self.root.generation != 0
+            || (before_select.is_none() && self.projection_schema_revision.is_none())
+        {
             return Err(TelemetryError::CorruptTier(
                 "nonempty catalog has no selected root key".into(),
             ));
@@ -378,6 +420,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 .store
                 .put_bytes_if_absent(&pointer.root_key, &root_bytes)?;
             verify_object_metadata(&stored_root, &root_metadata, "retained catalog root")?;
+            if let Some(check) = before_select {
+                check(self.refresh_receipt(&pointer_bytes))?;
+            }
             Ok(())
         })();
         if let Err(error) = staged {

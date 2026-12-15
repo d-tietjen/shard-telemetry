@@ -36,6 +36,8 @@ impl<'a> Flow<'a> {
             store: self.store,
             tenant,
             work: self.storage.work,
+            check_refresh: None,
+            previous: None,
         }
     }
 
@@ -256,7 +258,8 @@ impl Storage {
     ) -> Result<ProjectionVersion, LokiApiError> {
         let catalog = self.views.check_target(tenant, name)?;
         let related = catalog.views.iter().any(|v| {
-            v.definition.tenant == tenant
+            v.task.is_none()
+                && v.definition.tenant == tenant
                 && v.relations.as_ref().is_some_and(|r| r.uses(name, false))
         });
         let _serial = if related {
@@ -298,7 +301,7 @@ impl Storage {
         if !catalog
             .views
             .iter()
-            .any(|v| v.definition.view.source.topic().is_none())
+            .any(|v| v.task.is_none() && v.definition.view.source.topic().is_none())
         {
             return Ok(0);
         }
@@ -316,7 +319,7 @@ impl Storage {
         let views = catalog
             .views
             .iter()
-            .filter(|v| selected(v))
+            .filter(|v| v.task.is_none() && selected(v))
             .filter_map(|child| match child.relations.as_ref()?.left() {
                 read::Relation::Projection {
                     physical, owned, ..

@@ -30,10 +30,21 @@ impl Directory {
                 if AnalyticsRelation::parse(&table.name).is_some() {
                     continue;
                 }
+                if def.refresh.is_some() && table.name == def.view.name {
+                    continue;
+                }
                 let alias = self
                     .definitions
                     .iter()
                     .find(|other| other.tenant == def.tenant && other.view.name == table.name);
+                if def.refresh.is_none()
+                    && alias.is_some_and(|d| d.refresh.is_some())
+                    && matches!(&def.view.source, ViewSource::Tables { left, .. } if left.name == table.name)
+                {
+                    return Err(api_error(invalid(
+                        "replacement views do not emit inserted blocks",
+                    )));
+                }
                 if alias.is_some_and(|d| match def.detached {
                     None => d.detached.is_some(),
                     Some(DetachMode::Temporary) => d.detached == Some(DetachMode::Permanent),
@@ -112,7 +123,8 @@ impl Catalog {
         owned: bool,
     ) -> impl Iterator<Item = &'a Bound> {
         self.views.iter().filter(move |v| {
-            v.definition.tenant == tenant
+            v.task.is_none()
+                && v.definition.tenant == tenant
                 && v.relations
                     .as_ref()
                     .is_some_and(|r| r.left().matches(physical, owned))
@@ -127,7 +139,37 @@ impl Storage {
         tenant: &str,
         view: &MaterializedView<ViewSource>,
     ) -> Result<(read::ViewPlan, ProjectionSchema, Option<read::Relations>), LokiApiError> {
+        self.bind_relations(catalog, tenant, view, None)
+    }
+
+    pub(super) fn bind_relations(
+        &self,
+        catalog: &Catalog,
+        tenant: &str,
+        view: &MaterializedView<ViewSource>,
+        previous: Option<(&str, &[ProjectionColumn])>,
+    ) -> Result<(read::ViewPlan, ProjectionSchema, Option<read::Relations>), LokiApiError> {
         read::Relations::bind(view, self.work, |name| {
+            if let Some((physical, columns)) = previous
+                && name == view.name
+            {
+                if columns.is_empty() {
+                    return Err(api_error(invalid(
+                        "self-read requires declared result columns",
+                    )));
+                }
+                return Ok((
+                    read::Relation::Projection {
+                        physical: physical.into(),
+                        owned: true,
+                        summing: false,
+                    },
+                    ProjectionSchema {
+                        name: name.into(),
+                        columns: columns.to_vec(),
+                    },
+                ));
+            }
             if let Some(signal) = AnalyticsRelation::parse(name) {
                 return Ok((read::Relation::Signal(signal), signal.scalar_schema()));
             }

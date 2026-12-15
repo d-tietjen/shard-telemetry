@@ -2,6 +2,7 @@
 
 use super::*;
 mod history;
+mod refresh;
 use crate::{InsertSettings, MaterializedView, MaterializedViewStatus, ViewStatement};
 
 impl EmbeddedTelemetryRuntime {

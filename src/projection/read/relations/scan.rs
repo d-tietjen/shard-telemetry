@@ -47,7 +47,7 @@ impl Table {
                 Ok(())
             }
             InputBlock::Replay(snapshot, generation) => {
-                let _slot = snapshot.storage.reader()?;
+                let _slot = ctx.reader()?;
                 self.scan(snapshot, Some(generation), offer)
             }
         }
@@ -59,7 +59,7 @@ impl Table {
         historical: bool,
         offer: &mut Offer<'_>,
     ) -> Result<(), LokiApiError> {
-        let _slot = ctx.storage.reader()?;
+        let _slot = ctx.reader()?;
         let (tenant, storage) = (ctx.tenant, ctx.storage);
         match &self.relation {
             Relation::Projection {
@@ -67,6 +67,12 @@ impl Table {
                 owned,
                 summing,
             } => {
+                if *owned
+                    && let Some(previous) = ctx.previous
+                    && previous.schema.name == *physical
+                {
+                    return self.scan(previous, None, offer);
+                }
                 // Historical reads allow writes during the scan. Unlike live
                 // dispatch they need a lease across a concurrent consolidation.
                 let snapshot =

@@ -68,6 +68,9 @@ impl Storage {
                 Err(api_error(invalid("unknown materialized view")))
             };
         };
+        if view.task.is_some() {
+            return Err(api_error(invalid("cannot detach a refreshable view")));
+        }
         view.synchronized(self.input_position(
             &catalog,
             tenant,
@@ -149,6 +152,9 @@ impl Storage {
         let old = catalog
             .find(tenant, name)
             .ok_or_else(|| api_error(invalid("unknown materialized view")))?;
+        if old.task.is_some() {
+            return Err(api_error(invalid("cannot modify a refreshable view query")));
+        }
         if query.source.clone().into() != old.definition.view.source
             || catalog
                 .views

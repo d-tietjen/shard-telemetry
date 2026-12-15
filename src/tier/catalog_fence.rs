@@ -186,6 +186,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     pub(super) fn fence_expired_projection(
         &mut self,
         base: Option<&ObjectMetadata>,
+        receipt: Option<&mut RefreshReceipt>,
     ) -> TelemetryResult<()> {
         let Some(metadata) = base else {
             if self.root.generation != 0
@@ -207,7 +208,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             .map(CatalogRecoveryReservation::read_budget)
             .transpose()?;
         let (mut current, _) = self.read_selection(&key, metadata, budget.as_ref())?;
-        let nonce = self.transaction_id(self.root.generation);
+        let nonce = match &receipt {
+            Some(receipt) => receipt.fence_nonce(&metadata.version_token),
+            None => self.transaction_id(self.root.generation),
+        };
         if !current.selected_projection(self.partition)
             || current.pointer.generation != self.root.generation
             || current.selected_root_key() != self.current_root_key.as_deref()
@@ -221,6 +225,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let bytes = current.encode()?;
         if let Some(reservation) = &mut self.recovery_reservation {
             reservation.reserve_checkpoint(&bytes)?;
+        }
+        if let Some(receipt) = receipt {
+            receipt.remember_fence(&bytes);
         }
         self.install_fence(&key, &bytes)?;
         if let Some(reservation) = &mut self.recovery_reservation {

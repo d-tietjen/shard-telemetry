@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.21.0] - Unreleased
+
+### Added
+
+- Refresh a materialized view on a UTC schedule or on demand. Readers keep
+  the prior result until the writer publishes the complete replacement.
+  [#126](https://github.com/d-tietjen/shard-telemetry/pull/126)
+
 ## [0.20.0] - Unreleased
 
 ### Added
