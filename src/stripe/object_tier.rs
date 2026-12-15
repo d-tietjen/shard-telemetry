@@ -14,6 +14,26 @@ pub(super) fn append_sizes(tenant: &str, frames: &[IndexedIngestFrame]) -> (u64,
 }
 
 impl LogStripe {
+    /// Detached maintenance transfers only the publication handle. Queries
+    /// continue to lease the selected generation while the worker does I/O.
+    pub(crate) fn exchange_log_tier(
+        &mut self,
+        partition: TopicPartition,
+        returning: Option<Box<TelemetryObjectTier<SharedTelemetryObjectStore>>>,
+    ) -> TelemetryResult<Option<Box<TelemetryObjectTier<SharedTelemetryObjectStore>>>> {
+        let tier = self
+            .tier
+            .as_mut()
+            .and_then(|state| state.tiers.get_mut(&partition))
+            .ok_or(TelemetryError::InvalidConfig("missing log partition tier"))?;
+        if let Some(writer) = returning {
+            *tier = *writer;
+            Ok(None)
+        } else {
+            Ok(Some(Box::new(tier.take_writer())))
+        }
+    }
+
     /// Inline publication can reuse the owner's append allowance. A detached
     /// publisher also clamps this to its independently funded scratch space.
     pub(crate) fn set_group_scratch_bytes(&mut self, bytes: usize) {

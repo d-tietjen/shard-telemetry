@@ -15,6 +15,7 @@ pub(super) use payload::{
 };
 
 pub(super) struct AdmittedLogGroup<'a> {
+    sequence: u64,
     tier: &'a TelemetryObjectTier<SharedTelemetryObjectStore>,
     cache: &'a SsdObjectCache,
     layout: QueryGroupLayout<'a, SharedTelemetryObjectStore>,
@@ -61,6 +62,7 @@ pub(super) fn for_each_admitted_log_group(
         };
         visit(
             AdmittedLogGroup {
+                sequence: group.group_sequence,
                 tier,
                 cache,
                 layout,
@@ -86,6 +88,7 @@ impl AdmittedLogGroup<'_> {
         ) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         let Self {
+            sequence: _,
             tier,
             cache,
             mut layout,

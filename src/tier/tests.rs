@@ -13,6 +13,7 @@ mod compact_manifest_tests;
 #[path = "tests/legacy_catalog.rs"]
 mod legacy_catalog;
 mod range_cache;
+mod repack_maintenance;
 
 static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -1050,6 +1051,7 @@ fn startup_relinquishes_every_uncommitted_transaction_key_without_listing() {
         target_root_key: root.clone(),
         reclaim_after_unix_millis: 1,
         owned_objects: vec![first.clone(), root.clone()],
+        released: false,
     };
     let pending_key = tier.pending_key();
     store
@@ -1119,6 +1121,7 @@ fn startup_preserves_every_key_owned_by_an_active_writer_lease() {
         target_root_key: root.clone(),
         reclaim_after_unix_millis: u64::MAX,
         owned_objects: vec![payload.clone(), root.clone()],
+        released: false,
     };
     let pending_key = tier.pending_key();
     store
@@ -1182,6 +1185,7 @@ fn startup_preserves_a_committed_transaction_when_pending_cleanup_was_interrupte
         target_root_key: root.clone(),
         reclaim_after_unix_millis: u64::MAX,
         owned_objects: vec![root.clone()],
+        released: false,
     };
     let pending_key = tier.pending_key();
     store
@@ -1238,6 +1242,7 @@ fn startup_catalog_probes_preserve_transaction_selected_after_probe() {
         target_root_key: root.clone(),
         reclaim_after_unix_millis: 1,
         owned_objects: vec![root.clone()],
+        released: false,
     };
     let pending_key = writer.pending_key();
     store

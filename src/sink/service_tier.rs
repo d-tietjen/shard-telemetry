@@ -1,6 +1,42 @@
 use super::*;
 
 impl TelemetryService {
+    pub(crate) fn observe_repacks(&self, queue: &Arc<crate::tier::repack::Queue>) {
+        if let Some(store) = &self.object_store {
+            store.observe_repacks(queue);
+        }
+    }
+
+    pub(crate) fn with_repack_tier<T>(
+        &self,
+        partition: TopicPartition,
+        trial: impl FnOnce(&mut TelemetryObjectTier<SharedTelemetryObjectStore>) -> TelemetryResult<T>,
+    ) -> TelemetryResult<T> {
+        let shard = self.owner_shard_for_partition(partition)?;
+        let sender = self.worker_sender(shard)?;
+        let exchange = |returning| {
+            let (response, receiver) = sync_channel(1);
+            sender
+                .send(SinkCommand::ExchangeLogTier {
+                    partition,
+                    returning,
+                    response,
+                })
+                .map_err(|error| error.query_error(|| "log maintenance owner stopped".into()))?;
+            receiver.recv().map_err(|_| {
+                TelemetryError::QueryWorkerUnavailable(
+                    "log maintenance owner stopped during exchange".into(),
+                )
+            })?
+        };
+        let mut tier = exchange(None)?.expect("log owner transfers its publication handle");
+        let result = trial(&mut tier);
+        // Return even a failed transaction. Its reservation and any uncertain
+        // CURRENT outcome must accompany the owner into recovery.
+        exchange(Some(tier))?;
+        result
+    }
+
     /// Returns shared S3 publication usage without dispatching work to stripes.
     #[must_use]
     pub fn publication_stats(&self) -> Option<PublicationStats> {

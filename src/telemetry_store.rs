@@ -997,6 +997,16 @@ pub struct LifetimeRollupReport {
     pub incorporated_points: u64,
 }
 
+impl DurableTelemetryStore {
+    pub(crate) fn has_repack_backlog(&self) -> bool {
+        self.engine.durable_sink_stats().pending_items != 0
+    }
+
+    pub(crate) fn log_repack_service(&self) -> &TelemetryService {
+        &self.service
+    }
+}
+
 impl std::fmt::Debug for DurableTelemetryStore {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter

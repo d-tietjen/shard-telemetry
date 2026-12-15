@@ -1,5 +1,7 @@
 use super::catalog_recovery_publication::{RecoveryCharge, published_root_charge};
+use super::repack::Replacement;
 use super::*;
+use std::borrow::Cow;
 
 /// Only freshly selected groups have buffers eligible for write-through.
 /// A replay keeps the original binding and performs no optional readback.
@@ -17,6 +19,11 @@ struct FreshObjects {
 }
 
 impl SelectedGroup {
+    pub(super) fn group_bytes(&self) -> u64 {
+        let fresh = self.fresh.as_ref().expect("a replacement is always fresh");
+        fresh.entry.manifest_bytes + self.manifest.artifacts.iter().map(|a| a.bytes).sum::<u64>()
+    }
+
     pub(crate) fn warm(
         self,
         control: &SsdObjectCache,
@@ -69,7 +76,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// object is created. A crash or stale writer can therefore relinquish
     /// every exact transaction key without object listing or tracing GC.
     pub fn publish_group(&mut self, source: TierGroupSource) -> TelemetryResult<TierGroupManifest> {
-        let manifest = self.publish_transaction(source, None, false)?.manifest;
+        let manifest = self
+            .publish_transaction(source, None, false, None)?
+            .expect("append is mandatory")
+            .manifest;
         self.reclaim_retired_objects()?;
         Ok(manifest)
     }
@@ -89,22 +99,32 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             // Omit optional cache warming rather than fetching it again.
             return Ok(None);
         }
-        let manifest = self.publish_transaction(source, metric_state, true)?;
+        let manifest = self
+            .publish_transaction(source, metric_state, true, None)?
+            .expect("append is mandatory");
         if let Err(error) = self.reclaim_retired_objects() {
             eprintln!("selected group has deferred retirement work: {error}");
         }
         Ok(Some(manifest))
     }
 
-    fn publish_transaction(
+    /// A replacement may decline its trial after sizing the exact transaction.
+    /// Ordinary publications and retries always return a selected group.
+    pub(super) fn publish_transaction(
         &mut self,
         source: TierGroupSource,
         metric_state: Option<&SignalRecovery>,
         sealed: bool,
-    ) -> TelemetryResult<SelectedGroup> {
-        self.reclaim_retired_objects()?;
-        let _ = self.recover_pending_transaction()?;
-        self.verify_current_pointer()?;
+        mut replacement: Option<Replacement<'_>>,
+    ) -> TelemetryResult<Option<SelectedGroup>> {
+        let append_marker = if replacement.is_none() {
+            self.reclaim_retired_objects()?;
+            self.reconcile_deferred_selection()?;
+            let _ = self.current_write_base()?;
+            self.recover_pending_transaction()?
+        } else {
+            None
+        };
         validate_source(&source)?;
         let next_generation =
             self.root.generation.checked_add(1).ok_or_else(|| {
@@ -151,12 +171,15 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             self.config.max_blocks_per_group,
             self.config.max_group_payload_bytes,
         )?;
-        let last_page = self
-            .root
-            .pages
-            .last()
-            .map(|reference| self.load_page(reference))
-            .transpose()?;
+        let last_page = if replacement.is_none() {
+            self.root
+                .pages
+                .last()
+                .map(|reference| self.load_page(reference))
+                .transpose()?
+        } else {
+            None
+        };
         if let Some(last_page) = &last_page {
             let last_group = last_page
                 .groups
@@ -169,10 +192,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                         "group sequence was retried with different contents".into(),
                     ));
                 }
-                return Ok(SelectedGroup {
+                return Ok(Some(SelectedGroup {
                     manifest: existing,
                     fresh: None,
-                });
+                }));
             }
             if source.group_sequence < last_group.group_sequence {
                 return Err(TelemetryError::ObjectStore(
@@ -186,13 +209,15 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             }
         }
 
-        if self.checkpoint_override.is_some_and(|checkpoint| {
-            !source.checkpoint.covers(checkpoint)
-                || manifest
-                    .blocks
-                    .iter()
-                    .any(|block| block.first_offset < checkpoint.next_offset)
-        }) {
+        if replacement.is_none()
+            && self.checkpoint_override.is_some_and(|checkpoint| {
+                !source.checkpoint.covers(checkpoint)
+                    || manifest
+                        .blocks
+                        .iter()
+                        .any(|block| block.first_offset < checkpoint.next_offset)
+            })
+        {
             return Err(TelemetryError::ObjectStore(
                 "new group overlaps the durable checkpoint-only prefix".into(),
             ));
@@ -223,7 +248,27 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         };
         let entry = CatalogGroupEntry::from_manifest(&manifest, manifest_key, &manifest_metadata)?;
 
-        let (page, page_bytes, replace_last) = self.prepare_catalog_page(last_page, &entry)?;
+        let (page, page_bytes, replace) = if let Some(trial) = &mut replacement {
+            trial.replace_entry(&entry)?;
+            let page = &trial.page;
+            page.validate(self.shard_id, self.partition, self.config.groups_per_page)?;
+            let bytes = encode_json(page, "catalog page")?;
+            let limit = self
+                .max_published_page_bytes
+                .unwrap_or(u64::MAX)
+                .min(self.config.max_control_object_bytes);
+            if bytes.len() as u64 > limit {
+                return Ok(None);
+            }
+            (Cow::Borrowed(page), bytes, Some(trial.page_index))
+        } else {
+            let (page, bytes, replace_last) = self.prepare_catalog_page(last_page, &entry)?;
+            (
+                Cow::Owned(page),
+                bytes,
+                replace_last.then(|| self.root.pages.len() - 1),
+            )
+        };
         let page_checksum = checksum_bytes(&page_bytes);
         let page_key = format!(
             "{}/transactions/{}/pages/page-{:020}-{}.json",
@@ -235,61 +280,72 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             content_digest: page_checksum,
         };
         let page_ref = CatalogPageRef::from_page(&page, page_key, &page_metadata)?;
+        drop(page);
 
         let mut next_root = (*self.root).clone();
         // The owner may be serving reads from the current root. Reclaim
         // already retired keys on the candidate, leaving the old Arc intact.
-        if Arc::strong_count(&self.root) > 1 && !next_root.retired_objects.is_empty() {
+        if replacement.is_none()
+            && Arc::strong_count(&self.root) > 1
+            && !next_root.retired_objects.is_empty()
+        {
             self.reclaim_keys(&mut next_root.retired_objects)?;
         }
         next_root.generation = next_generation;
-        next_root.latest_checkpoint = Some(source.checkpoint);
-        let first_block_id = manifest
-            .blocks
-            .first()
-            .expect("validated group has blocks")
-            .block_id;
-        if first_block_id < self.root.next_block_id {
-            return Err(TelemetryError::ObjectStore(
-                "group block identifiers overlap an older group".into(),
-            ));
+        if replacement.is_none() {
+            next_root.latest_checkpoint = Some(source.checkpoint);
+            let first_block_id = manifest
+                .blocks
+                .first()
+                .expect("validated group has blocks")
+                .block_id;
+            if first_block_id < self.root.next_block_id {
+                return Err(TelemetryError::ObjectStore(
+                    "group block identifiers overlap an older group".into(),
+                ));
+            }
+            next_root.next_block_id = manifest
+                .blocks
+                .last()
+                .expect("validated group has blocks")
+                .block_id
+                .checked_add(1)
+                .ok_or_else(|| TelemetryError::ObjectStore("block identifier exhausted".into()))?;
         }
-        next_root.next_block_id = manifest
-            .blocks
-            .last()
-            .expect("validated group has blocks")
-            .block_id
-            .checked_add(1)
-            .ok_or_else(|| TelemetryError::ObjectStore("block identifier exhausted".into()))?;
-        if replace_last {
-            *next_root
-                .pages
-                .last_mut()
-                .expect("a replaced page has an existing reference") = page_ref.clone();
+        if let Some(index) = replace {
+            next_root.pages[index] = page_ref.clone();
         } else {
             next_root.pages.push(page_ref.clone());
         }
         let mut newly_retired = Vec::with_capacity(2);
-        let delete_after_unix_millis = unix_time_millis().saturating_add(
-            u64::try_from(self.config.retirement_grace.as_millis()).unwrap_or(u64::MAX),
-        );
+        // Other processes can still acquire the original snapshot during
+        // staging. Protect its full grace even if uploads use the lease.
+        let lease = u64::try_from(self.config.transaction_lease.as_millis()).unwrap_or(u64::MAX);
+        let repack_deadline = replacement
+            .as_ref()
+            .map(|_| unix_time_millis().saturating_add(lease));
+        let delete_after_unix_millis = repack_deadline
+            .unwrap_or_else(unix_time_millis)
+            .saturating_add(
+                u64::try_from(self.config.retirement_grace.as_millis()).unwrap_or(u64::MAX),
+            );
         if let Some(root_key) = &self.current_root_key {
             newly_retired.push(RetiredObject {
                 object_key: root_key.clone(),
                 delete_after_unix_millis,
             });
         }
-        if replace_last {
+        if let Some(index) = replace {
             newly_retired.push(RetiredObject {
-                object_key: self
-                    .root
-                    .pages
-                    .last()
-                    .expect("a replaced page has an existing reference")
-                    .page_key
-                    .clone(),
+                object_key: self.root.pages[index].page_key.clone(),
                 delete_after_unix_millis,
             });
+        }
+        if let Some(trial) = &mut replacement {
+            newly_retired.extend(trial.old_keys.drain(..).map(|object_key| RetiredObject {
+                object_key,
+                delete_after_unix_millis,
+            }));
         }
         next_root
             .retired_objects
@@ -330,7 +386,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 root_bytes: root_metadata.bytes,
                 root_checksum: root_metadata.content_digest.clone(),
             },
-            checkpoint_override: None,
+            checkpoint_override: if replacement.is_some() {
+                self.checkpoint_override
+            } else {
+                None
+            },
+            repacked: replacement.is_some(),
+            fence: None,
         };
         let pointer = &selection.pointer;
         let pointer_bytes = selection.encode()?;
@@ -348,10 +410,54 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             transaction_id,
             target_generation: next_generation,
             target_root_key: pointer.root_key.clone(),
-            reclaim_after_unix_millis: unix_time_millis().saturating_add(
-                u64::try_from(self.config.transaction_lease.as_millis()).unwrap_or(u64::MAX),
-            ),
+            reclaim_after_unix_millis: repack_deadline
+                .unwrap_or_else(|| unix_time_millis().saturating_add(lease)),
             owned_objects,
+            released: false,
+        };
+        let committed_version = if let Some(trial) = &replacement {
+            let index = manifest.artifact(TierArtifactKind::QueryIndex).ok_or(
+                TelemetryError::InvalidConfig("log replacement lacks a query index"),
+            )?;
+            let pending = encode_json(&transaction, "catalog PENDING transaction")?;
+            let metadata = [
+                page_bytes.len(),
+                root_bytes.len(),
+                pointer_bytes.len(),
+                pending.len(),
+            ]
+            .map(|bytes| bytes as u64);
+            let old_page = self.root.pages[trial.page_index].page_bytes;
+            let prior = self.store.head(&self.pending_key())?;
+            let old_pending = prior.as_ref().map_or(0, |marker| marker.bytes);
+            if trial.busy()
+                || old_pending > trial.control_limit()
+                || trial
+                    .savings(
+                        &entry,
+                        index.bytes,
+                        metadata,
+                        [old_page, old_pending],
+                        self.config
+                            .retirement_grace
+                            .saturating_add(self.config.transaction_lease),
+                    )
+                    .is_none()
+            {
+                return Ok(None);
+            }
+            // Discard a stale trial before even attempting to acquire PENDING.
+            self.verify_current_pointer()?;
+            if let Some(prior) = prior {
+                let Some(version) = self.maintenance_marker(prior)? else {
+                    return Ok(None);
+                };
+                Some(version)
+            } else {
+                None
+            }
+        } else {
+            append_marker
         };
         let recovery = if self.recovery_reservation.is_some() {
             let metric = if self.partition.topic_id == TelemetrySignal::Metrics.topic_id() {
@@ -391,7 +497,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         } else {
             None
         };
-        self.begin_transaction(&transaction, recovery)?;
+        if replacement.as_ref().is_some_and(Replacement::busy) {
+            return Ok(None);
+        }
+        let marker = self.begin_transaction(&transaction, recovery, committed_version)?;
 
         let staged = (|| -> TelemetryResult<()> {
             for (key, path, expected) in &artifact_objects {
@@ -414,7 +523,15 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             Ok(())
         })();
         if let Err(error) = staged {
-            return Err(self.abort_transaction(&transaction, error));
+            return Err(self.abort_transaction(&transaction, &marker, error));
+        }
+        if self.log_partition() && unix_time_millis() >= transaction.reclaim_after_unix_millis {
+            // No selection has been attempted. Delete even late uploads and
+            // release only our version, never another publisher's marker.
+            let error = TelemetryError::ObjectStoreUnavailable(
+                "log publication lease expired before catalog selection".into(),
+            );
+            return Err(self.abort_transaction(&transaction, &marker, error));
         }
         let current_metadata = self
             .select_current(&selection, &pointer_bytes)
@@ -438,8 +555,8 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 .insert(retired.object_key, Weak::clone(&retired_lease));
         }
         drop(retired_root);
-        self.complete_transaction();
-        Ok(SelectedGroup {
+        self.complete_transaction(&marker);
+        Ok(Some(SelectedGroup {
             manifest,
             fresh: Some(FreshObjects {
                 entry,
@@ -448,7 +565,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 page_bytes,
                 artifacts: artifact_objects,
             }),
-        })
+        }))
     }
 
     fn prepare_catalog_page(

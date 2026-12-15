@@ -177,17 +177,27 @@ impl Builder {
         let index = &source[at..];
         self.typed.clear();
         if !lane.is_empty() {
-            let (header, compressed) = lane.split_first_chunk::<4>().ok_or_else(invalid)?;
-            let len = u32::from_le_bytes(*header) as usize;
+            let (header, body) = lane.split_first_chunk::<4>().ok_or_else(invalid)?;
+            let header = u32::from_le_bytes(*header);
+            let len = (header & !RAW_TYPED) as usize;
             if len == 0 || len > self.limit {
                 return Err(invalid());
             }
             reserve_table(&mut self.typed, len, self.limit)?;
-            TYPED_METADATA_DECOMPRESSOR.with_borrow_mut(|decoder| {
-                decoder
-                    .decompress_to_buffer(compressed, &mut self.typed)
-                    .map_err(|_| invalid())
-            })?;
+            if header & RAW_TYPED != 0 {
+                // Restoring an SLP3 page already expands this lane. Reuse
+                // its exact MessagePack bytes for both packing and summaries.
+                if body.len() != len {
+                    return Err(invalid());
+                }
+                self.typed.extend_from_slice(body);
+            } else {
+                TYPED_METADATA_DECOMPRESSOR.with_borrow_mut(|decoder| {
+                    decoder
+                        .decompress_to_buffer(body, &mut self.typed)
+                        .map_err(|_| invalid())
+                })?;
+            }
             if self.typed.len() != len {
                 return Err(invalid());
             }
