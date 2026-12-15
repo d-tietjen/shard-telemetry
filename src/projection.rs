@@ -126,8 +126,10 @@ impl ProjectionValue {
             Self::Float64(_) => return false,
             Self::String(_) => ProjectionType::String,
             Self::State(value) => {
-                return matches!(column.kind,
-                ProjectionType::AggregateFunction(signature) if signature.decode(&value.0).is_ok());
+                return matches!(
+                    column.kind,
+                    ProjectionType::AggregateFunction(signature) if signature.decode(value.as_bytes()).is_ok()
+                );
             }
         };
         kind == column.kind
