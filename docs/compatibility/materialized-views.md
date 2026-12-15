@@ -166,7 +166,7 @@ direct performance comparison.
   status query must leave all request counters unchanged before catalog
   discovery. Discovery includes opening the two pins. Cold SQL and warm
   typed measurements each cover the incremental and replacement queries
-  together. Warm reads must add no range requests. The reader checks
+  together. Warm reads must add no object requests. The reader checks
   for zero source reads and zero writes in every measured phase.
 * **Publication** reports source and target requests separately. The
   automatic release case creates an empty parent and a waiting child in
@@ -178,8 +178,12 @@ direct performance comparison.
 
 The [measurement helper](../../tests/s3_object_store/measure.rs) prints
 full GET, range GET and HEAD counts followed by full and range bytes on
-reads. Publication combines the two read byte counts and reports PUT,
-uploaded bytes and conditional writes. Returned buffer capacities and
+reads. In the replacement and history cases, the query after insertion
+but before manual refresh has its own timing and request counters.
+The latest-result measurement starts after the old pin has been checked.
+Publication combines the two read byte counts. PUT counts and uploaded
+bytes cover immutable writes. Conditional pointer updates have a separate
+CAS count and their bytes are excluded. Returned buffer capacities and
 the Linux process high-water mark describe different memory costs.
 The counters exclude startup and test teardown. They cannot establish
 per-query allocator traffic, network overhead or provider charges.

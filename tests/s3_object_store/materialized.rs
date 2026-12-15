@@ -252,7 +252,7 @@ fn contract(open: impl Fn(&str, EmbeddedMemoryProfile) -> EmbeddedTelemetryRunti
         let finish = stats(&reader);
         record(&format!("{profile:?} warm SELECT"), after, finish, start);
         assert_eq!(warm, cold);
-        assert_eq!(finish.1.range_requests, after.1.range_requests);
+        assert_eq!(finish, after, "a warm query must stay local");
 
         let weight = 10 + expected.len() as i32;
         let before = stats(&writer).1;

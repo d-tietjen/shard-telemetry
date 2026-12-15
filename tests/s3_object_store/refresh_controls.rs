@@ -358,7 +358,7 @@ fn contract(open_unready: impl Fn(&str, EmbeddedMemoryProfile) -> EmbeddedTeleme
         assert_eq!(trigger.select(&order).expect("warm"), increment);
         let warm = stats(&reader);
         record(&format!("{label} warm"), after_cold, warm, start);
-        assert_eq!(warm.1.range_requests, after_cold.1.range_requests);
+        assert_eq!(warm, after_cold, "both warm queries must stay local");
 
         let insert = sql.next().expect("late input");
         let before = stats(&writer);
@@ -375,7 +375,8 @@ fn contract(open_unready: impl Fn(&str, EmbeddedMemoryProfile) -> EmbeddedTeleme
         });
         report(&format!("{label} insert"), before, stats(&writer), start);
 
-        let mut last = warm;
+        let mut last = stats(&reader);
+        assert_eq!(last, warm, "the concurrent pinned read must stay local");
         for (statement, rows) in [(INSERTED, old + 1), (DAILY, old)] {
             assert_eq!(sql.next(), Some(statement));
             let start = Instant::now();
