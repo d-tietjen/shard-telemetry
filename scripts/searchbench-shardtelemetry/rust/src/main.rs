@@ -64,7 +64,7 @@ struct Load {
     /// Permit transformed fields for an explicitly unscored comparison.
     #[arg(long)]
     allow_mapped: bool,
-    /// Stream redacted sender frame lengths to a new file on a remote Rust arm.
+    /// Stream remote sender and optional reader frame lengths to a new file.
     #[arg(long)]
     wire_observations: Option<PathBuf>,
     /// Issue a one-row, 64 KiB read on an independent worker during delivery.

@@ -203,8 +203,10 @@ OTLP hook stays separate. Label observed runs by `wire_capture.client`
 and include the file and [independent evidence](../verification.md#join-a-sender-fragment)
 in the run record.
 
-Recording is synchronous. Setup, ACK and settlement include observation
-work in each stage. The process counters also include a final file flush
+With `--read-interval-ms`, the same file also records the independent
+native probe as `active_reads`. Recording is synchronous. Setup, ACK,
+reads and settlement include observation work in each stage.
+The process counters also include a final file flush
 after settlement. Record the file's disk usage separately. A capture
 failure invalidates the run and never triggers a resubmission.
 

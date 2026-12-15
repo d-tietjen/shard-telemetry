@@ -21,7 +21,7 @@ use crate::counters::{Clock, Stage, rate};
 use crate::input::{Pin, Row, Stream};
 use crate::mapping::{self, Coverage, Mapping, Output, Templates};
 use crate::memory::{Plan, SENDER_BYTES, producer_limits};
-use crate::reads::{Ingestion, Probe};
+use crate::reads::{Ingestion, Probe, Reader};
 use crate::wire::Wire;
 
 #[derive(Default, Serialize)]
@@ -386,7 +386,10 @@ pub fn run(options: &crate::Load, cfg: &Config, pin: &Pin) -> Result<()> {
                 &cfg.tenant,
                 pin.reference.rows,
                 stats.acknowledged.clone(),
-                target.db.clone(),
+                match &target.wire {
+                    Some(wire) => wire.reader(crate::config::client()?),
+                    None => Reader::Embedded(target.db.clone().ok_or("missing embedded reader")?),
+                },
             )
         })
         .transpose()?;

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import re
 
-from accounting import INGESTION_PHASES, MIB, NATIVE_ACK_BYTES, flag, natural, read_json, records
+from accounting import CAPTURE_PHASES, INGESTION_PHASES, MIB, NATIVE_ACK_BYTES, flag, natural, read_json, records
 from declared_readback import DECLARED_COLUMNS, checked_coverage
 from stream import digest, files_in, identify, source_identity
 
@@ -307,8 +307,7 @@ def wire_controls(attempts, arm, controls):
     expected = set(controls)
     if arm in PROTOCOL:
         expected.add(f"wire/ingest/payload/{PROTOCOL[arm]}")
-    phases = INGESTION_PHASES | {"active_reads"}
-    if {k for k in attempts if k.startswith("wire/") and k.split("/")[1] in phases} != expected:
+    if {k for k in attempts if k.startswith("wire/") and k.split("/")[1] in CAPTURE_PHASES} != expected:
         raise ValueError("unexpected or missing sender controls or probe traffic")
     for key, required in controls.items():
         series = attempts[key]
@@ -317,8 +316,23 @@ def wire_controls(attempts, arm, controls):
             raise ValueError("incomplete sender control or read probe")
 
 
-def sender_capture(costs, receipt, expected_records):
-    """Bind the optional ingestion fragment independently of reader traffic."""
+def capture_totals(summary, controls, payload_attempts):
+    """Bind the complete ordered file and separate the probe's share."""
+    if not isinstance(summary, dict) or natural(summary.get("records")) != sum(controls.values()) + payload_attempts:
+        raise ValueError("capture count differs from sender and reader exchanges")
+    result = {"records": summary["records"], "sha256": hex_digest(summary.get("sha256"))}
+    expected = sum(n for k, n in controls.items() if k.startswith("wire/active_reads/"))
+    if expected or "active_reads" in summary:
+        reads = summary.get("active_reads")
+        if (not expected or not isinstance(reads, dict) or natural(reads.get("records")) != expected
+                or min(natural(reads.get("sent_bytes")), natural(reads.get("received_bytes"))) < expected):
+            raise ValueError("missing or inconsistent captured read traffic")
+        result["active_reads"] = {k: reads[k] for k in ("records", "sent_bytes", "received_bytes")}
+    return result
+
+
+def sender_capture(costs, receipt, controls, payload_attempts):
+    """Reconcile both clients against the same bounded fragment."""
     capture = receipt.get("wire_capture")
     if receipt.get("wire_capture_error") is not None:
         raise ValueError("failed sender observation")
@@ -331,13 +345,16 @@ def sender_capture(costs, receipt, expected_records):
     if (arm not in clients or not isinstance(capture, dict) or capture.get("client") != clients[arm]
             or "template_input" not in receipt):
         raise ValueError("unexpected sender client")
-    count = natural(capture.get("records"))
-    digest = hex_digest(capture.get("sha256"))
-    recorded = costs.get("wire_capture")
-    if (count != expected_records or not isinstance(recorded, dict) or natural(recorded.get("records")) != count
-            or recorded.get("sha256") != digest):
+    totals = capture_totals(capture, controls, payload_attempts)
+    if totals != capture_totals(costs.get("wire_capture"), controls, payload_attempts):
         raise ValueError("sender fragment differs from the loader receipt")
-    return {"client": clients[arm], "records": count, "sha256": digest}
+    if "active_reads" in totals:
+        for direction in ("sent", "received"):
+            measured = sum(natural(costs["physical_attempts"][k].get(direction))
+                           for k in controls if k.startswith("wire/active_reads/"))
+            if totals["active_reads"][direction + "_bytes"] != measured:
+                raise ValueError("captured read bytes differ from physical attempts")
+    return {"client": clients[arm], **totals}
 
 
 def physical(costs, receipt, pin):
@@ -437,8 +454,7 @@ def check(pin, receipt, cold, costs, witness):
     wire = physical(costs, receipt, pin)
     controls = control_counts(arm, receipt["submitted_batches"], wire, probe)
     wire_controls(costs["physical_attempts"], arm, controls)
-    sender_records = sum(n for k, n in controls.items() if not k.startswith("wire/active_reads/"))
-    capture = sender_capture(costs, receipt, sender_records + (wire["attempts"] if wire else 0))
+    capture = sender_capture(costs, receipt, controls, wire["attempts"] if wire else 0)
     if capture:
         policy["sender_client"] = capture["client"]
     ack_ns = natural(receipt["through_last_ack_ns"])
@@ -550,6 +566,8 @@ def compare(run, baseline, protocol_only):
             if (not isinstance(controls, dict) or {k: natural(v) for k, v in controls.items()}
                     != control_counts(item["arm"], batches, payload, probe)):
                 raise ValueError("repeat admission with reconciled sender controls and probe traffic")
+            if "wire_capture" in delivery or "sender_client" in item["policy"]:
+                capture_totals(delivery.get("wire_capture"), controls, payload["attempts"])
     if (baseline["typed_readback"] is not True or baseline["ready_for_query_checks"] is not True
             or baseline["run"] == run["run"] or baseline["scope_sha256"] == run["scope_sha256"]
             or any(baseline[key] != run[key] for key in (

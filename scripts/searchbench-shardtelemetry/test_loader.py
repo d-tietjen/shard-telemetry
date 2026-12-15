@@ -127,6 +127,11 @@ def observed(arm, rows, client, probes=()):
     receipt = args[1]
     receipt.update(wire_capture={"client": client, "records": len(rows),
                                  "sha256": hashlib.sha256(raw.getvalue()).hexdigest()}, wire_capture_error=None)
+    active = [row for row in rows if row["phase"] == "active_reads"]
+    if active:
+        receipt["wire_capture"]["active_reads"] = {
+            "records": len(active), "sent_bytes": sum(row["sent_bytes"] for row in active),
+            "received_bytes": sum(row["received_bytes"] for row in active)}
     if "memory" in receipt:
         receipt["memory"]["headroom_bytes"] -= 512 << 10
         receipt["memory"]["observation_bytes"] = 512 << 10
@@ -298,11 +303,16 @@ class LoaderTest(unittest.TestCase):
             rows = [*setup, payload(verify_loader.PROTOCOL[arm]), settle]
 
             def admit(probes, summary):
-                args = observed(arm, rows, client, probes)
+                args = observed(arm, [*setup, *probes, *rows[-2:]], client)
                 args[1]["reads"] = summary
                 return verify_loader.check(*args)
 
-            self.assertEqual(admit([auth, page], reads())["read_interval_ms"], 100)
+            result = admit([auth, page], reads())
+            self.assertEqual(result["read_interval_ms"], 100)
+            self.assertEqual(result["delivery"]["wire_capture"]["active_reads"],
+                             {"records": 2, "sent_bytes": 512, "received_bytes": 152})
+            with self.assertRaisesRegex(ValueError, "duplicate or unbound"):
+                observed(arm, [*setup, auth, page, *rows[-2:]], client, [page])
             self.assertEqual(admit([auth, page, page], reads(
                 successes=2, elapsed_histogram={"samples": 2, "maximum_ns": 3}))["read_interval_ms"], 100)
             for probes in ([], [page], [auth], [auth, auth, page], [auth, page, page],
@@ -317,6 +327,59 @@ class LoaderTest(unittest.TestCase):
                             reads(elapsed_histogram={"samples": 2})):
                 with self.subTest(arm=arm, summary=summary), self.assertRaises(ValueError):
                     admit([auth, page], summary)
+
+    def test_capture_cannot_replace_missing_reads_with_an_independent_wire_log(self):
+        for arm, client in (("native", "native+hyper-http1"), ("logger-otlp", "hyper-http1")):
+            rows = [payload(verify_loader.PROTOCOL[arm]), *controls(arm)]
+            page = payload("NATIVE", phase="active_reads")
+            with self.subTest(arm=arm), self.assertRaises(ValueError):
+                args = observed(arm, rows, client, [dict(page, component="authentication"), page])
+                args[1]["reads"] = reads()
+                verify_loader.check(*args)
+
+    def test_captured_reader_traffic_does_not_consume_a_pending_retry(self):
+        auth, describe, offer, settle = controls("native")
+        lost = payload("NATIVE", failed=True, received_bytes=7)
+        reader = dict(auth, phase="active_reads", sent_bytes=44, received_bytes=32)
+        page = dict(reader, component="payload", sent_bytes=83, received_bytes=400)
+        rows = [auth, describe, offer, lost, reader, dict(auth, phase="ingest"), offer, page,
+                payload("NATIVE", retry=True), settle]
+        args = observed("native", rows, "native+hyper-http1")
+        _, receipt, _, costs, _ = args
+        receipt["reads"] = reads()
+        receipt["transfers"]["native_retries"] = 1
+        result = verify_loader.check(*args)
+        delivery = result["delivery"]
+        self.assertEqual(delivery["wire_capture"]["records"], len(rows))
+        self.assertEqual(delivery["wire_capture"]["active_reads"],
+                         {"records": 2, "sent_bytes": 127, "received_bytes": 432})
+        self.assertEqual(delivery["payload_wire"]["sent"], 512)
+        self.assertEqual(delivery["payload_wire"]["received"], 83)
+        self.assertEqual(costs["by_phase"]["active_reads"]["counts"]["sent"], 127)
+        self.assertEqual(costs["all_phases"]["counts"]["sent"] - costs["ingestion"]["counts"]["sent"], 127)
+        for missing in (0, 3, 5, 6):
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                cut = observed("native", rows[:missing]+rows[missing+1:], "native+hyper-http1")
+                cut[1]["reads"] = reads()
+                cut[1]["transfers"]["native_retries"] = 1
+                verify_loader.check(*cut)
+        baseline = dict(result, run="other", scope_sha256="1" * 64)
+        self.assertEqual(verify_loader.compare(result, baseline, False)["baseline"], "other")
+        stale = dict(delivery["wire_capture"], records=len(rows)-2)
+        with self.assertRaises(ValueError):
+            verify_loader.compare(result, dict(baseline, delivery=dict(delivery, wire_capture=stale)), False)
+        for item, key, bad in (
+                (receipt["wire_capture"], "records", len(rows)-2),
+                (receipt["wire_capture"], "active_reads", None),
+                (costs["wire_capture"]["active_reads"], "sent_bytes", 126),
+                (receipt["wire_capture"]["active_reads"], "received_bytes", 431),
+                (costs["wire_capture"]["active_reads"], "records", 1),
+                (costs["physical_attempts"]["wire/active_reads/payload/NATIVE"], "received", 401),
+                (costs["wire_capture"], "sha256", "9" * 64)):
+            saved, item[key] = item[key], bad
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                verify_loader.check(*args)
+            item[key] = saved
 
     def test_only_a_nonempty_page_intersecting_delivery_proves_active_reads(self):
         for arm in ("declared", "embedded"):

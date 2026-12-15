@@ -324,8 +324,9 @@ Native frame success still depends on subsequent receipt validation.
 For `hyper-http1`, the Rust mapper sends OTLP over HTTP/1 with keep-alive.
 Both observed arms use `wire/flush/control/HTTP` for the final empty POST.
 Counts include application framing and HTTP headers, exclude TCP overhead,
-and keep any bytes transferred before an error. Use separate evidence for
-concurrent readers, recovery and the unchanged legacy hook.
+and keep any bytes transferred before an error. The independent native
+probe shares the file and index sequence on both arms. Recovery and the
+unchanged legacy hook need separate evidence.
 
 Keep the fragment byte for byte. In `observations.jsonl`, include one
 `sender` row per attempt in the same order, in place of each corresponding
@@ -339,7 +340,7 @@ The following row illustrates the format with synthetic sizes.
 Count each sender row once in the observation trailer. Keep all provider
 requests, prices and inventory evidence. Omit the completion trailer until
 the evidence is complete. The reducer joins one pair at a time and rejects
-missing, extra or reordered indexes and duplicate ingestion traffic.
+missing, extra or reordered indexes and duplicate sender or probe traffic.
 
 ~~~bash
 "$ST_PYTHON" accounting.py pin.json observations.jsonl rates.json \
@@ -380,9 +381,12 @@ gaps. None of these three diagnostics establishes concurrent pressure.
 Both remote Rust arms use a separate native client. Record one
 `wire/active_reads/authentication/NATIVE` per client and one
 `wire/active_reads/payload/NATIVE` per successful page, including empty
-pages. These exchanges are outside the sender fragment. Embedded reads
-use the local engine without wire exchanges. The unchanged legacy hook
-has no probe. Compare it only with runs that also have probing disabled.
+pages. With capture enabled these rows contribute to the fragment count
+and SHA-256. `wire_capture.active_reads` reports their count and sent and
+received bytes separately from ingestion. Do not add a second wire log.
+Without capture, supply independent observations for both clients.
+Embedded reads use the local engine without wire exchanges. The unchanged
+legacy hook has no probe. Compare it only with probing disabled.
 
 ## Admit query results
 

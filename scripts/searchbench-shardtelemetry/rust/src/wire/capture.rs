@@ -1,10 +1,10 @@
-//! One ordered sender fragment. Costs and inventory come from separate evidence.
+//! One ordered fragment for the sender and its independent native read probe.
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Cursor, Write};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -30,10 +30,18 @@ struct Event {
     response_body_bytes: Option<usize>,
 }
 
+#[derive(Default, Serialize)]
+struct ReadTraffic {
+    records: u64,
+    sent_bytes: u64,
+    received_bytes: u64,
+}
+
 struct Output {
     writer: BufWriter<File>,
     hash: Sha256,
     records: u64,
+    active_reads: ReadTraffic,
 }
 
 impl Output {
@@ -42,7 +50,18 @@ impl Output {
             .records
             .checked_add(1)
             .ok_or("too many sender attempts")?;
-        if event.sender_index == 1 && event.component == "authentication" {
+        if event.phase == "active_reads" {
+            let reads = &mut self.active_reads;
+            reads.records += 1;
+            reads.sent_bytes = reads
+                .sent_bytes
+                .checked_add(event.sent_bytes)
+                .ok_or("read request bytes overflow")?;
+            reads.received_bytes = reads
+                .received_bytes
+                .checked_add(event.received_bytes)
+                .ok_or("read reply bytes overflow")?;
+        } else if self.records == self.active_reads.records && event.component == "authentication" {
             event.phase = "startup";
         }
         // Static labels and integer fields only. Do not buffer the attempt list.
@@ -79,6 +98,7 @@ impl Recorder {
             writer: BufWriter::with_capacity(64 << 10, options.open(path)?),
             hash: Sha256::new(),
             records: 0,
+            active_reads: ReadTraffic::default(),
         };
         Ok(Self {
             output: Mutex::new(output),
@@ -116,10 +136,14 @@ impl Recorder {
         for byte in output.hash.clone().finalize() {
             write!(hash, "{byte:02x}")?;
         }
-        Ok(json!({
+        let mut receipt = json!({
             "records":output.records, "sha256":hash,
             "client":if native { "native+hyper-http1" } else { "hyper-http1" },
-        }))
+        });
+        if output.active_reads.records != 0 {
+            receipt["active_reads"] = serde_json::to_value(&output.active_reads)?;
+        }
+        Ok(receipt)
     }
 
     pub(super) fn http(
@@ -143,17 +167,14 @@ impl Recorder {
             response_body_bytes: bodies.map(|b| b.1),
         });
     }
-}
 
-impl NativeExchangeObserver for Recorder {
-    fn observe(&self, exchange: NativeExchange) {
-        use NativeExchangeKind::*;
-        let (phase, component, retry) = match exchange.kind {
-            Authentication => ("ingest", "authentication", false),
-            Request => ("startup", "describe", false),
-            LogNegotiation => ("ingest", "negotiation", false),
-            LogSlice { retry } => ("ingest", "payload", retry),
-        };
+    fn native(
+        &self,
+        exchange: NativeExchange,
+        phase: &'static str,
+        component: &'static str,
+        retry: bool,
+    ) {
         self.record(Event {
             kind: "wire",
             sender_index: 0,
@@ -167,5 +188,33 @@ impl NativeExchangeObserver for Recorder {
             request_body_bytes: None,
             response_body_bytes: None,
         });
+    }
+}
+
+impl NativeExchangeObserver for Recorder {
+    fn observe(&self, exchange: NativeExchange) {
+        use NativeExchangeKind::*;
+        let (phase, component, retry) = match exchange.kind {
+            Authentication => ("ingest", "authentication", false),
+            Request => ("startup", "describe", false),
+            LogNegotiation => ("ingest", "negotiation", false),
+            LogSlice { retry } => ("ingest", "payload", retry),
+        };
+        self.native(exchange, phase, component, retry);
+    }
+}
+
+// An ordinary request on this separate client can only be a page query.
+#[derive(Debug)]
+pub(super) struct ProbeObserver(pub(super) Arc<Recorder>);
+
+impl NativeExchangeObserver for ProbeObserver {
+    fn observe(&self, exchange: NativeExchange) {
+        let component = match exchange.kind {
+            NativeExchangeKind::Authentication => "authentication",
+            NativeExchangeKind::Request => "payload",
+            _ => return self.0.failed.store(true, Ordering::Relaxed),
+        };
+        self.0.native(exchange, "active_reads", component, false);
     }
 }

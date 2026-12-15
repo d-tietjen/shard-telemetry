@@ -20,6 +20,7 @@ PHASES = {
 # Startup belongs to the writer. Reader startup is recovery, even before
 # its first scan. Concurrent probes retain their own physical observations.
 INGESTION_PHASES = {"startup", "schema", "ingest", "index", "flush"}
+CAPTURE_PHASES = INGESTION_PHASES | {"active_reads"}
 S3_OPERATIONS = {
     "GET", "HEAD", "PUT", "POST", "COPY", "LIST", "DELETE",
     "MULTIPART_START", "MULTIPART_PART", "MULTIPART_COMPLETE", "MULTIPART_ABORT",
@@ -28,6 +29,7 @@ SENDER_OPERATIONS = {
     ("startup", "authentication", "NATIVE"), ("startup", "describe", "NATIVE"),
     ("ingest", "authentication", "NATIVE"), ("ingest", "negotiation", "NATIVE"),
     ("ingest", "payload", "NATIVE"), ("ingest", "payload", "OTLP"),
+    ("active_reads", "authentication", "NATIVE"), ("active_reads", "payload", "NATIVE"),
     ("flush", "control", "HTTP"),
 }
 
@@ -118,6 +120,7 @@ class Sender:
         self.digest = hashlib.sha256()
         self.rows = records(fragment, self.digest)
         self.count = 0
+        self.reads = Counter()
 
     def merge(self, witness):
         self.count += 1
@@ -133,6 +136,9 @@ class Sender:
             fields.update(("request_body_bytes", "response_body_bytes"))
         if set(row) != fields or (row["phase"], row["component"], op) not in SENDER_OPERATIONS:
             raise ValueError("invalid sender fields or operation")
+        if row["phase"] == "active_reads":
+            self.reads.update(records=1, sent_bytes=natural(row["sent_bytes"]),
+                              received_bytes=natural(row["received_bytes"]))
         if op == "HTTP" and not row["failed"] and (
                 natural(row["request_body_bytes"]) or natural(row["response_body_bytes"])):
             raise ValueError("unexpected flush body")
@@ -141,7 +147,8 @@ class Sender:
     def finish(self):
         if not self.count or next(self.rows, None) is not None:
             raise ValueError("incomplete independent sender evidence")
-        return {"records": self.count, "sha256": self.digest.hexdigest()}
+        return {"records": self.count, "sha256": self.digest.hexdigest(),
+                **({"active_reads": dict(self.reads)} if self.reads else {})}
 
 
 def fold(source, rates, rows, fragment=None, versions=None):
@@ -180,7 +187,7 @@ def fold(source, rates, rows, fragment=None, versions=None):
                 raise ValueError("missing sender fragment")
             row = sender.merge(row)
         elif "sender_index" in row or (
-                sender and row["kind"] == "wire" and row["phase"] in INGESTION_PHASES):
+                sender and row["kind"] == "wire" and row["phase"] in CAPTURE_PHASES):
             raise ValueError("duplicate or unbound sender observation")
         kind = row["kind"]
         if kind == "end":

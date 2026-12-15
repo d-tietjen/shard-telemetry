@@ -89,6 +89,16 @@ impl Wire {
         Ok(())
     }
 
+    pub fn reader(&self, client: ShardTelemetryClient) -> crate::reads::Reader {
+        let client = match &self.http {
+            Http::Original(_) => client,
+            Http::Observed(obs) => client.with_exchange_observer(std::sync::Arc::new(
+                capture::ProbeObserver(obs.recorder.clone()),
+            )),
+        };
+        crate::reads::Reader::Remote(client)
+    }
+
     pub fn finish_observer(&self) -> Result<Option<serde_json::Value>> {
         match &self.http {
             Http::Original(_) => Ok(None),

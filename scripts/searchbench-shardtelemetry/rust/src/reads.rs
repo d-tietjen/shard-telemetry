@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use shard_telemetry::{
     EmbeddedTelemetryRuntime, NativeLogPageQuery, NativeQuery, NativeQueryDirection,
+    ShardTelemetryClient,
 };
 
-use crate::{Result, config, counters::Stage};
+use crate::{Result, counters::Stage};
 
 /// Select once per load. The unobserved sender has no per-call tracking.
 pub trait Ingestion {
@@ -46,6 +47,11 @@ impl Calls {
     }
 }
 
+pub enum Reader {
+    Embedded(Arc<EmbeddedTelemetryRuntime>),
+    Remote(ShardTelemetryClient),
+}
+
 pub struct Probe {
     calls: Arc<Mutex<Calls>>,
     stop: mpsc::Sender<()>,
@@ -72,13 +78,11 @@ impl Probe {
         tenant: &str,
         total_rows: u64,
         committed: Arc<AtomicU64>,
-        db: Option<Arc<EmbeddedTelemetryRuntime>>,
+        reader: Reader,
     ) -> Result<Self> {
-        let wire = if db.is_none() {
-            Some((config::runtime()?, config::client()?))
-        } else {
-            None
-        };
+        let runtime = matches!(&reader, Reader::Remote(_))
+            .then(crate::config::runtime)
+            .transpose()?;
         let query = NativeLogPageQuery {
             query: NativeQuery {
                 tenant: tenant.into(),
@@ -108,12 +112,11 @@ impl Probe {
                 loop {
                     let before = committed.load(Ordering::Acquire);
                     let start = Instant::now();
-                    let result = match (&db, &wire) {
-                        (Some(db), _) => db.query_native_page(&query).map_err(|e| e.to_string()),
-                        (_, Some((rt, client))) => rt
+                    let result = match &reader {
+                        Reader::Embedded(db) => db.query_native_page(&query).map_err(|e| e.to_string()),
+                        Reader::Remote(client) => runtime.as_ref().expect("remote reader runtime")
                             .block_on(client.query_logs_page(&query))
                             .map_err(|e| e.to_string()),
-                        _ => unreachable!("one reader was initialized"),
                     };
                     let end = Instant::now();
                     let after = committed.load(Ordering::Acquire);
@@ -206,7 +209,15 @@ mod tests {
             let event = || crate::mapping::direct(&crate::tests::row());
             db.append_log_events("fixture", vec![event()?], true)?;
             let confirmed = Arc::new(AtomicU64::new(1));
-            let probe = || Probe::start(1, "fixture", 33, confirmed.clone(), Some(db.clone()));
+            let probe = || {
+                Probe::start(
+                    1,
+                    "fixture",
+                    33,
+                    confirmed.clone(),
+                    Reader::Embedded(db.clone()),
+                )
+            };
             let gap = probe()?.finish()?;
             assert_eq!(gap["failures"], 0, "{gap}");
             assert_eq!(gap["nonempty_during_load"], gap["successes"]);

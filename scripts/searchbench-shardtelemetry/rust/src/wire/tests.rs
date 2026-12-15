@@ -16,6 +16,7 @@ use shard_telemetry::{
 };
 
 use super::*;
+use crate::reads::{Probe, Reader};
 
 struct Fragment(PathBuf);
 
@@ -30,8 +31,12 @@ fn fixture(name: &str, peer: &TcpListener) -> Result<(Fragment, Wire)> {
     let http = Http::Observed(observed::Http::new(&path)?);
     let fragment = Fragment(path);
     assert!(observed::Http::new(&fragment.0).is_err());
+    Ok((fragment, endpoint(peer, http)?))
+}
+
+fn endpoint(peer: &TcpListener, http: Http) -> Result<Wire> {
     let addr = peer.local_addr()?;
-    let wire = Wire {
+    Ok(Wire {
         runtime: config::runtime()?,
         native: None,
         http,
@@ -40,8 +45,7 @@ fn fixture(name: &str, peer: &TcpListener) -> Result<(Fragment, Wire)> {
         receiver: format!("http://{addr}/v1/logs"),
         flush: format!("http://{addr}/flush"),
         timeout: Duration::from_secs(5),
-    };
-    Ok((fragment, wire))
+    })
 }
 
 fn verify(fragment: &Fragment, wire: &Wire, traffic: &[(usize, usize)]) -> Result<Vec<Value>> {
@@ -66,12 +70,40 @@ fn verify(fragment: &Fragment, wire: &Wire, traffic: &[(usize, usize)]) -> Resul
         .map(serde_json::from_str)
         .collect::<serde_json::Result<Vec<Value>>>()?;
     assert_eq!(rows.len(), traffic.len());
+    let mut reads = (0_usize, 0_usize, 0_usize);
     for (i, (row, &(sent, received))) in rows.iter().zip(traffic).enumerate() {
         assert_eq!(row["sender_index"], i + 1);
         assert_eq!(row["sent_bytes"], sent);
         assert_eq!(row["received_bytes"], received);
         assert!(row.get("billable_transfer_bytes").is_none());
         assert!(row.get("useful_bytes").is_none());
+        if row["phase"] == "active_reads" {
+            assert_eq!(row["operation"], "NATIVE");
+            assert_eq!(
+                row["component"],
+                if reads.0 == 0 {
+                    "authentication"
+                } else {
+                    "payload"
+                }
+            );
+            assert_eq!(row["retry"], false);
+            reads = (reads.0 + 1, reads.1 + sent, reads.2 + received);
+        }
+    }
+    if reads.0 == 0 {
+        assert!(summary.get("active_reads").is_none());
+    } else {
+        assert_eq!(
+            summary["active_reads"],
+            serde_json::json!({
+                "records":reads.0, "sent_bytes":reads.1, "received_bytes":reads.2,
+            })
+        );
+        eprintln!(
+            "{client} reader records / sent / received = {} / {} / {}",
+            reads.0, reads.1, reads.2
+        );
     }
     Ok(rows)
 }
@@ -119,6 +151,64 @@ fn http_reply(socket: &mut TcpStream, size: usize, reply: &[u8]) -> Result<(usiz
 
 const FLUSH: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
 
+fn reader(wire: &Wire, peer: &TcpListener) -> Result<Reader> {
+    Ok(wire.reader(ShardTelemetryClient::new(
+        NativeClientConfig::new(peer.local_addr()?)
+            .with_auth_token(wire.token.as_str())
+            .with_request_timeout(wire.timeout),
+    )?))
+}
+
+fn page(peer: &TcpListener, reader: Reader, cut: bool) -> Result<[(usize, usize); 2]> {
+    use shard_telemetry::{LokiEntry, NativeLogQueryPage, encode_native_log_query_page};
+    let tenant = "private-test-tenant";
+    let payload = encode_native_log_query_page(NativeLogQueryPage {
+        tenant: tenant.into(),
+        entries: vec![LokiEntry {
+            timestamp_unix_nanos: 1,
+            labels: Default::default(),
+            line: "private-test-result".into(),
+            structured_metadata: Default::default(),
+        }],
+        next_cursor: None,
+    })?;
+    let probe = Probe::start(60_000, tenant, 1, Default::default(), reader)?;
+    let (mut socket, _) = peer.accept()?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let auth = native_reply(&mut socket, NativeOpcode::Authenticate, vec![], false)?;
+    let reply = native_reply(&mut socket, NativeOpcode::QueryLogsPage, payload, cut)?;
+    drop(socket);
+    let summary = probe.finish()?;
+    assert_eq!(summary["failures"], u64::from(cut), "{summary}");
+    assert_eq!(summary["nonempty"], u64::from(!cut), "{summary}");
+    Ok([auth, reply])
+}
+
+#[test]
+fn reader_without_capture_and_with_interrupted_reply() -> Result<()> {
+    let peer = TcpListener::bind("127.0.0.1:0")?;
+    let plain = endpoint(&peer, Http::Original(Client::new()))?;
+    page(&peer, reader(&plain, &peer)?, false)?;
+    assert!(plain.finish_observer()?.is_none());
+    let (fragment, wire) = fixture("read-error", &peer)?;
+    let traffic = page(&peer, reader(&wire, &peer)?, true)?;
+    let rows = verify(&fragment, &wire, &traffic)?;
+    assert_eq!(rows[1]["failed"], true);
+    assert_eq!(rows[1]["received_bytes"], 7);
+    Ok(())
+}
+
+#[test]
+fn capture_without_probe_keeps_only_sender_traffic() -> Result<()> {
+    let peer = TcpListener::bind("127.0.0.1:0")?;
+    let (fragment, wire) = fixture("no-reader", &peer)?;
+    let server = std::thread::spawn(move || http_reply(&mut peer.accept()?.0, 0, FLUSH));
+    wire.settle()?;
+    let rows = verify(&fragment, &wire, &[server.join().expect("mock peer")?])?;
+    assert_eq!(rows[0]["phase"], "flush");
+    Ok(())
+}
+
 #[test]
 fn native_reconnect_counts_setup_failed_reply_retransmission_and_flush() -> Result<()> {
     use NativeOpcode::{Append, Authenticate, Describe};
@@ -132,6 +222,7 @@ fn native_reconnect_counts_setup_failed_reply_retransmission_and_flush() -> Resu
     let mut config = NativeLogTransferConfig::new(wire.tenant.as_str());
     config.max_latency = wire.timeout;
     wire.native = Some((client, config));
+    let mut probe = Some(reader(&wire, &peer)?);
     let server = std::thread::spawn(move || -> Result<_> {
         let caps = encode_native_capabilities(&NativeCapabilities {
             protocol_version: 1,
@@ -164,6 +255,11 @@ fn native_reconnect_counts_setup_failed_reply_retransmission_and_flush() -> Resu
         for initial in [true, false] {
             let (mut socket, _) = peer.accept()?;
             socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+            if !initial {
+                // The original slice failed. Complete a probe on its own
+                // socket before replying to the sender's reconnect.
+                traffic.extend(page(&peer, probe.take().expect("reader"), false)?);
+            }
             traffic.push(native_reply(&mut socket, Authenticate, vec![], false)?);
             if initial {
                 traffic.push(native_reply(&mut socket, Describe, caps.clone(), false)?);
@@ -205,13 +301,15 @@ fn native_reconnect_counts_setup_failed_reply_retransmission_and_flush() -> Resu
     assert_eq!(rows[2]["component"], "negotiation");
     assert_eq!(rows[3]["failed"], true);
     assert_eq!(rows[3]["received_bytes"], 7);
-    assert_eq!(rows[4]["phase"], "ingest");
-    assert_eq!(rows[4]["component"], "authentication");
-    assert_eq!(rows[5]["component"], "negotiation");
-    assert_eq!(rows[6]["retry"], true);
-    assert_eq!(rows[6]["failed"], false);
-    assert_eq!(rows[3]["sent_bytes"], rows[6]["sent_bytes"]);
-    assert_eq!(rows[7]["phase"], "flush");
+    assert_eq!(rows[4]["phase"], "active_reads");
+    assert_eq!(rows[5]["phase"], "active_reads");
+    assert_eq!(rows[6]["phase"], "ingest");
+    assert_eq!(rows[6]["component"], "authentication");
+    assert_eq!(rows[7]["component"], "negotiation");
+    assert_eq!(rows[8]["retry"], true);
+    assert_eq!(rows[8]["failed"], false);
+    assert_eq!(rows[3]["sent_bytes"], rows[8]["sent_bytes"]);
+    assert_eq!(rows[9]["phase"], "flush");
     Ok(())
 }
 
@@ -219,6 +317,7 @@ fn native_reconnect_counts_setup_failed_reply_retransmission_and_flush() -> Resu
 fn mapper_http_observes_keepalive_empty_receipt_and_a_truncated_response() -> Result<()> {
     let peer = TcpListener::bind("127.0.0.1:0")?;
     let (fragment, wire) = fixture("http", &peer)?;
+    let [auth, query] = page(&peer, reader(&wire, &peer)?, false)?;
     let bytes = crate::mapping::otlp(&[crate::tests::row()], 4096)?;
     let size = bytes.len();
     let server = std::thread::spawn(move || -> Result<_> {
@@ -232,6 +331,8 @@ fn mapper_http_observes_keepalive_empty_receipt_and_a_truncated_response() -> Re
         let third = http_reply(&mut socket, size, short)?;
         drop(socket);
         Ok([
+            auth,
+            query,
             first,
             second,
             third,
@@ -243,6 +344,9 @@ fn mapper_http_observes_keepalive_empty_receipt_and_a_truncated_response() -> Re
     assert!(wire.send(bytes).is_err());
     wire.settle()?;
     let rows = verify(&fragment, &wire, &server.join().expect("mock peer")?)?;
+    assert_eq!(rows[0]["phase"], "active_reads");
+    assert_eq!(rows[1]["phase"], "active_reads");
+    let rows = &rows[2..];
     assert_eq!(rows[0]["operation"], "OTLP");
     assert_eq!(rows[0]["request_body_bytes"], size);
     assert_eq!(rows[0]["response_body_bytes"], 0);
