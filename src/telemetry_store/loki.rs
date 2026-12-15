@@ -1,7 +1,9 @@
 use super::*;
 
 mod ordered_rows;
+mod scan_readers;
 use ordered_rows::OrderedLogRows;
+pub(super) use scan_readers::ScanReaders;
 
 impl DurableTelemetryStore {
     fn query_loki_range(
@@ -677,7 +679,6 @@ impl LokiStore for DurableTelemetryStore {
             || analytics_predicate_needs_structural_fields(&request.predicate);
         let post_filter_include_fields =
             include_fields || !request.labels.is_empty() || !request.metadata.is_empty();
-        let mut emitted = 0usize;
         let mut ordered_rows = request.order.map(|order| {
             OrderedLogRows::new(order == AnalyticsScanOrder::TimestampDescending, limit)
         });
@@ -720,20 +721,38 @@ impl LokiStore for DurableTelemetryStore {
                     .map_err(|e| LokiApiError::internal(e.to_string()))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let response_limit = crate::production::ReadAdmission::current()
-            .map_or(usize::MAX, |read| read.reserved_bytes() / 4);
-        let mut rows = Vec::new();
+        if project_only
+            && request.limit.is_none()
+            && request.order.is_none()
+            && scans.len() > 1
+            && scans.iter().any(|(_, scan)| scan.published())
+            && let Some(readers) = &self.scan_readers
+            && let Some(permit) = readers.admit(scans.len())?
+        {
+            return scan_readers::project(
+                permit,
+                scans,
+                request,
+                post_filter_include_typed_metadata,
+                post_filter_include_fields,
+                emit,
+            );
+        }
+        let mut output = scan_readers::Output::new(
+            limit,
+            post_filter_include_typed_metadata,
+            post_filter_include_fields || !delete_filter.is_empty(),
+        );
         for (partition, scan) in scans {
             let mut query =
                 LogQuery::new(partition).with_field(TENANT_FIELD, request.tenant.as_ref());
             query.start_timestamp_unix_nanos = request.start_timestamp_unix_nanos;
             query.end_timestamp_unix_nanos = request.end_timestamp_unix_nanos;
             query = apply_analytics_log_filters(query, request);
-            let (max_rows, max_bytes) = scan.batch_limits();
-            let max_rows = max_rows.min(crate::analytics::DEFAULT_SCAN_BATCH_ROWS);
-            let max_bytes = max_bytes.min(response_limit);
-            let mut batch_bytes = 0usize;
-            let mut consume = |matched: LogMatch| -> Result<bool, LokiApiError> {
+            // The consumer enforces the global limit after residual filtering.
+            // Pass its presence through so a short scan avoids dense lookahead.
+            query.limit = request.limit;
+            let project = |matched: LogMatch| {
                 let row = if project_only {
                     crate::analytics::projected_log_row(
                         &request.tenant,
@@ -745,64 +764,25 @@ impl LokiStore for DurableTelemetryStore {
                 } else {
                     let (row, entry) = analytics_row_and_entry(&request.tenant, matched)?;
                     if delete_filter.matches(&entry) {
-                        return Ok(true);
+                        return Ok(None);
                     }
                     row
                 };
                 if !project_only && !crate::analytics::row_matches(&row, request) {
-                    return Ok(true);
+                    return Ok(None);
                 }
                 if let Some(ordered_rows) = &mut ordered_rows {
                     ordered_rows.offer(row)?;
-                    return Ok(true);
+                    return Ok(None);
                 }
-                let charge = ordered_rows::ordered_log_row_bytes(&row);
-                if charge > max_bytes {
-                    return Err(LokiApiError::too_many_requests(
-                        "log row exceeds the read allowance",
-                    ));
-                }
-                if batch_bytes.saturating_add(charge) > max_bytes {
-                    emit(&rows)?;
-                    rows.clear();
-                    batch_bytes = 0;
-                }
-                batch_bytes += charge;
-                rows.push(row);
-                emitted += 1;
-                if rows.len() == max_rows || emitted == limit {
-                    emit(&rows)?;
-                    rows.clear();
-                    batch_bytes = 0;
-                }
-                Ok(emitted < limit)
+                Ok(Some(row))
             };
-            let mut stopped = None;
-            let result = scan.visit(
-                &query,
-                post_filter_include_typed_metadata,
-                post_filter_include_fields || !delete_filter.is_empty(),
-                &mut |matched| {
-                    match consume(matched) {
-                        Ok(true) => Ok(()),
-                        outcome => {
-                            // Short-circuit the fallible object visitor, then
-                            // preserve the consumer's original status below.
-                            stopped = Some(outcome.map(|_| ()));
-                            Err(crate::TelemetryError::InvalidQuery(
-                                "scan consumer finished".into(),
-                            ))
-                        }
-                    }
-                },
-            );
-            if let Some(outcome) = stopped {
-                return outcome;
-            }
-            result.map_err(|error| LokiApiError::internal(error.to_string()))?;
-            if !rows.is_empty() {
-                emit(&rows)?;
+            if !output.visit(scan, &query, project, |rows| {
+                emit(rows)?;
                 rows.clear();
+                Ok(())
+            })? {
+                break;
             }
         }
         if let Some(ordered_rows) = ordered_rows {

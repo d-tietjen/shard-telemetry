@@ -1,6 +1,6 @@
 //! A scan owns its catalog generation and a fixed high watermark per source.
 //! Only bounded handoffs run on the ingestion worker. Decoding, object reads
-//! and any wait for the consumer happen on the thread that opened the scan.
+//! and any wait for the consumer happen on the reader's threads.
 
 use super::query_bounded::{
     log_append_tenant_matches, visit_cold_frames, visit_indexed_cold_frames,
@@ -121,7 +121,7 @@ impl LogStripe {
     }
 }
 
-type Pull = dyn Fn(ScanRequest) -> TelemetryResult<ScanWindow>;
+type Pull = dyn Fn(ScanRequest) -> TelemetryResult<ScanWindow> + Send;
 /// Returns false only if the message, timestamp and absolute offset already
 /// rule out a winner. Remaining candidates still undergo the full row checks.
 type Competitive<'a> = &'a mut dyn FnMut(&str, u64, u64) -> bool;
@@ -139,7 +139,7 @@ impl LogScan {
         partition: TopicPartition,
         shard: ShardId,
         limits: Option<NativeQueryWorkLimits>,
-        pull: impl Fn(ScanRequest) -> TelemetryResult<ScanWindow> + 'static,
+        pull: impl Fn(ScanRequest) -> TelemetryResult<ScanWindow> + Send + 'static,
     ) -> TelemetryResult<Self> {
         // Legacy stores have no configured query quota. Keep the historical
         // format bounds while still streaming their rows in finite batches.
@@ -177,14 +177,31 @@ impl LogScan {
         (self.work.max_winner_records, self.work.max_winner_bytes)
     }
 
+    pub(crate) fn published(&self) -> bool {
+        self.window.published.is_some()
+    }
+
+    /// A fully published partition needs no further owner commands. A hot
+    /// tail or direct records share the physical owner's single read slot.
+    pub(crate) fn pull_owner(&self) -> Option<ShardId> {
+        let through = self
+            .window
+            .published
+            .as_ref()
+            .and_then(|p| p.tier.root().pages.last())
+            .map(|p| p.last_offset);
+        (self.window.record_end.is_some() || self.window.frame_end > through).then_some(self.shard)
+    }
+
     pub(crate) fn visit(
         self,
         query: &LogQuery,
         typed: bool,
         fields: bool,
+        payload: &mut Vec<u8>,
         emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
-        self.visit_inner(query, typed, fields, None, emit)
+        self.visit_inner(query, typed, fields, None, payload, emit)
     }
 
     /// Ranking compares durable positions explicitly and consumes matches
@@ -197,7 +214,14 @@ impl LogScan {
         competitive: Competitive<'_>,
         emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
-        self.visit_inner(query, typed, fields, Some(competitive), emit)
+        self.visit_inner(
+            query,
+            typed,
+            fields,
+            Some(competitive),
+            &mut Vec::new(),
+            emit,
+        )
     }
 
     fn visit_inner(
@@ -206,6 +230,7 @@ impl LogScan {
         typed: bool,
         fields: bool,
         competitive: Option<Competitive<'_>>,
+        payload: &mut Vec<u8>,
         emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         debug_assert_eq!(query.topic_partition, self.partition);
@@ -280,6 +305,7 @@ impl LogScan {
                             &snapshot.payload,
                             &range,
                             self.work,
+                            payload,
                             |append, frame, last| {
                                 decoder.frame(append, frame.as_ref(), last, &mut offer)
                             },
@@ -344,6 +370,11 @@ impl RawCursor<'_> {
                 break;
             }
             if self.page.peek().is_none() {
+                if ReadAdmission::scan_stopped() {
+                    return Err(TelemetryError::QueryWorkerUnavailable(
+                        "scan consumer stopped".into(),
+                    ));
+                }
                 let window = (self.pull)(ScanRequest::Records(
                     self.query.topic_partition,
                     self.next,
@@ -436,6 +467,11 @@ impl<'a, 'c> Decoder<'a, 'c> {
     }
 
     fn check_deadline(&self) -> TelemetryResult<()> {
+        if ReadAdmission::scan_stopped() {
+            return Err(TelemetryError::QueryWorkerUnavailable(
+                "scan consumer stopped".into(),
+            ));
+        }
         if self
             .deadline
             .is_some_and(|deadline| std::time::Instant::now() >= deadline)

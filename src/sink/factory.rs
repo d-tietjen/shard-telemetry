@@ -374,6 +374,10 @@ impl TelemetrySinkFactory {
         } else {
             ValidatedSignalCache::default()
         };
+        let active_log_partition_cache = config
+            .native_query_work
+            .is_none()
+            .then(|| Arc::new(Mutex::new(ActiveLogPartitionCache::default())));
         Ok(Self {
             config,
             available: Mutex::new(available),
@@ -381,7 +385,7 @@ impl TelemetrySinkFactory {
             journals: Mutex::new(journals),
             query_workers: Arc::new(RwLock::new(QueryWorkerRegistry::default())),
             correlation_buffers: Arc::new(Mutex::new(CorrelationBufferPool::default())),
-            active_log_partition_cache: Arc::new(Mutex::new(HashMap::new())),
+            active_log_partition_cache,
             checkpoint_affinity,
             validated_signal_cache: Arc::new(validated_signal_cache),
             native_validation: Mutex::new(()),
@@ -426,7 +430,7 @@ impl TelemetrySinkFactory {
             native_resident: self.config.native_resident,
             workers: Arc::clone(&self.query_workers),
             correlation_buffers: Arc::clone(&self.correlation_buffers),
-            active_log_partition_cache: Arc::clone(&self.active_log_partition_cache),
+            active_log_partition_cache: self.active_log_partition_cache.clone(),
             checkpoint_affinity: Arc::clone(&self.checkpoint_affinity),
             tier_caches: self.tier_caches.clone(),
             object_store: self.object_store.clone(),
@@ -609,7 +613,7 @@ impl DurableAppendSinkFactory for TelemetrySinkFactory {
             .lock()
             .map_err(|_| EngineError::CorruptState("shard-telemetry journal lock poisoned".into()))?
             .remove(&shard_id);
-        let active_log_partition_cache = Arc::clone(&self.active_log_partition_cache);
+        let active_log_partition_cache = self.active_log_partition_cache.clone();
         let validated_signal_cache = Arc::clone(&self.validated_signal_cache);
         let publisher = self.publisher.clone();
         let worker = thread::Builder::new()

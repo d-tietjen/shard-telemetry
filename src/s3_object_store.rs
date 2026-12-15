@@ -11,6 +11,7 @@ use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::time::Instant;
 
 use bytes::Bytes;
+use futures_util::TryStreamExt;
 use object_store::path::Path as ObjectPath;
 use object_store::{
     Attribute, AttributeValue, Attributes, DynObjectStore, Error as CloudError, ObjectStore,
@@ -240,7 +241,76 @@ impl S3ObjectStore {
         &self,
         operation: impl FnOnce(Arc<DynObjectStore>) -> CloudOperationFuture<T> + Send + 'static,
     ) -> TelemetryResult<T> {
-        self.dispatch(operation, ReadAdmission::current())
+        let Some(mut stop) = ReadAdmission::scan_stop() else {
+            return self.dispatch(operation, ReadAdmission::current());
+        };
+        self.dispatch(
+            move |store| {
+                Box::pin(async move {
+                    tokio::select! {
+                        biased;
+                        _ = stop.changed() => Err(TelemetryError::QueryWorkerUnavailable(
+                            "scan consumer stopped".into(),
+                        )),
+                        result = operation(store) => result,
+                    }
+                })
+            },
+            ReadAdmission::current(),
+        )
+    }
+
+    /// Stream a dense range into the scan's buffer. Check the returned
+    /// extent before reading any body and never grow past the requested end.
+    pub(crate) fn read_span(
+        &self,
+        key: &str,
+        range: Range<u64>,
+        mut buffer: Vec<u8>,
+    ) -> TelemetryResult<Vec<u8>> {
+        let len = range
+            .end
+            .checked_sub(range.start)
+            .and_then(|len| usize::try_from(len).ok())
+            .ok_or(TelemetryError::RecordTooLarge)?;
+        let path = self.object_path(key)?;
+        let key = key.to_owned();
+        self.execute_read(move |store| {
+            Box::pin(async move {
+                let options = object_store::GetOptions::new().with_range(Some(range.clone()));
+                let result = store
+                    .get_opts(&path, options)
+                    .await
+                    .map_err(|error| cloud_error("read range", &key, error))?;
+                let invalid = || {
+                    TelemetryError::ObjectStore(
+                        "S3 response does not match the requested scan extent".into(),
+                    )
+                };
+                if result.range != range {
+                    return Err(invalid());
+                }
+                buffer.clear();
+                buffer
+                    .try_reserve_exact(len)
+                    .map_err(|_| TelemetryError::RecordTooLarge)?;
+                let mut stream = result.into_stream();
+                while let Some(bytes) = stream
+                    .try_next()
+                    .await
+                    .map_err(|error| cloud_error("read range body", &key, error))?
+                {
+                    if bytes.len() > len - buffer.len() {
+                        return Err(invalid());
+                    }
+                    buffer.extend_from_slice(&bytes);
+                }
+                if buffer.len() != len {
+                    return Err(invalid());
+                }
+                Ok(buffer)
+            })
+        })
     }
 
     fn dispatch<T: Send + 'static>(

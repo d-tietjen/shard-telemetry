@@ -537,35 +537,19 @@ impl TelemetryService {
         tenant: Arc<str>,
         partitions: Vec<TopicPartition>,
     ) -> TelemetryResult<u64> {
-        let workers = self.worker_senders()?;
-        let worker_count = workers.len();
-        let (response, receiver) = sync_channel(worker_count);
-        for (shard_id, sender) in workers {
-            sender
-                .send(SinkCommand::CountLogs {
+        collect_log_replies(
+            self.worker_senders()?,
+            "accepting a log count",
+            "counting logs",
+            |_, response| {
+                Some(SinkCommand::CountLogs {
                     tenant: Arc::clone(&tenant),
                     partitions: partitions.clone(),
                     response: response.clone(),
                 })
-                .map_err(|error| {
-                    error.query_error(|| {
-                        format!("stripe {shard_id} stopped before accepting a log count")
-                    })
-                })?;
-        }
-        let mut total = 0_u64;
-        for _ in 0..worker_count {
-            let (_shard_id, worker_result) = receiver.recv().map_err(|_| {
-                TelemetryError::QueryWorkerUnavailable(
-                    "a stripe stopped while counting logs".into(),
-                )
-            })?;
-            let count = worker_result?;
-            total = total
-                .checked_add(count)
-                .ok_or(TelemetryError::RecordTooLarge)?;
-        }
-        Ok(total)
+            },
+            add_count,
+        )
     }
 
     /// Counts exact matches across every owner stripe without constructing
@@ -575,47 +559,20 @@ impl TelemetryService {
             return Ok(0);
         }
         let workers = self.worker_senders()?;
-        let worker_count = workers.len();
-        let mut queries_by_worker = (0..worker_count)
-            .map(|_| Vec::new())
-            .collect::<Vec<Vec<LogQuery>>>();
-        for query in queries {
-            let owner = usize::try_from(query.topic_partition.partition_id.get())
-                .unwrap_or_default()
-                % worker_count;
-            queries_by_worker[owner].push(query.clone());
-        }
-        let (response, receiver) = sync_channel(worker_count);
-        let mut dispatched_workers = 0usize;
-        for ((shard_id, sender), worker_queries) in workers.into_iter().zip(queries_by_worker) {
-            if worker_queries.is_empty() {
-                continue;
-            }
-            dispatched_workers += 1;
-            sender
-                .send(SinkCommand::CountQueries {
-                    queries: worker_queries,
+        let mut routed = route_log_queries(queries, workers.len());
+        collect_log_replies(
+            workers,
+            "accepting a count query",
+            "counting query matches",
+            |owner, response| {
+                let queries = std::mem::take(&mut routed[owner]);
+                (!queries.is_empty()).then(|| SinkCommand::CountQueries {
+                    queries,
                     response: response.clone(),
                 })
-                .map_err(|error| {
-                    error.query_error(|| {
-                        format!("stripe {shard_id} stopped before accepting a count query")
-                    })
-                })?;
-        }
-        let mut total = 0_u64;
-        for _ in 0..dispatched_workers {
-            let (_shard_id, worker_result) = receiver.recv().map_err(|_| {
-                TelemetryError::QueryWorkerUnavailable(
-                    "a stripe stopped while counting query matches".into(),
-                )
-            })?;
-            let count = worker_result?;
-            total = total
-                .checked_add(count)
-                .ok_or(TelemetryError::RecordTooLarge)?;
-        }
-        Ok(total)
+            },
+            add_count,
+        )
     }
 
     /// Counts grouped matches across every owner stripe without materializing
@@ -629,50 +586,26 @@ impl TelemetryService {
             return Ok(BTreeMap::new());
         }
         let workers = self.worker_senders()?;
-        let worker_count = workers.len();
-        let mut queries_by_worker = (0..worker_count)
-            .map(|_| Vec::new())
-            .collect::<Vec<Vec<LogQuery>>>();
-        for query in queries {
-            let owner = usize::try_from(query.topic_partition.partition_id.get())
-                .unwrap_or_default()
-                % worker_count;
-            queries_by_worker[owner].push(query.clone());
-        }
-        let (response, receiver) = sync_channel(worker_count);
-        let mut dispatched_workers = 0usize;
-        for ((shard_id, sender), worker_queries) in workers.into_iter().zip(queries_by_worker) {
-            if worker_queries.is_empty() {
-                continue;
-            }
-            dispatched_workers += 1;
-            sender
-                .send(SinkCommand::GroupQueries {
-                    queries: worker_queries,
+        let mut routed = route_log_queries(queries, workers.len());
+        collect_log_replies(
+            workers,
+            "accepting a grouped query",
+            "counting grouped matches",
+            |owner, response| {
+                let queries = std::mem::take(&mut routed[owner]);
+                (!queries.is_empty()).then(|| SinkCommand::GroupQueries {
+                    queries,
                     keys: keys.to_vec(),
                     response: response.clone(),
                 })
-                .map_err(|error| {
-                    error.query_error(|| {
-                        format!("stripe {shard_id} stopped before accepting a grouped query")
-                    })
-                })?;
-        }
-        let mut total = BTreeMap::<Vec<Option<Arc<str>>>, u64>::new();
-        for _ in 0..dispatched_workers {
-            let (_shard_id, worker_result) = receiver.recv().map_err(|_| {
-                TelemetryError::QueryWorkerUnavailable(
-                    "a stripe stopped while counting grouped matches".into(),
-                )
-            })?;
-            for (key, count) in worker_result? {
-                let total_count = total.entry(key).or_default();
-                *total_count = total_count
-                    .checked_add(count)
-                    .ok_or(TelemetryError::RecordTooLarge)?;
-            }
-        }
-        Ok(total)
+            },
+            |total: &mut BTreeMap<_, _>, groups| {
+                for (key, count) in groups {
+                    add_count(total.entry(key).or_default(), count)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Resolves the exact logical log partitions currently containing a
@@ -681,48 +614,104 @@ impl TelemetryService {
         &self,
         tenant: Arc<str>,
     ) -> TelemetryResult<Vec<TopicPartition>> {
-        let mut cache = if self.native_query_work.is_none() {
-            Some(self.active_log_partition_cache.lock().map_err(|_| {
-                TelemetryError::QueryWorkerUnavailable(
-                    "active log partition cache lock poisoned".into(),
-                )
-            })?)
+        // Never wait for a stripe with its invalidation lock held. An append
+        // ahead of discovery in the queue needs this same lock to finish.
+        let poisoned = |_| {
+            TelemetryError::QueryWorkerUnavailable(
+                "active log partition cache lock poisoned".into(),
+            )
+        };
+        let generation = if let Some(cache) = &self.active_log_partition_cache {
+            let current = cache.lock().map_err(poisoned)?;
+            if let Some(partitions) = current.entries.get(&tenant) {
+                return Ok(partitions.clone());
+            }
+            Some(current.generation)
         } else {
             None
         };
-        if let Some(partitions) = cache.as_ref().and_then(|cache| cache.get(&tenant)) {
-            return Ok(partitions.clone());
-        }
-        let workers = self.worker_senders()?;
-        let worker_count = workers.len();
-        let (response, receiver) = sync_channel(worker_count);
-        for (shard_id, sender) in workers {
-            sender
-                .send(SinkCommand::ActiveLogPartitions {
+        let mut partitions = collect_log_replies(
+            self.worker_senders()?,
+            "resolving active log partitions",
+            "resolving active log partitions",
+            |_, response| {
+                Some(SinkCommand::ActiveLogPartitions {
                     tenant: Arc::clone(&tenant),
                     response: response.clone(),
                 })
-                .map_err(|_| {
-                    TelemetryError::QueryWorkerUnavailable(format!(
-                        "stripe {shard_id} stopped before resolving active log partitions"
-                    ))
-                })?;
-        }
-
-        let mut partitions = Vec::new();
-        for _ in 0..worker_count {
-            let (_shard_id, worker_result) = receiver.recv().map_err(|_| {
-                TelemetryError::QueryWorkerUnavailable(
-                    "a stripe stopped while resolving active log partitions".into(),
-                )
-            })?;
-            partitions.extend(worker_result?);
-        }
+            },
+            |partitions: &mut Vec<TopicPartition>, found| {
+                partitions.extend(found);
+                Ok(())
+            },
+        )?;
         partitions.sort_unstable();
         partitions.dedup();
-        if let Some(cache) = cache.as_mut() {
-            cache.insert(tenant, partitions.clone());
+        if let (Some(cache), Some(observed)) = (&self.active_log_partition_cache, generation) {
+            let mut current = cache.lock().map_err(poisoned)?;
+            if current.generation == observed && observed != u64::MAX {
+                current.entries.insert(tenant, partitions.clone());
+            }
         }
         Ok(partitions)
     }
+}
+
+fn route_log_queries(queries: &[LogQuery], owners: usize) -> Vec<Vec<LogQuery>> {
+    let mut routed = vec![Vec::new(); owners];
+    for query in queries {
+        let owner =
+            usize::try_from(query.topic_partition.partition_id.get()).unwrap_or_default() % owners;
+        routed[owner].push(query.clone());
+    }
+    routed
+}
+
+fn add_count(total: &mut u64, count: u64) -> TelemetryResult<()> {
+    *total = total
+        .checked_add(count)
+        .ok_or(TelemetryError::RecordTooLarge)?;
+    Ok(())
+}
+
+/// A failed read can leave other stripes holding their sole queued read slot.
+/// Drain exactly the admitted replies before an immediate retry, even if
+/// dispatch or aggregation failed. Never keep a local sender across recv.
+fn collect_log_replies<T, R: Default>(
+    workers: Vec<(ShardId, SinkCommandSender)>,
+    before: &str,
+    during: &str,
+    mut prepare: impl FnMut(usize, &SyncSender<(ShardId, TelemetryResult<T>)>) -> Option<SinkCommand>,
+    mut merge: impl FnMut(&mut R, T) -> TelemetryResult<()>,
+) -> TelemetryResult<R> {
+    let (response, receiver) = sync_channel(workers.len());
+    let mut dispatched = 0;
+    let mut result = Ok(R::default());
+    for (index, (shard, sender)) in workers.into_iter().enumerate() {
+        let Some(command) = prepare(index, &response) else {
+            continue;
+        };
+        if let Err(error) = sender.send(command) {
+            result = Err(error.query_error(|| format!("stripe {shard} stopped before {before}")));
+            break;
+        }
+        dispatched += 1;
+    }
+    drop(response);
+
+    for _ in 0..dispatched {
+        let Ok((_, reply)) = receiver.recv() else {
+            return result.and_then(|_| {
+                Err(TelemetryError::QueryWorkerUnavailable(format!(
+                    "a stripe stopped while {during}"
+                )))
+            });
+        };
+        if let Ok(total) = &mut result
+            && let Err(error) = reply.and_then(|value| merge(total, value))
+        {
+            result = Err(error);
+        }
+    }
+    result
 }

@@ -10,6 +10,8 @@ use std::io::Read;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod parallel;
+
 fn now() -> u64 {
     u64::try_from(
         SystemTime::now()
@@ -1580,7 +1582,7 @@ fn publication_between_scan_pulls_excludes_consumed_and_later_offsets() {
             seen.sort_unstable();
             assert_eq!(scored, seen);
         } else {
-            scan.visit(&query, true, true, &mut emit)
+            scan.visit(&query, true, true, &mut Vec::new(), &mut emit)
                 .expect("ordered scan");
         }
         drop(store);
@@ -1632,15 +1634,21 @@ fn fields_only_reorder_counts_projected_severity_after_reopen() {
             .service
             .log_scan(partition)
             .expect("scan")
-            .visit(&LogQuery::new(partition), typed, true, &mut |matched| {
-                let record = matched.record;
-                assert_eq!(
-                    record.severity_text.as_ref(),
-                    if typed { "INFO" } else { &text }
-                );
-                offsets.push(record.record_ref.offset.get());
-                Ok(())
-            })
+            .visit(
+                &LogQuery::new(partition),
+                typed,
+                true,
+                &mut Vec::new(),
+                &mut |matched| {
+                    let record = matched.record;
+                    assert_eq!(
+                        record.severity_text.as_ref(),
+                        if typed { "INFO" } else { &text }
+                    );
+                    offsets.push(record.record_ref.offset.get());
+                    Ok(())
+                },
+            )
             .expect("each projected row fits its original window");
         assert_eq!(offsets, [0, 1, 2, 3]);
     }

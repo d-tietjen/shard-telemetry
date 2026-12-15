@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.10.1] - Unreleased
+
+### Changed
+
+- Overlap independent log projections and reuse bounded buffers for dense
+  object ranges while preserving partition order. Discovery, count and
+  group queries settle admitted stripes before retry.
+  [#104](https://github.com/d-tietjen/shard-telemetry/pull/104)
+
 ## [0.10.0] - Unreleased
 
 ### Added

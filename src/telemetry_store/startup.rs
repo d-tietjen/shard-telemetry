@@ -401,7 +401,7 @@ impl DurableTelemetryStore {
                     .restrict_transfers(workers, transfers)
                     .map_err(|error| LokiApiError::internal(error.to_string()))?;
                 background = Some((workers, publication.max_upload_bytes - transfers));
-                Some(SharedTelemetryObjectStore::new(Arc::new(store)))
+                Some(SharedTelemetryObjectStore::for_s3(store))
             }
             (None, None) => None,
             (Some(_), Some(_)) => unreachable!("configuration validation rejects two backends"),
@@ -518,6 +518,11 @@ impl DurableTelemetryStore {
             detached_source,
             tenant_partitions: config.tenant_partitions,
             physical_shard_count: Some(config.shard_count),
+            scan_readers: loki::ScanReaders::new(
+                config.shard_count,
+                limits.object_store_threads,
+                limits.native_query_work,
+            ),
             telemetry_router,
             ingest_stripes_per_tenant: config.shard_count.min(config.tenant_partitions),
             indexed_ack_timeout: config.indexed_ack_timeout,
@@ -659,6 +664,7 @@ impl DurableTelemetryStore {
             detached_source: false,
             tenant_partitions,
             physical_shard_count: None,
+            scan_readers: None,
             telemetry_router: crate::TelemetryRouter::new(logical_partitions),
             ingest_stripes_per_tenant,
             indexed_ack_timeout,

@@ -19,6 +19,10 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn published() -> Self {
+        Self::published_rows(ROWS)
+    }
+
+    fn published_rows(count: u64) -> Self {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
@@ -29,7 +33,7 @@ impl Fixture {
         let fixture = Self { root, startup };
         let (mut writer, _) = fixture.open("writer");
         let mut checkpoint = DurableSinkCheckpoint::initial(partition());
-        for i in 0..ROWS {
+        for i in 0..count {
             let kind = if i == 25 { "isolated" } else { "ordinary" };
             let lane = if i % 2 == 0 { "blue" } else { "gold" };
             let message = format!("{kind} log {i} {lane}");
@@ -94,24 +98,60 @@ fn interval(first: u64, end: u64) -> LogQuery {
 }
 
 #[test]
+fn dense_scan_crosses_the_small_descriptor_window_without_expanding_sparse_reads() {
+    const MANY: u64 = 1_100;
+    let fixture = Fixture::published_rows(MANY);
+    let run = |name: &str, ram, term: &str, expected| {
+        let (mut stripe, payload) = fixture.open(name);
+        stripe.set_query_work_limits(Some(NativeQueryWorkLimits::for_ram_budget(ram, 1)));
+        let scan = || {
+            let query = interval(0, MANY).with_term(term);
+            assert_eq!(
+                stripe
+                    .count_query_partitions_checked(&[query])
+                    .expect("count"),
+                expected
+            );
+        };
+        scan();
+        let cold = payload.stats();
+        scan();
+        assert_eq!(payload.stats().source_bytes, cold.source_bytes);
+        cold
+    };
+    let small = run("small", 64 << 20, "log", MANY);
+    let dense = run("dense", 1 << 30, "log", MANY);
+    let sparse = run("sparse", 1 << 30, "isolated", 1);
+    assert!(small.misses > dense.misses);
+    assert_eq!(dense.misses, 1);
+    assert_eq!(dense.source_bytes, small.source_bytes);
+    assert_eq!(sparse.misses, 1);
+    assert!(sparse.source_bytes * 100 < dense.source_bytes);
+}
+
+#[test]
 fn cold_scan_joins_adjacent_frames_around_a_cached_island() {
     let fixture = Fixture::published();
     let (stripe, payload) = fixture.open("scan");
-    let stripe = std::rc::Rc::new(stripe);
+    let work = stripe.native_query_work;
+    let stripe = Arc::new(Mutex::new(stripe));
     let scan = |first, end| {
         let stripe = stripe.clone();
         let mut offsets = Vec::new();
-        LogScan::open(
-            partition(),
-            SHARD,
-            stripe.native_query_work,
-            move |request| stripe.scan_window(request),
-        )
-        .expect("open")
-        .visit(&interval(first, end), true, true, &mut |hit| {
-            offsets.push(hit.record.record_ref.offset.get());
-            Ok(())
+        LogScan::open(partition(), SHARD, work, move |request| {
+            stripe.lock().expect("stripe").scan_window(request)
         })
+        .expect("open")
+        .visit(
+            &interval(first, end),
+            true,
+            true,
+            &mut Vec::new(),
+            &mut |hit| {
+                offsets.push(hit.record.record_ref.offset.get());
+                Ok(())
+            },
+        )
         .expect("scan");
         assert_eq!(offsets, (first..end).collect::<Vec<_>>());
     };
@@ -158,7 +198,8 @@ fn cold_counts_prune_isolated_hits_and_batch_dense_candidates() {
 fn cold_ranked_scans_keep_isolated_hits_small_and_read_interleaved_hits_together() {
     let fixture = Fixture::published();
     let (stripe, payload) = fixture.open("ranked");
-    let stripe = std::rc::Rc::new(stripe);
+    let work = stripe.native_query_work;
+    let stripe = Arc::new(Mutex::new(stripe));
     let scan = |token: &str| {
         let stripe = stripe.clone();
         let mut query = interval(0, ROWS);
@@ -167,12 +208,9 @@ fn cold_ranked_scans_keep_isolated_hits_small_and_read_interleaved_hits_together
             case_sensitivity: crate::CaseSensitivity::Insensitive,
         };
         let mut offsets = Vec::new();
-        LogScan::open(
-            partition(),
-            SHARD,
-            stripe.native_query_work,
-            move |request| stripe.scan_window(request),
-        )
+        LogScan::open(partition(), SHARD, work, move |request| {
+            stripe.lock().expect("stripe").scan_window(request)
+        })
         .expect("open")
         .visit_unordered(&query, true, true, &mut |_, _, _| true, &mut |hit| {
             offsets.push(hit.record.record_ref.offset.get());
@@ -231,7 +269,7 @@ fn cancelled_projection_stops_before_the_next_window() {
         stripe.scan_window(req)
     })
     .expect("open");
-    let result = scan.visit(&interval(0, ROWS), true, true, &mut |_| {
+    let result = scan.visit(&interval(0, ROWS), true, true, &mut Vec::new(), &mut |_| {
         seen += 1;
         Err(TelemetryError::QueryWorkerUnavailable("cancel".into()))
     });

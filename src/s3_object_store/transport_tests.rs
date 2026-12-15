@@ -161,6 +161,7 @@ fn explicit_transport_preserves_other_real_builder_options_and_legacy_none_path(
 
 #[derive(Clone, Copy)]
 enum Behavior {
+    ScanRange,
     Fail503,
     Immutable,
     Stall,
@@ -220,6 +221,24 @@ impl Endpoint {
                     log.push(request.clone());
                 }
                 notice.send(()).map_err(|e| e.to_string())?;
+                if matches!(behavior, Behavior::ScanRange) {
+                    let range = match request.headers.get("range").map(String::as_str) {
+                        Some("bytes=16-65551") => "bytes 16-65551/131072",
+                        Some("bytes=0-65535") => "bytes 1-65536/131072",
+                        _ => return Err("unexpected range".into()),
+                    };
+                    respond(
+                        &mut stream,
+                        "206 Partial Content",
+                        &[
+                            ("Content-Range", range),
+                            ("ETag", "\"immutable\""),
+                            ("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"),
+                        ],
+                        &vec![9; 65536],
+                    )?;
+                    continue;
+                }
                 if matches!(behavior, Behavior::Stall) {
                     let cleanup_cap = Instant::now() + Duration::from_secs(5);
                     while !stop.load(Ordering::Acquire) {
@@ -533,6 +552,87 @@ fn exact_response_reuses_whole_bodies_and_releases_unused_capacity() {
     let exact = exact_response(portion);
     assert_eq!(exact, [7; 4]);
     assert_eq!(exact.capacity(), 4);
+}
+
+#[test]
+fn dense_scan_streams_ranges_into_the_same_allocation_and_rejects_shifted_data() {
+    let endpoint = Endpoint::new(Behavior::ScanRange);
+    let store = crate::SharedTelemetryObjectStore::for_s3(endpoint.store(limits()));
+    let file = FixtureFile::new();
+    let directory = file.0.with_extension("cache");
+    let cache =
+        crate::SsdObjectCache::open(&directory, crate::SsdCacheConfig::default()).expect("cache");
+    let metadata = ObjectMetadata {
+        bytes: 131072,
+        version_token: "immutable".into(),
+        content_digest: String::new(),
+    };
+    let mut buffer = Vec::with_capacity(128 << 10);
+    let original = buffer.as_ptr();
+    for key in ["first", "middle", "last"] {
+        let bytes = cache
+            .payloads(&store, key, &metadata)
+            .span(16..65552, buffer)
+            .expect("valid range");
+        assert_eq!(bytes.as_ptr(), original);
+        assert_eq!(bytes.len(), 65536);
+        assert!(bytes.iter().all(|&byte| byte == 9));
+        buffer = bytes
+            .try_into_mut()
+            .expect("cache released scan buffer")
+            .into();
+    }
+    assert!(
+        cache
+            .payloads(&store, "shifted", &metadata)
+            .span(0..65536, buffer)
+            .is_err()
+    );
+    let cached = cache
+        .payloads(&store, "first", &metadata)
+        .single(16..65552)
+        .expect("hit");
+    assert_ne!(cached.as_ptr(), original);
+    assert!(cached.iter().all(|&byte| byte == 9));
+    assert_eq!(cache.stats().memory_used_bytes, 3 * 65536);
+    assert_eq!(store.stats().range_requests, 4);
+    assert_eq!(store.stats().range_bytes, 3 * 65536);
+    assert_eq!(store.stats().failures, 1);
+    let requests = endpoint.snapshot();
+    assert_eq!(requests.len(), 4);
+    assert!(requests.iter().all(|r| r.method == "GET"));
+    drop(cache);
+    std::fs::remove_dir_all(directory).expect("cleanup");
+}
+
+#[test]
+fn dropping_a_scan_stops_a_pending_s3_response_before_the_query_deadline() {
+    let endpoint = Endpoint::new(Behavior::Stall);
+    let store = endpoint.store(limits());
+    let runtime = read_runtime(Duration::from_secs(5));
+    let admission = runtime.try_budgeted_read().expect("reserve read");
+    let (cancel, stop) = tokio::sync::watch::channel(());
+    let worker = thread::spawn(move || {
+        ReadAdmission::with_current(Some(&admission), || {
+            ReadAdmission::with_scan_stop(stop, || store.read_span("pack", 0..256, Vec::new()))
+        })
+    });
+    endpoint
+        .received
+        .recv_timeout(Duration::from_secs(2))
+        .expect("read started");
+    assert!(runtime.try_budgeted_read().is_none());
+    drop(cancel);
+    assert!(matches!(
+        worker.join().expect("worker finished"),
+        Err(TelemetryError::QueryWorkerUnavailable(message)) if message == "scan consumer stopped"
+    ));
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while runtime.try_budgeted_read().is_none() {
+        assert!(Instant::now() < deadline, "admission remained occupied");
+        thread::yield_now();
+    }
+    assert_eq!(endpoint.snapshot().len(), 1);
 }
 
 fn read_runtime(query_timeout: Duration) -> ProductionRuntime {

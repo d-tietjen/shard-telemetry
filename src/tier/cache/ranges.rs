@@ -1,5 +1,5 @@
-//! Forward-only scatter reads. Keep one fetch in flight and never put a
-//! sub-slice of a joined provider response into the long-lived cache.
+//! Forward-only scatter reads. Each cursor owns at most one fetch at a time.
+//! Never keep a sub-slice of a joined response in the long-lived cache.
 
 use super::*;
 use crate::production::ReadAdmission;
@@ -172,6 +172,11 @@ fn outputs<T: Default>(len: usize) -> TelemetryResult<Vec<T>> {
 }
 
 fn check_deadline(deadline: Option<Instant>) -> TelemetryResult<()> {
+    if ReadAdmission::scan_stopped() {
+        return Err(TelemetryError::QueryWorkerUnavailable(
+            "scan consumer stopped".into(),
+        ));
+    }
     if deadline.is_some_and(|end| Instant::now() >= end) {
         return Err(TelemetryError::QueryWorkerUnavailable(
             "object cache read deadline exceeded".into(),
@@ -229,6 +234,33 @@ pub(crate) struct Payloads<'a, S> {
     first: usize,
     loaded: Vec<CachedObjectRange>,
     order: Order,
+}
+
+impl Payloads<'_, SharedTelemetryObjectStore> {
+    /// A contiguous cold miss can use the caller's allocation from the
+    /// previous window. Keep ordinary scatter semantics around cache hits.
+    pub(crate) fn span(&self, range: Range<u64>, buffer: Vec<u8>) -> TelemetryResult<Bytes> {
+        let plan = Plan::new(
+            self.cache.config,
+            self.metadata.bytes,
+            std::slice::from_ref(&range),
+            Access::Independent,
+        )?;
+        let object = object_id(self.key, &self.metadata.version_token);
+        let first = plan.extent(0, range.start);
+        if !range.is_empty()
+            && self.cache.nearby(object, &first)?.is_none()
+            && self.cache.join_misses(object, &plan, 0, first)? == range
+        {
+            let received = self.store.read_span(self.key, range.clone(), buffer)?;
+            let bytes = Bytes::from(received);
+            self.cache
+                .install_run(object, &range, plan.chunk, plan.deadline, &bytes, true)?;
+            return Ok(bytes);
+        }
+        drop(buffer);
+        self.single(range)
+    }
 }
 
 impl<S: TelemetryObjectStore> Payloads<'_, S> {
@@ -616,13 +648,26 @@ impl SsdObjectCache {
     ) -> TelemetryResult<Bytes> {
         check_deadline(deadline)?;
         let received = store.get_range(key, run.clone())?;
-        self.record_cache_miss(received.len() as u64)?;
-        if received.len() as u64 != run.end - run.start {
+        let bytes = Bytes::from(received.into_boxed_slice());
+        self.install_run(object, run, chunk, deadline, &bytes, false)?;
+        Ok(bytes)
+    }
+
+    fn install_run(
+        &self,
+        object: [u8; 32],
+        run: &Range<u64>,
+        chunk: u64,
+        deadline: Option<Instant>,
+        bytes: &Bytes,
+        recycle: bool,
+    ) -> TelemetryResult<()> {
+        self.record_cache_miss(bytes.len() as u64)?;
+        if bytes.len() as u64 != run.end - run.start {
             return Err(TelemetryError::ObjectStore(
                 "immutable range response has the wrong length".into(),
             ));
         }
-        let bytes = Bytes::from(received.into_boxed_slice());
         let mut start = run.start;
         while start < run.end {
             check_deadline(deadline)?;
@@ -630,10 +675,18 @@ impl SsdObjectCache {
             let cache_key = CacheKey { object, start, end };
             let bounds = (start - run.start) as usize..(end - run.start) as usize;
             self.install_chunk(&cache_key, &bytes[bounds.clone()], false)?;
-            self.keep(&cache_key, &bytes, bounds)?;
+            if recycle && bounds.len() == bytes.len() {
+                // The scan retains its allocation. Never let a short final
+                // window pin a larger backing buffer in the memory cache.
+                if bytes.len() as u64 <= self.config.memory_bytes {
+                    self.admit_memory_chunk(cache_key, Bytes::copy_from_slice(bytes))?;
+                }
+            } else {
+                self.keep(&cache_key, bytes, bounds)?;
+            }
             start = end;
         }
-        Ok(bytes)
+        check_deadline(deadline)
     }
 
     fn keep(&self, key: &CacheKey, bytes: &Bytes, bounds: Range<usize>) -> TelemetryResult<()> {
