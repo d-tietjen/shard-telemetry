@@ -88,6 +88,20 @@ fn cold_template_counts_and_typed_groups_skip_all_payloads() {
         );
         assert_eq!(after.source_bytes, before.source_bytes);
         assert_eq!((after.misses, after.hits), (before.misses, before.hits));
+        // Materialize the same selection after proving the cold aggregate.
+        // All four frames contain hits, so this also checks payload accounting.
+        let rows = store.service.query_all(&query).expect("materialize");
+        assert_eq!(rows.len(), 256);
+        let fetched = cache().source_bytes - after.source_bytes;
+        let indexes = query_indexes(
+            config
+                .store
+                .object_store_directory
+                .as_ref()
+                .expect("objects"),
+        );
+        eprintln!("{profile:?} materialized bytes={fetched} indexes={indexes:?}");
+        assert!(fetched > 0);
     }
     fs::remove_dir_all(config.store.data_directory).expect("remove owned fixture");
 }

@@ -3,7 +3,7 @@ use crate::{CaseSensitivity, LogPredicate};
 
 #[test]
 fn summary_fixed_space_fits_the_reserved_plans() {
-    assert!(size_of::<[Shape<'_>; LAYOUTS]>() + size_of::<[Cell<'_>; CELLS]>() <= READ_BYTES);
+    const { assert!(size_of::<[Shape<'_>; LAYOUTS]>() + size_of::<[Cell<'_>; CELLS]>() <= READ_BYTES) };
     const { assert!(READ_BYTES + MAX_SUMMARY <= BUILD_BYTES) };
 }
 

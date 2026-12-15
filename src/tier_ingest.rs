@@ -432,8 +432,9 @@ fn write_group(
                 None
             };
             let bytes = compact.unwrap_or(&frame.compressed);
+            let encoded_len = bytes.len();
             let payload_bytes =
-                u64::try_from(bytes.len()).map_err(|_| TelemetryError::RecordTooLarge)?;
+                u64::try_from(encoded_len).map_err(|_| TelemetryError::RecordTooLarge)?;
             let payload_checksum = checksum_bytes(bytes);
             payload
                 .write_all(bytes)
@@ -450,7 +451,7 @@ fn write_group(
                 let limit = storage
                     .len()
                     .min(frame.record_count() as usize * 2 - 2)
-                    .min((bytes.len() / 16).max(128))
+                    .min((encoded_len / 16).max(128))
                     .min(remaining_summary - 2);
                 if let Ok(n) =
                     packer.write_summary(frame, &groups.structural, &mut storage[..limit])
