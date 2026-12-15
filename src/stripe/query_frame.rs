@@ -746,7 +746,7 @@ impl LogStripe {
             if query.matches_index_bounds(&record) {
                 matches.push(LogMatch { record });
             }
-        } else if query.matches(&record) {
+        } else if query.matches_with_append_tenant(&record, Some(&append.tenant)) {
             matches.push(LogMatch { record });
         }
         Ok(())

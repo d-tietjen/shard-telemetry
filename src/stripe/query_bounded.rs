@@ -472,9 +472,7 @@ impl LogStripe {
         }
         if let Some(partition) = self.indexed_frame_partitions.get(&query.topic_partition) {
             for append in partition.visible() {
-                if !append_matches_query_bounds(query, append)
-                    || !log_append_tenant_matches(query, &append.tenant)
-                {
+                if !append_matches_query_bounds(query, append) {
                     continue;
                 }
                 for frame in &append.frames {
@@ -562,11 +560,4 @@ impl LogStripe {
         }
         Ok(())
     }
-}
-
-pub(super) fn log_append_tenant_matches(query: &LogQuery, tenant: &str) -> bool {
-    query
-        .exact_fields
-        .iter()
-        .all(|field| field.key.as_ref() != "resource.loki.tenant" || field.value.as_ref() == tenant)
 }

@@ -2,9 +2,7 @@
 //! Only bounded handoffs run on the ingestion worker. Decoding, object reads
 //! and any wait for the consumer happen on the reader's threads.
 
-use super::query_bounded::{
-    log_append_tenant_matches, visit_cold_frames, visit_indexed_cold_frames,
-};
+use super::query_bounded::{visit_cold_frames, visit_indexed_cold_frames};
 use super::*;
 use crate::NativeQueryWorkLimits;
 use crate::production::ReadAdmission;

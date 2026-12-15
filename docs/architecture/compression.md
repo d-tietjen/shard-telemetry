@@ -294,6 +294,8 @@ token `résumé_ok`. A token search for `ok` must skip it. The same boundary
 rules apply to unflushed records and packs. A cache entry must describe
 every part of a compound filter. Counts reapply the time range, absolute
 offset range and continuation cursor to the cached positions.
+When the tenant comes from the append header, all three paths use that
+value for tenant selection even if the row omits it.
 
 When a frame has an aggregate table, a four-byte mask identifies the
 templates that still need evaluation. The reader compares this mask with

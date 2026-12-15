@@ -165,6 +165,26 @@ fn limited_projections_preserve_distinct_term_and_token_semantics_on_cache_reuse
     let at_edge = |term| LogPredicate::and(vec![LogPredicate::field_exists("service"), term]);
     let on_service =
         |term| LogPredicate::and(vec![LogPredicate::field_equals("service", "edge"), term]);
+    // These rows have no tenant attribute. The header binds the whole
+    // append, including cached candidates, for projections and aggregates.
+    for (tenant, expected) in [("test-tenant", 254), ("elsewhere", 0)] {
+        let query = LogQuery::new(partition())
+            .with_field("resource.loki.tenant", tenant)
+            .with_predicate(on_service(token("other")));
+        let projected = stripe.query_checked(&query).expect("project");
+        let count = stripe.count_query_checked(&query).expect("count");
+        let groups = stripe
+            .group_query_partitions_checked(
+                std::slice::from_ref(&query),
+                &[crate::AnalyticsGroupKey::Minute],
+            )
+            .expect("group");
+        assert_eq!(
+            (projected.len() as u64, count, groups.values().sum::<u64>()),
+            (expected, expected, expected),
+            "{tenant}"
+        );
+    }
     for (predicate, expected) in [
         (LogPredicate::term("résumé"), 3),
         (token("RÉSUMÉ_OK"), 0),

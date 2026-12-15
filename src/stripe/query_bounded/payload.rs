@@ -382,7 +382,6 @@ fn read(
                 ));
             }
             if !append_matches_query_bounds(query, &append)
-                || !log_append_tenant_matches(query, &append.tenant)
                 || !timestamp_bounds_overlap(
                     query,
                     cold.min_timestamp_unix_nanos,

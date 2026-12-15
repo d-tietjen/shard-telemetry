@@ -183,12 +183,7 @@ impl LogStripe {
                     frames: Vec::new(),
                     next_checkpoint: None,
                 };
-                if !append_matches_query_bounds(query, &bounds)
-                    || query.exact_fields.iter().any(|field| {
-                        field.key.as_ref() == "resource.loki.tenant"
-                            && field.value.as_ref() != bounds.tenant.as_ref()
-                    })
-                {
+                if !append_matches_query_bounds(query, &bounds) {
                     continue;
                 }
                 for cold_frame in &append.frames {
@@ -337,7 +332,7 @@ impl LogStripe {
                     record: &decoded,
                     absolute_offset,
                 };
-                if query.matches(&view) {
+                if query.matches_with_append_tenant(&view, Some(&append.tenant)) {
                     let key = keys
                         .iter()
                         .map(|group| crate::analytics::decoded_group_value(&decoded, *group))
@@ -1252,12 +1247,6 @@ impl LogStripe {
                     next_checkpoint: None,
                 };
                 if !append_matches_query_bounds(query, &bounds) {
-                    continue;
-                }
-                if query.exact_fields.iter().any(|field| {
-                    field.key.as_ref() == "resource.loki.tenant"
-                        && field.value.as_ref() != bounds.tenant.as_ref()
-                }) {
                     continue;
                 }
                 for cold_frame in &append.frames {

@@ -23,9 +23,26 @@ impl LogQuery {
     /// range, legacy exact constraint, Boolean predicate, and page cursor.
     #[must_use]
     pub fn matches<R: StructuralRecordView>(&self, record: &R) -> bool {
+        self.matches_with_append_tenant(record, None)
+    }
+
+    /// Packed rows can omit the tenant field carried in the append header.
+    pub(crate) fn matches_with_append_tenant<R: StructuralRecordView>(
+        &self,
+        record: &R,
+        tenant: Option<&str>,
+    ) -> bool {
         self.matches_index_bounds(record)
             && self.legacy_terms_match(record)
-            && self.legacy_fields_match(record)
+            && self.exact_fields.iter().all(|field| {
+                if let Some(tenant) = tenant
+                    && field.key.as_ref() == "resource.loki.tenant"
+                {
+                    field.value.as_ref() == tenant
+                } else {
+                    field_equals(record, field)
+                }
+            })
             && predicate_matches(&self.predicate, record)
     }
 
@@ -308,12 +325,6 @@ impl LogQuery {
         self.terms
             .iter()
             .all(|expected| message_has_term(record.structural_message(), expected))
-    }
-
-    fn legacy_fields_match<R: StructuralRecordView>(&self, record: &R) -> bool {
-        self.exact_fields
-            .iter()
-            .all(|expected| field_equals(record, expected))
     }
 }
 
