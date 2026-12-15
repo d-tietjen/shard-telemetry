@@ -70,6 +70,45 @@ impl ScanReaders {
 type Rows = Vec<AnalyticsRow>;
 type Consumer<'a> = dyn FnMut(&[AnalyticsRow]) -> Result<(), LokiApiError> + 'a;
 
+/// The normal row charge covers three descriptors during growth. A buffer
+/// reused after a narrow batch may have more spare slots than this, even
+/// with just one large row in the next batch.
+fn row_fits(rows: &Rows, charge: usize, remaining: usize) -> bool {
+    let extra_slots = rows.capacity().saturating_sub(3 * (rows.len() + 1));
+    charge <= remaining && extra_slots * size_of::<AnalyticsRow>() <= remaining - charge
+}
+
+fn reserve_row(
+    rows: &mut Rows,
+    charge: usize,
+    max_bytes: usize,
+    max_rows: usize,
+) -> Result<(), LokiApiError> {
+    if rows.is_empty() && !row_fits(rows, charge, max_bytes) {
+        *rows = Vec::new();
+    }
+    if rows.len() == rows.capacity() {
+        let more = rows.len().max(1).min(max_rows - rows.len());
+        rows.try_reserve_exact(more)
+            .map_err(|_| LokiApiError::too_many_requests("cannot reserve a log output batch"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn dense_scan_reuses_output_only_within_the_next_batch_budget() {
+    let mut rows = Rows::with_capacity(128);
+    let allocation = rows.as_ptr();
+    let slot = size_of::<AnalyticsRow>();
+    let max_bytes = 384 * slot;
+    reserve_row(&mut rows, 3 * slot, max_bytes, 128).expect("narrow");
+    assert_eq!(rows.as_ptr(), allocation);
+    assert!(!row_fits(&rows, max_bytes, max_bytes));
+    reserve_row(&mut rows, max_bytes, max_bytes, 128).expect("wide");
+    assert!(rows.capacity() <= 3);
+    assert!(row_fits(&rows, max_bytes, max_bytes));
+}
+
 type Job = (TopicPartition, LogScan);
 type Batch = Result<Option<Rows>, LokiApiError>;
 
@@ -309,10 +348,11 @@ impl Output {
                     "log row exceeds the read allowance",
                 ));
             }
-            if charge > max_bytes - batch_bytes {
+            if !self.rows.is_empty() && !row_fits(&self.rows, charge, max_bytes - batch_bytes) {
                 send(&mut self.rows)?;
                 batch_bytes = 0;
             }
+            reserve_row(&mut self.rows, charge, max_bytes, max_rows)?;
             batch_bytes += charge;
             self.rows.push(row);
             self.remaining -= 1;

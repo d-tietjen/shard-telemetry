@@ -479,7 +479,7 @@ pub(super) fn run_sink_worker(
     mut stripe: TelemetryStripeState,
     checkpoints: Arc<Mutex<HashMap<TopicPartition, DurableSinkCheckpoint>>>,
     journal: Option<Arc<SinkJournal>>,
-    active_log_partition_cache: Arc<Mutex<HashMap<Arc<str>, Vec<TopicPartition>>>>,
+    active_log_partition_cache: Option<Arc<Mutex<ActiveLogPartitionCache>>>,
     validated_signal_cache: Arc<ValidatedSignalCache>,
     receiver: SinkCommandReceiver,
     publisher: Option<Arc<Publisher>>,
@@ -575,9 +575,10 @@ pub(super) fn run_sink_worker(
                         return Ok(Some(result));
                     }
                     if partition.topic_id == crate::LOGS_TOPIC_ID
-                        && let Ok(mut cache) = active_log_partition_cache.lock()
+                        && let Some(cache) = &active_log_partition_cache
+                        && let Ok(mut cache) = cache.lock()
                     {
-                        cache.clear();
+                        cache.invalidate();
                     }
                     let published = if let Some(owner) = &background {
                         if owner

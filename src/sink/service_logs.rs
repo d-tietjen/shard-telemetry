@@ -614,18 +614,22 @@ impl TelemetryService {
         &self,
         tenant: Arc<str>,
     ) -> TelemetryResult<Vec<TopicPartition>> {
-        let mut cache = if self.native_query_work.is_none() {
-            Some(self.active_log_partition_cache.lock().map_err(|_| {
-                TelemetryError::QueryWorkerUnavailable(
-                    "active log partition cache lock poisoned".into(),
-                )
-            })?)
+        // Never wait for a stripe with its invalidation lock held. An append
+        // ahead of discovery in the queue needs this same lock to finish.
+        let poisoned = |_| {
+            TelemetryError::QueryWorkerUnavailable(
+                "active log partition cache lock poisoned".into(),
+            )
+        };
+        let generation = if let Some(cache) = &self.active_log_partition_cache {
+            let current = cache.lock().map_err(poisoned)?;
+            if let Some(partitions) = current.entries.get(&tenant) {
+                return Ok(partitions.clone());
+            }
+            Some(current.generation)
         } else {
             None
         };
-        if let Some(partitions) = cache.as_ref().and_then(|cache| cache.get(&tenant)) {
-            return Ok(partitions.clone());
-        }
         let mut partitions = collect_log_replies(
             self.worker_senders()?,
             "resolving active log partitions",
@@ -643,8 +647,11 @@ impl TelemetryService {
         )?;
         partitions.sort_unstable();
         partitions.dedup();
-        if let Some(cache) = cache.as_mut() {
-            cache.insert(tenant, partitions.clone());
+        if let (Some(cache), Some(observed)) = (&self.active_log_partition_cache, generation) {
+            let mut current = cache.lock().map_err(poisoned)?;
+            if current.generation == observed && observed != u64::MAX {
+                current.entries.insert(tenant, partitions.clone());
+            }
         }
         Ok(partitions)
     }

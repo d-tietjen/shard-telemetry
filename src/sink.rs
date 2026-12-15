@@ -315,7 +315,7 @@ pub struct TelemetrySinkFactory {
     journals: Mutex<HashMap<ShardId, Arc<SinkJournal>>>,
     query_workers: Arc<RwLock<QueryWorkerRegistry>>,
     correlation_buffers: Arc<Mutex<CorrelationBufferPool>>,
-    active_log_partition_cache: Arc<Mutex<HashMap<Arc<str>, Vec<TopicPartition>>>>,
+    active_log_partition_cache: Option<Arc<Mutex<ActiveLogPartitionCache>>>,
     checkpoint_affinity: Arc<OnceLock<CheckpointAffinity>>,
     validated_signal_cache: Arc<ValidatedSignalCache>,
     native_validation: Mutex<()>,
@@ -502,6 +502,21 @@ impl ValidatedSignalCache {
 
     fn take(&self, key: [u8; 32]) -> Option<ValidatedSignalPayload> {
         self.shard(key).lock().ok()?.take(key)
+    }
+}
+
+/// Legacy readers cache tenant discovery. Bounded stores always consult the
+/// active roots and can omit the shared cache from the write path entirely.
+#[derive(Debug, Default)]
+struct ActiveLogPartitionCache {
+    generation: u64,
+    entries: HashMap<Arc<str>, Vec<TopicPartition>>,
+}
+
+impl ActiveLogPartitionCache {
+    fn invalidate(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        self.entries.clear();
     }
 }
 
@@ -914,7 +929,7 @@ impl DurableAppendSink for ShardTelemetryStripeSink {
 pub struct TelemetryService {
     workers: Arc<RwLock<QueryWorkerRegistry>>,
     correlation_buffers: Arc<Mutex<CorrelationBufferPool>>,
-    active_log_partition_cache: Arc<Mutex<HashMap<Arc<str>, Vec<TopicPartition>>>>,
+    active_log_partition_cache: Option<Arc<Mutex<ActiveLogPartitionCache>>>,
     checkpoint_affinity: Arc<OnceLock<CheckpointAffinity>>,
     tier_caches: Option<TierCaches>,
     object_store: Option<SharedTelemetryObjectStore>,

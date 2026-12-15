@@ -81,6 +81,55 @@ fn service() -> (TelemetryService, SinkCommandReceiver, SinkCommandReceiver) {
 }
 
 #[test]
+fn bounded_log_appends_have_no_shared_discovery_cache() {
+    let factory = TelemetrySinkFactory::new(
+        [ShardId::new(0)],
+        OtlpSinkConfig {
+            correlations: CorrelationConfig::disabled(),
+            native_query_work: Some(crate::NativeQueryWorkLimits::for_ram_budget(64 << 20, 1)),
+            ..OtlpSinkConfig::default()
+        },
+    )
+    .expect("bounded factory");
+    assert!(factory.service().active_log_partition_cache.is_none());
+}
+
+#[test]
+fn discovery_allows_write_invalidation_and_discards_stale_cache_fill() {
+    let (service, a, b) = service();
+    let cache = service
+        .active_log_partition_cache
+        .as_ref()
+        .expect("legacy cache");
+    thread::scope(|scope| {
+        let discovery = scope.spawn(|| Request::Discover.run(&service));
+        let first = take(&a);
+        let held = take(&b);
+        reply(first, 0, Ok(1));
+        // Simulate an append ahead of the outstanding query on its worker.
+        // Defer the assertion until both replies are sent to avoid hanging
+        // even if a regression holds the mutex across dispatch.
+        let acquired = cache
+            .try_lock()
+            .map(|mut current| current.invalidate())
+            .is_ok();
+        reply(held, 1, Ok(1));
+        assert_eq!(discovery.join().expect("join").expect("snapshot"), 2);
+        assert!(acquired, "worker blocked by discovery");
+        assert!(cache.lock().expect("cache").entries.is_empty());
+
+        let retry = scope.spawn(|| Request::Discover.run(&service));
+        reply(take(&a), 0, Ok(1));
+        reply(take(&b), 1, Ok(1));
+        assert_eq!(retry.join().expect("join").expect("fresh discovery"), 2);
+        assert_eq!(
+            cache.lock().expect("cache").entries["logs"],
+            [partition(0), partition(1)]
+        );
+    });
+}
+
+#[test]
 fn failed_log_reads_settle_siblings_before_return_and_retry() {
     for request in [
         Request::Total,

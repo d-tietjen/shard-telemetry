@@ -201,6 +201,9 @@ Partition discovery, total counts, filtered counts and grouped counts
 wait for every stripe that accepted the request. If one stripe fails, a
 slow sibling can delay the error. An immediate retry can reuse the slots
 from the failed request. Stripes that rejected the request owe no reply.
+Bounded writers skip the tenant discovery cache. Legacy readers release
+the cache lock before dispatch and discard a cache fill if an append
+invalidates it during discovery.
 
 ## Log publication
 
