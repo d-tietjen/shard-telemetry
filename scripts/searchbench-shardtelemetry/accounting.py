@@ -62,6 +62,10 @@ def natural(value):
     return value
 
 
+def byte_upper_bound(size):
+    return 0 if size == 0 else 1 << (size - 1).bit_length()
+
+
 def flag(value):
     if type(value) is not bool:
         raise ValueError("expected an explicit boolean observation")
@@ -183,6 +187,8 @@ def fold(source, rates, rows, fragment=None, versions=None):
             end = row
             continue
         count += 1
+        if kind in {"s3_client", "s3_client_end"}:
+            raise ValueError("S3 client diagnostics cannot establish physical transfers")
         component = name(row["component"])
         if kind == "object":
             if versions is not None:
@@ -230,7 +236,7 @@ def fold(source, rates, rows, fragment=None, versions=None):
         elif bucket == "wire/ingest/payload/OTLP" and not failed:
             otlp_payload(series, row, sent, received)
         for direction, size in (("sent", sent), ("received", received)):
-            bound = 0 if size == 0 else 1 << (size - 1).bit_length()
+            bound = byte_upper_bound(size)
             histograms[f"{bucket}/{direction}"][bound] += 1
     if not end or not flag(end["complete"]) or natural(end["records"]) != count or not attempts:
         raise ValueError("incomplete attempt log or settled object inventory")

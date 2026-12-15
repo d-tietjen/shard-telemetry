@@ -64,6 +64,47 @@ Older receipts without registry observations qualify only as raw controls.
 These counts measure input coverage. Use the settled object inventory to
 measure physical storage and compression.
 
+## Record S3 client attempts
+
+The benchmark loader and the server build in the [comparison guide](rust/README.md)
+enable `s3-client-observations`. Ordinary engine builds omit the feature.
+It adds one optional direct binding to the already locked `http-body` crate.
+Set `ST_S3_CLIENT_OBSERVATIONS` only for an observed launch. Use an absent
+file outside the data directory and allow the process to close its store.
+Record a fresh path, process role and digest with that launch. Keep writer,
+reader and restart captures separate. Check each file against the SHA-256
+saved at collection time.
+
+~~~bash
+python3 -B s3_client.py writer.jsonl --sha256 "$WRITER_CAPTURE_SHA256"
+~~~
+
+Each `s3_client` row represents one call from `object_store` to its
+reqwest HTTP service. The client keeps the normal transport settings and
+uses its regular credential provider on an unobserved connector. Express
+sessions are unsupported while recording. Only explicit object operations
+are scoped. Each multipart start, part, completion, abort and conditional
+fallback is a distinct operation. A resumed GET counts as a retry.
+`status` is the HTTP response code or null before a response. The outcome
+is `retried`, `ok`, `error` or `cancelled` at the scoped call boundary.
+An HTTP 200 can still lead to a retry. Metadata-only GETs may leave the
+body unread.
+
+* `submitted_body_bytes` is the body size handed to the client.
+* `polled_body_bytes` counts only data frames polled from that reply.
+  `body` distinguishes `none`, `complete`, `incomplete` and `error`.
+* `index` orders emitted attempts across concurrent operations. The
+  reducer checks sequence, retry balances by operation and the terminal
+  record count. It streams records of at most 512 bytes and groups sizes
+  by the same power-of-two upper bounds as physical accounting.
+
+Capture time, memory and disk are part of the experiment. A failed recorder
+omits the trailer and leaves the storage result unchanged. This boundary
+cannot establish lower-level retries, partial writes, unread response bytes,
+network overhead, useful intervals, phase, component or charges. The report
+always sets `physical_comparison_complete` to false. Keep the independent
+physical observations and pricing described below.
+
 ## Attribute storage and transfer
 
 Keep the redacted physical observations from the request and billing

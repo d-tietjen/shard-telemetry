@@ -40,6 +40,7 @@ dial9 = ["dep:dial9"]
 eden-logger = ["dep:eden_logger"]
 fast-telemetry = ["dep:fast-telemetry"]
 native-client-observations = []
+s3-client-observations = ["dep:http-body"]
 
 [dependencies]
 arrow-array = "60.0"
@@ -60,6 +61,7 @@ eden_logger = { workspace = true, optional = true }
 foldhash = "0.2"
 fast-telemetry = { version = "=0.9.0", default-features = false, features = ["runtime"], optional = true }
 futures-util = "0.3"
+http-body = { version = "1", optional = true }
 form_urlencoded = "1.2"
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "logs", "metrics", "trace", "with-serde"] }
 object_store = { version = "0.14", default-features = false, features = ["aws"] }

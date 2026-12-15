@@ -11,7 +11,7 @@ publish = false
 [workspace]
 
 [dependencies]
-shard-telemetry = { path = "../../..", features = ["eden-logger", "fast-telemetry", "native-client-observations"] }
+shard-telemetry = { path = "../../..", features = ["eden-logger", "fast-telemetry", "native-client-observations", "s3-client-observations"] }
 eden_logger = { git = "https://github.com/eden-dev-inc/eden-logger.git", rev = "3a125a70b3474d45690d21a2a36de5c94d15944b", version = "=0.2.0", default-features = false, features = ["declared", "log-trace", "log-debug", "log-info", "log-warn", "log-error", "log-internal"] }
 eden_logger_export = { git = "https://github.com/eden-dev-inc/eden-logger.git", rev = "3a125a70b3474d45690d21a2a36de5c94d15944b", version = "=0.1.0" }
 fast-telemetry = { version = "=0.9.0", default-features = false, features = ["runtime", "otlp-logs"] }

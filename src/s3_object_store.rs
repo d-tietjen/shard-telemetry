@@ -1,3 +1,5 @@
+#[cfg(feature = "s3-client-observations")]
+mod observation;
 mod transport;
 mod transport_publication;
 
@@ -28,6 +30,22 @@ use crate::{ObjectMetadata, TelemetryError, TelemetryObjectStore, TelemetryResul
 use transport_publication::{
     MultipartWindow, PublicationBudget, PublicationRequest, PublicationReservation,
 };
+
+// Scope one provider operation through response consumption and retries.
+// The normal build passes the original future through unchanged.
+#[cfg(feature = "s3-client-observations")]
+macro_rules! provider {
+    ($operation:ident, $future:expr) => {
+        observation::track(observation::Operation::$operation, $future)
+    };
+}
+
+#[cfg(not(feature = "s3-client-observations"))]
+macro_rules! provider {
+    ($operation:ident, $future:expr) => {
+        $future
+    };
+}
 
 const BLAKE3_METADATA_KEY: &str = "shard-telemetry-blake3";
 const MULTIPART_CHUNK_BYTES: usize = 8 * 1024 * 1024;
@@ -142,6 +160,8 @@ impl S3ObjectStoreConfig {
 #[derive(Clone)]
 pub struct S3ObjectStore {
     sender: UnboundedSender<CloudTask>,
+    #[cfg(feature = "s3-client-observations")]
+    capture: Option<Arc<observation::Capture>>,
     prefix: Arc<str>,
     publication: Option<Arc<PublicationBudget>>,
 }
@@ -276,7 +296,7 @@ impl S3ObjectStore {
         let path = self.object_path(key)?;
         let key = key.to_owned();
         self.execute_read(move |store| {
-            Box::pin(async move {
+            Box::pin(provider!(Get, async move {
                 let options = object_store::GetOptions::new().with_range(Some(range.clone()));
                 let result = store
                     .get_opts(&path, options)
@@ -309,7 +329,7 @@ impl S3ObjectStore {
                     return Err(invalid());
                 }
                 Ok(buffer)
-            })
+            }))
         })
     }
 
@@ -323,6 +343,8 @@ impl S3ObjectStore {
             return Err(read_deadline_error());
         }
         let (response, receiver) = sync_channel(1);
+        #[cfg(feature = "s3-client-observations")]
+        let capture = self.capture.clone();
         self.sender
             .send(Box::new(move |store| {
                 Box::pin(async move {
@@ -339,6 +361,9 @@ impl S3ObjectStore {
                         }
                         None => operation(store).await,
                     };
+                    // A settled caller may immediately close the last store handle.
+                    #[cfg(feature = "s3-client-observations")]
+                    drop(capture);
                     let _ = response.send(result);
                 })
             }))
@@ -410,14 +435,11 @@ impl S3ObjectStore {
                     ..PutOptions::default()
                 };
                 let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                match store
-                    .put_opts(&path, PutPayload::from(bytes), options)
-                    .await
+                match provider!(Put, store.put_opts(&path, PutPayload::from(bytes), options)).await
                 {
                     Ok(result) => Ok(metadata_from_put(size, result, digest)),
                     Err(CloudError::AlreadyExists { .. }) => {
-                        let existing = store
-                            .get(&path)
+                        let existing = provider!(Get, store.get(&path))
                             .await
                             .map_err(|error| cloud_error("read immutable retry", &key, error))?;
                         if existing.meta.size != size
@@ -479,7 +501,7 @@ impl TelemetryObjectStore for S3ObjectStore {
         let source = source.to_path_buf();
         self.execute(move |store| {
             Box::pin(async move {
-                match store.get(&path).await {
+                match provider!(Get, store.get(&path)).await {
                     Ok(existing) => {
                         if existing.meta.size != expected.bytes
                             || existing_digest(&existing.attributes).as_deref()
@@ -512,7 +534,7 @@ impl TelemetryObjectStore for S3ObjectStore {
         let path = self.object_path(key)?;
         let key = key.to_owned();
         self.execute_read(move |store| {
-            Box::pin(async move {
+            Box::pin(provider!(Get, async move {
                 let result = store
                     .get(&path)
                     .await
@@ -528,7 +550,7 @@ impl TelemetryObjectStore for S3ObjectStore {
                     .await
                     .map(exact_response)
                     .map_err(|error| cloud_error("read body", &key, error))
-            })
+            }))
         })
     }
 
@@ -541,13 +563,13 @@ impl TelemetryObjectStore for S3ObjectStore {
         let path = self.object_path(key)?;
         let key = key.to_owned();
         self.execute_read(move |store| {
-            Box::pin(async move {
+            Box::pin(provider!(Get, async move {
                 store
                     .get_range(&path, range)
                     .await
                     .map(exact_response)
                     .map_err(|error| cloud_error("read range", &key, error))
-            })
+            }))
         })
     }
 
@@ -556,7 +578,7 @@ impl TelemetryObjectStore for S3ObjectStore {
         let key = key.to_owned();
         self.execute_read(move |store| {
             Box::pin(async move {
-                match store.head(&path).await {
+                match provider!(Head, store.head(&path)).await {
                     Ok(metadata) => Ok(Some(metadata_from_meta(&metadata, String::new()))),
                     Err(CloudError::NotFound { .. }) => Ok(None),
                     Err(error) => Err(cloud_error("inspect", &key, error)),
@@ -570,7 +592,7 @@ impl TelemetryObjectStore for S3ObjectStore {
         let key = key.to_owned();
         self.execute(move |store| {
             Box::pin(async move {
-                match store.delete(&path).await {
+                match provider!(Delete, store.delete(&path)).await {
                     Ok(()) | Err(CloudError::NotFound { .. }) => Ok(()),
                     Err(error) => Err(cloud_error("delete", &key, error)),
                 }
@@ -599,7 +621,7 @@ impl TelemetryObjectStore for S3ObjectStore {
                     attributes: digest_attributes(&digest),
                     ..PutOptions::default()
                 };
-                match store.put_opts(&path, bytes.clone().into(), options).await {
+                match provider!(Put, store.put_opts(&path, bytes.clone().into(), options)).await {
                     Ok(result) => Ok(metadata_from_put(
                         u64::try_from(bytes.len()).unwrap_or(u64::MAX),
                         result,
@@ -609,7 +631,7 @@ impl TelemetryObjectStore for S3ObjectStore {
                         error
                         @ (CloudError::AlreadyExists { .. } | CloudError::Precondition { .. }),
                     ) => {
-                        let observed = match store.head(&path).await {
+                        let observed = match provider!(Head, store.head(&path)).await {
                             Ok(metadata) => Some(version_token(
                                 metadata.e_tag.as_deref(),
                                 metadata.version.as_deref(),
@@ -652,8 +674,7 @@ async fn upload_file(
         attributes: digest_attributes(digest),
         ..Default::default()
     };
-    let mut upload = store
-        .put_multipart_opts(path, options)
+    let mut upload = provider!(MultipartStart, store.put_multipart_opts(path, options))
         .await
         .map_err(|error| cloud_error("start multipart upload", key, error))?;
     let window = match &reservation {
@@ -678,7 +699,7 @@ async fn upload_file(
     if let Err(error) = parts_result.and(reader_result) {
         return Err(abort_upload(upload.as_mut(), error, key).await);
     }
-    let result = match upload.complete().await {
+    let result = match provider!(MultipartComplete, upload.complete()).await {
         Ok(result) => result,
         Err(error) => {
             let error = cloud_error("complete multipart upload", key, error);
@@ -687,7 +708,7 @@ async fn upload_file(
     };
     let observed = hash_file(source)?;
     if observed.bytes != expected_bytes || observed.content_digest != digest {
-        let _ = store.delete(path).await;
+        let _ = provider!(Delete, store.delete(path)).await;
         return Err(TelemetryError::CorruptTier(
             "S3 multipart source changed while it was uploaded".into(),
         ));
@@ -716,7 +737,7 @@ async fn upload_parts(
             };
             let part = upload.put_part(PutPayload::from(chunk.bytes));
             parts.spawn(async move {
-                let result = part.await;
+                let result = provider!(MultipartPart, part).await;
                 if result.is_ok()
                     && let Some(released) = chunk.released
                 {
@@ -754,7 +775,7 @@ async fn abort_upload(
     primary: TelemetryError,
     key: &str,
 ) -> TelemetryError {
-    match upload.abort().await {
+    match provider!(MultipartAbort, upload.abort()).await {
         Ok(()) => primary,
         Err(error) => {
             let retryable = matches!(&primary, TelemetryError::ObjectStoreUnavailable(_))

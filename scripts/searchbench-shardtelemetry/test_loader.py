@@ -9,6 +9,7 @@ import unittest
 
 import accounting
 from declared_readback import Coverage, DECLARED_COLUMNS, TEMPLATES
+import s3_client
 import stream
 import verify_loader
 
@@ -133,6 +134,51 @@ def ledger(report):
     result = {"status": "ok", "elapsed_ns": 17, "answers_verified": True, "answer_sha256": "b" * 64}
     return [header] + [dict(id=i, cold=dict(result), warm=dict(result), reference_sha256="b" * 64)
                        for i in range(1, 93)]
+
+
+GET_PREFIX = dict(kind="s3_client", index=1, operation="GET", retry=False, status=200,
+                  body="error", submitted_body_bytes=0, polled_body_bytes=3, outcome="retried")
+GET_REMAINDER = dict(GET_PREFIX, index=2, retry=True, status=206, polled_body_bytes=6,
+                     body="complete", outcome="ok")
+CLIENT_END = dict(kind="s3_client_end", records=2)
+
+
+def client_summary(raw):
+    return s3_client.summarize(BytesIO(raw), hashlib.sha256(raw).hexdigest())
+
+
+class S3ClientTests(unittest.TestCase):
+    def test_interleaved_resume_and_absent_reply(self):
+        put = dict(GET_PREFIX, index=2, operation="PUT", submitted_body_bytes=17,
+                   polled_body_bytes=0, status=None, body="none", outcome="error")
+        witness = lines([GET_PREFIX, put, dict(GET_REMAINDER, index=3), dict(CLIENT_END, records=3)])
+        report = client_summary(witness.getvalue())
+        self.assertFalse(report["physical_comparison_complete"])
+        gets = report["client_attempts"]["GET"]
+        self.assertEqual((gets["operations"], gets["http_2xx"]), (1, 2))
+        self.assertEqual((gets["attempts"], gets["retries"], gets["polled_body_bytes"]), (2, 1, 9))
+        self.assertEqual(report["body_counts_by_byte_upper_bound"]["GET/polled"], {4: 1, 8: 1})
+        self.assertEqual(report["body_counts_by_byte_upper_bound"]["PUT/submitted"], {32: 1})
+        self.assertEqual(report["client_attempts"]["PUT"]["body_none"], 1)
+        self.assertNotIn("physical_attempts", report)
+        with self.assertRaisesRegex(ValueError, "cannot establish physical"):
+            inventory([GET_PREFIX])
+
+    def test_rejects_gaps_incomplete_or_stale_captures(self):
+        raw = lines([GET_PREFIX, GET_REMAINDER, CLIENT_END]).getvalue()
+        with self.assertRaises(ValueError):
+            s3_client.summarize(BytesIO(raw), "0" * 64)
+        for invalid in (raw[:-1], raw + raw, b" " * 512 + raw,
+                        lines([GET_PREFIX, GET_REMAINDER]).getvalue(),
+                        lines([GET_PREFIX, dict(GET_REMAINDER, index=3), CLIENT_END]).getvalue(),
+                        lines([GET_PREFIX, dict(GET_REMAINDER, retry=False), CLIENT_END]).getvalue(),
+                        lines([GET_PREFIX, dict(GET_REMAINDER, operation="HEAD"), CLIENT_END]).getvalue(),
+                        lines([dict(GET_PREFIX, key="unexpected"), GET_REMAINDER, CLIENT_END]).getvalue(),
+                        lines([dict(GET_PREFIX, status=None), GET_REMAINDER, CLIENT_END]).getvalue(),
+                        lines([GET_PREFIX, dict(GET_REMAINDER, body="error"), CLIENT_END]).getvalue(),
+                        lines([GET_PREFIX, GET_REMAINDER, dict(CLIENT_END, records=3)]).getvalue()):
+            with self.assertRaises(ValueError):
+                client_summary(invalid)
 
 
 class LoaderTest(unittest.TestCase):

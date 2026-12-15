@@ -19,6 +19,7 @@ need no external service, corpus, bucket or credentials.
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
 cargo test --manifest-path rust/Cargo.toml --locked --all-targets
+cargo test --manifest-path ../../Cargo.toml --locked --lib --features s3-client-observations -- s3_object_store::
 python3 -B -m unittest -v test_inventory.py test_loader.py test_pairs.py
 ~~~
 
@@ -42,7 +43,7 @@ export ST_TENANT=benchmark ST_HTTP_PORT=32100 ST_OTLP_PORT=34318 ST_NATIVE_PORT=
 export ST_LOAD_BATCH_ROWS=4096 ST_LOAD_ARROW_MIB=16 ST_LOAD_MAX_REQUEST_BYTES=16777216
 export ST_LOAD_WORKERS=1 ST_FLUSH_TIMEOUT_SECONDS=600
 cargo build --manifest-path "$ST_PRODUCT_ROOT/Cargo.toml" --release --locked \
-  --features eden-logger --bin shard-telemetry-server
+  --features eden-logger,s3-client-observations --bin shard-telemetry-server
 cargo build --manifest-path rust/Cargo.toml --locked --release
 loader="$PWD/rust/target/release/shard-telemetry-loader"
 sha256sum "$loader" "$ST_BINARY" rust/Cargo.lock "$ST_PRODUCT_ROOT/Cargo.lock"
@@ -102,6 +103,10 @@ HTTP/1 connection buffers and bounded response under the same host cap.
 
 `ST_LOAD_HEADROOM_BYTES` adds 128 MiB by default for process overhead,
 Python materialization, codec scratch and other untracked allocations.
+Include [S3 client recording](../verification.md#record-s3-client-attempts)
+in this allowance for every arm. Each observed store has a 64 KiB writer,
+one fixed-size pending record per active provider operation and a response
+body wrapper per open reply. Include client setup in the measured peak.
 Set it from measured peaks for the intended deployment. This split is a
 planning allowance. Only the external cap enforces aggregate memory.
 Record actual peak memory and the applied limits independently. A plan
@@ -178,6 +183,12 @@ taskset -c "$ST_CPU_SET" "$ST_PYTHON" stream.py emit "$corpus" pin.json |
   taskset -c "$ST_CPU_SET" "$loader" --cores "$PHYSICAL_CORES" --profile writer \
   load --arm "$arm" --manifest pin.json > receipt.json
 ~~~
+
+For S3 client diagnostics, set `ST_S3_CLIENT_OBSERVATIONS` to a fresh
+file outside the data directory on the process that opens the store.
+Use `./start` for either OTLP arm or native, and the loader for embedded.
+Choose another fresh file for every reader or restart.
+See [record S3 client attempts](../verification.md#record-s3-client-attempts).
 
 For an observed `native` or `logger-otlp` run, add
 `--wire-observations sender.jsonl` to the load command. Choose a fresh

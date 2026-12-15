@@ -105,7 +105,16 @@ impl S3ObjectStore {
             builder = builder.with_endpoint(endpoint);
         }
         let builder = apply_transport_limits(builder, limits);
-        Self::start_with_builder(config, worker_threads, builder, publication)
+        Self::start_with_builder(
+            config,
+            worker_threads,
+            builder,
+            publication,
+            #[cfg(feature = "s3-client-observations")]
+            std::env::var_os("ST_S3_CLIENT_OBSERVATIONS")
+                .as_deref()
+                .map(Path::new),
+        )
     }
 
     // An ordinary private composition boundary also lets tests exercise the real
@@ -115,7 +124,10 @@ impl S3ObjectStore {
         worker_threads: usize,
         builder: AmazonS3Builder,
         publication: Option<PublicationBudget>,
+        #[cfg(feature = "s3-client-observations")] output: Option<&Path>,
     ) -> TelemetryResult<Self> {
+        #[cfg(feature = "s3-client-observations")]
+        let (builder, capture) = observation::configure(builder, output)?;
         let store = builder
             .build()
             .map_err(|error| cloud_error("configure", &config.bucket, error))?;
@@ -145,6 +157,8 @@ impl S3ObjectStore {
             .map_err(|error| TelemetryError::ObjectStore(format!("start S3 runtime: {error}")))?;
         Ok(Self {
             sender,
+            #[cfg(feature = "s3-client-observations")]
+            capture,
             prefix: Arc::from(config.prefix),
             publication: publication.map(Arc::new),
         })
