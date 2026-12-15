@@ -18,7 +18,7 @@ credentials are needed.
 cargo fmt --manifest-path rust/Cargo.toml --all -- --check
 cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
 cargo test --manifest-path rust/Cargo.toml --locked --all-targets
-python3 -B -m unittest -v test_loader.py
+python3 -B -m unittest -v test_loader.py test_pairs.py
 ~~~
 
 ## Prepare a comparison
@@ -51,10 +51,9 @@ The example assumes the default Cargo target directories. Supply
 `ST_PYTHON` with PyArrow 22.0.0, blake3 1.0.8 and the original OTLP
 adapter dependencies. Set `ST_SHARDS`, `ST_RUNTIME_WORKERS`,
 `ST_TENANT_PARTITIONS`, `ST_MAX_RAM_BYTES`, `ST_CPU_SET` and
-`PHYSICAL_CORES` for the allocated host. Use separate process and memory
-accounting for the producer and standalone server. Bind the processes to
-the assigned cores and apply the host memory cap externally. The engine
-memory plan excludes loader buffers and process overhead.
+`PHYSICAL_CORES` for the allocated host. Apply one external memory cap
+of `ST_MAX_RAM_BYTES` across all participating processes together. Bind
+them to the assigned cores and keep separate process observations too.
 
 For each scale, set `corpus` to a staged directory of `part_*.parquet`
 and `rows` to its independently verified row count. Use 100,000 first
@@ -73,6 +72,51 @@ same corpus directory.
   --queries "$ST_QUERY_FILE" --max-request-bytes "$ST_LOAD_MAX_REQUEST_BYTES" \
   --batch-rows "$ST_LOAD_BATCH_ROWS" --arrow-mib "$ST_LOAD_ARROW_MIB" > pin.json
 ~~~
+
+## Reserve loader memory
+
+Use the same pin, byte limits and headroom across all ingestion arms.
+Run the plan after setting the destination environment for the arm.
+This command opens no store or network connection.
+
+~~~bash
+"$loader" --cores "$PHYSICAL_CORES" --profile writer \
+  memory-plan --manifest pin.json > memory.json
+engine_bytes=$("$ST_PYTHON" -c 'import json; print(json.load(open("memory.json"))["engine_bytes"])')
+~~~
+
+The pinned request allowance must match `ST_LOAD_MAX_REQUEST_BYTES`.
+The planner subtracts `loader_bytes` from the host cap before opening
+the embedded runtime. It reserves the Arrow batch, neutral input and
+decoded rows, then the larger of the two conversion allowances.
+
+* `logger_bytes` covers the full declared pool, handles, borrowed attribute
+  views and a 32 MiB sender window.
+* `projection_bytes` allows for owned event and metadata projections and
+  a serialized request on the direct and OTLP paths.
+
+`ST_LOAD_HEADROOM_BYTES` adds 128 MiB by default for process overhead,
+Python materialization, codec scratch and other untracked allocations.
+Set it from measured peaks for the intended deployment. This split is a
+planning allowance. Only the external cap enforces aggregate memory.
+Record actual peak memory and the applied limits independently. A plan
+with no remaining engine allowance fails before opening a destination.
+The runtime also validates its own plan against the selected topology.
+
+The load receipt repeats the split under `memory`. Preserve the total
+host cap in `settings.ram` and the launch witness. Include the smaller
+`engine_bytes` in that witness, including for the original OTLP control.
+Apply it to each standalone writer, fresh reader and
+[pair collector](../pairs.md#run-after-admission), keeping the shell's
+total cap unchanged. Confirm the actual launch settings from the server.
+The Rust client cannot inspect its memory cap.
+
+~~~bash
+# Run only for a standalone server, after its install step.
+ST_MAX_RAM_BYTES="$engine_bytes" ./start
+~~~
+
+## Stream input
 
 The neutral producer reads one Parquet file and one decoded Arrow batch
 at a time. The Arrow limit applies after decoding. Reserve memory for
@@ -130,11 +174,74 @@ taskset -c "$ST_CPU_SET" "$ST_PYTHON" stream.py emit "$corpus" pin.json |
   load --arm "$arm" --manifest pin.json > receipt.json
 ~~~
 
-The two declared arms stage the same original text, exact typed string
-attributes, resource, scope, both clocks, flags and IDs. Source text carries
-no declaration, so both use `push_raw`. Internal batch identity, ordinal
-and audience fields remain separate from source attributes. The direct
-control preserves all original severities. The logger has five levels.
+The two logger destinations use `push_raw` for the original text control.
+Each preserves the input string attributes, resource, scope, both clocks,
+flags and IDs. To measure declared columns, use a fresh directory and
+object prefix and repeat either arm with `--declared-templates`.
+
+~~~bash
+taskset -c "$ST_CPU_SET" "$ST_PYTHON" stream.py emit "$corpus" pin.json |
+  taskset -c "$ST_CPU_SET" "$loader" --cores "$PHYSICAL_CORES" --profile writer \
+  load --arm "$arm" --declared-templates --manifest pin.json > receipt.json
+~~~
+
+Set `arm` to `declared` or `native`. Keep every input, context boundary
+and source digest the same. Pass `--declared-templates` to the independent
+cold readback too. A declared row stores its definition as the typed body
+and its arguments ahead of the original attributes. The reader must check
+the full definition, render its typed arguments back to the exact message
+and compare the remaining attributes against the source. Keep the raw
+control results separate.
+
+### Static logger declarations
+
+The loader uses the same five application formats for every scale. Each
+has one immutable declaration per logger level, registered once when the
+destination opens. The registry has no corpus-derived literals or learned
+statistics. A row matches at most one declaration.
+
+| Format | Example | Unsigned columns |
+| --- | --- | --- |
+| `access` | `edge - - [date] "GET /a HTTP/1.1" 200 81` | `status`, `bytes` |
+| `json-uint` | `{"count":81}` | `value` |
+| `json-spaced-uint` | `{"count": 81}` | `value` |
+| `kv-uint` | `job=upload count=81` | `value` |
+| `words-uint` | `read 81 records` | `value` |
+
+A line starting with a brace after leading whitespace uses the first
+recognized numeric field. The matcher preserves the original JSON text
+around that field and performs no JSON normalization. An access line
+separates origin, date, method, target, version and trailing fields into
+text slots. The status must be three digits from 100 to 999. Lines with
+an equals sign use the first matching name and decimal token. Other
+lines can match an interior decimal word between two spaces. Text slots
+borrow slices of the body until the producer copies them into its batch.
+
+Only canonical decimal `u64` values can fill the numeric slots. No sign,
+exponent, leading zeros or rounding is permitted. Unrecognized messages
+remain raw. A full producer buffer or a filtered row fails the run. The
+262,144 value slots in a batch include the source, record attributes and
+declared arguments. Reduce the pinned batch size across every arm if
+these slots or the sender limit are insufficient.
+
+The `template_input` receipt reports the registry (`log-body-v1`, or null
+for the raw control), registered templates, rows by template ID, raw and
+declared row counts, original UTF-8 bytes in each group, and argument
+values. These are staged counts. On a completed run they must cover all
+acknowledged rows. Producer pool and registration handle bytes are
+separate from static declarations, allocator overhead, conversion
+scratch, encoded frames and storage. The startup measurement includes
+registration. Conversion includes matching and staging. Count actual
+wire bytes, stored definitions and indexes in the
+[physical observations](../verification.md#attribute-storage-and-transfer).
+Report coverage even when no rows match. The pinned source carries no
+original declarations, so this arm measures the stated formats only.
+
+### Mapping and timing
+
+Internal batch identity, ordinal and audience fields remain separate from
+source attributes. The direct control preserves all original severities.
+The logger has five levels.
 The public OTLP mapper adds `eden.audience`, collapses duplicate record
 keys and clears flags. It can convert an unpaired span ID to an attribute.
 These differences appear under `mapping.transformed_fields`. The default

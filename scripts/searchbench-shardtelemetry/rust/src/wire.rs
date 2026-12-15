@@ -32,6 +32,7 @@ impl Wire {
                 return Err("native partition or indexed acknowledgement contract differs".into());
             }
             let mut transfer = NativeLogTransferConfig::new(cfg.tenant.as_str());
+            transfer.max_sender_bytes = crate::memory::SENDER_BYTES;
             transfer.max_frame_bytes = transfer.max_frame_bytes.min(cfg.max_request_bytes);
             Some((client, transfer))
         } else {

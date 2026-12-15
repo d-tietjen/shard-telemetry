@@ -53,7 +53,7 @@ pub struct Config {
     pub cores: u32,
 }
 
-fn number(name: &str, default: u64) -> Result<u64> {
+pub fn number(name: &str, default: u64) -> Result<u64> {
     match env::var(name) {
         Ok(s) => Ok(s.parse()?),
         Err(env::VarError::NotPresent) => Ok(default),
@@ -111,6 +111,13 @@ impl Config {
     }
 
     pub fn open(&self) -> Result<Arc<EmbeddedTelemetryRuntime>> {
+        self.open_with_budget(self.ram)
+    }
+
+    pub fn open_with_budget(&self, engine_bytes: u64) -> Result<Arc<EmbeddedTelemetryRuntime>> {
+        if engine_bytes == 0 || engine_bytes > self.ram {
+            return Err("invalid engine allowance".into());
+        }
         let path = PathBuf::from(required("ST_ENGINE_DATA_DIR")?).join("data");
         let eviction = if self.s3 {
             EmbeddedEvictionPolicy::OffloadToS3(S3ObjectStoreConfig {
@@ -124,11 +131,8 @@ impl Config {
         } else {
             EmbeddedEvictionPolicy::Delete
         };
-        // A fresh path also prevents a repeated launch from silently loading
-        // another copy into the same writer. Never delete a caller's data.
-        std::fs::create_dir(&path)?;
         let mut store =
-            EmbeddedTelemetryConfig::bounded(path, Duration::from_secs(86400), eviction).store;
+            EmbeddedTelemetryConfig::bounded(&path, Duration::from_secs(86400), eviction).store;
         // Corpus timestamps may be historical. Preserve all original rows.
         store.retention = None;
         store.shard_count = self.shards;
@@ -139,8 +143,11 @@ impl Config {
             Profile::Writer => EmbeddedMemoryProfile::Writer,
         };
         let config = EmbeddedTelemetryConfig::new(store)
-            .with_memory_profile(profile, self.ram)
+            .with_memory_profile(profile, engine_bytes)
             .with_shutdown_flush_timeout(Duration::from_secs(self.timeout_seconds));
+        let _ = config.memory_plan()?;
+        // Only claim a fresh directory after admission. Never delete caller data.
+        std::fs::create_dir(&path)?;
         let db = EmbeddedTelemetryRuntime::open(config)?;
         if db.is_read_only() {
             return Err("writer needs an empty dedicated prefix".into());

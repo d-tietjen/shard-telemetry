@@ -7,7 +7,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use eden_logger::declared::{Limits, Receiver, Sink};
+use eden_logger::declared::{Receiver, Sink};
 use serde::Serialize;
 use serde_json::{Value, json};
 use shard_telemetry::{
@@ -18,8 +18,9 @@ use shard_telemetry::{
 use crate::Result;
 use crate::config::{Arm, Config};
 use crate::counters::{Clock, Stage, rate};
-use crate::input::{MIB, Pin, Row, Stream};
-use crate::mapping::{self, Mapping};
+use crate::input::{Pin, Row, Stream};
+use crate::mapping::{self, Coverage, Mapping, Output, Templates};
+use crate::memory::{Plan, SENDER_BYTES, producer_limits};
 use crate::reads::Probe;
 use crate::wire::Wire;
 
@@ -28,6 +29,9 @@ struct Transfers {
     confirmed_ranges: u64,
     partial_confirmed_rows: u64,
     otlp_body_bytes: u64,
+    otlp_peak_body_bytes: Option<usize>,
+    otlp_body_limit_bytes: Option<usize>,
+    native_frame_limit_bytes: Option<usize>,
     otlp_response_bytes: u64,
     negotiated_columns: u64,
     negotiated_envelopes: u64,
@@ -45,6 +49,7 @@ struct Stats {
     stop_producer: Stage,
     flush: Stage,
     mapping: Mapping,
+    coverage: Coverage,
     transfer: Transfers,
     acknowledged: Arc<AtomicU64>,
     read_results: Option<Value>,
@@ -74,6 +79,11 @@ fn confirmed_rows(acks: &[NativePartitionAck]) -> Result<u64> {
 }
 
 impl Transfers {
+    fn observe_body(&mut self, bytes: usize) {
+        self.otlp_body_bytes += bytes as u64;
+        self.otlp_peak_body_bytes = Some(bytes.max(self.otlp_peak_body_bytes.unwrap_or(0)));
+    }
+
     fn confirm(&mut self, acks: &[NativePartitionAck], expected: usize) -> Result<()> {
         self.confirmed_ranges += acks.len() as u64;
         let rows = confirmed_rows(acks)?;
@@ -101,6 +111,8 @@ struct Destination {
     worker: Option<Worker>,
     wire: Option<Wire>,
     staging: Option<(Sink, Receiver)>,
+    templates: Templates,
+    memory: Plan,
 }
 
 fn batch_id(pin: &Pin, first: u64) -> u128 {
@@ -114,24 +126,25 @@ fn batch_id(pin: &Pin, first: u64) -> u128 {
 }
 
 impl Destination {
-    fn open(cfg: &Config, arm: Arm, pin: &Pin) -> Result<Self> {
-        let limits = Limits {
-            templates: 0,
-            batches: 2,
-            records: pin.batch_rows,
-            values: 262_144,
-            bytes: cfg.max_request_bytes,
-        };
-        let db = (!arm.remote()).then(|| cfg.open()).transpose()?;
+    fn open(cfg: &Config, arm: Arm, pin: &Pin, declared: bool) -> Result<Self> {
+        if declared && !matches!(arm, Arm::Declared | Arm::Native) {
+            return Err("--declared-templates requires --arm declared or native".into());
+        }
+        let mut templates = Templates::default();
+        let memory = Plan::from_config(cfg, pin)?;
+        let limits = producer_limits(pin, declared);
+        let db = (!arm.remote())
+            .then(|| cfg.open_with_budget(memory.engine_bytes))
+            .transpose()?;
         let mut worker = None;
         if let Some(db) = &db {
             if arm == Arm::Declared {
+                let pool = EdenLoggerConfig::buffer_bytes(limits).ok_or("invalid pool size")?;
                 let options = EdenLoggerConfig {
                     tenant: cfg.tenant.as_str().into(),
                     limits,
-                    max_buffer_bytes: EdenLoggerConfig::buffer_bytes(limits)
-                        .ok_or("invalid pool size")?,
-                    max_batch_bytes: 32 * MIB,
+                    max_buffer_bytes: pool,
+                    max_batch_bytes: SENDER_BYTES,
                     wait_for_index: true,
                 };
                 let (tx, receipts) = mpsc::sync_channel(1);
@@ -140,6 +153,7 @@ impl Destination {
                         let _ = tx.send((key, ack));
                     })
                 })?;
+                templates = Templates::new(declared, pool, |t| logger.register(t))?;
                 worker = Some(Worker { logger, receipts });
             }
             db.mark_ready()?;
@@ -148,11 +162,17 @@ impl Destination {
         let staging = (arm == Arm::Native)
             .then(|| Sink::new(limits))
             .transpose()?;
+        if let Some((sink, _)) = &staging {
+            let pool = limits.storage_bytes().ok_or("invalid pool size")?;
+            templates = Templates::new(declared, pool, |t| sink.register(t))?;
+        }
         Ok(Self {
             db,
             worker,
             wire,
             staging,
+            templates,
+            memory,
         })
     }
 
@@ -163,7 +183,8 @@ impl Destination {
             let batch = stats.conversion.measure(|| {
                 let mut batch =
                     mapping::with_source(&rows[0], |s| Ok(worker.logger.batch(id, s)?))?;
-                mapping::stage(rows, |l, a, c, s| batch.push_raw(l, a, c, s))?;
+                self.templates
+                    .stage(rows, Output::Embedded(&mut batch), &mut stats.coverage)?;
                 Ok(batch)
             })?;
             stats.ack.measure(|| {
@@ -201,7 +222,8 @@ impl Destination {
             if let (Some((sink, _)), Some((client, options))) = (&self.staging, &wire.native) {
                 let batch = stats.conversion.measure(|| {
                     let mut batch = mapping::with_source(&rows[0], |s| Ok(sink.batch(s)?))?;
-                    mapping::stage(rows, |l, a, c, s| batch.push_raw(l, a, c, s))?;
+                    self.templates
+                        .stage(rows, Output::Native(&mut batch), &mut stats.coverage)?;
                     Ok(batch)
                 })?;
                 stats.ack.measure(|| {
@@ -240,7 +262,7 @@ impl Destination {
                 let payload = stats
                     .conversion
                     .measure(|| mapping::otlp(rows, cfg.max_request_bytes))?;
-                transfer.otlp_body_bytes += payload.len() as u64;
+                transfer.observe_body(payload.len());
                 let bytes = stats.ack.measure(|| wire.send(payload))?;
                 transfer.otlp_response_bytes += bytes as u64;
             }
@@ -328,7 +350,14 @@ pub fn run(options: &crate::Load, cfg: &Config, pin: &Pin) -> Result<()> {
     let process = Clock::start();
     let mut target = stats
         .startup
-        .measure(|| Destination::open(cfg, options.arm, pin))?;
+        .measure(|| Destination::open(cfg, options.arm, pin, options.declared_templates))?;
+    stats.transfer.otlp_body_limit_bytes =
+        (options.arm == Arm::LoggerOtlp).then_some(cfg.max_request_bytes);
+    stats.transfer.native_frame_limit_bytes = target
+        .wire
+        .as_ref()
+        .and_then(|wire| wire.native.as_ref())
+        .map(|(_, options)| options.max_frame_bytes);
     let probe = options
         .read_interval_ms
         .map(|ms| {
@@ -370,6 +399,8 @@ pub fn run(options: &crate::Load, cfg: &Config, pin: &Pin) -> Result<()> {
             "ordered_digest":src.digest(),"arrow_bytes":src.arrow_bytes,"stream_bytes":src.streamed_bytes,
             "input_rows":src.rows,"acknowledged_rows":rows,"completed_source_batches":stats.completed_source_batches,
             "submitted_batches":stats.submitted_batches,"mapping":stats.mapping,"transfers":stats.transfer,
+            "template_input":target.templates.receipt(&stats.coverage),
+            "memory":target.memory,
             "ack_boundary": if options.arm == Arm::LoggerOtlp { "otlp_acceptance" } else { "durable_indexed" },
             "completed":completed,"eligible_for_cold_verification":exact,"cold_verified":false,
             "submission_error":stats.submission_error,"settlement_error":stats.settlement_error,
@@ -386,4 +417,18 @@ pub fn run(options: &crate::Load, cfg: &Config, pin: &Pin) -> Result<()> {
         return Err("load failed, preserve the run report and source".into());
     }
     Ok(())
+}
+
+#[test]
+fn body_peak_is_an_observation_separate_from_limits_and_totals() {
+    let mut transfer = Transfers::default();
+    assert!(transfer.otlp_peak_body_bytes.is_none());
+    assert!(transfer.native_frame_limit_bytes.is_none());
+    transfer.otlp_body_limit_bytes = Some(200);
+    for bytes in [10, 103, 11] {
+        transfer.observe_body(bytes);
+    }
+    assert_eq!(transfer.otlp_peak_body_bytes, Some(103));
+    assert_eq!(transfer.otlp_body_bytes, 124);
+    assert_eq!(transfer.otlp_body_limit_bytes, Some(200));
 }

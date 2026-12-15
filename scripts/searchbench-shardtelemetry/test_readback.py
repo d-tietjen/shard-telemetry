@@ -7,10 +7,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from declared_readback import DECLARED_COLUMNS
 from test_adapter import corpus
 import verify_readback as verify
 
@@ -63,6 +65,68 @@ def read(data):
 
 
 class ReadbackTest(unittest.TestCase):
+    def test_declared_and_raw_rows_keep_original_order_and_the_pinned_digest(self):
+        self.assertEqual(verify.DECLARED_SCHEMA.names, DECLARED_COLUMNS)
+        source, raw = expected_rows()
+        pairs = (("value", "z"), ("value", "a"))
+        source = (*source[:7], "n=200", *source[8:-1], pairs)
+        table = corpus()
+        for name, values in (("Body", [source[7], raw[7]]), ("LogAttributes", [list(pairs), list(raw[-1])])):
+            field = table.schema.field(name)
+            table = table.set_column(table.schema.get_field_index(name), field, pa.array(values, field.type))
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "part_000.parquet"
+        pq.write_table(table, path, row_group_size=1)
+        pinned = verify.parquet_reference([path], 1, 2)
+        body = [{"String": ""}]
+        values = []
+        for key, kind, value, literal in (
+            ("prefix", 4, "", ""), ("key", 4, "n", "="), ("value", 2, 200, ""), ("tail", 4, "", ""),
+        ):
+            body.extend([{"String": key}, {"Integer": kind}, "Empty", "Empty",
+                         {"Integer": 0}, {"Integer": 0}, {"String": literal}])
+            values.append(dict(key=key, key_strindex=0, value={"Integer" if kind == 2 else "String": value}))
+        tagged = dict(arrow_row(source), body_json=json.dumps({"Array": body}),
+                      event_name="searchbench.kv-uint.v1.warn", dropped_attributes_count=0)
+        plain = dict(arrow_row(raw), event_name="", dropped_attributes_count=0)
+
+        def observed(original, *, matches):
+            tagged["attributes_json"] = json.dumps(values + [
+                dict(key=k, key_strindex=0, value={"String": v}) for k, v in original
+            ])
+            argv = ["verify_readback.py", str(path), "--expected-rows", "2", "--declared-templates",
+                    "--source-workers", "2", "--arrow-workers", "2", "--window-ns", "4000000000"]
+            with (
+                patch.dict(os.environ, ST_TOKEN="fixture"),
+                patch("sys.argv", argv),
+                patch("sys.stdout", new_callable=io.StringIO) as output,
+                patch.object(verify.http.client, "HTTPConnection") as connection,
+            ):
+                connection.return_value.getresponse.return_value = Response(
+                    ipc([plain, tagged], verify.DECLARED_SCHEMA))
+                if matches:
+                    verify.main()
+                else:
+                    with self.assertRaisesRegex(SystemExit, "differs"):
+                        verify.main()
+                path_sent = connection.return_value.request.call_args.args[1]
+                self.assertEqual(parse_qs(urlsplit(path_sent).query)["columns"], [",".join(DECLARED_COLUMNS)])
+                result = json.loads(output.getvalue())
+            self.assertEqual(result["observed"], pinned.result())
+            self.assertEqual(result["match"], matches)
+            self.assertEqual(result["source_attribute_order_digest"] == result["reader_attribute_order_digest"],
+                             matches)
+            return result["template_input"]
+
+        recovered = observed(pairs, matches=True)
+        self.assertEqual(recovered["raw_rows"], 1)
+        self.assertEqual(recovered["declared_rows"], 1)
+        self.assertEqual(observed(pairs[::-1], matches=False), recovered)
+        del values[0]
+        with self.assertRaisesRegex(ValueError, "position"):
+            observed(pairs, matches=True)
+
     def test_equal_after_reordering_but_not_after_substitution(self):
         first, second = map(arrow_row, expected_rows())
         with TemporaryDirectory() as tmp:

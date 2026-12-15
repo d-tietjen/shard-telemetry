@@ -2,19 +2,23 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use eden_logger::declared::{self, Attribute, Context, Outcome, Source, Value};
+use eden_logger::declared::{
+    self, Attribute, Context, Outcome, Registered, Source, Template, Value,
+};
 use eden_logger::{EdenLog, LogAudience, LogContext, LogLevel};
 use eden_logger_export::EdenLogOtlpMapper;
 use fast_telemetry::otlp::pb;
 use prost::Message;
 use serde::Serialize;
 use shard_telemetry::{
-    CompressionCohortId, MetadataField, OtlpLogEvent, ResourceContext, ScopeContext, SpanId,
-    TelemetryAttribute, TelemetryValue, TraceId,
+    CompressionCohortId, EdenLogBatch, MetadataField, OtlpLogEvent, ResourceContext, ScopeContext,
+    SpanId, TelemetryAttribute, TelemetryValue, TraceId,
 };
 
 use crate::Result;
 use crate::input::{Pairs, Row, id};
+
+mod shapes;
 
 #[derive(Serialize, Default)]
 pub struct Mapping {
@@ -82,16 +86,15 @@ impl Mapping {
     }
 }
 
-fn attrs(pairs: &Pairs) -> Vec<Attribute<'_>> {
+fn attrs(pairs: &Pairs) -> impl ExactSizeIterator<Item = Attribute<'_>> {
     pairs
         .iter()
         .map(|(key, value)| (key.as_str(), Value::Text(value)))
-        .collect()
 }
 
 pub fn with_source<T>(row: &Row, borrow: impl FnOnce(Source<'_>) -> Result<T>) -> Result<T> {
-    let resource = attrs(&row.resource);
-    let scope = attrs(&row.scope);
+    let resource: Vec<_> = attrs(&row.resource).collect();
+    let scope: Vec<_> = attrs(&row.scope).collect();
     borrow(Source {
         resource: &resource,
         resource_schema_url: &row.resource_url,
@@ -102,33 +105,127 @@ pub fn with_source<T>(row: &Row, borrow: impl FnOnce(Source<'_>) -> Result<T>) -
     })
 }
 
-/// Identical declared input for the embedded worker and negotiated transfer.
-/// Preserve an ordinary text body instead of inventing a template for a string.
-pub fn stage(
-    rows: &[Row],
-    mut push: impl FnMut(
-        LogLevel,
-        LogAudience,
-        Context<'_>,
-        &str,
-    ) -> std::result::Result<Outcome, declared::Error>,
-) -> Result<()> {
-    for row in rows {
-        let attributes = attrs(&row.attributes);
-        let context = Context {
-            timestamp_unix_nanos: row.timestamp,
-            observed_timestamp_unix_nanos: row.observed()?,
-            trace_id: (!row.trace.is_empty()).then_some(row.trace.as_str()),
-            span_id: (!row.span.is_empty()).then_some(row.span.as_str()),
-            flags: row.flags,
-            attributes: &attributes,
-            labels: &[],
-        };
-        if push(level(row.number)?.0, AUDIENCE, context, &row.body)? != Outcome::Staged {
-            return Err("logger filtered a source row".into());
+pub const TEMPLATE_COUNT: usize = shapes::COUNT;
+
+#[derive(Default)]
+pub struct Templates {
+    entries: Vec<Registered>,
+    pool_bytes: usize,
+}
+
+#[derive(Default)]
+pub struct Coverage {
+    declared_rows: u64,
+    raw_rows: u64,
+    declared_body_bytes: u64,
+    raw_body_bytes: u64,
+    argument_values: u64,
+    counts: [u64; TEMPLATE_COUNT],
+}
+
+pub enum Output<'a, 'pool> {
+    Embedded(&'a mut EdenLogBatch<'pool>),
+    Native(&'a mut declared::Batch),
+}
+
+impl Templates {
+    pub fn new(
+        enabled: bool,
+        pool_bytes: usize,
+        mut register: impl FnMut(&'static Template) -> std::result::Result<Registered, declared::Error>,
+    ) -> Result<Self> {
+        let mut entries = Vec::new();
+        if enabled {
+            entries.try_reserve_exact(TEMPLATE_COUNT)?;
+            for form in shapes::FORMS.iter().flatten() {
+                entries.push(register(form)?);
+            }
         }
+        Ok(Self {
+            entries,
+            pool_bytes,
+        })
     }
-    Ok(())
+
+    /// Both destinations receive identical arguments, source metadata and clocks.
+    pub fn stage(
+        &self,
+        rows: &[Row],
+        mut batch: Output<'_, '_>,
+        counts: &mut Coverage,
+    ) -> Result<()> {
+        let mut attributes = Vec::new();
+        let mut args = [Value::Missing; 8];
+        for row in rows {
+            attributes.clear();
+            attributes.extend(attrs(&row.attributes));
+            let context = Context {
+                timestamp_unix_nanos: row.timestamp,
+                observed_timestamp_unix_nanos: row.observed()?,
+                trace_id: (!row.trace.is_empty()).then_some(row.trace.as_str()),
+                span_id: (!row.span.is_empty()).then_some(row.span.as_str()),
+                flags: row.flags,
+                attributes: &attributes,
+                labels: &[],
+            };
+            let level = level(row.number)?.0;
+            let bytes = row.body.len() as u64;
+            let index = if self.entries.is_empty() {
+                None
+            } else {
+                shapes::index(level, &row.body, &mut args)
+            };
+            if let Some(index) = index {
+                let entry = &self.entries[index];
+                let values = &args[..entry.template().parameters.len()];
+                let outcome = match &mut batch {
+                    Output::Embedded(b) => b.push(entry, context, values),
+                    Output::Native(b) => b.push(entry, context, values),
+                }?;
+                if outcome != Outcome::Staged {
+                    return Err("logger filtered a source row".into());
+                }
+                counts.declared_rows += 1;
+                counts.counts[index] += 1;
+                counts.argument_values += values.len() as u64;
+                counts.declared_body_bytes += bytes;
+            } else {
+                let outcome = match &mut batch {
+                    Output::Embedded(b) => b.push_raw(level, AUDIENCE, context, &row.body),
+                    Output::Native(b) => b.push_raw(level, AUDIENCE, context, &row.body),
+                }?;
+                if outcome != Outcome::Staged {
+                    return Err("logger filtered a source row".into());
+                }
+                counts.raw_rows += 1;
+                counts.raw_body_bytes += bytes;
+            }
+        }
+        Ok(())
+    }
+
+    // Build the named report once after settlement. Staging uses only fixed counters.
+    pub fn receipt(&self, counts: &Coverage) -> Option<serde_json::Value> {
+        if self.pool_bytes == 0 {
+            return None;
+        }
+        let per_id: BTreeMap<_, _> = self
+            .entries
+            .iter()
+            .zip(counts.counts)
+            .map(|(entry, count)| (entry.template().id, count))
+            .collect();
+        Some(serde_json::json!({
+            "registry":(!self.entries.is_empty()).then_some("log-body-v1"),
+            "registered_templates":self.entries.len(),
+            "producer_pool_bytes":self.pool_bytes,
+            "registry_handle_bytes":self.entries.capacity() * size_of::<Registered>(),
+            "declared_rows":counts.declared_rows,"raw_rows":counts.raw_rows,
+            "argument_values":counts.argument_values,
+            "declared_body_bytes":counts.declared_body_bytes,"raw_body_bytes":counts.raw_body_bytes,
+            "rows_by_template":per_id,
+        }))
+    }
 }
 
 fn key_values(pairs: &Pairs) -> impl Iterator<Item = pb::KeyValue> + '_ {

@@ -12,6 +12,7 @@ mod counters;
 mod input;
 mod load;
 mod mapping;
+mod memory;
 mod reads;
 #[cfg(test)]
 mod tests;
@@ -37,6 +38,11 @@ struct Cli {
 enum Command {
     /// Read bounded neutral batches from stdin. Use a fresh destination.
     Load(Load),
+    /// Print the common loader and engine split without opening a destination.
+    MemoryPlan {
+        #[arg(long)]
+        manifest: PathBuf,
+    },
     /// Compare fast-telemetry recording with and without an exporter.
     Bridge {
         #[arg(long)]
@@ -52,6 +58,9 @@ struct Load {
     arm: Arm,
     #[arg(long)]
     manifest: PathBuf,
+    /// Split recognized log lines into static declarations on the declared and native arms.
+    #[arg(long)]
+    declared_templates: bool,
     /// Permit transformed fields for an explicitly unscored comparison.
     #[arg(long)]
     allow_mapped: bool,
@@ -64,6 +73,14 @@ fn execute() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::from_env(cli.profile, cli.cores)?;
     match cli.command {
+        Command::MemoryPlan { manifest } => {
+            let pin = input::Pin::open(&manifest)?;
+            println!(
+                "{}",
+                serde_json::to_string(&memory::Plan::from_config(&config, &pin)?)?
+            );
+            Ok(())
+        }
         Command::Load(options) => {
             let pin = input::Pin::open(&options.manifest)?;
             load::run(&options, &config, &pin)

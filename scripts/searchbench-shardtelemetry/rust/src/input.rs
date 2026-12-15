@@ -7,8 +7,8 @@ use crate::{Error, Result};
 
 pub const MIB: usize = 1 << 20;
 pub const MAX_ROWS: usize = 65_536;
-const MAX_PAIRS: usize = 262_144;
-const MAX_STREAM_BATCH: usize = 64 * MIB;
+pub const MAX_PAIRS: usize = 262_144;
+pub const MAX_STREAM_BATCH: usize = 64 * MIB;
 pub type Pairs = Vec<(String, String)>;
 
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
@@ -27,6 +27,7 @@ pub struct Pin {
     pub ordered_digest: String,
     pub batch_rows: usize,
     pub arrow_bytes: usize,
+    pub max_request_bytes: usize,
     pub reference: Reference,
 }
 
@@ -42,6 +43,7 @@ impl Pin {
         let pin: Pin = serde_json::from_slice(&bytes)?;
         if pin.version != 1
             || !(1..=MAX_ROWS).contains(&pin.batch_rows)
+            || !(1..=16 * MIB).contains(&pin.max_request_bytes)
             || ![16 * MIB, 32 * MIB, 64 * MIB].contains(&pin.arrow_bytes)
             || pin.reference.rows == 0
             || pin.reference.min_timestamp_ns > pin.reference.max_timestamp_ns

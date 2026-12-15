@@ -16,6 +16,11 @@ Do not run warm-up queries. Record the startup command, the empty directory
 check and the independent process identity with the run. Preserve the actual
 S3 request evidence during startup and readback.
 
+Keep the host memory cap unchanged. Start each reader with the same
+`ST_MAX_RAM_BYTES="$engine_bytes"` override used by the
+[standalone writer](rust/README.md#reserve-loader-memory). The collector
+checks this limit against the admission before sending any query.
+
 ~~~bash
 "$ST_PYTHON" verify_readback.py "$corpus" --expected-rows "$rows" \
   --window-ns "$window_ns" --arrow-read-mib 32 > readback.json
@@ -26,6 +31,38 @@ checks typed body, attributes, clocks, severity, flags, trace and span, and
 compares the row count, timestamp range and sum of domain-separated BLAKE3-512
 row hashes modulo 2^512. The source pin also binds part hashes and original
 row order. A match on messages alone cannot qualify an ingestion path.
+
+### Check declared templates
+
+For a declared or native loader run using `--declared-templates`, pass the
+same flag to `verify_readback.py` and set `"declared_templates": true` in
+`witness.json`. Keep the original Parquet pin. The ordinary
+reader continues to expect literal bodies for the raw controls.
+
+~~~bash
+"$ST_PYTHON" verify_readback.py "$corpus" --expected-rows "$rows" \
+  --declared-templates --window-ns "$window_ns" --arrow-read-mib 32 > readback.json
+~~~
+
+The reader also requests `event_name` and `dropped_attributes_count`. Each
+registered ID fixes the severity, literals, argument positions, names, types
+and rendering. The reader restores unsigned integer bits and compares the
+rendered message byte for byte. An empty ID requires an ordinary string
+body. Both forms require zero dropped attributes. The reader removes only
+the argument prefix, preserving source keys even if repeated or named like
+an argument. A second multiset digest checks source log attribute order
+independently of the canonical digest. This projection cannot verify the
+logger's internal audience field.
+
+Keep `template_input` from both reports. The gate checks all 25 ID counts,
+argument totals, original UTF-8 body bytes and the declared and raw row
+counts. It also requires producer pool and registry handle sizes from the
+writer. A run with zero declared rows records its fallback coverage and
+cannot qualify as a template comparison. Report differences in coverage
+alongside the results. Use separate runs for raw and templated inputs.
+Older receipts without registry observations qualify only as raw controls.
+These counts measure input coverage. Use the settled object inventory to
+measure physical storage and compression.
 
 ## Attribute storage and transfer
 
@@ -117,14 +154,30 @@ Bind each receipt to the independent launch evidence in a private
 | Fields | Source |
 | --- | --- |
 | `run`, `arm`, `revision`, `tenant`, `region`, `scope_sha256` | Run ID, arm name, full commit, tenant, region and destination checked across launches |
-| `hardware`, `cpu_set`, `cores`, `ram` | Stable anonymized host identifier, affinity string, physical core count and byte cap |
+| `hardware`, `cpu_set`, `cores`, `ram` | Stable anonymized host identifier, affinity string, physical core count and total byte cap |
+| `engine_bytes` | Effective engine cap after reserving loader memory. Record the same cap for the standalone control |
 | `shards`, `partitions`, `linger_micros`, `max_request_bytes`, `load_workers` | Actual launch settings as integers. Use one sender |
 | `fresh_reader`, `writer_stopped`, `recovery_journal` | Verified booleans for the independent reader and writer. The last records the writer policy |
+| `declared_templates` | Set to true only when the loader and reader both use `--declared-templates`. Omit or set to false for raw controls |
 | `manifest_sha256`, `receipt_sha256`, `readback_sha256`, `costs_sha256` | SHA-256 of each exact file below |
 
 Keep the underlying commands, process evidence, resource limits and observer
 records alongside this witness. The check verifies agreement with those
 attestations. It cannot observe the remote processes or bucket itself.
+
+Check that `memory.engine_bytes` and `memory.loader_bytes` in the Rust
+receipt add up to `ram`. The loader reservation includes `input_bytes`,
+`headroom_bytes` and the larger of `logger_bytes` and `projection_bytes`.
+The producer pool and template handles must fit within `logger_bytes`.
+Verify the actual engine cap independently for
+each launch. Runs without a recorded engine cap can only be compared with
+other historical controls that lack this field.
+
+The Rust OTLP receipt gives the configured body limit and the largest
+serialized body. The native sender sets a frame ceiling of the smaller
+of 1 MiB and `max_request_bytes` before negotiation. A peer may impose a
+lower limit. The native receipt records that configured ceiling. Measure
+actual frame sizes and network traffic with the independent observer.
 
 ~~~bash
 sha256sum pin.json receipt.json readback.json costs.json
@@ -141,6 +194,8 @@ the [unchanged query definitions](README.md#compare-results).
 Only run the ShardTelemetry arms.
 
 ## Preserve each query result
+
+Use [the pair collector](pairs.md) or follow the manual procedure below.
 
 Create a new ledger for the admitted run. Its header binds the query
 file, writer, reader, source and scale. Generate the header once, before

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 
 from accounting import INGESTION_PHASES, MIB, flag, natural, read_json, records
+from declared_readback import DECLARED_COLUMNS, checked_coverage
 from stream import digest, files_in, identify, source_identity
 
 
@@ -87,7 +88,8 @@ def deployment(witness, receipt, pin):
             raise ValueError("missing original OTLP output")
     else:
         settings = receipt["settings"]
-        if settings["s3"] is not True or any(settings[k] != witness[k] for k in SETTINGS):
+        if settings["s3"] is not True or any(
+                type(settings[k]) is not type(witness[k]) or settings[k] != witness[k] for k in SETTINGS):
             raise ValueError("cold reader or resource identity differs from the writer")
     boundary = "otlp_acceptance" if PROTOCOL.get(arm) == "OTLP" else "durable_indexed"
     if receipt["ack_boundary"] != boundary:
@@ -99,6 +101,62 @@ def deployment(witness, receipt, pin):
     return {"memory_policy": profile, "recovery_journal": journal, "ack_boundary": boundary,
             "throughput_start": "parquet_iteration" if legacy_timer else "neutral_stream_wait",
             "latency_start": "protobuf_preparation" if legacy_timer else "submission"}
+
+
+def resources(witness, receipt):
+    result = {k: witness[k] for k in (*SETTINGS[1:], "hardware", "load_workers")}
+    legacy = receipt["arm"] == "legacy-otlp"
+    current = "template_input" in receipt
+    if not current and "engine_bytes" not in witness and "memory" not in receipt:
+        return result  # Historical controls compare only with each other.
+    engine = natural(witness.get("engine_bytes"))
+    if not 0 < engine < witness["ram"]:
+        raise ValueError("invalid engine cap within total memory")
+    if not legacy:
+        plan = receipt.get("memory")
+        if (not current or type(plan) is not dict or natural(plan.get("engine_bytes")) != engine
+                or natural(plan.get("loader_bytes")) + engine != witness["ram"]):
+            raise ValueError("loader and engine reservations differ from the witnessed budget")
+        input_bytes = natural(plan.get("input_bytes"))
+        logger = natural(plan.get("logger_bytes"))
+        projection = natural(plan.get("projection_bytes"))
+        reserve = natural(plan.get("headroom_bytes"))
+        producer = receipt["template_input"] or {}
+        fixed = producer.get("producer_pool_bytes", 0) + producer.get("registry_handle_bytes", 0)
+        if (not input_bytes or not projection or logger <= fixed
+                or input_bytes + max(logger, projection) + reserve != plan["loader_bytes"]):
+            raise ValueError("inconsistent loader reservation components")
+    result["engine_bytes"] = engine
+    return result
+
+
+def request_limits(receipt, pin):
+    """Check load observations separately from network requests and storage."""
+    arm, transfers = receipt["arm"], receipt["transfers"]
+    limit = pin["max_request_bytes"]
+    fields = {"otlp_peak_body_bytes", "otlp_body_limit_bytes", "native_frame_limit_bytes"}
+    current = "template_input" in receipt
+    if fields.intersection(transfers) != (fields if current else set()):
+        raise ValueError("incomplete or mixed transfer receipt")
+    if arm == "logger-otlp":
+        count = natural(receipt["submitted_batches"])
+        total = natural(transfers["otlp_body_bytes"])
+        if not count <= total <= count * limit:
+            raise ValueError("impossible OTLP body total")
+        if current:
+            peak = natural(transfers["otlp_peak_body_bytes"])
+            if (natural(transfers["otlp_body_limit_bytes"]) != limit or not 0 < peak <= limit
+                    or not peak + count - 1 <= total <= peak * count):
+                raise ValueError("inconsistent OTLP body limit or maximum")
+    elif (natural(transfers.get("otlp_body_bytes", 0)) or transfers.get("otlp_peak_body_bytes") is not None
+          or transfers.get("otlp_body_limit_bytes") is not None):
+        raise ValueError("unexpected OTLP transfer observation")
+    if arm == "native" and current:
+        if natural(transfers["native_frame_limit_bytes"]) != min(limit, MIB):
+            raise ValueError("native sender frame limit differs")
+    elif transfers.get("native_frame_limit_bytes") is not None:
+        raise ValueError("unexpected native transfer observation")
+    return {k: transfers[k] for k in fields if transfers.get(k) is not None}
 
 
 def physical(costs, receipt, pin):
@@ -147,6 +205,14 @@ def check(pin, receipt, cold, costs, witness):
         raise ValueError("independent typed readback differs")
     arm = receipt["arm"]
     policy = deployment(witness, receipt, pin)
+    requested = flag(witness.get("declared_templates", False))
+    templates = checked_coverage(arm, receipt, cold, ref["rows"], requested)
+    if requested:
+        expected = hex_digest(cold.get("source_attribute_order_digest"), 128)
+        if (cold.get("reader_attribute_order_digest") != expected
+                or cold.get("arrow_columns") != DECLARED_COLUMNS):
+            raise ValueError("missing declared columns or changed source attribute order")
+        policy["logger_registry"] = templates["registry"]
     if (witness["fresh_reader"] is not True or witness["writer_stopped"] is not True
             or costs["source_id"] != pin["source_id"] or costs["arm"] != arm
             or costs["scope_sha256"] != witness["scope_sha256"]
@@ -154,6 +220,7 @@ def check(pin, receipt, cold, costs, witness):
             or natural(costs["rows"]) != ref["rows"] or costs["run"] != witness["run"]):
         raise ValueError("independent cold reader evidence is incomplete")
     probe = None
+    limits = {}
     if arm != "legacy-otlp":
         if (receipt["completed"] is not True or receipt["eligible_for_cold_verification"] is not True
                 or receipt["source_id"] != pin["source_id"] or receipt["reference"] != ref
@@ -164,6 +231,7 @@ def check(pin, receipt, cold, costs, witness):
                 or natural(receipt["transfers"]["negotiated_envelopes"])
                 or natural(receipt["transfers"]["partial_confirmed_rows"])):
             raise ValueError("partial, transformed or fallback load")
+        limits = request_limits(receipt, pin)
         if arm == "native" and natural(receipt["transfers"]["negotiated_columns"]) != receipt["submitted_batches"]:
             raise ValueError("unconfirmed native column transfer")
         probe = receipt["reads"]
@@ -183,11 +251,13 @@ def check(pin, receipt, cold, costs, witness):
         "costs_sha256": hex_digest(witness["costs_sha256"]),
         "receipt_sha256": hex_digest(witness["receipt_sha256"]), "query_sha256": pin["query_sha256"],
         "scope_sha256": witness["scope_sha256"], "null_ids_as_absent": pin["null_ids_as_absent"],
-        "resources": {k: witness[k] for k in (*SETTINGS[1:], "hardware", "load_workers")},
+        "resources": resources(witness, receipt),
         "policy": policy, "read_interval_ms": None if probe is None else probe["interval_ms"],
         "delivery": {"through_last_ack_ns": ack_ns, "through_flush_ns": settled_ns,
                      "p50_upper_ns": p50, "p99_upper_ns": p99, "submitted_batches": receipt["submitted_batches"]},
         "typed_readback": True, "ready_for_query_checks": True,
+        **({"template_input": templates} if templates is not None else {}),
+        **({"request_limits": limits} if limits else {}),
     }
 
 
@@ -245,7 +315,14 @@ def compare(run, baseline, protocol_only):
             or any(baseline[key] != run[key] for key in (
                 "manifest_sha256", "source_id", "rows", "query_sha256", "resources", "read_interval_ms"))):
         raise ValueError("comparison requires isolated runs with identical inputs and resources")
-    differences = {k: [baseline["policy"][k], v] for k, v in run["policy"].items() if baseline["policy"][k] != v}
+    prior, current = baseline["policy"], run["policy"]
+    differences = {k: [prior.get(k), current.get(k)] for k in prior.keys() | current.keys()
+                   if prior.get(k) != current.get(k)}
+    if prior.get("logger_registry") and prior.get("logger_registry") == current.get("logger_registry"):
+        for field in ("rows_by_template", "declared_body_bytes", "raw_body_bytes"):
+            values = [item["template_input"][field] for item in (baseline, run)]
+            if values[0] != values[1]:
+                differences[field] = values
     submissions = [item["delivery"]["submitted_batches"] for item in (baseline, run)]
     if submissions[0] != submissions[1]:
         differences["submitted_batches"] = submissions

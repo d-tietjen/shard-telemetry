@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 import accounting
+from declared_readback import Coverage, DECLARED_COLUMNS, TEMPLATES
 import stream
 import verify_loader
 
@@ -61,6 +62,22 @@ def artifacts(arm="declared", observations=None):
                    submitted_batches=1, settings=settings, reads=None, through_last_ack_ns=10, through_flush_ns=20,
                    ack_boundary="otlp_acceptance" if protocol == "OTLP" else "durable_indexed",
                    ack={"p50_upper_ns": 4, "p99_upper_ns": 8})
+    witness["engine_bytes"] = 1 << 30
+    if arm != "legacy-otlp":
+        receipt["memory"] = dict(engine_bytes=1 << 30, loader_bytes=1 << 30, input_bytes=256 << 20,
+                                 logger_bytes=384 << 20, projection_bytes=512 << 20, headroom_bytes=256 << 20)
+        receipt["template_input"] = None
+        receipt["transfers"].update(
+            otlp_peak_body_bytes=12 if arm == "logger-otlp" else None,
+            otlp_body_limit_bytes=pin["max_request_bytes"] if arm == "logger-otlp" else None,
+            native_frame_limit_bytes=1 << 20 if arm == "native" else None,
+        )
+    if arm in ("declared", "native"):
+        receipt["template_input"] = dict(
+            registry=None, registered_templates=0, rows_by_template={}, producer_pool_bytes=4096,
+            registry_handle_bytes=0, declared_rows=0, raw_rows=ref["rows"], argument_values=0,
+            declared_body_bytes=0, raw_body_bytes=12000,
+        )
     if observations is None:
         observations = [attempt(), upload()]
         if protocol:
@@ -80,6 +97,143 @@ def ledger(report):
 
 
 class LoaderTest(unittest.TestCase):
+    def test_declared_body_checks_signed_bits_exact_slots_and_source_collisions(self):
+        body = {"Array": [
+            {"String": ""},
+            {"String": "prefix"}, {"Integer": 4}, "Empty", "Empty", {"Integer": 0},
+            {"Integer": 0}, {"String": " "},
+            {"String": "value"}, {"Integer": 2}, "Empty", "Empty", {"Integer": 0},
+            {"Integer": 0}, {"String": " "},
+            {"String": "tail"}, {"Integer": 4}, "Empty", "Empty", {"Integer": 0},
+            {"Integer": 0}, {"String": ""},
+        ]}
+        entries = [dict(key=key, key_strindex=0, value=value) for key, value in [
+            ("prefix", {"String": "π"}), ("value", {"Integer": -1}), ("tail", {"String": "requests"}),
+            ("value", {"String": "original"}), ("value", {"String": "second"}),
+        ]]
+        text = "π 18446744073709551615 requests"
+        event = "searchbench.words-uint.v1.info"
+        evidence = Coverage()
+
+        def decode(message=text, identifier=event, attributes=entries, dropped=0):
+            return evidence.decode("INFO", 9, message, json.dumps(body),
+                                   json.dumps(attributes), identifier, dropped)
+
+        self.assertEqual(decode(), (("value", "original"), ("value", "second")))
+        self.assertEqual(evidence.result()["declared_body_bytes"], len(text.encode()))
+        self.assertEqual(evidence.result()["argument_values"], 3)
+        for options in (dict(message=text + " "), dict(identifier="searchbench.unknown.v1.info"),
+                        dict(identifier="searchbench.words-uint.v1.warn"), dict(identifier=""),
+                        dict(attributes=entries[:2]), dict(attributes=entries[::-1]), dict(dropped=1)):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                decode(**options)
+        for cell in ({"Integer": True}, {"Integer": 1 << 63}, {"String": str((1 << 64) - 1)}):
+            with self.assertRaises(ValueError):
+                decode(attributes=[entries[0], dict(entries[1], value=cell), *entries[2:]])
+        body["Array"][5] = {"Integer": False}
+        with self.assertRaisesRegex(ValueError, "declaration"):
+            decode()
+        self.assertEqual(evidence.result()["declared_rows"], 1)
+
+    def test_registry_counts_and_order_bind_reader_to_the_producer(self):
+        args = artifacts("native")
+        _, receipt, cold, _, witness = args
+        witness["declared_templates"] = True
+        counts = dict.fromkeys(TEMPLATES, 0)
+        self.assertEqual(len(counts), 25)
+        counts["searchbench.kv-uint.v1.warn"] = 750
+        report = dict(registry="log-body-v1", registered_templates=25, rows_by_template=counts,
+                      declared_rows=750, raw_rows=250, declared_body_bytes=4500,
+                      raw_body_bytes=1234, argument_values=3000)
+        receipt["template_input"] = dict(report, producer_pool_bytes=4096, registry_handle_bytes=256)
+        cold.update(template_input=report, source_attribute_order_digest="1" * 128,
+                    reader_attribute_order_digest="1" * 128,
+                    arrow_columns=list(DECLARED_COLUMNS))
+        admitted = verify_loader.check(*args)
+        self.assertEqual(admitted["template_input"]["declared_rows"], 750)
+        for obj, key, value in [
+            (cold, "template_input", None), (cold, "reader_attribute_order_digest", "2" * 128),
+            (cold, "arrow_columns", DECLARED_COLUMNS[1:]), (receipt["template_input"], "registry_handle_bytes", 0),
+            (witness, "declared_templates", False), (witness, "declared_templates", 1),
+            (report, "registry", "unknown"), (report, "declared_rows", 749),
+            (report, "raw_rows", 249), (report, "argument_values", 2999),
+            (report, "raw_body_bytes", 1235), (report, "declared_body_bytes", 0),
+            (report, "rows_by_template", {}), (counts, "searchbench.kv-uint.v1.warn", 750.0),
+        ]:
+            old, obj[key] = obj[key], value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                verify_loader.check(*args)
+            obj[key] = old
+        raw = dict(verify_loader.check(*artifacts("native")), run="other", scope_sha256="0" * 64)
+        for first, second in ((raw, admitted), (admitted, raw)):
+            with self.assertRaisesRegex(ValueError, "protocol-only"):
+                verify_loader.compare(first, second, True)
+        no_matches = Coverage()
+        no_matches.raw = 1000
+        cold["template_input"] = no_matches.result()
+        receipt["template_input"].update(no_matches.result())
+        with self.assertRaisesRegex(ValueError, "no independently verified template rows"):
+            verify_loader.check(*args)
+
+    def test_older_controls_cannot_qualify_as_a_template_comparison(self):
+        for arm in ("native", "declared"):
+            args = artifacts(arm)
+            _, receipt, cold, _, witness = args
+            del receipt["template_input"]
+            del receipt["memory"], witness["engine_bytes"]
+            for key in ("otlp_peak_body_bytes", "otlp_body_limit_bytes", "native_frame_limit_bytes"):
+                del receipt["transfers"][key]
+            original = verify_loader.check(*args)
+            self.assertNotIn("template_input", original)
+            self.assertNotIn("logger_registry", original["policy"])
+            newer = dict(verify_loader.check(*artifacts(arm)), run="other", scope_sha256="0" * 64)
+            with self.assertRaisesRegex(ValueError, "identical inputs and resources"):
+                verify_loader.compare(newer, original, False)
+            cold["arrow_columns"] = list(DECLARED_COLUMNS)
+            with self.assertRaises(ValueError):
+                verify_loader.check(*args)
+            witness["declared_templates"] = True
+            with self.assertRaises(ValueError):
+                verify_loader.check(*args)
+
+    def test_memory_plan_must_match_total_and_effective_engine_cap(self):
+        args = artifacts("embedded")
+        _, receipt, _, _, witness = args
+        self.assertEqual(verify_loader.check(*args)["resources"]["engine_bytes"], 1 << 30)
+        for obj, key, bad in ((witness, "engine_bytes", None), (witness, "engine_bytes", 1 << 31),
+                              (receipt["memory"], "engine_bytes", 42), (receipt["memory"], "loader_bytes", 0),
+                              (receipt["memory"], "input_bytes", 1), (receipt["memory"], "logger_bytes", 1 << 30),
+                              (receipt["memory"], "projection_bytes", True), (receipt["memory"], "headroom_bytes", 0)):
+            old, obj[key] = obj[key], bad
+            with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                verify_loader.check(*args)
+            obj[key] = old
+        args = artifacts("declared")
+        args[1]["template_input"]["producer_pool_bytes"] = args[1]["memory"]["logger_bytes"] + 1
+        with self.assertRaisesRegex(ValueError, "reservation components"):
+            verify_loader.check(*args)
+
+    def test_limits_distinguish_serialized_bodies_and_configured_native_frames(self):
+        for arm, field in (("native", "native_frame_limit_bytes"), ("logger-otlp", "otlp_body_limit_bytes")):
+            args = artifacts(arm)
+            pin, receipt, _, _, witness = args
+            transfers = receipt["transfers"]
+            pin["max_request_bytes"] = witness["max_request_bytes"] = receipt["settings"]["max_request_bytes"] = 4096
+            transfers[field] = 4096
+            self.assertEqual(verify_loader.check(*args)["request_limits"][field], 4096)
+            for bad in (4095, 4097, True, None):
+                transfers[field] = bad
+                with self.subTest(arm=arm, bad=bad), self.assertRaises(ValueError):
+                    verify_loader.check(*args)
+            del transfers[field]
+            with self.assertRaises(ValueError):
+                verify_loader.check(*args)
+        for total, peak in ((0, 0), (12, 11), (11, 12), (12, True), ((16 << 20) + 1, (16 << 20) + 1)):
+            args = artifacts("logger-otlp")
+            args[1]["transfers"].update(otlp_body_bytes=total, otlp_peak_body_bytes=peak)
+            with self.assertRaises(ValueError):
+                verify_loader.check(*args)
+
     def test_literal_pairs_preserve_duplicates_and_explicit_id_normalization(self):
         raw = [1, 1, None, "", 0, 9, "INFO", "α", "", "", "", "", "", [], [], [("k", "one"), ("k", "two")]]
         absent = Counter()
