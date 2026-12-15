@@ -1007,6 +1007,8 @@ impl AnalyticsColumn {
             Type::Int64 => timestamp_value(row, self).map(Cell::Int64),
             Type::Float64 => f64_value(row, self).map(Cell::Float64),
             Type::Bool => row.monotonic.map(Cell::Bool),
+            // Input relations contain only scalars. States live in targets.
+            Type::AggregateFunction(_) => None,
         }
         .unwrap_or(Cell::Null)
     }

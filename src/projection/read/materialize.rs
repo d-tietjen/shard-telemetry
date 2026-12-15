@@ -94,7 +94,9 @@ impl MaterializedView {
                     return Err(invalid("TO requires an independent named projection"));
                 }
             }
-            ViewTarget::MergeTree { order_by } | ViewTarget::SummingMergeTree { order_by } => {
+            ViewTarget::MergeTree { order_by }
+            | ViewTarget::SummingMergeTree { order_by }
+            | ViewTarget::AggregatingMergeTree { order_by } => {
                 if order_by.len() > MAX_COLUMNS {
                     return Err(invalid("too many MergeTree order keys"));
                 }
@@ -102,8 +104,15 @@ impl MaterializedView {
                     if order_by[..i].contains(column) {
                         return Err(invalid("duplicate MergeTree order key"));
                     }
+                    let slot = output.index(column)?;
+                    if matches!(
+                        output.columns[slot].kind,
+                        ProjectionType::AggregateFunction(_)
+                    ) {
+                        return Err(invalid("MergeTree order keys must be scalar"));
+                    }
                     keys.push((
-                        output.index(column)?,
+                        slot,
                         ProjectionOrder {
                             column: column.clone(),
                             descending: false,
@@ -113,15 +122,24 @@ impl MaterializedView {
                 }
             }
         }
-        if matches!(self.target, ViewTarget::SummingMergeTree { .. })
+        let states = matches!(self.target, ViewTarget::AggregatingMergeTree { .. });
+        if (states || matches!(self.target, ViewTarget::SummingMergeTree { .. }))
             && (grouped.is_none()
                 || keys.len() != self.columns.iter().filter(|c| c.is_key()).count()
+                || self
+                    .columns
+                    .iter()
+                    .zip(&output.columns)
+                    .any(|(expr, field)| {
+                        !expr.is_key()
+                            && matches!(field.kind, ProjectionType::AggregateFunction(_)) != states
+                    })
                 || keys
                     .iter()
                     .any(|(i, _)| !self.columns[*i].is_key() || output.columns[*i].nullable))
         {
             return Err(invalid(
-                "SummingMergeTree ORDER BY must include exactly the non-nullable GROUP BY keys",
+                "aggregate targets require matching measures and exactly the non-nullable GROUP BY keys",
             ));
         }
         let mut query = ProjectionQuery {
@@ -278,6 +296,7 @@ impl Cell<'_> {
             Self::Int32(_) | Self::UInt32(_) => 4,
             Self::Int64(_) | Self::UInt64(_) | Self::Float64(_) => 8,
             Self::String(s) => size_of::<usize>() + s.len(),
+            Self::State(raw) => size_of::<usize>() + raw.len(),
         }
     }
 
@@ -298,6 +317,10 @@ impl Cell<'_> {
             Self::String(value) => {
                 key.extend(value.len().to_le_bytes());
                 key.extend(value.as_bytes());
+            }
+            Self::State(value) => {
+                key.extend(value.len().to_le_bytes());
+                key.extend(value);
             }
         }
     }

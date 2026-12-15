@@ -128,6 +128,12 @@ impl<'a> Winners<'a> {
             // that does not fit the new charge, including hidden sort keys.
             let mut worst = self.heap.peek_mut().ok_or_else(corrupt)?;
             for (slot, &field) in worst.row.iter_mut().zip(fields) {
+                if let (ProjectionValue::State(held), Cell::State(next)) =
+                    (&mut *slot, cells[field])
+                    && held.overwrite_long(next)
+                {
+                    continue;
+                }
                 if let (ProjectionValue::String(text), Cell::String(next)) =
                     (&mut *slot, cells[field])
                     && text.capacity() == next.len()
@@ -211,6 +217,60 @@ mod tests {
         assert_eq!(tight.bytes, one);
         assert_eq!(tight.heap.len(), 1);
         assert!(tight.retain_key(1).is_err());
+    }
+
+    #[test]
+    fn a_ranked_partial_reuses_equal_width_buffers_and_releases_a_long_loser() {
+        let order = ProjectionOrder {
+            column: "rank".into(),
+            descending: true,
+            nulls_first: false,
+        };
+        let plan = Plan {
+            width: 1,
+            retained: vec![0, 1],
+            needed: vec![0, 1],
+            filters: Vec::new(),
+            order: vec![(1, &order)],
+            limit: 1,
+        };
+        let mut winners = Winners::new(&plan, 1024);
+        let mut bytes = vec![1, 4, 7, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        bytes.extend_from_slice(b"a long text partial");
+        let pointer = |winners: &Winners<'_>| {
+            let ProjectionValue::State(state) = &winners.heap.peek().expect("winner").row[0] else {
+                panic!("expected state")
+            };
+            state.as_bytes().as_ptr()
+        };
+        winners
+            .offer(0, &[Cell::State(&bytes), Cell::UInt64(0)])
+            .expect("first");
+        let held = pointer(&winners);
+        let exact = winners.bytes;
+        winners.maximum = exact;
+        bytes[12] = b'b';
+        winners
+            .offer(1, &[Cell::State(&bytes), Cell::UInt64(1)])
+            .expect("replace");
+        assert_eq!(pointer(&winners), held);
+        assert!(winners.heap.peek().expect("winner").row[0].cell() == Cell::State(&bytes));
+        bytes.push(b'!');
+        assert!(
+            winners
+                .offer(2, &[Cell::State(&bytes), Cell::UInt64(2)])
+                .is_err()
+        );
+        assert_eq!(pointer(&winners), held);
+        assert_eq!(winners.bytes, exact);
+        winners
+            .offer(3, &[Cell::State(&bytes[..12]), Cell::UInt64(3)])
+            .expect("small");
+        assert_eq!(winners.bytes, exact - (bytes.len() - 1));
+        assert_eq!(
+            winners.finish()[0][0],
+            ProjectionValue::State(ProjectionState::from_bytes(&bytes[..12]))
+        );
     }
 
     #[test]

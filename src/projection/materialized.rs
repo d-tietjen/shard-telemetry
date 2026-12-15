@@ -23,7 +23,7 @@ pub(in crate::projection) use rows::Block;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewColumn {
-    /// Source identifier or a canonical bucket, count or sum expression.
+    /// Source identifier or canonical bucket or aggregate expression.
     pub source: String,
     /// SELECT alias or the source name when no alias was supplied.
     pub name: String,
@@ -42,6 +42,11 @@ pub enum ViewTarget {
     /// An owned part per insert. Consolidation sums all integer measures.
     SummingMergeTree {
         /// Every grouping key in physical sort order. Keys must be non-nullable.
+        order_by: Vec<String>,
+    },
+    /// An owned part per insert. Consolidation combines states without finalizing them.
+    AggregatingMergeTree {
+        /// Every non-nullable grouping key in physical order, empty for global states.
         order_by: Vec<String>,
     },
 }

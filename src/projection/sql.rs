@@ -33,6 +33,7 @@ impl ProjectionSnapshot<'_> {
         let mut bytes = 0usize;
         let mut rows = Vec::new();
         for field in &self.schema().columns {
+            let signature;
             let kind = match field.kind {
                 ProjectionType::Bool => "Bool",
                 ProjectionType::Int32 => "Int32",
@@ -41,6 +42,10 @@ impl ProjectionSnapshot<'_> {
                 ProjectionType::UInt64 => "UInt64",
                 ProjectionType::Float64 => "Float64",
                 ProjectionType::String => "String",
+                ProjectionType::AggregateFunction(state) => {
+                    signature = state.to_string();
+                    &signature
+                }
             };
             let kind = if field.nullable {
                 format!("Nullable({kind})")
@@ -179,12 +184,14 @@ impl Parser<'_> {
             return Ok(ViewColumn { source, name });
         }
         let function = source.to_ascii_lowercase();
-        let field =
-            if function == "count" && (self.symbol("*") || self.0.trim_start().starts_with(')')) {
-                None
-            } else {
-                Some(self.name()?)
-            };
+        let field = if (function == "count" && self.symbol("*"))
+            || (matches!(function.as_str(), "count" | "countstate")
+                && self.0.trim_start().starts_with(')'))
+        {
+            None
+        } else {
+            Some(self.name()?)
+        };
         self.require_symbol(")")?;
         self.expect("AS")?;
         let name = self.name()?;
@@ -192,6 +199,7 @@ impl Parser<'_> {
             ("count", None) => ViewColumn::count(&name),
             ("count", Some(field)) => ViewColumn::count_non_null(field, &name),
             ("sum", Some(field)) => ViewColumn::sum(field, &name),
+            ("countstate", None) => ViewColumn::count_state(&name),
             ("tostartofminute", Some(field)) => {
                 ViewColumn::bucket(ProjectionBucket::Minute, field, &name)
             }
@@ -200,6 +208,15 @@ impl Parser<'_> {
             }
             ("tostartofday", Some(field)) => {
                 ViewColumn::bucket(ProjectionBucket::Day, field, &name)
+            }
+            (function, Some(field)) => {
+                if let Some(base) = function.strip_suffix("state") {
+                    ViewColumn::state(ProjectionFunction::parse(base)?, field, &name)
+                } else if let Some(base) = function.strip_suffix("merge") {
+                    ViewColumn::merge(ProjectionFunction::parse(base)?, field, &name)
+                } else {
+                    return Err(invalid("unsupported grouped expression"));
+                }
             }
             _ => return Err(invalid("unsupported grouped expression")),
         })
@@ -287,7 +304,7 @@ impl Parser<'_> {
                 }
             }
         }
-        if columns.iter().any(ViewColumn::computed) {
+        if columns.iter().any(ViewColumn::computed) && columns.iter().any(ViewColumn::is_key) {
             self.group_by(columns)?;
         }
         let mut order_by = Vec::new();

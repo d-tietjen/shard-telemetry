@@ -15,6 +15,7 @@ pub(crate) enum Cell<'a> {
     UInt64(u64),
     Float64(f64),
     String(&'a str),
+    State(&'a [u8]),
 }
 
 impl ProjectionValue {
@@ -28,6 +29,7 @@ impl ProjectionValue {
             Self::UInt64(v) => Cell::UInt64(*v),
             Self::Float64(v) => Cell::Float64(*v),
             Self::String(v) => Cell::String(v),
+            Self::State(v) => Cell::State(v.as_bytes()),
         }
     }
 }
@@ -62,11 +64,16 @@ impl<'a> Cell<'a> {
                 }
                 Self::Float64(value)
             }
-            ProjectionType::String => {
+            ProjectionType::String | ProjectionType::AggregateFunction(_) => {
                 let length = u32::from_le_bytes(take(bytes)?) as usize;
                 let (value, rest) = bytes.split_at_checked(length).ok_or_else(corrupt)?;
                 *bytes = rest;
-                Self::String(std::str::from_utf8(value).map_err(|_| corrupt())?)
+                if let ProjectionType::AggregateFunction(signature) = column.kind {
+                    signature.decode(value)?;
+                    Self::State(value)
+                } else {
+                    Self::String(std::str::from_utf8(value).map_err(|_| corrupt())?)
+                }
             }
         })
     }
@@ -95,17 +102,26 @@ impl<'a> Cell<'a> {
                 left.cmp(&right)
             };
         }
-        // Both values passed the same type check and floats are finite.
-        let cmp = self.partial_cmp(&other).unwrap_or(Ordering::Equal);
-        if order.descending { cmp.reverse() } else { cmp }
+        if let Some(cmp) = self.partial_cmp(&other) {
+            return if order.descending { cmp.reverse() } else { cmp };
+        }
+        // An empty average can finalize to NaN. Place it between ordinary
+        // values and NULL using the NULLS directive independently of DESC.
+        let nan = |cell: Cell<'_>| matches!(cell, Cell::Float64(n) if n.is_nan());
+        let cmp = nan(self).cmp(&nan(other));
+        if order.nulls_first {
+            cmp.reverse()
+        } else {
+            cmp
+        }
     }
 
     pub(in crate::projection) fn bytes(self) -> usize {
         size_of::<ProjectionValue>()
-            + if let Self::String(s) = self {
-                s.len()
-            } else {
-                0
+            + match self {
+                Self::String(s) => s.len(),
+                Self::State(state) => ProjectionState::heap_for(state.len()),
+                _ => 0,
             }
     }
 
@@ -119,6 +135,7 @@ impl<'a> Cell<'a> {
             Self::UInt64(v) => ProjectionValue::UInt64(v),
             Self::Float64(v) => ProjectionValue::Float64(v),
             Self::String(v) => ProjectionValue::String(v.into()),
+            Self::State(v) => ProjectionValue::State(ProjectionState::from_bytes(v)),
         }
     }
 }

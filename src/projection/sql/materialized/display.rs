@@ -8,9 +8,13 @@ impl Display for MaterializedView {
         write!(f, "CREATE MATERIALIZED VIEW {} ", self.name)?;
         match &self.target {
             ViewTarget::To(name) => write!(f, "TO {name}")?,
-            ViewTarget::MergeTree { order_by } | ViewTarget::SummingMergeTree { order_by } => {
+            ViewTarget::MergeTree { order_by }
+            | ViewTarget::SummingMergeTree { order_by }
+            | ViewTarget::AggregatingMergeTree { order_by } => {
                 let engine = if matches!(self.target, ViewTarget::SummingMergeTree { .. }) {
                     "SummingMergeTree"
+                } else if matches!(self.target, ViewTarget::AggregatingMergeTree { .. }) {
+                    "AggregatingMergeTree"
                 } else {
                     "MergeTree"
                 };
@@ -58,9 +62,12 @@ impl Display for MaterializedView {
                 ProjectionValue::UInt64(v) => write!(f, "{v}")?,
                 ProjectionValue::Float64(v) => write!(f, "{v}")?,
                 ProjectionValue::String(v) => write!(f, "'{}'", v.replace('\'', "''"))?,
+                ProjectionValue::State(_) => return Err(fmt::Error),
             }
         }
-        if self.columns.iter().any(ViewColumn::computed) {
+        if self.columns.iter().any(ViewColumn::computed)
+            && self.columns.iter().any(ViewColumn::is_key)
+        {
             let keys = self
                 .columns
                 .iter()

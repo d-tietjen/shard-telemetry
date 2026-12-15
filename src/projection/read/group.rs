@@ -1,6 +1,6 @@
 //! One accumulator for inserted blocks, pinned target SELECT and consolidation.
 //! The map indexes length-framed typed keys. It compares all bytes even when
-//! hashes collide. Only a new group needs owned fields and counters.
+//! hashes collide. Each group owns its keys, counters and winning text extrema.
 
 use std::collections::HashMap;
 
@@ -9,6 +9,7 @@ mod tests;
 
 use super::*;
 use crate::projection::aggregate::Expression;
+use crate::projection::state::Accumulator;
 use ProjectionType as Type;
 use ProjectionValue as Value;
 
@@ -18,6 +19,13 @@ enum Op {
     Bucket(usize, ProjectionBucket),
     Count(Option<usize>),
     Sum(usize),
+    Aggregate(ProjectionStateType, Input),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Input {
+    Sample(Option<usize>),
+    Partial(usize),
 }
 
 #[derive(Debug)]
@@ -26,6 +34,8 @@ pub(super) struct GroupPlan {
     pub(super) output: Vec<ProjectionColumn>,
     pub(super) inputs: Vec<String>,
     order: Vec<(usize, ProjectionOrder)>,
+    global: bool,
+    row_charge: usize,
 }
 
 impl GroupPlan {
@@ -33,6 +43,15 @@ impl GroupPlan {
         schema: &ProjectionSchema,
         columns: &[ViewColumn],
         order: &[ProjectionOrder],
+    ) -> TelemetryResult<Self> {
+        Self::bind_for(schema, columns, order, false)?.with_row_input(schema)
+    }
+
+    fn bind_for(
+        schema: &ProjectionSchema,
+        columns: &[ViewColumn],
+        order: &[ProjectionOrder],
+        consolidating: bool,
     ) -> TelemetryResult<Self> {
         if columns.is_empty() || columns.len() > MAX_COLUMNS || order.len() > MAX_COLUMNS {
             return Err(invalid("invalid grouping term count"));
@@ -60,6 +79,9 @@ impl GroupPlan {
                 Expression::Key(name) | Expression::Bucket(_, name) => {
                     let i = input(name)?;
                     let field = &schema.columns[i];
+                    if matches!(field.kind, Type::AggregateFunction(_)) {
+                        return Err(invalid("GROUP BY requires scalar keys"));
+                    }
                     let op = if let Expression::Bucket(unit, _) = expr {
                         if field.kind != Type::Int64 {
                             return Err(invalid("time buckets require Int64 nanoseconds"));
@@ -70,11 +92,15 @@ impl GroupPlan {
                     };
                     (op, field.kind, field.nullable)
                 }
-                Expression::Count(name) => (
-                    Op::Count(name.map(&mut input).transpose()?),
-                    Type::UInt64,
-                    false,
-                ),
+                Expression::Count(name) => {
+                    let i = name.map(&mut input).transpose()?;
+                    if i.is_some_and(|i| {
+                        matches!(schema.columns[i].kind, Type::AggregateFunction(_))
+                    }) {
+                        return Err(invalid("count requires a scalar input"));
+                    }
+                    (Op::Count(i), Type::UInt64, false)
+                }
                 Expression::Sum(name) => {
                     let i = input(name)?;
                     let field = &schema.columns[i];
@@ -85,10 +111,35 @@ impl GroupPlan {
                     };
                     (Op::Sum(i), kind, field.nullable)
                 }
+                Expression::State(function, name) => {
+                    let i = name.map(&mut input).transpose()?;
+                    let signature =
+                        ProjectionStateType::bind(function, i.map(|i| &schema.columns[i]))?;
+                    (
+                        Op::Aggregate(signature, Input::Sample(i)),
+                        Type::AggregateFunction(signature),
+                        false,
+                    )
+                }
+                Expression::Merge(function, name) => {
+                    let i = input(name)?;
+                    let Type::AggregateFunction(signature) = schema.columns[i].kind else {
+                        return Err(invalid("Merge requires a stored aggregate state"));
+                    };
+                    if function != signature.function() {
+                        return Err(invalid("Merge function does not match the state"));
+                    }
+                    let (kind, nullable) = if consolidating {
+                        (Type::AggregateFunction(signature), false)
+                    } else {
+                        signature.result()
+                    };
+                    (Op::Aggregate(signature, Input::Partial(i)), kind, nullable)
+                }
             };
             if schema.columns.iter().any(|c| c.name == column.name)
                 && column.source != column.name
-                && !matches!(expr, Expression::Sum(name) if name == column.name)
+                && !matches!(expr, Expression::Sum(name) | Expression::Merge(_, name) if name == column.name)
             {
                 return Err(invalid("grouped alias shadows an input field"));
             }
@@ -100,8 +151,10 @@ impl GroupPlan {
             });
         }
         let keys = columns.iter().filter(|c| c.is_key()).count();
-        if keys == 0 || keys == columns.len() {
-            return Err(invalid("GROUP BY requires keys and count or sum"));
+        if keys == columns.len()
+            || (keys == 0 && !ops.iter().all(|op| matches!(op, Op::Aggregate(..))))
+        {
+            return Err(invalid("GROUP BY requires keys and an aggregate"));
         }
         let order = order
             .iter()
@@ -110,15 +163,53 @@ impl GroupPlan {
                     .iter()
                     .position(|field| field.name == term.column)
                     .ok_or_else(|| invalid("grouped ORDER BY requires an output name"))?;
+                if matches!(output[slot].kind, Type::AggregateFunction(_)) {
+                    return Err(invalid("ORDER BY requires a scalar"));
+                }
                 Ok((slot, term.clone()))
             })
             .collect::<TelemetryResult<_>>()?;
+        // A global reduction needs only one row slot and one result slot.
+        // Keyed reductions allow for table and row growth. Release the index
+        // before reusing that allowance for result slots and stable sorting.
+        let headers = if keys == 0 {
+            size_of::<Vec<State>>() + size_of::<Vec<Value>>()
+        } else {
+            4 * size_of::<(Vec<u8>, usize)>() + 4 * size_of::<Vec<State>>()
+        };
+        // The accumulator and the output slot can coexist. Text and keys
+        // are charged separately, as their lengths are only known at runtime.
+        let encoded = output
+            .iter()
+            .map(|c| match c.kind {
+                Type::AggregateFunction(signature) => signature.fixed_heap_bytes(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        let row_charge = headers + ops.len() * (size_of::<State>() + size_of::<Value>()) + encoded;
         Ok(Self {
             ops,
             output,
             inputs,
             order,
+            global: keys == 0,
+            row_charge,
         })
+    }
+
+    fn with_row_input(mut self, visible: &ProjectionSchema) -> TelemetryResult<Self> {
+        if self.inputs.is_empty() {
+            // A global countState() needs row boundaries but no values.
+            // Read a single visible lane, even on a view over a wider TO target.
+            let field = visible
+                .columns
+                .iter()
+                .find(|field| !matches!(field.kind, Type::String | Type::AggregateFunction(_)))
+                .or_else(|| visible.columns.first())
+                .ok_or_else(corrupt)?;
+            self.inputs.push(field.name.clone());
+        }
+        Ok(self)
     }
 
     pub(super) fn rows(&self, work: NativeQueryWorkLimits) -> Groups<'_> {
@@ -138,6 +229,7 @@ impl GroupPlan {
 enum State {
     Key(Value),
     Total(Option<i128>),
+    Aggregate(Accumulator<'static>),
 }
 
 pub(super) struct Groups<'a> {
@@ -150,7 +242,13 @@ pub(super) struct Groups<'a> {
 }
 
 impl Groups<'_> {
-    pub(super) fn add(&mut self, cells: &[Cell<'_>]) -> TelemetryResult<()> {
+    fn slot(&mut self, cells: &[Cell<'_>]) -> TelemetryResult<usize> {
+        if self.plan.global {
+            if self.rows.is_empty() {
+                self.insert_group(&[])?;
+            }
+            return Ok(0);
+        }
         self.key.clear();
         let mut keys = [Cell::Null; MAX_COLUMNS];
         for (slot, op) in self.plan.ops.iter().enumerate() {
@@ -179,37 +277,38 @@ impl Groups<'_> {
             cell.append_key(&mut self.key);
             keys[slot] = cell;
         }
-        let row = if let Some(&slot) = self.index.get(&self.key) {
-            &mut self.rows[slot]
+        if let Some(&slot) = self.index.get(&self.key) {
+            Ok(slot)
         } else {
-            self.work.winners(self.rows.len() + 1)?;
-            // Include hash-table slack, row vectors, output conversion,
-            // scratch, framed key and the owned copy of each text field.
-            let charged = self
-                .charged
-                .saturating_add(4 * size_of::<(Vec<u8>, usize)>() + 4 * size_of::<Vec<State>>())
-                .saturating_add(self.key.len().saturating_mul(2))
-                .saturating_add(self.plan.ops.len() * (size_of::<State>() + size_of::<Value>()));
-            if charged.saturating_add(self.key.capacity()) > self.work.max_winner_bytes {
-                return Err(invalid("GROUP BY exceeds byte capacity"));
+            self.insert_group(&keys)
+        }
+    }
+
+    pub(super) fn add(&mut self, cells: &[Cell<'_>]) -> TelemetryResult<()> {
+        let slot = self.slot(cells)?;
+        let row = &mut self.rows[slot];
+        for ((op, field), state) in self.plan.ops.iter().zip(&self.plan.output).zip(row) {
+            if let (Op::Aggregate(signature, source), State::Aggregate(accumulator)) =
+                (*op, &mut *state)
+            {
+                let incoming = match source {
+                    Input::Sample(i) => signature.sample(i.map(|i| cells[i]))?,
+                    Input::Partial(i) => {
+                        let Cell::State(raw) = cells[i] else {
+                            return Err(corrupt());
+                        };
+                        signature.decode(raw)?
+                    }
+                };
+                let old = accumulator.text_charge(field.kind);
+                let available = self
+                    .work
+                    .max_winner_bytes
+                    .saturating_sub(self.charged.saturating_add(self.key.capacity()));
+                accumulator.merge(signature, incoming, field.kind, available)?;
+                self.charged = self.charged - old + accumulator.text_charge(field.kind);
+                continue;
             }
-            self.charged = charged;
-            let row = self
-                .plan
-                .ops
-                .iter()
-                .enumerate()
-                .map(|(slot, op)| match op {
-                    Op::Key(_) | Op::Bucket(..) => State::Key(keys[slot].owned()),
-                    Op::Count(_) => State::Total(Some(0)),
-                    Op::Sum(_) => State::Total(None),
-                })
-                .collect();
-            self.index.insert(self.key.clone(), self.rows.len());
-            self.rows.push(row);
-            self.rows.last_mut().ok_or_else(corrupt)?
-        };
-        for (op, state) in self.plan.ops.iter().zip(row) {
             let State::Total(total) = state else { continue };
             let add = match *op {
                 Op::Count(i) => i128::from(i.is_none_or(|i| cells[i] != Cell::Null)),
@@ -233,7 +332,48 @@ impl Groups<'_> {
         Ok(())
     }
 
-    pub(super) fn finish(self, limit: usize, merging: bool) -> TelemetryResult<Vec<Vec<Value>>> {
+    fn insert_group(&mut self, keys: &[Cell<'_>]) -> TelemetryResult<usize> {
+        let index = self.rows.len();
+        self.work.winners(index + 1)?;
+        let charged = self
+            .charged
+            .saturating_add(self.plan.row_charge)
+            .saturating_add(self.key.len().saturating_mul(2));
+        if charged.saturating_add(self.key.capacity()) > self.work.max_winner_bytes {
+            return Err(invalid("GROUP BY exceeds byte capacity"));
+        }
+        self.charged = charged;
+        let row = self
+            .plan
+            .ops
+            .iter()
+            .enumerate()
+            .map(|(slot, op)| match op {
+                Op::Key(_) | Op::Bucket(..) => State::Key(keys[slot].owned()),
+                Op::Count(_) => State::Total(Some(0)),
+                Op::Sum(_) => State::Total(None),
+                Op::Aggregate(..) => State::Aggregate(Accumulator::default()),
+            })
+            .collect();
+        if self.plan.global {
+            self.rows.reserve_exact(1);
+        } else {
+            self.index.insert(self.key.clone(), index);
+        }
+        self.rows.push(row);
+        Ok(index)
+    }
+
+    pub(super) fn finish(
+        mut self,
+        limit: usize,
+        merging: bool,
+    ) -> TelemetryResult<Vec<Vec<Value>>> {
+        if self.plan.global && self.rows.is_empty() && limit != 0 {
+            // A global reduction has one result even on an empty stream.
+            // Initialize without adding a synthetic row to countState().
+            self.insert_group(&[])?;
+        }
         // Keys in the accumulator rows move into their outputs. Their lookup
         // copies and the largest scratch key have no role in conversion.
         drop(self.index);
@@ -242,9 +382,21 @@ impl Groups<'_> {
         for row in self.rows {
             let mut all_default = true;
             let mut output = Vec::with_capacity(row.len());
-            for (state, field) in row.into_iter().zip(&self.plan.output) {
+            for ((state, field), op) in row.into_iter().zip(&self.plan.output).zip(&self.plan.ops) {
                 output.push(match state {
                     State::Key(value) => value,
+                    State::Aggregate(accumulator) => {
+                        // A zero or an all-NULL partial is still a real group.
+                        all_default = false;
+                        let Op::Aggregate(signature, _) = *op else {
+                            return Err(corrupt());
+                        };
+                        if matches!(field.kind, Type::AggregateFunction(_)) {
+                            signature.encode(&accumulator)
+                        } else {
+                            accumulator.finalize(signature)?
+                        }
+                    }
                     State::Total(None) if field.nullable => Value::Null,
                     State::Total(Some(n)) => {
                         // The default of Nullable(T) is NULL. A present zero
@@ -321,7 +473,8 @@ impl ProjectionSnapshot<'_> {
         if query.filters.len() > MAX_COLUMNS {
             return Err(invalid("too many group predicates"));
         }
-        let grouped = GroupPlan::bind(&self.schema, &query.columns, &query.order_by)?;
+        let grouped = GroupPlan::bind_for(&self.schema, &query.columns, &query.order_by, merging)?
+            .with_row_input(self.schema())?;
         if let Some(logical) = &self.logical {
             for name in grouped
                 .inputs

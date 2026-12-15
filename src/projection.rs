@@ -17,6 +17,8 @@ pub use aggregate::{ProjectionAggregate, ProjectionBucket};
 mod pack;
 pub(crate) mod read;
 pub(crate) mod sql;
+mod state;
+pub use state::{ProjectionFunction, ProjectionState, ProjectionStateType};
 mod target;
 #[cfg(test)]
 mod tests;
@@ -28,7 +30,7 @@ const MAX_COLUMNS: usize = 64;
 const MAX_NAME: usize = 128;
 const MAX_SCHEMA: usize = 32 * 1024;
 
-/// Scalar types stored losslessly in a named projection.
+/// Types stored losslessly in a named projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProjectionType {
     /// Boolean.
@@ -45,6 +47,24 @@ pub enum ProjectionType {
     Float64,
     /// UTF-8 text.
     String,
+    /// A mergeable state with a fixed input signature.
+    AggregateFunction(ProjectionStateType),
+}
+
+impl ProjectionType {
+    // Shared default for a required destination and an empty reduction.
+    fn default_value(self) -> ProjectionValue {
+        match self {
+            Self::Bool => ProjectionValue::Bool(false),
+            Self::Int32 => ProjectionValue::Int32(0),
+            Self::UInt32 => ProjectionValue::UInt32(0),
+            Self::Int64 => ProjectionValue::Int64(0),
+            Self::UInt64 => ProjectionValue::UInt64(0),
+            Self::Float64 => ProjectionValue::Float64(0.0),
+            Self::String => ProjectionValue::String(String::new()),
+            Self::AggregateFunction(signature) => signature.encode(&state::Accumulator::default()),
+        }
+    }
 }
 
 /// A field in a target schema or SELECT result. Names are case-sensitive.
@@ -84,10 +104,13 @@ pub enum ProjectionValue {
     Int64(i64),
     /// Unsigned 64-bit integer.
     UInt64(u64),
-    /// Finite IEEE 754 double.
+    /// IEEE 754 double. Stored values must be finite. An empty non-nullable
+    /// average can return NaN on finalization.
     Float64(f64),
     /// UTF-8 text.
     String(String),
+    /// Opaque state. Use a matching Merge expression to get the scalar result.
+    State(ProjectionState),
 }
 
 impl ProjectionValue {
@@ -102,6 +125,10 @@ impl ProjectionValue {
             Self::Float64(value) if value.is_finite() => ProjectionType::Float64,
             Self::Float64(_) => return false,
             Self::String(_) => ProjectionType::String,
+            Self::State(value) => {
+                return matches!(column.kind,
+                ProjectionType::AggregateFunction(signature) if signature.decode(&value.0).is_ok());
+            }
         };
         kind == column.kind
     }
@@ -286,6 +313,12 @@ impl ProjectionSchema {
         }
         for (i, col) in self.columns.iter().enumerate() {
             validate_name(&col.name)?;
+            if let ProjectionType::AggregateFunction(signature) = col.kind {
+                signature.validate()?;
+                if col.nullable {
+                    return Err(invalid("only the aggregate input may be Nullable"));
+                }
+            }
             if self.columns[..i].iter().any(|other| other.name == col.name) {
                 return Err(invalid("duplicate projection column"));
             }

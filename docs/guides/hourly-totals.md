@@ -80,7 +80,7 @@ and [SummingMergeTree](https://github.com/ClickHouse/ClickHouse/blob/v26.3.17.56
 | Clause | Native behavior |
 | --- | --- |
 | SELECT | Choose at least one key and one measure. Give each function a unique `AS` name. Use the original field name again for `sum(records) AS records` if desired. |
-| GROUP BY | Name every selected key exactly once using its output alias or bare source identifier. NULL groups separately from zero and empty text. Hidden keys, totals, rollup, grouping sets and global aggregates are unsupported. |
+| GROUP BY | Name every selected key exactly once using its output alias or bare source identifier. NULL groups separately from zero and empty text. Hidden keys, totals, rollup and grouping sets are unsupported. Global reductions require [State or Merge](aggregate-states.md). |
 | Buckets | `toStartOfMinute`, `toStartOfHour` and `toStartOfDay` floor signed Int64 Unix nanoseconds to UTC and preserve NULL. A result below the Int64 minimum fails. No custom intervals or timezone overrides. |
 | Measures | `count()` and `count(*)` count every row. `count(field)` skips NULL. Counts return UInt64. `sum(field)` widens Int32 or Int64 to Int64 and UInt32 or UInt64 to UInt64. A nullable sum skips missing values and returns NULL if all were missing. Floating-point, Boolean and nonnumeric sums are unsupported. |
 | Overflow | A 128-bit accumulator permits intermediate cancellation. A final result outside its 64-bit range fails explicitly. Native overflow is stricter than ClickHouse wrapping arithmetic. |

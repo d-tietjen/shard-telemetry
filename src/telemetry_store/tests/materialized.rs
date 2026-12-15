@@ -6,6 +6,7 @@ use crate::{
     NativePartitionAppend, NativeTelemetryBatch, OtlpLogEvent, ProjectionValue as V, ViewStatement,
 };
 
+mod aggregating;
 mod summing;
 
 struct Temp(PathBuf);

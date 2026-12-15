@@ -127,7 +127,8 @@ impl Parser<'_> {
             self.expect("ENGINE")?;
             self.symbol("=");
             let summing = self.keyword("SummingMergeTree");
-            if !summing {
+            let aggregating = !summing && self.keyword("AggregatingMergeTree");
+            if !summing && !aggregating {
                 self.expect("MergeTree")?;
             }
             if self.symbol("(") {
@@ -146,6 +147,8 @@ impl Parser<'_> {
             };
             if summing {
                 ViewTarget::SummingMergeTree { order_by }
+            } else if aggregating {
+                ViewTarget::AggregatingMergeTree { order_by }
             } else {
                 ViewTarget::MergeTree { order_by }
             }

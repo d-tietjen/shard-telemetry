@@ -34,6 +34,7 @@ fn validates_schema_identifiers_and_unambiguous_columns() {
     assert!(V::Int64(i64::MIN).valid_for(number));
 }
 
+mod aggregating;
 mod fixture;
 mod materialized;
 mod summing;

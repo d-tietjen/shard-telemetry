@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.18.0] - Unreleased
+
+### Added
+
+- Store count, sum, minimum, maximum and average states, and merge them
+  across uneven batches with bounded grouping and ordered results.
+  [#123](https://github.com/d-tietjen/shard-telemetry/pull/123)
+
 ## [0.17.0] - Unreleased
 
 ### Added
