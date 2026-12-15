@@ -223,6 +223,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             root.pages.clear();
             root.latest_checkpoint = None;
             self.view_base_generation = Some(generation);
+            self.view_rewrite_generation = Some(next);
             self.publish_transaction(source, None, true, None, retired)?
                 .expect("view consolidation is mandatory");
         } else {
@@ -232,6 +233,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             let _ = self.recover_pending_transaction()?;
             self.verify_current_pointer()?;
             self.view_base_generation = Some(next);
+            self.view_rewrite_generation = Some(next);
             self.install_pages(
                 next,
                 self.transaction_id(next),
@@ -328,6 +330,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             checkpoint_override: self.checkpoint_override,
             view_positions: self.view_positions.clone(),
             view_base_generation: self.view_base_generation,
+            view_rewrite_generation: self.view_rewrite_generation,
             projection_schema_revision: self.projection_schema_revision,
         };
         let pointer = &selection.pointer;

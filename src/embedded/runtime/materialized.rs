@@ -6,10 +6,10 @@ use crate::{InsertSettings, MaterializedView, MaterializedViewStatus, ViewStatem
 
 impl EmbeddedTelemetryRuntime {
     /// Activate a view for future inserts at the current stable source positions.
-    pub fn create_materialized_view(
+    pub fn create_materialized_view<S: Clone + Into<crate::ViewSource>>(
         &self,
         tenant: &str,
-        view: &MaterializedView,
+        view: &MaterializedView<S>,
         if_not_exists: bool,
     ) -> Result<bool, LokiApiError> {
         let _lease = self.begin_ingest()?;

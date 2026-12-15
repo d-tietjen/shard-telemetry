@@ -48,8 +48,13 @@ impl DurableTelemetryStore {
         expected_generation: u64,
         batch: &ProjectionBatch,
     ) -> Result<ProjectionVersion, LokiApiError> {
-        self.projection_writer()?
-            .append(tenant, name, expected_generation, batch)
+        self.projection_writer()?.append_with_store(
+            Some(self),
+            tenant,
+            name,
+            expected_generation,
+            batch,
+        )
     }
 
     /// Discover a target by exact name and pin its schema and generation.

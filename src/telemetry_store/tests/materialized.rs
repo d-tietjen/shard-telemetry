@@ -8,6 +8,7 @@ use crate::{
 
 mod aggregating;
 mod history;
+mod joins;
 mod summing;
 
 struct Temp(PathBuf);

@@ -183,7 +183,8 @@ pub use projection::{
     ProjectionBucket, ProjectionColumn, ProjectionFilter, ProjectionFunction, ProjectionOp,
     ProjectionOrder, ProjectionQuery, ProjectionResult, ProjectionSchema, ProjectionSelect,
     ProjectionSnapshot, ProjectionState, ProjectionStateType, ProjectionType, ProjectionValue,
-    ProjectionVersion, ViewColumn, ViewStatement, ViewTarget,
+    ProjectionVersion, ViewColumn, ViewJoin, ViewJoinKind, ViewSource, ViewStatement, ViewTable,
+    ViewTarget,
 };
 pub use prometheus_api::{PrometheusApiConfig, PrometheusService, prometheus_router};
 pub use promql::{

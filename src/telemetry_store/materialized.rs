@@ -28,15 +28,21 @@ impl DurableTelemetryStore {
 
     /// Register a tenant-local view at the stable end of every input partition.
     /// Returns false only for an existing view with IF NOT EXISTS.
-    pub fn create_materialized_view(
+    pub fn create_materialized_view<S: Clone + Into<crate::ViewSource>>(
         &self,
         tenant: &str,
-        view: &MaterializedView,
+        view: &MaterializedView<S>,
         if_not_exists: bool,
     ) -> Result<bool, LokiApiError> {
         self.projection_writer()?
             .create_view(tenant, view, if_not_exists, || {
-                self.materialized_positions(view.topic(), false)
+                let topic = view
+                    .source
+                    .clone()
+                    .into()
+                    .topic()
+                    .ok_or_else(|| LokiApiError::internal("expected a physical input"))?;
+                self.materialized_positions(topic, false)
             })
     }
 
@@ -84,6 +90,15 @@ impl DurableTelemetryStore {
         let storage = self.projection_writer()?;
         let mut remaining = MAX_REPLAY_BLOCKS;
         let mut failure = None;
+        // Reserve half the pass for WAL progress when a dependent projection
+        // has a long backlog. Neither queue can starve the other.
+        match storage.retry_chains(Some(self), MAX_REPLAY_BLOCKS / 2) {
+            Ok(applied) => remaining -= applied,
+            Err(error) => {
+                failure = Some(error);
+                remaining /= 2;
+            }
+        }
         let partitions = self.telemetry_partitions();
         let start = storage
             .views
@@ -92,7 +107,7 @@ impl DurableTelemetryStore {
             .min(partitions.len());
         'partitions: for index in (start..partitions.len()).chain(0..start) {
             let partition = partitions[index];
-            let dispatch = storage.dispatch(partition)?;
+            let dispatch = storage.dispatch(partition)?.with_store(self);
             let Some(mut next) = dispatch.next_from(0)? else {
                 continue;
             };

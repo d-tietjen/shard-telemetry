@@ -7,6 +7,9 @@ SELECT result to a [named projection](named-projections.md). An application
 can read the result from an empty local directory using the same object prefix.
 A query opens the target catalog and packed columns without reading source rows.
 
+For dimension lookups and dependent targets, see
+[joins and chains](materialized-view-joins.md).
+
 For per-insert aggregation and consolidation, see [hourly totals](hourly-totals.md)
 and [mergeable aggregate states](aggregate-states.md).
 
@@ -152,9 +155,10 @@ SQL. Reading a URL relation does not deliver an inserted block.
 | TO | One existing named projection. Exact scalar types or state signatures, aliases by name. Omitted fields and required NULL fields use literal or type defaults. Nullable fields retain explicit NULL. No casts. |
 | ENGINE | Owned `MergeTree`, [SummingMergeTree](hourly-totals.md) or [AggregatingMergeTree](aggregate-states.md) with optional empty parentheses. `ORDER BY tuple()`, one key or a parenthesized identifier list. Stable ascending order within each selected output part. Other engines, partition keys and engine settings are unsupported. |
 | FROM | `logs`, `spans`, `span_events`, `span_links`, `metric_points`, `metric_exemplars`. Timestamp fields use signed Unix nanoseconds. Map fields and query-dependent relevance scores are unsupported. |
-| SELECT | Explicit unique scalar fields with optional `AS` aliases. `DISTINCT`, conjunctive typed WHERE predicates, `ORDER BY` input fields or aliases, ASC/DESC, NULLS FIRST/LAST, optional LIMIT. [Grouped SELECT](hourly-totals.md) supports UTC buckets, count and integer sum. [State expressions](aggregate-states.md) also support keyless reductions. No other expressions, joins, subqueries or chained views. |
+| SELECT | Explicit unique scalar fields with optional `AS` aliases. `DISTINCT`, conjunctive typed WHERE predicates, `ORDER BY` input fields or aliases, ASC/DESC, NULLS FIRST/LAST, optional LIMIT. [Grouped SELECT](hourly-totals.md) supports UTC buckets, count and integer sum. [State expressions](aggregate-states.md) also support keyless reductions. |
+| Joins | [Join one dimension or chain targets](materialized-view-joins.md) with named projections, active views, qualified fields, filtered derived tables and INNER or LEFT equality joins. The left input drives inserts. |
 | Lifecycle | `SHOW TABLES` lists this tenant's materialized views. `SHOW CREATE TABLE`, `SHOW CREATE VIEW`, `DROP VIEW [IF EXISTS]` and `DROP TABLE [IF EXISTS]` operate on view names. [History and changes](materialized-view-history.md) covers POPULATE, DETACH, ATTACH and supported ALTER. No REFRESH, schedules, replication, ON CLUSTER, COMMENT, DEFINER or SQL SECURITY. |
-| INSERT | Explicit `INSERT INTO logs (columns) [SETTINGS materialized_views_ignore_errors=0\|1] VALUES ...` accepts message, timestamp, observed_timestamp, severity_number, severity_text, event_name and flags. Other signals use typed ingestion. [INSERT SELECT](materialized-view-history.md) backfills a target. Other settings and SQL CREATE TABLE are unsupported. |
+| INSERT | Explicit `INSERT INTO logs (columns) [SETTINGS materialized_views_ignore_errors=0\|1] VALUES ...` accepts message, timestamp, observed_timestamp, severity_number, severity_text, event_name and flags. Other signals use typed ingestion. Named targets also accept direct VALUES inserts with all fields. [INSERT SELECT](materialized-view-history.md) backfills a target. Other settings and SQL CREATE TABLE are unsupported. |
 | Reads | [Named projection SQL](named-projections.md) requires LIMIT on non-aggregate result queries. Aggregations enforce both distinct row and byte limits. Rust and SQL share the same bounded scanner. No fallback to the telemetry source. |
 
 Writers probe the optional directory on startup so triggers are active before

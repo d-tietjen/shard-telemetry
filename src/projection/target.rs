@@ -187,6 +187,18 @@ impl Storage {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn transactions_for_test(
+        &self,
+        tenant: &str,
+        name: &str,
+    ) -> TelemetryResult<String> {
+        Ok(format!(
+            "{}transactions",
+            self.target(tenant, name, false)?.prefix
+        ))
+    }
+
     pub(super) fn exists(&self, tenant: &str, name: &str) -> Result<bool, LokiApiError> {
         let target = self.target(tenant, name, false).map_err(api_error)?;
         Ok(target
@@ -229,22 +241,25 @@ impl Storage {
         })
     }
 
-    pub(crate) fn append(
+    // Read the selected root under the writer permit. Reconciliation needs
+    // only the committed positions, never schema objects or payload pages.
+    pub(super) fn publication_root(
         &self,
         tenant: &str,
         name: &str,
-        expected_generation: u64,
-        batch: &ProjectionBatch,
-    ) -> Result<ProjectionVersion, LokiApiError> {
-        let _catalog = self.views.check_target(tenant, name)?;
-        let _slot = self.writer()?;
-        self.publish(
-            tenant,
-            name,
-            materialized::Intent::Manual(expected_generation, &batch.columns),
-            &batch.rows,
-        )
-        .map_err(api_error)
+        owned: bool,
+    ) -> TelemetryResult<(TelemetryObjectTier<TargetStore<'_>>, ProjectionVersion)> {
+        let target = self.target(tenant, name, owned)?;
+        let partition = target.partition;
+        let (tier, _) = TelemetryObjectTier::open_bounded(
+            target,
+            SHARD,
+            partition,
+            self.config,
+            self.work.max_control_object_bytes,
+        )?;
+        let previous = version(&tier, owned)?;
+        Ok((tier, previous))
     }
 
     pub(super) fn publish(
@@ -253,17 +268,8 @@ impl Storage {
         name: &str,
         intent: materialized::Intent<'_>,
         rows: &[Vec<ProjectionValue>],
-    ) -> TelemetryResult<ProjectionVersion> {
-        let target = self.target(tenant, name, intent.owned())?;
-        let partition = target.partition;
-        let (mut tier, _) = TelemetryObjectTier::open_bounded(
-            target,
-            SHARD,
-            partition,
-            self.config,
-            self.work.max_control_object_bytes,
-        )?;
-        let previous = version(&tier, intent.owned())?;
+    ) -> TelemetryResult<(ProjectionVersion, bool)> {
+        let (mut tier, previous) = self.publication_root(tenant, name, intent.owned())?;
         // An attached trigger holds the catalog guard while publishing.
         // Its layout stays valid until a detach and subsequent attachment.
         let supplied;
@@ -291,7 +297,7 @@ impl Storage {
             }
         };
         if !intent.advance(&mut tier.view_positions, previous)? {
-            return Ok(previous);
+            return Ok((previous, false));
         }
         if let materialized::Intent::View { view, .. } = &intent {
             tier.view_cleanup = view.cleanup();
@@ -307,13 +313,13 @@ impl Storage {
             ) {
                 tier.publish_view_positions()?;
             }
-            return Ok(previous);
+            return Ok((previous, false));
         };
         let (source, _files) = staged;
         // CURRENT is the commit point. Retirement can be retried by the next
         // writer. Never report a cleanup failure as a failed append.
         tier.publish_sealed_group(source, None)?;
-        version(&tier, intent.owned())
+        Ok((version(&tier, intent.owned())?, true))
     }
 
     pub(crate) fn open(
@@ -336,10 +342,28 @@ impl Storage {
         owned: bool,
         logical: Option<LogicalView>,
     ) -> Result<ProjectionSnapshot<'_>, LokiApiError> {
-        let _read = self.reader()?;
-        let target = self.target(tenant, name, owned).map_err(api_error)?;
         let summing = logical.as_ref().is_some_and(|view| view.summing);
-        let logical = logical.map(|view| view.schema);
+        let _read = self.reader()?;
+        self.pin_physical(
+            tenant,
+            name,
+            owned,
+            logical.map(|view| view.schema),
+            summing,
+        )
+    }
+
+    // The caller holds reader admission. Charge both logical and physical
+    // scans for any lease needed to keep the selected parts alive.
+    pub(super) fn pin_physical(
+        &self,
+        tenant: &str,
+        name: &str,
+        owned: bool,
+        logical: Option<ProjectionSchema>,
+        summing: bool,
+    ) -> Result<ProjectionSnapshot<'_>, LokiApiError> {
+        let target = self.target(tenant, name, owned).map_err(api_error)?;
         let pin = || -> TelemetryResult<_> {
             let (tier, retained) = TelemetryObjectTier::open_bounded(
                 target.clone(),

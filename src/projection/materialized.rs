@@ -13,6 +13,10 @@ use crate::{
 };
 
 mod catalog;
+mod chain;
+mod dependencies;
+mod input;
+pub use input::{ViewJoin, ViewJoinKind, ViewSource, ViewTable};
 mod history;
 mod lifecycle;
 mod merge;
@@ -57,13 +61,13 @@ pub enum ViewTarget {
 /// A block-local SELECT. Creation starts at the source's current stable end.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct MaterializedView {
+pub struct MaterializedView<S = AnalyticsRelation> {
     /// Tenant-local view identifier.
     pub name: String,
     /// Existing projection or view-owned storage.
     pub target: ViewTarget,
-    /// Physical telemetry relation receiving inserted blocks.
-    pub source: AnalyticsRelation,
+    /// A telemetry relation or a typed `ViewSource` with named inputs and joins.
+    pub source: S,
     /// Output fields, matched to the target by name.
     pub columns: Vec<ViewColumn>,
     /// Conjunctive predicates on the input.
@@ -79,9 +83,9 @@ pub struct MaterializedView {
 /// Historical SELECT and replacement trigger expression. Grouping, DISTINCT,
 /// ordering and LIMIT apply once across the historical selection.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ProjectionSelect {
-    /// Retained telemetry relation.
-    pub source: AnalyticsRelation,
+pub struct ProjectionSelect<S = AnalyticsRelation> {
+    /// Retained telemetry, named projection or relational input.
+    pub source: S,
     /// Source expressions and output names.
     pub columns: Vec<ViewColumn>,
     /// Predicates on the source.
@@ -94,10 +98,10 @@ pub struct ProjectionSelect {
     pub limit: Option<usize>,
 }
 
-impl From<&MaterializedView> for ProjectionSelect {
-    fn from(view: &MaterializedView) -> Self {
+impl<S: Clone> From<&MaterializedView<S>> for ProjectionSelect<S> {
+    fn from(view: &MaterializedView<S>) -> Self {
         Self {
-            source: view.source,
+            source: view.source.clone(),
             columns: view.columns.clone(),
             filters: view.filters.clone(),
             distinct: view.distinct,
@@ -107,8 +111,8 @@ impl From<&MaterializedView> for ProjectionSelect {
     }
 }
 
-impl ProjectionSelect {
-    pub(crate) fn bind(self, name: String, target: ViewTarget) -> MaterializedView {
+impl<S> ProjectionSelect<S> {
+    pub(crate) fn bind(self, name: String, target: ViewTarget) -> MaterializedView<S> {
         MaterializedView {
             name,
             target,
@@ -126,10 +130,10 @@ impl ProjectionSelect {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaterializedViewStatus {
     /// Persisted, validated SELECT and target.
-    pub definition: MaterializedView,
+    pub definition: MaterializedView<ViewSource>,
     /// First input offset at CREATE or the latest ATTACH, fixed while the trigger runs.
     pub activation_offsets: Vec<u64>,
-    /// Exclusive source position indexed by logical partition.
+    /// Exclusive source offsets by logical partition, or one selected parent generation.
     pub next_offsets: Vec<u64>,
     /// Generation and total rows at the last observed target publication.
     pub target: ProjectionVersion,
@@ -165,6 +169,8 @@ pub enum ViewStatement {
     Tables(Vec<String>),
     /// Committed source ranges for an explicit INSERT.
     Inserted(NativeTelemetryAppendAck),
+    /// Selected generation after direct VALUES insertion into a named target.
+    Appended(ProjectionVersion),
     /// Target position selected by OPTIMIZE TABLE ... FINAL.
     Optimized(ProjectionVersion),
     /// SELECT or DESCRIBE on an immutable snapshot.
@@ -176,7 +182,7 @@ pub enum ViewStatement {
 struct Definition {
     id: String,
     tenant: String,
-    view: MaterializedView,
+    view: MaterializedView<ViewSource>,
     start: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     detached: Option<DetachMode>,
@@ -197,6 +203,7 @@ pub(in crate::projection) struct Bound {
     pub(in crate::projection) defaults: ColumnDefaults,
     output: ProjectionSchema,
     source: read::ViewPlan,
+    relations: Option<read::Relations>,
     progress: Mutex<Progress>,
 }
 
@@ -247,9 +254,16 @@ impl Bound {
     }
 }
 
+#[cfg(test)]
 impl MaterializedView {
     pub(crate) fn topic(&self) -> TopicId {
-        match self.source {
+        self.source.topic()
+    }
+}
+
+impl AnalyticsRelation {
+    pub(in crate::projection) fn topic(self) -> TopicId {
+        match self {
             AnalyticsRelation::Logs => crate::LOGS_TOPIC_ID,
             AnalyticsRelation::Spans
             | AnalyticsRelation::SpanEvents
@@ -315,7 +329,7 @@ impl Registry {
         self.read()?
             .views
             .iter()
-            .filter(|view| view.definition.view.topic() == partition.topic_id)
+            .filter(|view| view.definition.view.source.topic() == Some(partition.topic_id))
             .try_fold(None, |minimum: Option<u64>, view| {
                 let next = *view
                     .progress()?

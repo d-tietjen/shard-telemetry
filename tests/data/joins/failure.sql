@@ -1,0 +1,10 @@
+CREATE TABLE logs (message String) ENGINE = Memory;
+CREATE TABLE parent_rows (message String) ENGINE = Memory;
+CREATE TABLE guarded (message String, CONSTRAINT refuse_child CHECK message != 'blocked') ENGINE = Memory;
+CREATE MATERIALIZED VIEW parent_mv TO parent_rows AS SELECT message FROM logs;
+CREATE MATERIALIZED VIEW child_mv TO guarded AS SELECT message FROM parent_rows;
+INSERT INTO logs (message) VALUES ('ok');
+INSERT INTO logs (message) SETTINGS materialized_views_ignore_errors=0 VALUES ('blocked');
+SELECT message FROM guarded ORDER BY message LIMIT 10;
+SELECT message FROM parent_rows ORDER BY message LIMIT 10;
+SELECT message FROM logs ORDER BY message LIMIT 10;

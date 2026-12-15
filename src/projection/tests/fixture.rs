@@ -26,6 +26,8 @@ pub(super) struct Backend {
     pub(super) fail_page: AtomicBool,
     pub(super) fail_pending_head: AtomicBool,
     pub(super) fail_payload_delete: AtomicBool,
+    pub(super) fail_nth_page: AtomicUsize,
+    pub(super) fail_nth_current: AtomicUsize,
     pub(super) fail_directory: AtomicBool,
     pub(super) lose_ack: AtomicBool,
     pub(super) fail_readback: AtomicBool,
@@ -84,6 +86,8 @@ impl Fixture {
                 fail_page: false.into(),
                 fail_pending_head: false.into(),
                 fail_payload_delete: false.into(),
+                fail_nth_page: 0.into(),
+                fail_nth_current: 0.into(),
                 fail_directory: false.into(),
                 lose_ack: false.into(),
                 fail_readback: false.into(),
@@ -153,7 +157,13 @@ fn unavailable() -> TelemetryError {
 
 impl TelemetryObjectStore for Backend {
     fn put_bytes_if_absent(&self, key: &str, bytes: &[u8]) -> TelemetryResult<ObjectMetadata> {
-        if key.contains("/pages/") && self.fail_page.swap(false, Ordering::Relaxed) {
+        if key.contains("/pages/")
+            && (self.fail_page.swap(false, Ordering::Relaxed)
+                || self
+                    .fail_nth_page
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    == Ok(1))
+        {
             return Err(unavailable());
         }
         self.local.put_bytes_if_absent(key, bytes)
@@ -192,9 +202,8 @@ impl TelemetryObjectStore for Backend {
             }
         }
         if key.contains("/payload-columns-") {
-            if let Some((signal, release)) =
-                self.pause_payload.lock().expect("pause merge scan").take()
-            {
+            let pause = self.pause_payload.lock().expect("pause merge scan").take();
+            if let Some((signal, release)) = pause {
                 signal.send(()).expect("notify writer");
                 release
                     .recv_timeout(Duration::from_secs(10))
@@ -269,6 +278,14 @@ impl TelemetryObjectStore for Backend {
             if self.directory.win_race.swap(false, Ordering::Relaxed) {
                 self.finish_directory().expect("original wins before fence");
             }
+        }
+        if key.ends_with("/CURRENT")
+            && self
+                .fail_nth_current
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                == Ok(1)
+        {
+            return Err(unavailable());
         }
         if key.ends_with("/CURRENT") {
             // A different writer must be able to fence the suspended request.

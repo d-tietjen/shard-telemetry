@@ -36,6 +36,15 @@ pub(super) fn publish(
     values: &[&str],
     severity: i32,
 ) -> Result<(), LokiApiError> {
+    let (ack, bytes) = log_block(first, values, severity);
+    storage.dispatch(ack.topic_partition)?.encoded(ack, &bytes)
+}
+
+pub(super) fn log_block(
+    first: u64,
+    values: &[&str],
+    severity: i32,
+) -> (NativePartitionAck, Vec<u8>) {
     let partition = TopicPartition::new(crate::LOGS_TOPIC_ID, LogicalPartitionId::new(0));
     let ack = NativePartitionAck {
         topic_partition: partition,
@@ -55,7 +64,7 @@ pub(super) fn publish(
         .expect("prepare")
         .encode()
         .expect("encode");
-    storage.dispatch(partition)?.encoded(ack, &bytes)
+    (ack, bytes)
 }
 
 #[test]

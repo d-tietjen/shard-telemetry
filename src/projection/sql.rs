@@ -173,13 +173,68 @@ impl<'a> Statement<'a> {
 struct Parser<'a>(&'a str);
 
 impl Parser<'_> {
+    fn field(&mut self) -> TelemetryResult<String> {
+        let left = self.name()?;
+        if self.symbol(".") {
+            return Ok(format!("{left}.{}", self.name()?));
+        }
+        Ok(left)
+    }
+
+    fn predicates(&mut self, schema: &ProjectionSchema) -> TelemetryResult<Vec<ProjectionFilter>> {
+        let mut filters = Vec::new();
+        if self.keyword("WHERE") {
+            loop {
+                if filters.len() >= MAX_COLUMNS {
+                    return Err(invalid("too many projection predicates"));
+                }
+                let column = self.field()?;
+                let kind = schema.columns[schema.index(&column)?].kind;
+                let (op, value) = if self.keyword("IS") {
+                    let negated = self.keyword("NOT");
+                    self.expect("NULL")?;
+                    (
+                        if negated {
+                            ProjectionOp::IsNotNull
+                        } else {
+                            ProjectionOp::IsNull
+                        },
+                        ProjectionValue::Null,
+                    )
+                } else {
+                    let op = [
+                        ("!=", ProjectionOp::Ne),
+                        ("<>", ProjectionOp::Ne),
+                        ("<=", ProjectionOp::Le),
+                        (">=", ProjectionOp::Ge),
+                        ("=", ProjectionOp::Eq),
+                        ("<", ProjectionOp::Lt),
+                        (">", ProjectionOp::Gt),
+                    ]
+                    .into_iter()
+                    .find(|(symbol, _)| self.symbol(symbol))
+                    .ok_or_else(|| invalid("unsupported projection predicate"))?
+                    .1;
+                    (op, self.literal(kind)?)
+                };
+                filters.push(ProjectionFilter { column, op, value });
+                if !self.keyword("AND") {
+                    break;
+                }
+            }
+        }
+        Ok(filters)
+    }
+
     fn select_column(&mut self) -> TelemetryResult<ViewColumn> {
-        let source = self.name()?;
+        let source = self.field()?;
         if !self.symbol("(") {
             let name = if self.keyword("AS") {
                 self.name()?
             } else {
-                source.clone()
+                source
+                    .rsplit_once('.')
+                    .map_or_else(|| source.clone(), |(_, field)| field.to_owned())
             };
             return Ok(ViewColumn { source, name });
         }
@@ -190,7 +245,7 @@ impl Parser<'_> {
         {
             None
         } else {
-            Some(self.name()?)
+            Some(self.field()?)
         };
         self.require_symbol(")")?;
         self.expect("AS")?;
@@ -227,7 +282,7 @@ impl Parser<'_> {
         self.expect("GROUP")?;
         self.expect("BY")?;
         loop {
-            let name = self.name()?;
+            let name = self.field()?;
             let i = keys
                 .iter()
                 .position(|key| key.name == name || key.source == name)
@@ -263,47 +318,7 @@ impl Parser<'_> {
         schema: &ProjectionSchema,
         columns: &[ViewColumn],
     ) -> TelemetryResult<(Vec<ProjectionFilter>, Vec<ProjectionOrder>, Option<usize>)> {
-        let mut filters = Vec::new();
-        if self.keyword("WHERE") {
-            loop {
-                if filters.len() >= MAX_COLUMNS {
-                    return Err(invalid("too many projection predicates"));
-                }
-                let column = self.name()?;
-                let kind = schema.columns[schema.index(&column)?].kind;
-                let (op, value) = if self.keyword("IS") {
-                    let negated = self.keyword("NOT");
-                    self.expect("NULL")?;
-                    (
-                        if negated {
-                            ProjectionOp::IsNotNull
-                        } else {
-                            ProjectionOp::IsNull
-                        },
-                        ProjectionValue::Null,
-                    )
-                } else {
-                    let op = [
-                        ("!=", ProjectionOp::Ne),
-                        ("<>", ProjectionOp::Ne),
-                        ("<=", ProjectionOp::Le),
-                        (">=", ProjectionOp::Ge),
-                        ("=", ProjectionOp::Eq),
-                        ("<", ProjectionOp::Lt),
-                        (">", ProjectionOp::Gt),
-                    ]
-                    .into_iter()
-                    .find(|(symbol, _)| self.symbol(symbol))
-                    .ok_or_else(|| invalid("unsupported projection predicate"))?
-                    .1;
-                    (op, self.literal(kind)?)
-                };
-                filters.push(ProjectionFilter { column, op, value });
-                if !self.keyword("AND") {
-                    break;
-                }
-            }
-        }
+        let filters = self.predicates(schema)?;
         if columns.iter().any(ViewColumn::computed) && columns.iter().any(ViewColumn::is_key) {
             self.group_by(columns)?;
         }
@@ -314,7 +329,7 @@ impl Parser<'_> {
                 if order_by.len() >= MAX_COLUMNS {
                     return Err(invalid("too many projection order terms"));
                 }
-                let column = self.name()?;
+                let column = self.field()?;
                 let descending = self.keyword("DESC");
                 if !descending {
                     self.keyword("ASC");

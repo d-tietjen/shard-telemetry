@@ -69,7 +69,8 @@ impl DurableTelemetryStore {
             .projections
             .as_ref()
             .map(|storage| storage.dispatch(topic_partition))
-            .transpose()?;
+            .transpose()?
+            .map(|dispatch| dispatch.with_store(self));
         let block = dispatch
             .as_ref()
             .filter(|guard| guard.active())

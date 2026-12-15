@@ -1133,6 +1133,10 @@ struct CatalogSelection {
     // Predecessor of the first visible group after an owned view rewrite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     view_base_generation: Option<u64>,
+    // Last rewrite itself, including a zero-row replacement. Its generation
+    // is a cursor boundary, never an insert block for dependent views.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    view_rewrite_generation: Option<u64>,
     // Select a revised immutable schema and its rewritten result together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     projection_schema_revision: Option<[u8; 32]>,
@@ -1153,6 +1157,17 @@ impl CatalogSelection {
         if self.projection_schema_revision.is_some() && self.view_base_generation.is_none() {
             return Err(TelemetryError::CorruptTier(
                 "missing schema revision boundary".into(),
+            ));
+        }
+        if let Some(rewrite) = self.view_rewrite_generation
+            && (rewrite > root.generation
+                || rewrite == 0
+                || self
+                    .view_base_generation
+                    .is_none_or(|base| rewrite != base && base.checked_add(1) != Some(rewrite)))
+        {
+            return Err(TelemetryError::CorruptTier(
+                "invalid view rewrite generation".into(),
             ));
         }
         if let Some(base) = self.view_base_generation
@@ -1479,6 +1494,7 @@ pub struct TelemetryObjectTier<S> {
     pub(crate) view_positions: Option<Arc<BTreeMap<String, Vec<u64>>>>,
     pub(crate) view_base_generation: Option<u64>,
     pub(crate) view_cleanup: Option<ViewCleanup>,
+    pub(crate) view_rewrite_generation: Option<u64>,
     pub(crate) projection_schema_revision: Option<[u8; 32]>,
     retired_leases: HashMap<String, Weak<CatalogRoot>>,
     deferred_selection: Option<Box<CatalogSelection>>,
