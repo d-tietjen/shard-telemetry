@@ -112,10 +112,9 @@ body unread.
   record count. It streams records of at most 512 bytes and groups sizes
   by the same power-of-two upper bounds as physical accounting.
 
-Keep the build features fixed. Even with capture files disabled, builds
-with `s3-client-observations` still scope SDK operations and builds with
-`native-client-observations` still count frame bytes. The default product
-build omits both features.
+Keep the build features fixed. With recording disabled, observation-enabled
+builds check whether a recorder is present and skip native byte accounting
+and S3 request scopes. The default product build omits both features.
 
 Capture time, memory and disk are part of the experiment. A failed recorder
 omits the trailer and leaves the storage result unchanged. This boundary

@@ -351,6 +351,13 @@ impl S3ObjectStore {
                     // The synchronous caller may time out before the transport
                     // runs. Retain admission until the queued work settles.
                     let _read = read;
+                    #[cfg(feature = "s3-client-observations")]
+                    let operation = |store| {
+                        observation::dispatch(
+                            capture.is_some(),
+                            async move { operation(store).await },
+                        )
+                    };
                     let result = match deadline {
                         Some(deadline) if deadline <= Instant::now() => Err(read_deadline_error()),
                         Some(deadline) => {
@@ -735,9 +742,12 @@ async fn upload_parts(
             let Some(chunk) = receiver.recv().await else {
                 break;
             };
-            let part = upload.put_part(PutPayload::from(chunk.bytes));
+            let part = provider!(
+                MultipartPart,
+                upload.put_part(PutPayload::from(chunk.bytes))
+            );
             parts.spawn(async move {
-                let result = provider!(MultipartPart, part).await;
+                let result = part.await;
                 if result.is_ok()
                     && let Some(released) = chunk.released
                 {

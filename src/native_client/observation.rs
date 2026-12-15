@@ -98,6 +98,9 @@ impl<T: AsyncRead + Unpin> AsyncRead for Attempt<'_, T> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.observer.is_none() {
+            return Pin::new(&mut *self.stream).poll_read(cx, buf);
+        }
         let before = buf.remaining();
         let result = Pin::new(&mut *self.stream).poll_read(cx, buf);
         self.event.received_bytes += (before - buf.remaining()) as u64;
@@ -112,7 +115,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Attempt<'_, T> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let result = Pin::new(&mut *self.stream).poll_write(cx, buf);
-        if let Poll::Ready(Ok(n)) = result {
+        if self.observer.is_some()
+            && let Poll::Ready(Ok(n)) = result
+        {
             self.event.sent_bytes += n as u64;
         }
         result
@@ -142,6 +147,27 @@ mod tests {
         fn observe(&self, event: NativeExchange) {
             self.0.lock().expect("test capture").push(event);
         }
+    }
+
+    #[tokio::test]
+    async fn inactive_client_forwards_io_without_counting_bytes() {
+        let client = ShardTelemetryClient::new(NativeClientConfig::new(
+            "127.0.0.1:1".parse().expect("loopback"),
+        ))
+        .expect("client");
+        let (mut stream, mut peer) = duplex(4);
+        let mut attempt = client.observe(&mut stream, NativeExchangeKind::Request);
+        attempt.write_all(b"send").await.expect("send");
+        let mut message = [0; 4];
+        peer.read_exact(&mut message).await.expect("peer read");
+        assert_eq!(&message, b"send");
+        peer.write_all(b"recv").await.expect("peer write");
+        attempt.read_exact(&mut message).await.expect("receive");
+        assert_eq!(&message, b"recv");
+        assert_eq!(
+            (attempt.event.sent_bytes, attempt.event.received_bytes),
+            (0, 0)
+        );
     }
 
     #[tokio::test]

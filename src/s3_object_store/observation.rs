@@ -8,6 +8,7 @@ use std::io::{BufWriter, Write};
 use std::sync::{Mutex, Weak};
 use std::task::{Context, Poll};
 
+use futures_util::future::Either;
 use http_body::{Body, Frame, SizeHint};
 use object_store::ClientOptions;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
@@ -171,29 +172,41 @@ impl Drop for Request {
 }
 
 tokio::task_local! {
+    static RECORDING: ();
     static REQUEST: RefCell<Request>;
 }
 
-pub(super) async fn track<T, E>(
+/// Enter the marker only for stores configured with a recorder.
+pub(super) async fn dispatch<F: Future>(enabled: bool, operation: F) -> F::Output {
+    if enabled {
+        RECORDING.scope((), operation).await
+    } else {
+        operation.await
+    }
+}
+
+pub(super) fn track<T, E>(
     operation: Operation,
     future: impl Future<Output = Result<T, E>>,
-) -> Result<T, E> {
+) -> impl Future<Output = Result<T, E>> {
+    // Decide at creation, before a multipart task moves to a different worker.
+    if RECORDING.try_with(|_| ()).is_err() {
+        return Either::Left(future);
+    }
     let request = RefCell::new(Request {
         operation,
         pending: None,
     });
-    REQUEST
-        .scope(request, async move {
-            let result = future.await;
-            // Complete only after the SDK has decided whether a response (even
-            // HTTP 200 on multipart completion) was successful or retryable.
-            REQUEST.with(|r| {
-                r.borrow_mut()
-                    .finish(if result.is_ok() { "ok" } else { "error" })
-            });
-            result
-        })
-        .await
+    Either::Right(REQUEST.scope(request, async move {
+        let result = future.await;
+        // Complete only after the SDK has decided whether a response (even
+        // HTTP 200 on multipart completion) was successful or retryable.
+        REQUEST.with(|r| {
+            r.borrow_mut()
+                .finish(if result.is_ok() { "ok" } else { "error" })
+        });
+        result
+    }))
 }
 
 #[derive(Debug)]
@@ -298,6 +311,16 @@ impl Body for Counted {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inactive_store_skips_the_request_scope() {
+        let active = track(Operation::Get, async {
+            Ok::<_, ()>(REQUEST.try_with(|_| ()).is_ok())
+        })
+        .await
+        .expect("operation");
+        assert!(!active);
+    }
 
     #[test]
     fn bounded_recorder_refuses_reuse_and_does_not_grow_with_retries() {
