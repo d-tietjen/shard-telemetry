@@ -81,6 +81,83 @@ fn physical_lanes_require_lossless_spelling_and_exact_lengths() {
 }
 
 #[test]
+fn sole_viable_column_needs_no_trial_compressor_or_second_buffer() {
+    let mut plan = Columns::default();
+    plan.reset(1 << 16);
+    let mut raw = Vec::new();
+    for i in 0..320 {
+        let s = format!("resource/path/{i:05}");
+        plan.cell(Kind::Field, 1, &[], s.as_bytes()).expect("cell");
+        append_bytes(&mut raw, s.as_bytes()).expect("field");
+    }
+    assert_eq!(plan.columns[0].modes, 0);
+    let mut encoded = Vec::new();
+    plan.encode(&mut encoded).expect("encode");
+    assert_eq!(plan.compressed.capacity(), 0);
+    let mut result = vec![0; raw.len()];
+    restore(&encoded, &mut 0, None, None, &mut result).expect("direct");
+    assert_eq!(result, raw);
+}
+
+#[test]
+fn pruned_columns_match_exhaustive_compressed_cost_including_ties() {
+    for pair in [
+        ["0", "18446744073709551615"],
+        ["-9223372036854775808", "9223372036854775807"],
+        ["00000000", "12345678"],
+        ["12345678", "87654321"],
+        ["000000000000000000000000000000000000", "abcdef01"],
+        ["12345678-9abc-def0-1234-56789abcdef0"; 2],
+        ["+1", "-0"],
+        ["resource", ""],
+        ["0007", "7"],
+        ["0123ABCD", "abcdef01"],
+        ["18446744073709551616", "-1"],
+    ] {
+        let mut plan = Columns::default();
+        plan.reset(1 << 16);
+        for cell in pair.iter().cycle().take(128) {
+            plan.cell(Kind::Field, 1, &[], cell.as_bytes())
+                .expect("cell");
+        }
+        let c = &plan.columns[0];
+        let mut choices = Vec::new();
+        for mode in [DIRECT, DICTIONARY, UNSIGNED, SIGNED, HEX, UUID] {
+            let mut candidate = vec![mode];
+            let values = Values {
+                arena: &plan.arena,
+                pos: c.first,
+                n: c.count,
+            };
+            if write_values(c.kind, mode, values, &mut candidate, c.bytes).expect("encode") {
+                if mode >= UNSIGNED {
+                    assert_ne!(c.modes & (1 << mode), 0, "{mode} {pair:?}");
+                }
+                let cost = encoded_cost(&candidate, &mut Vec::new()).expect("score");
+                choices.push((cost, candidate));
+            }
+        }
+        let (_, expected) = choices.iter().min_by_key(|x| x.0).expect("direct");
+        let mut encoded = Vec::new();
+        plan.encode(&mut encoded).expect("page");
+        let mut at = 0;
+        assert_eq!(read_bytes(&encoded, &mut at).expect("layout"), plan.layout);
+        assert_eq!(read_usize(&encoded, &mut at).expect("count"), 1);
+        assert_eq!(
+            read_byte(&encoded, &mut at).expect("kind"),
+            Kind::Field as u8
+        );
+        assert!(read_bytes(&encoded, &mut at).expect("prefix").is_empty());
+        assert_eq!(
+            read_bytes(&encoded, &mut at).expect("mode"),
+            expected,
+            "{pair:?}"
+        );
+        assert_eq!(at, encoded.len());
+    }
+}
+
+#[test]
 fn native_columns_reconstruct_messagepack_before_typed_decode() {
     let min = rmp_serde::to_vec(&i64::MIN).expect("integer");
     let max = rmp_serde::to_vec(&i64::MAX).expect("integer");

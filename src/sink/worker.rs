@@ -66,6 +66,14 @@ pub(super) fn sink_command_channel(
 }
 
 impl SinkCommandSender {
+    #[cfg(test)]
+    pub(super) fn queued_writes(&self) -> usize {
+        let CommandSender::Reserved(sender) = &self.0 else {
+            panic!("a reserved command queue is required");
+        };
+        sender.0.state.lock().expect("queue").writes.len()
+    }
+
     pub(super) fn reserves_writes(&self) -> bool {
         matches!(&self.0, CommandSender::Reserved(_))
     }
@@ -83,10 +91,14 @@ impl SinkCommandSender {
 impl SinkCommandReceiver {
     #[cfg(test)]
     fn recv(&self) -> Option<OwnerCommand> {
-        self.recv_until(None).ok()
+        self.recv_until(None, None).ok()
     }
 
-    fn recv_until(&self, deadline: Option<Instant>) -> Result<OwnerCommand, RecvTimeoutError> {
+    fn recv_until(
+        &self,
+        deadline: Option<Instant>,
+        active: Option<&ActivePublications>,
+    ) -> Result<OwnerCommand, RecvTimeoutError> {
         let timeout = deadline.map(|at| at.saturating_duration_since(Instant::now()));
         match &self.0 {
             CommandReceiver::Fifo(receiver) => match timeout {
@@ -94,7 +106,7 @@ impl SinkCommandReceiver {
                 None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
             }
             .map(OwnerCommand::unbudgeted),
-            CommandReceiver::Reserved(receiver) => receiver.0.recv(timeout),
+            CommandReceiver::Reserved(receiver) => receiver.0.recv(timeout, active),
         }
     }
 }
@@ -216,6 +228,25 @@ struct ReservedState {
     closed: bool,
 }
 
+impl ReservedState {
+    // Leave a blocked apply in its original slot. Only independent applies
+    // may pass it. Flush, retention and offset snapshots fence both sides.
+    fn ready_write(&self, active: Option<&ActivePublications>) -> Option<usize> {
+        let Some(active) = active.filter(|active| !active.is_empty()) else {
+            return (!self.writes.is_empty()).then_some(0);
+        };
+        for (index, command) in self.writes.iter().enumerate() {
+            let SinkCommand::Apply(apply) = command else {
+                return (index == 0).then_some(0);
+            };
+            if !active.contains_key(&apply.next.topic_partition) {
+                return Some(index);
+            }
+        }
+        None
+    }
+}
+
 struct ReservedCommands {
     state: Mutex<ReservedState>,
     ready: Condvar,
@@ -263,21 +294,31 @@ impl ReservedCommands {
         Ok(())
     }
 
-    fn recv(&self, timeout: Option<std::time::Duration>) -> Result<OwnerCommand, RecvTimeoutError> {
+    fn recv(
+        &self,
+        timeout: Option<std::time::Duration>,
+        active: Option<&ActivePublications>,
+    ) -> Result<OwnerCommand, RecvTimeoutError> {
         let closed = RecvTimeoutError::Disconnected;
         let state = self.state.lock().map_err(|_| closed)?;
-        let idle = |state: &mut ReservedState| {
-            !state.closed
-                && state.writes.is_empty()
+        // Only the owner changes active, and finished uploads wake this same
+        // condition variable. A closed sender still owes every queued reply.
+        let mut selected = None;
+        let mut idle = |state: &mut ReservedState| {
+            if !state.completed.is_empty() {
+                return false;
+            }
+            selected = state.ready_write(active);
+            selected.is_none()
                 && state.read.is_none()
-                && state.completed.is_empty()
+                && (!state.closed || !state.writes.is_empty())
         };
         let mut state = if let Some(wait) = timeout {
-            let (mut state, _) = self
+            let (mut state, status) = self
                 .ready
-                .wait_timeout_while(state, wait, idle)
+                .wait_timeout_while(state, wait, &mut idle)
                 .map_err(|_| closed)?;
-            if idle(&mut state) {
+            if status.timed_out() && idle(&mut state) {
                 return Err(RecvTimeoutError::Timeout);
             }
             state
@@ -292,7 +333,11 @@ impl ReservedCommands {
         if state.read.as_ref().is_some_and(OwnerCommand::read_expired) {
             return state.read.take().ok_or(closed);
         }
-        if let Some(command) = state.writes.pop_front() {
+        if let Some(index) = selected {
+            let command = state
+                .writes
+                .remove(index)
+                .expect("selected under the queue lock");
             self.write_slot_available.notify_one();
             return Ok(OwnerCommand::unbudgeted(command));
         }
@@ -341,12 +386,14 @@ type WaitingApply = (
     SyncSender<EngineResult<DurableSinkApply>>,
 );
 
-struct Background {
+type ActivePublications = HashMap<TopicPartition, Option<WaitingApply>>;
+
+pub(super) struct Background {
     publisher: Arc<Publisher>,
     queue: CompletionQueue,
     // A deadline seal has no waiting apply. Both kinds of jobs fence writes
     // to their own partition, while the rest of the owner stays available.
-    active: HashMap<TopicPartition, Option<WaitingApply>>,
+    active: ActivePublications,
 }
 
 fn publication_error(error: TelemetryError) -> EngineError {
@@ -359,6 +406,18 @@ fn publication_error(error: TelemetryError) -> EngineError {
 }
 
 impl Background {
+    // A synchronous recovery flush can require every publication permit.
+    // Install completions before waiting on those permits, even on a full queue.
+    pub(super) fn before_flush(
+        &mut self,
+        stripe: &mut TelemetryStripeState,
+        checkpoints: &Mutex<HashMap<TopicPartition, DurableSinkCheckpoint>>,
+        journal: Option<&SinkJournal>,
+    ) -> &Publisher {
+        self.retire(stripe, checkpoints, journal, true);
+        &self.publisher
+    }
+
     fn retire(
         &mut self,
         stripe: &mut TelemetryStripeState,
@@ -470,7 +529,10 @@ pub(super) fn run_sink_worker(
             // Give queued work and disconnects a turn between timed seals.
             deadline = stripe.logs.next_log_seal();
         }
-        let pending = match receiver.recv_until(deadline.map(|(at, _)| at)) {
+        let pending = match receiver.recv_until(
+            deadline.map(|(at, _)| at),
+            background.as_ref().map(|owner| &owner.active),
+        ) {
             Ok(command) => command,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
@@ -502,24 +564,13 @@ pub(super) fn run_sink_worker(
                 let next = command.next;
                 let partition = next.topic_partition;
                 let result = (|| {
-                    if background
-                        .as_ref()
-                        .is_some_and(|owner| owner.active.contains_key(&partition))
-                    {
-                        return Err(EngineError::DurableSinkUnavailable(
-                            "partition is publishing".into(),
-                        ));
-                    }
                     if let Some(result) = index_apply(
                         &mut stripe,
                         &checkpoints,
                         journal.as_deref(),
                         &validated_signal_cache,
                         &mut command,
-                        background.as_ref().map(|owner| owner.publisher.as_ref()),
-                        background
-                            .as_ref()
-                            .is_none_or(|owner| owner.active.is_empty()),
+                        background.as_mut(),
                     )? {
                         return Ok(Some(result));
                     }
@@ -799,6 +850,47 @@ mod tests {
 
     fn next_command(receiver: &SinkCommandReceiver) -> Option<SinkCommand> {
         receiver.recv().map(|pending| pending.command)
+    }
+
+    #[test]
+    fn blocked_apply_keeps_its_slot_and_fences_flush_through_disconnect() {
+        let partition = |id| {
+            TopicPartition::new(
+                crate::LOGS_TOPIC_ID,
+                shard_stream_core::LogicalPartitionId::new(id),
+            )
+        };
+        let apply = |id| {
+            let (response, _) = sync_channel(1);
+            let checkpoint = DurableSinkCheckpoint::initial(partition(id));
+            SinkCommand::Apply(SinkApplyCommand {
+                expected: checkpoint,
+                next: checkpoint,
+                appends: vec![],
+                response,
+            })
+        };
+        let (sender, receiver) = sink_command_channel(3, true);
+        sender.send(apply(0)).expect("held");
+        sender.send(flush()).expect("flush barrier");
+        sender.send(apply(1)).expect("after flush");
+        let active = ActivePublications::from([(partition(0), None)]);
+        let wait = || receiver.recv_until(Some(Instant::now()), Some(&active));
+        assert!(matches!(wait(), Err(RecvTimeoutError::Timeout)));
+        assert_eq!(sender.queued_writes(), 3);
+        drop(sender);
+        assert!(matches!(wait(), Err(RecvTimeoutError::Timeout)));
+        assert!(
+            matches!(next_command(&receiver), Some(SinkCommand::Apply(c)) if c.next.topic_partition == partition(0))
+        );
+        assert!(matches!(
+            next_command(&receiver),
+            Some(SinkCommand::Flush { .. })
+        ));
+        assert!(
+            matches!(next_command(&receiver), Some(SinkCommand::Apply(c)) if c.next.topic_partition == partition(1))
+        );
+        assert!(receiver.recv().is_none());
     }
 
     #[test]

@@ -213,6 +213,12 @@ lengths. Options include direct values, dictionary codes, integers and
 binary encodings for bytes, lowercase hex and UUID strings. Noncanonical
 spellings such as `0042` must round-trip unchanged.
 
+While appending each cell the worker narrows the possible text encodings
+using the length, leading byte and UUID separator. A surviving encoder still
+validates every byte. The first representation that fits stays in the page.
+Only a second valid representation triggers trial compression. A column
+with one viable encoding goes straight to the final page compressor.
+
 The worker reuses bounded buffers during a publication. Additional savings
 over template-only encoding must cover the extra context table. The writer
 also includes the compressed query index and variable manifest fields in

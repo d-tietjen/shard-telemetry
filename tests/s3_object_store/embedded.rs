@@ -12,10 +12,11 @@ use opentelemetry_proto::tonic::{
 use prost::Message;
 use shard_stream_core::{LogicalOffset, LogicalPartitionId, ShardId, TopicPartition};
 use shard_telemetry::{
-    DurableMetricPoint, EmbeddedEvictionPolicy, EmbeddedMemoryProfile, EmbeddedTelemetryConfig,
-    EmbeddedTelemetryRuntime, MetricIdentity, MetricKind, MetricQuery, MetricValue, NativeQuery,
-    NativeQueryDirection, NumberValue, OtlpLogEvent, OtlpTelemetryDecoder, ResourceContext,
-    S3ObjectStoreConfig, ScopeContext, TelemetryRecordRef, TelemetrySignal, TraceId, TraceQuery,
+    DurableMetricPoint, DurableTelemetryStore, EmbeddedEvictionPolicy, EmbeddedMemoryProfile,
+    EmbeddedTelemetryConfig, EmbeddedTelemetryRuntime, LokiStore, MetricIdentity, MetricKind,
+    MetricQuery, MetricValue, NativeQuery, NativeQueryDirection, NumberValue, OtlpLogEvent,
+    OtlpTelemetryDecoder, ResourceContext, S3ObjectStoreConfig, ScopeContext, TelemetryRecordRef,
+    TelemetrySignal, TraceId, TraceQuery,
 };
 
 struct Fixture {
@@ -69,6 +70,115 @@ impl Drop for Fixture {
             result.expect("clean up the disposable embedded prefix");
         }
     }
+}
+
+#[test]
+#[ignore = "requires a disposable S3/MinIO prefix with listing for cleanup"]
+fn independent_readers_leave_expired_catalog_cleanup_to_the_writer() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos() as u64;
+    let fixture = Fixture {
+        directory: std::env::temp_dir().join(format!("catalog-s3-{}-{now}", std::process::id())),
+        s3: super::contract_config(),
+    };
+    let open = |name: &str, profile| {
+        let mut config = EmbeddedTelemetryConfig::bounded(
+            fixture.directory.join(name),
+            Duration::from_secs(3600),
+            EmbeddedEvictionPolicy::OffloadToS3(fixture.s3.clone()),
+        )
+        .with_memory_profile(profile, 256 << 20);
+        // Leave a short cross-process grace so the selected root owns retired keys.
+        config.object_tier.retirement_grace = Duration::from_millis(500);
+        let budget = config.memory_plan().expect("plan").expect("bounded");
+        DurableTelemetryStore::open_with_catalog_recovery_limit(
+            config.store,
+            config.object_tier,
+            config.local_limits,
+            Some(shard_telemetry::S3ObjectStorePublicationLimits {
+                max_upload_bytes: budget.publication as usize,
+                max_concurrent_uploads: 1,
+            }),
+            budget.catalog as usize,
+        )
+        .expect("open archive")
+    };
+    let timeout = Duration::from_secs(30);
+    {
+        let writer = open("source", EmbeddedMemoryProfile::Writer);
+        for i in 0..3 {
+            writer
+                .append_log_events(
+                    "demo",
+                    vec![OtlpLogEvent {
+                        timestamp_unix_nanos: now + i,
+                        message: Arc::from(format!("line {i}")),
+                        ..Default::default()
+                    }],
+                    true,
+                )
+                .expect("append");
+            writer.flush(timeout).expect("publish");
+        }
+    }
+    std::thread::sleep(Duration::from_millis(510));
+    for (name, profile) in [
+        ("a", EmbeddedMemoryProfile::Reader),
+        ("b", EmbeddedMemoryProfile::Writer),
+    ] {
+        let reader = open(name, profile);
+        assert!(reader.is_read_only());
+        let startup = reader
+            .operational_metrics()
+            .object_store
+            .expect("startup stats");
+        // Three signals, one shard and one partition. Only CURRENT and PENDING.
+        assert_eq!(startup.head_requests, 6);
+        let rows = reader
+            .query_native(&NativeQuery {
+                tenant: "demo".into(),
+                labels: Default::default(),
+                terms: vec![],
+                start_timestamp_unix_nanos: None,
+                end_timestamp_unix_nanos: None,
+                limit: 4,
+                direction: NativeQueryDirection::OldestFirst,
+            })
+            .expect("logs");
+        assert_eq!(
+            rows.iter().map(|row| row.line.as_str()).collect::<Vec<_>>(),
+            ["line 0", "line 1", "line 2"]
+        );
+        reader.flush(timeout).expect("reader flush");
+        let ops = reader
+            .operational_metrics()
+            .object_store
+            .expect("reader stats");
+        assert_eq!(
+            (ops.delete_requests, ops.put_requests, ops.compare_and_swaps),
+            (0, 0, 0)
+        );
+    }
+    let writer = open("source", EmbeddedMemoryProfile::Reader);
+    assert!(!writer.is_read_only());
+    writer.flush(timeout).expect("owner cleanup");
+    let removed = writer
+        .operational_metrics()
+        .object_store
+        .expect("writer stats")
+        .delete_requests;
+    assert!(removed > 0);
+    writer.flush(timeout).expect("repeat drain");
+    assert_eq!(
+        writer
+            .operational_metrics()
+            .object_store
+            .expect("writer stats")
+            .delete_requests,
+        removed
+    );
 }
 
 #[test]

@@ -19,6 +19,29 @@ const SIGNED: u8 = 3;
 const HEX: u8 = 4;
 const UUID: u8 = 5;
 const NATIVE: u8 = 6;
+const TEXT_MODES: u8 = (1 << UNSIGNED) | (1 << SIGNED) | (1 << HEX) | (1 << UUID);
+
+// Intersect cheap necessary conditions while the cell is already in hand.
+// Only the actual encoder validates every digit and the numeric range.
+fn text_modes(value: &[u8]) -> u8 {
+    let mut modes = match value {
+        [b'0'] => (1 << UNSIGNED) | (1 << SIGNED),
+        [b'1'..=b'9', ..] if value.len() <= 20 => (1 << UNSIGNED) | (1 << SIGNED),
+        [b'-', b'1'..=b'9', ..] if value.len() <= 20 => 1 << SIGNED,
+        _ => 0,
+    };
+    if matches!(value.first(), Some(b'0'..=b'9' | b'a'..=b'f'))
+        && (8..=128).contains(&value.len())
+        && value.len().is_multiple_of(2)
+    {
+        if value.len() == 36 && value[8] == b'-' {
+            modes |= 1 << UUID;
+        } else {
+            modes |= 1 << HEX;
+        }
+    }
+    modes
+}
 
 // A column may contain whole MessagePack items, string contents, or
 // structural strings. Its physical codec never determines its logical type.
@@ -36,6 +59,7 @@ pub(super) enum Kind {
 struct Column {
     key: u64,
     kind: Kind,
+    modes: u8,
     prefix: Range<usize>,
     first: usize,
     last: usize,
@@ -122,6 +146,10 @@ impl Columns {
             self.columns.push(Column {
                 key,
                 kind,
+                modes: match kind {
+                    Kind::Text | Kind::Field => TEXT_MODES,
+                    _ => 0,
+                },
                 prefix: at..self.arena.len(),
                 first: self.arena.len(),
                 last: self.arena.len(),
@@ -133,6 +161,9 @@ impl Columns {
         self.reserve_layout(2)?;
         write_varint((FIRST_COLUMN + id) as u64, &mut self.layout);
         let column = &mut self.columns[id];
+        if column.modes != 0 {
+            column.modes &= text_modes(value);
+        }
         let address = self.arena.len();
         if column.count != 0 {
             self.arena[column.last..column.last + 4]
@@ -163,7 +194,7 @@ impl Columns {
                 pos: column.first,
                 n: column.count,
             };
-            let mut best = usize::MAX;
+            let mut best = None;
             // Compare compressed streams, including their tag, lengths,
             // dictionaries, codebooks and all escapes. Small columns that
             // cannot recover a second header stay direct.
@@ -177,32 +208,50 @@ impl Columns {
                 }
             };
             for &mode in alternatives {
+                if (UNSIGNED..=UUID).contains(&mode) && column.modes & (1 << mode) == 0 {
+                    continue;
+                }
                 let candidate = &mut self.candidate;
                 candidate.clear();
                 reserve_table(candidate, column.bytes + 1, self.limit * 2)?;
                 candidate.push(mode);
-                if !write_values(column.kind, mode, values(), candidate, column.bytes)? {
+                if !write_values(column.kind, mode, values(), candidate, column.bytes)?
+                    || start + 4 + candidate.len() > self.limit
+                {
                     continue;
                 }
-                let cost = if alternatives.len() == 1 {
-                    candidate.len()
-                } else {
-                    compress_structural_into(candidate, &mut self.compressed)?;
-                    self.compressed.len() + varint_length(candidate.len() as u64)
-                };
-                if cost < best && start + 4 + candidate.len() <= self.limit {
-                    best = cost;
-                    out.truncate(start);
-                    reserve_table(out, start + 4 + candidate.len(), self.limit)?;
-                    append_bytes(out, candidate)?;
+                // A sole legal representation needs no trial compression.
+                // Keep the incumbent in the page itself until a challenger
+                // fits, then score it once. Ties retain the earlier mode.
+                if out.len() != start {
+                    let current = match best {
+                        Some(cost) => cost,
+                        None => {
+                            let mut at = start;
+                            encoded_cost(read_bytes(out, &mut at)?, &mut self.compressed)?
+                        }
+                    };
+                    let cost = encoded_cost(candidate, &mut self.compressed)?;
+                    best = Some(current.min(cost));
+                    if cost >= current {
+                        continue;
+                    }
                 }
+                out.truncate(start);
+                reserve_table(out, start + 4 + candidate.len(), self.limit)?;
+                append_bytes(out, candidate)?;
             }
-            if best == usize::MAX {
+            if out.len() == start {
                 return Err(invalid());
             }
         }
         Ok(())
     }
+}
+
+fn encoded_cost(candidate: &[u8], scratch: &mut Vec<u8>) -> TelemetryResult<usize> {
+    compress_structural_into(candidate, scratch)?;
+    Ok(scratch.len() + varint_length(candidate.len() as u64))
 }
 
 struct Values<'a> {

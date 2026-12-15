@@ -200,6 +200,13 @@ schedules a retry after one second. Explicit flush and runtime drain also
 seal partial packs. Indexed acknowledgement retains its original meaning.
 Use a successful drain to confirm publication of the tail before shutdown.
 
+During a background upload, later writes to that partition wait in their
+existing queue slots. The owner can serve reads and apply writes to other
+partitions until the next flush, retention pass or offset snapshot. Completed
+uploads wake the owner even when the write queue is full. A healthy upload
+does not count as a failed delivery. Full queues still apply backpressure,
+and an actual publication failure remains visible in the publication stats.
+
 ### Small log appends
 
 A bounded writer can combine consecutive small appends at publication.
@@ -402,6 +409,10 @@ Appends, Fast Telemetry exporter creation and retention maintenance return a
 recovery error. Lifetime rollup queries use only the saved local summary, which
 can be older than the archive or empty. This applies to all memory profiles.
 The Reader profile can still write when the original source is intact.
+Catalog discovery checks pending transactions without cleaning them up.
+Expired root and page references require no extra requests on a detached
+reader. A writable store retries exact-key cleanup on flush, publication or
+retention. Use the original writer to finish cleanup after an interruption.
 The standalone server also
 keeps detached readers available with retention enabled. Queries respect the
 time window while scheduled flush and physical retention tasks stay off.

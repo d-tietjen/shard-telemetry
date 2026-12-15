@@ -1407,6 +1407,9 @@ pub struct TelemetryObjectTier<S> {
     config: ObjectTierConfig,
     max_published_page_bytes: Option<u64>,
     legacy_manifest_writes: bool,
+    // Discovery precedes source attachment. Only a writer may finish an
+    // interrupted transaction, using a fresh observation of PENDING.
+    pending_on_open: bool,
     root: Arc<CatalogRoot>,
     current_root_key: Option<String>,
     current_version: Option<String>,
