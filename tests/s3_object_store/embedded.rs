@@ -19,9 +19,9 @@ use shard_telemetry::{
     TelemetrySignal, TraceId, TraceQuery,
 };
 
-struct Fixture {
-    directory: std::path::PathBuf,
-    s3: S3ObjectStoreConfig,
+pub(super) struct Fixture {
+    pub(super) directory: std::path::PathBuf,
+    pub(super) s3: S3ObjectStoreConfig,
 }
 
 impl Fixture {

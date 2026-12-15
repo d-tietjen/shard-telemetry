@@ -50,6 +50,65 @@ impl StructuralRecordView for CountingRecord<'_> {
     }
 }
 
+#[cfg(feature = "eden-logger")]
+#[test]
+fn declared_slots_skip_inference_and_reject_invalid_utf8_or_overlapping_ranges() {
+    struct Input(Option<[Range<usize>; 2]>);
+    impl StructuralRecordView for Input {
+        fn structural_offset(&self) -> LogicalOffset {
+            LogicalOffset::new(0)
+        }
+        fn structural_timestamp_unix_nanos(&self) -> u64 {
+            0
+        }
+        fn structural_message(&self) -> &str {
+            "abcδ42"
+        }
+        fn structural_slots(&self) -> Option<&[Range<usize>]> {
+            self.0.as_ref().map(|slots| slots.as_slice())
+        }
+        fn structural_field_count(&self) -> usize {
+            0
+        }
+        fn structural_field(&self, _: usize) -> Option<(&str, &str)> {
+            None
+        }
+    }
+    let records = [
+        Input(None),
+        Input(Some([0..3, 5..7])),
+        Input(Some([1..2, 2..5])),
+        Input(None),
+    ];
+    let layouts = parse_messages(&records).expect("declared boundaries");
+    assert_eq!(layouts.layout_ids, [0, 1, 2, 0]);
+    assert_eq!(layouts.layouts[1].values.as_ref(), [0..3, 5..7]);
+    assert_eq!(layouts.layouts[2].values.as_ref(), [1..2, 2..5]);
+    for index in [1, 2] {
+        assert!(std::ptr::eq(
+            layouts.layouts[index].values.as_ref(),
+            records[index].structural_slots().expect("explicit slots")
+        ));
+    }
+    let (templates, ids) = select_templates(&layouts).expect("templates");
+    assert_ne!(ids[1], ids[2]);
+    assert_eq!(
+        templates[ids[1].expect("singleton declaration")].literals[1],
+        "δ".as_bytes()
+    );
+    // One and two distinct declarations must both leave the reserved
+    // raw-layout ID within the frame's dictionary cardinality bound.
+    for count in 1..=2 {
+        let layouts = parse_messages(&records[1..=count]).expect("all declared");
+        let (templates, ids) = select_templates(&layouts).expect("bounded layout dictionary");
+        assert_eq!(templates.len(), count - 1);
+        assert_eq!(ids.last(), Some(&None));
+    }
+    assert!(parse_messages(&[Input(Some([0..4, 5..7]))]).is_err());
+    assert!(parse_messages(&[Input(Some([0..3, 2..5]))]).is_err());
+    assert!(parse_messages(&[Input(Some([0..3, 5..8]))]).is_err());
+}
+
 fn legacy_rows(records: &[DurableLog]) -> Vec<u8> {
     let capacity = records
         .iter()

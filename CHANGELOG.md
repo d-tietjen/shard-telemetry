@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.12.0] - Unreleased
+
+### Added
+
+- Accept declared templates, typed arguments and ordinary text from Eden Logger
+  through an optional bounded worker. Read original batches in source order
+  after publication, with explicit local durability and retry outcomes.
+  [#117](https://github.com/d-tietjen/shard-telemetry/pull/117)
+
 ## [0.11.4] - Unreleased
 
 ### Fixed

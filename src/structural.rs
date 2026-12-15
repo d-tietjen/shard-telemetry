@@ -281,9 +281,14 @@ impl<T> MetadataInterner<T> {
 
 #[derive(Debug)]
 struct ParsedMessage<'a> {
+    #[cfg(feature = "eden-logger")]
+    declared: bool,
     message: &'a [u8],
     signature_hash: u64,
     literals: Vec<Range<usize>>,
+    #[cfg(feature = "eden-logger")]
+    values: std::borrow::Cow<'a, [Range<usize>]>,
+    #[cfg(not(feature = "eden-logger"))]
     values: Vec<Range<usize>>,
     terms: Vec<Range<usize>>,
 }
@@ -607,6 +612,13 @@ pub trait StructuralRecordView {
 
     /// Exact UTF-8 log body.
     fn structural_message(&self) -> &str;
+
+    /// Ordered, non-overlapping UTF-8 byte ranges of declared arguments.
+    /// An empty slice declares constant text. `None` uses ordinary inference.
+    #[cfg(feature = "eden-logger")]
+    fn structural_slots(&self) -> Option<&[Range<usize>]> {
+        None
+    }
 
     /// Number of normalized metadata fields.
     fn structural_field_count(&self) -> usize;

@@ -2,17 +2,17 @@
 
 Releases are built from annotated `vMAJOR.MINOR.PATCH` tags by GitHub Actions.
 ShardTelemetry is distributed as a crates.io package, GitHub source archive,
-and attested server binary. The manifest pins source builds to the exact public
-shard-stream release commit while retaining exact registry versions for the
-normalized crates.io manifest.
+and attested server binary. The manifest pins source builds to exact public
+shard-stream and Eden Logger commits while retaining exact registry versions
+for the normalized crates.io manifest.
 
 1. Update `CHANGELOG.md`, `Cargo.toml`, and `Cargo.lock` with the release date
    and version.
 2. Confirm the pinned shard-stream commit is its annotated release tag and
    publish the shard-stream crates in the dependency order documented by that
    repository. The exact `shard-stream-core`, `shard-stream-protocol`, and
-   `shard-stream-engine` versions must be visible in the crates.io index
-   before ShardTelemetry can be packaged.
+   `shard-stream-engine` versions and the pinned optional `eden_logger` version
+   must be visible in the crates.io index before ShardTelemetry can be packaged.
 3. Run `bash scripts/release-gate.sh` on Linux with Python 3.11 or newer,
    Cargo Audit 0.22.2, and Cargo Deny 0.20.2. Retain the release gate output.
 4. Run `cargo publish --dry-run --locked`. Inspect the normalized manifest and

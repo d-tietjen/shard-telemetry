@@ -272,6 +272,33 @@ impl EmbeddedTelemetryRuntime {
         self.store.append_log_events(tenant, events, wait_for_index)
     }
 
+    #[cfg(feature = "eden-logger")]
+    pub(crate) fn append_eden_batch(
+        &self,
+        config: &crate::EdenLoggerConfig,
+        id: u128,
+        batch: &::eden_logger::declared::Batch,
+    ) -> crate::EdenLogAck {
+        let _lease = match self.begin_ingest() {
+            Ok(lease) => lease,
+            Err(error) => return crate::EdenLogAck::Rejected(error),
+        };
+        self.store.append_eden_batch(config, id, batch)
+    }
+
+    /// Reads retained, visible events from a single submitted batch in source
+    /// order. Fails if more than `max_records` are present. An empty result
+    /// does not establish whether an append reached the WAL.
+    #[cfg(feature = "eden-logger")]
+    pub fn query_eden_batch(
+        &self,
+        tenant: &str,
+        id: u128,
+        max_records: u32,
+    ) -> Result<Vec<crate::EdenLogRecord>, LokiApiError> {
+        self.store.query_eden_batch(tenant, id, max_records)
+    }
+
     /// Directly appends normalized spans to this process's embedded store.
     ///
     /// The spans have already passed OTLP validation. This path routes them
