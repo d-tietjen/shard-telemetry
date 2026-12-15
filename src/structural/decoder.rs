@@ -5,6 +5,19 @@ pub(crate) fn validate_structural_query_work_limits(
     encoded: &[u8],
     work: crate::NativeQueryWorkLimits,
 ) -> TelemetryResult<()> {
+    checked_lanes(encoded, work).map(|_| ())
+}
+
+struct CheckedLanes<'a> {
+    attributes: &'a [u8],
+    fields: &'a [u8],
+    typed_bytes: usize,
+}
+
+fn checked_lanes(
+    encoded: &[u8],
+    work: crate::NativeQueryWorkLimits,
+) -> TelemetryResult<CheckedLanes<'_>> {
     if encoded.get(..STRUCTURAL_BLOCK_MAGIC.len()) != Some(STRUCTURAL_BLOCK_MAGIC) {
         return Err(TelemetryError::InvalidBlockEncoding(
             "missing structural block magic",
@@ -19,13 +32,17 @@ pub(crate) fn validate_structural_query_work_limits(
     }
     let mut cursor = STRUCTURAL_BLOCK_MAGIC.len();
     work.rows(read_usize(encoded, &mut cursor)?)?;
-    for _ in 0..6 {
+    for _ in 0..4 {
         let _ = read_section(encoded, &mut cursor)?;
     }
+    let attributes = read_section(encoded, &mut cursor)?;
+    let fields = read_section(encoded, &mut cursor)?;
     let typed = read_section(encoded, &mut cursor)?;
     let _ = read_section(encoded, &mut cursor)?;
     require_consumed(encoded, cursor)?;
-    if !typed.is_empty() {
+    let typed_bytes = if typed.is_empty() {
+        0
+    } else {
         let header = typed.get(..4).ok_or(TelemetryError::InvalidBlockEncoding(
             "truncated typed log metadata lane",
         ))?;
@@ -38,8 +55,32 @@ pub(crate) fn validate_structural_query_work_limits(
                 work.max_decoded_sidecar_bytes,
             )));
         }
-    }
-    Ok(())
+        raw
+    };
+    Ok(CheckedLanes {
+        attributes,
+        fields,
+        typed_bytes,
+    })
+}
+
+/// Extra scratch for decoding and rebuilding field tables. Admission uses
+/// borrowed wire slices, before allocating even the key directory.
+pub(crate) fn regroup_table_bytes(
+    encoded: &[u8],
+    work: crate::NativeQueryWorkLimits,
+) -> TelemetryResult<usize> {
+    let lanes = checked_lanes(encoded, work)?;
+    let keys = read_usize(lanes.attributes, &mut 0)?;
+    // Each occurrence uses at least a key ID, mode and length or value ID.
+    // Include the per-key counts, map and initial value slots, both decoded
+    // and resolved cells, locator lists and vector growth. Typed lists may
+    // expand from one-byte entries into owned values and interner entries.
+    let fields = lanes.fields.len() / 3;
+    Ok(keys
+        .saturating_mul(1024)
+        .saturating_add(fields.saturating_mul(320))
+        .saturating_add(lanes.typed_bytes.saturating_mul(128)))
 }
 
 pub(super) fn decode_structural_records_internal(

@@ -192,11 +192,12 @@ pub(crate) fn write_tier_ingest_group(
         }
     }
     // Rebuild only the private spool after dropping all temporary buffers.
+    // The fallback must preserve every original append boundary.
     write_group(
         appends,
         payload_path,
         query_index_path,
-        grouping,
+        None,
         Layout::Plain,
         None,
     )?
@@ -435,15 +436,28 @@ fn write_group(
             PACK_INDEX_MAGIC
         }
     };
+    // Combined frames can add term postings even without a dictionary.
+    // Apply the same whole-index limits as a cold reader, including the
+    // header on disk, before installing either optional layout.
+    if grouping.is_some_and(|(work, _)| {
+        raw_index.len() > work.max_control_object_bytes || raw_index.len() > MAX_QUERY_INDEX_BYTES
+    }) {
+        return Ok(None);
+    }
     if raw_index.len() > MAX_QUERY_INDEX_BYTES {
         return Err(TelemetryError::RecordTooLarge);
     }
-    let measure = layout == Layout::Pages && (regrouped || packer.has_pages());
+    let measure = regrouped || packer.has_pages();
     drop(packer);
     drop(groups);
     let raw_len = raw_index.len();
     let compressed_index = zstd::bulk::compress(&raw_index, QUERY_INDEX_LEVEL)
         .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))?;
+    if grouping.is_some_and(|(work, _)| {
+        compressed_index.len() + QUERY_INDEX_HEADER_BYTES > work.max_control_object_bytes
+    }) {
+        return Ok(None);
+    }
     if measure
         && !cost.smaller_than_input(appends, compressed_index.len(), &mut raw_index, budget)?
     {

@@ -1520,6 +1520,76 @@ fn typed_pages_keep_offsets_and_cohorts_across_flushes_and_cold_selective_reads(
 }
 
 #[test]
+fn publication_between_scan_pulls_excludes_consumed_and_later_offsets() {
+    for ranked in [false, true] {
+        let mut config = fixture("pull-boundary")
+            .with_memory_profile(crate::EmbeddedMemoryProfile::Writer, 512 << 20);
+        config.object_tier.target_group_payload_bytes = 1 << 20;
+        config.object_tier.max_blocks_per_group = 512;
+        let store = open(&config);
+        let base = now() - 1_000_000;
+        let append = |n: u64| {
+            let row = OtlpLogEvent {
+                timestamp_unix_nanos: base + n,
+                message: format!("accepted request [{n}]").into(),
+                compression_cohort: crate::CompressionCohortId::new(n % 2),
+                ..Default::default()
+            };
+            store
+                .append_log_events("pull", vec![row], true)
+                .expect("append")
+                .partitions[0]
+                .topic_partition
+        };
+        let partition = append(0);
+        for i in 1..132 {
+            assert_eq!(append(i), partition);
+        }
+        let scan = store
+            .service
+            .log_scan(partition)
+            .expect("open before flush");
+        let query = LogQuery::new(partition).with_limit(200);
+        let mut seen = Vec::new();
+        let mut scored = Vec::new();
+        let mut emit = |hit: LogMatch| {
+            if seen.is_empty() {
+                // The first 128 appends are pinned. The next pull must use
+                // the published group, including its interleaved cohorts.
+                for n in 132..136 {
+                    append(n);
+                }
+                store.flush(Duration::from_secs(10)).expect("publish");
+            }
+            seen.push(hit.record.record_ref.offset.get());
+            Ok(())
+        };
+        if ranked {
+            scan.visit_unordered(
+                &query,
+                true,
+                true,
+                &mut |_, _, offset| {
+                    scored.push(offset);
+                    true
+                },
+                &mut emit,
+            )
+            .expect("ranked scan");
+            scored.sort_unstable();
+            seen.sort_unstable();
+            assert_eq!(scored, seen);
+        } else {
+            scan.visit(&query, true, true, &mut emit)
+                .expect("ordered scan");
+        }
+        drop(store);
+        fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+        assert_eq!(seen, (0..132).collect::<Vec<_>>());
+    }
+}
+
+#[test]
 fn alternating_single_event_submissions_share_one_frame_per_cohort() {
     let mut config = fixture("single-event-pages")
         .with_memory_profile(crate::EmbeddedMemoryProfile::Writer, 128 << 20);

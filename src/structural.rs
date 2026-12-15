@@ -705,6 +705,30 @@ impl StructuralRecordView for DecodedStructuralRecord {
     }
 
     fn structural_log_metadata(&self) -> Option<StructuralLogMetadataRef<'_>> {
+        self.metadata_with_severity(&self.severity_text)
+    }
+}
+
+impl DecodedStructuralRecord {
+    pub(crate) fn severity_fallback(&self) -> Option<&Arc<str>> {
+        if !self.severity_text.is_empty() {
+            return None;
+        }
+        self.fields
+            .iter()
+            .find(|field| {
+                matches!(
+                    field.key.as_ref(),
+                    "otel.severity_text" | "attr.loki.metadata.severity_text"
+                )
+            })
+            .map(|field| &field.value)
+    }
+
+    pub(crate) fn metadata_with_severity<'a>(
+        &'a self,
+        severity: &'a str,
+    ) -> Option<StructuralLogMetadataRef<'a>> {
         typed_metadata_ref(
             self.observed_timestamp_unix_nanos,
             self.body.as_ref(),
@@ -712,7 +736,7 @@ impl StructuralRecordView for DecodedStructuralRecord {
             &self.resource,
             &self.scope,
             self.severity_number,
-            &self.severity_text,
+            severity,
             self.dropped_attributes_count,
             self.flags,
             self.trace_id,

@@ -191,6 +191,26 @@ impl LogQueryWorkBudget {
         Self(QueryWorkBudget::new(limits))
     }
 
+    /// Reserve an ordered reader's full projection before joining cohorts.
+    /// Count repeated strings, rendered severity and typed context for every
+    /// occurrence, even when they share physical bytes. The six integer
+    /// header fields use maximum widths since placement is reader-specific.
+    pub(crate) fn reserve_reordered(
+        &mut self,
+        row: &crate::DecodedStructuralRecord,
+    ) -> TelemetryResult<()> {
+        let severity = row.severity_fallback().unwrap_or(&row.severity_text);
+        let charge = (
+            [u64::MAX; 6],
+            row.message.as_ref(),
+            LogQueryFields(&row.fields),
+            row.metadata_with_severity(severity),
+        );
+        let header =
+            std::mem::size_of::<crate::DurableLog>().saturating_sub(std::mem::size_of_val(&charge));
+        self.0.replace(None, &charge, header)
+    }
+
     /// Admits an insertion/replacement including the concrete log header and caller key bytes.
     pub(crate) fn replace(
         &mut self,

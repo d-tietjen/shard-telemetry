@@ -215,12 +215,17 @@ single cohort the writer combines up to 256 rows and 64 KiB of matching
 structural input. When submissions interleave cohorts, even one event at a
 time, the writer can combine up to 1,024 rows and 256 KiB of input into one
 frame per cohort. The complete run must fit the reader's reorder window.
+The planner charges the expanded records, including each occurrence of a
+repeated field. A smaller on-disk dictionary cannot increase that allowance.
+It also checks the encoded and expanded sizes of the complete query index.
 
 The writer checks every original offset and preserves each event's resource,
 scope, field types and cohort. The WAL and selected checkpoint are unchanged.
 The owner retains the source frames until publication succeeds. It keeps the
 old representation when a candidate exceeds the work budget or fails the
 size comparison. Large source frames keep their original boundaries.
+If a flush combines appends during a scan, the next pull skips offsets the
+scan has already returned and excludes events written after it opened.
 
 ### Upgrading readers and writers
 

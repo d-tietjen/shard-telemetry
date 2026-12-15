@@ -15,6 +15,12 @@ and protocol interfaces when called out in release notes.
   from its pack without a separate dictionary object. See
   [#103](https://github.com/d-tietjen/shard-telemetry/pull/103).
 
+### Fixed
+
+- Preserve the original offset window when a flush combines appends
+  between scan pulls. Check expanded row and index costs before choosing
+  a combined layout. [#103](https://github.com/d-tietjen/shard-telemetry/pull/103)
+
 ### Upgrading
 
 Upgrade readers and recovery hosts before starting a 0.10.0 writer.

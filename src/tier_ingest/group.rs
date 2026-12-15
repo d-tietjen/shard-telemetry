@@ -5,6 +5,9 @@ use super::*;
 use crate::ingest_pack::{IndexedIngestFrame, decompress_scan_frame};
 use crate::{DecodedStructuralRecord, NativeQueryWorkLimits, encode_indexed_structural_records};
 
+#[cfg(test)]
+mod tests;
+
 // Keep regrouping work and selective reads small even on a large host.
 const MAX_ROWS: usize = 256;
 const MAX_INPUT_BYTES: usize = 64 * 1024;
@@ -17,6 +20,43 @@ pub(super) struct Groups {
 }
 
 impl Groups {
+    /// The caller has paid for the structural buffers and decoded rows.
+    /// Reserve field tables before decoding and token/layout vectors before
+    /// parsing the expanded messages again. A rejected plan is optional.
+    fn decode_for_group(
+        &mut self,
+        frame: &IndexedIngestFrame,
+        mut input: NativeQueryWorkLimits,
+        remaining: &mut usize,
+    ) -> TelemetryResult<bool> {
+        decompress_scan_frame(frame, &mut self.structural)?;
+        input.max_decoded_sidecar_bytes = input
+            .max_decoded_sidecar_bytes
+            .min(frame.structural_bytes + 1024);
+        let Ok(tables) = crate::structural::regroup_table_bytes(&self.structural, input) else {
+            return Ok(false);
+        };
+        let Some(mut left) =
+            remaining.checked_sub(tables.saturating_add(frame.index.cache_bytes()))
+        else {
+            return Ok(false);
+        };
+        let start = self.decoded.len();
+        crate::structural::decode_structural_block_into(&self.structural, &mut self.decoded)?;
+        for row in &self.decoded[start..] {
+            // Allow one term per two bytes, including ranges, postings,
+            // layout grouping and spare capacity while growing the vectors.
+            let Some(rest) = left.checked_sub(row.message.len().div_ceil(2).saturating_mul(256))
+            else {
+                self.decoded.truncate(start);
+                return Ok(false);
+            };
+            left = rest;
+        }
+        *remaining = left;
+        Ok(true)
+    }
+
     /// The stripe owns one scratch area for the duration of a publication.
     /// An incompatible or unprofitable run keeps its original encoded frames.
     pub(super) fn next(
@@ -105,16 +145,10 @@ impl Groups {
         let mut selected_bytes = 0;
         for append in &appends[..count] {
             let frame = &append.frames[0];
-            decompress_scan_frame(frame, &mut self.structural)?;
-            let mut input = query;
-            input.max_decoded_sidecar_bytes = frame.structural_bytes + 1024;
-            if crate::structural::validate_structural_query_work_limits(&self.structural, input)
-                .is_err()
-            {
+            let start = self.decoded.len();
+            if !self.decode_for_group(frame, query, &mut remaining)? {
                 break;
             }
-            let start = self.decoded.len();
-            crate::structural::decode_structural_block_into(&self.structural, &mut self.decoded)?;
             let batch = &self.decoded[start..];
             if batch.len() != frame.record_count() as usize
                 || !batch.iter().enumerate().all(|(i, row)| {
@@ -210,7 +244,7 @@ impl Groups {
     ) -> TelemetryResult<Option<(usize, IndexedFrameAppend)>> {
         const MAX_MIXED_ROWS: usize = 1024;
         let first = &appends[0];
-        let mut remaining = scratch.min(query.max_winner_bytes.saturating_mul(2));
+        let mut remaining = scratch;
         let mut count = 0;
         let mut rows = 0;
         let mut source = 0;
@@ -286,6 +320,7 @@ impl Groups {
             return Ok(None);
         }
         let mut covered = [false; MAX_MIXED_ROWS];
+        let mut reorder = crate::query_work::LogQueryWorkBudget::new(Some(query));
         let mut frames = Vec::new();
         frames
             .try_reserve_exact(inputs.len())
@@ -295,23 +330,16 @@ impl Groups {
             let mut selected = 0;
             for &(frame, base, records) in cohort {
                 let start = self.decoded.len();
-                decompress_scan_frame(frame, &mut self.structural)?;
-                let mut input = query;
-                input.max_decoded_sidecar_bytes = frame.structural_bytes + 1024;
-                if crate::structural::validate_structural_query_work_limits(&self.structural, input)
-                    .is_err()
-                {
+                if !self.decode_for_group(frame, query, &mut remaining)? {
                     return Ok(None);
                 }
-                crate::structural::decode_structural_block_into(
-                    &self.structural,
-                    &mut self.decoded,
-                )?;
                 if self.decoded.len() - start != frame.record_count() as usize {
                     return Ok(None);
                 }
                 for row in &mut self.decoded[start..] {
-                    if row.offset.get() >= u64::from(records) {
+                    if row.offset.get() >= u64::from(records)
+                        || reorder.reserve_reordered(row).is_err()
+                    {
                         return Ok(None);
                     }
                     let offset = base + row.offset.get();

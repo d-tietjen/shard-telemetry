@@ -227,6 +227,12 @@ the original payload and descriptors alone, it skips compressing a second
 index. For close decisions, it reuses the private index buffer and released
 encoder allowance to measure the original representation before upload.
 
+Before decoding a run for regrouping, the writer reserves space for the
+attribute keys, field occurrences, expanded typed metadata and embedded
+index. It checks the expanded message sizes before rebuilding term tables.
+When an optional layout exceeds the reader's index or reorder allowance,
+the writer can keep the original append boundaries and payloads.
+
 A successful publication keeps only sizing information for the next
 group in the partition. The writer checks the tenant, checkpoint and
 previous sequence against the catalog it already holds. The hint can
