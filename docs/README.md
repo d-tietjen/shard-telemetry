@@ -10,6 +10,8 @@ Use the [repository README](../README.md) to build and run ShardTelemetry.
   memory limits, object storage, and the Fast Telemetry bridge.
 - [Eden Logger](guides/eden-logger.md) covers typed batches, delivery outcomes
   and recovery through the embedded log store.
+- [Named projection targets](guides/named-projections.md) covers typed batch publication,
+  schema discovery and bounded Rust and SQL reads from a fresh object-tier reader.
 - [Embedded usage ledger](guides/embedded-usage.md) covers offline product usage
   under a hard file quota.
 - [Host engine integration](guides/host-integration.md) covers attachment,

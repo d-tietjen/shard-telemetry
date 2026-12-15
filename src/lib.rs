@@ -35,6 +35,7 @@ mod otlp_server;
 mod otlp_signal;
 mod owned_append_pool;
 mod production;
+mod projection;
 mod prometheus_api;
 mod prometheus_protocol;
 mod prometheus_xor;
@@ -176,6 +177,11 @@ pub use owned_append_pool::{
 pub use production::{
     ProductionMetricsSnapshot, ProductionRuntime, ServiceLifecycle, ServiceState,
     SingleTenantConfig,
+};
+pub use projection::{
+    ProjectionBatch, ProjectionColumn, ProjectionFilter, ProjectionOp, ProjectionOrder,
+    ProjectionQuery, ProjectionResult, ProjectionSchema, ProjectionSnapshot, ProjectionType,
+    ProjectionValue, ProjectionVersion,
 };
 pub use prometheus_api::{PrometheusApiConfig, PrometheusService, prometheus_router};
 pub use promql::{

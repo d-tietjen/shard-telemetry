@@ -1,0 +1,377 @@
+//! Restricted single-target SQL. Parse one statement, bind literals against
+//! the pinned schema, then use the exact same scanner as typed queries.
+
+use super::*;
+
+impl Storage {
+    pub(crate) fn sql(&self, tenant: &str, sql: &str) -> Result<ProjectionResult, LokiApiError> {
+        let statement = Statement::parse(sql).map_err(api_error)?;
+        let snapshot = self.open(tenant, &statement.name)?;
+        statement.execute(&snapshot)
+    }
+}
+
+impl ProjectionSnapshot<'_> {
+    /// Run one SELECT or DESCRIBE against the already pinned target. The
+    /// statement must name this target, even if another generation now exists.
+    pub fn select_sql(&self, sql: &str) -> Result<ProjectionResult, LokiApiError> {
+        Statement::parse(sql).map_err(api_error)?.execute(self)
+    }
+
+    fn describe(&self) -> TelemetryResult<ProjectionResult> {
+        let work = self.storage.work;
+        work.winners(self.schema.columns.len())?;
+        let columns = ["name", "type"]
+            .map(|name| ProjectionColumn {
+                name: name.into(),
+                kind: ProjectionType::String,
+                nullable: false,
+            })
+            .to_vec();
+        let mut bytes = 0usize;
+        let mut rows = Vec::new();
+        for field in &self.schema.columns {
+            let kind = match field.kind {
+                ProjectionType::Bool => "Bool",
+                ProjectionType::Int32 => "Int32",
+                ProjectionType::UInt32 => "UInt32",
+                ProjectionType::Int64 => "Int64",
+                ProjectionType::UInt64 => "UInt64",
+                ProjectionType::Float64 => "Float64",
+                ProjectionType::String => "String",
+            };
+            let kind = if field.nullable {
+                format!("Nullable({kind})")
+            } else {
+                kind.to_owned()
+            };
+            bytes += size_of::<Vec<ProjectionValue>>()
+                + 2 * size_of::<ProjectionValue>()
+                + field.name.len()
+                + kind.len();
+            if bytes > work.max_winner_bytes {
+                return Err(invalid("projection schema exceeds query result capacity"));
+            }
+            rows.push(vec![
+                ProjectionValue::String(field.name.clone()),
+                ProjectionValue::String(kind),
+            ]);
+        }
+        Ok(ProjectionResult {
+            version: self.version,
+            columns,
+            rows,
+        })
+    }
+}
+
+struct Statement<'a> {
+    name: String,
+    describe: bool,
+    columns: Vec<String>,
+    output: Vec<String>,
+    tail: Parser<'a>,
+}
+
+impl<'a> Statement<'a> {
+    fn parse(sql: &'a str) -> TelemetryResult<Self> {
+        if sql.len() > 16 * 1024 {
+            return Err(invalid("projection SQL exceeds 16 KiB"));
+        }
+        let mut parser = Parser(sql);
+        let describe = parser.keyword("DESCRIBE");
+        let mut columns = Vec::new();
+        let mut output = Vec::new();
+        if describe {
+            parser.keyword("TABLE");
+        } else {
+            parser.expect("SELECT")?;
+            if !parser.symbol("*") {
+                loop {
+                    if columns.len() >= MAX_COLUMNS {
+                        return Err(invalid("too many projection columns"));
+                    }
+                    let name = parser.name()?;
+                    let alias = if parser.keyword("AS") {
+                        parser.name()?
+                    } else {
+                        name.clone()
+                    };
+                    if output.contains(&alias) {
+                        return Err(invalid("duplicate projection output name"));
+                    }
+                    columns.push(name);
+                    output.push(alias);
+                    if !parser.symbol(",") {
+                        break;
+                    }
+                }
+            }
+            parser.expect("FROM")?;
+        }
+        let name = parser.name()?;
+        Ok(Self {
+            name,
+            describe,
+            columns,
+            output,
+            tail: parser,
+        })
+    }
+
+    fn execute(
+        mut self,
+        snapshot: &ProjectionSnapshot<'_>,
+    ) -> Result<ProjectionResult, LokiApiError> {
+        if snapshot.schema.name != self.name {
+            return Err(api_error(invalid("query does not name the pinned target")));
+        }
+        if self.describe {
+            self.tail.end().map_err(api_error)?;
+            return snapshot.describe().map_err(api_error);
+        }
+        for (source, output) in self.columns.iter().zip(&self.output) {
+            if source != output
+                && snapshot
+                    .schema
+                    .columns
+                    .iter()
+                    .any(|field| field.name == *output)
+            {
+                return Err(api_error(invalid(
+                    "projection alias shadows a stored column",
+                )));
+            }
+        }
+        let query = self
+            .tail
+            .query(&snapshot.schema, self.columns)
+            .map_err(api_error)?;
+        let mut result = snapshot.select(&query)?;
+        for (field, name) in result.columns.iter_mut().zip(self.output) {
+            field.name = name;
+        }
+        Ok(result)
+    }
+}
+
+struct Parser<'a>(&'a str);
+
+impl Parser<'_> {
+    fn query(
+        &mut self,
+        schema: &ProjectionSchema,
+        columns: Vec<String>,
+    ) -> TelemetryResult<ProjectionQuery> {
+        let mut filters = Vec::new();
+        if self.keyword("WHERE") {
+            loop {
+                if filters.len() >= MAX_COLUMNS {
+                    return Err(invalid("too many projection predicates"));
+                }
+                let column = self.name()?;
+                let kind = schema.columns[schema.index(&column)?].kind;
+                let (op, value) = if self.keyword("IS") {
+                    let negated = self.keyword("NOT");
+                    self.expect("NULL")?;
+                    (
+                        if negated {
+                            ProjectionOp::IsNotNull
+                        } else {
+                            ProjectionOp::IsNull
+                        },
+                        ProjectionValue::Null,
+                    )
+                } else {
+                    let op = [
+                        ("!=", ProjectionOp::Ne),
+                        ("<>", ProjectionOp::Ne),
+                        ("<=", ProjectionOp::Le),
+                        (">=", ProjectionOp::Ge),
+                        ("=", ProjectionOp::Eq),
+                        ("<", ProjectionOp::Lt),
+                        (">", ProjectionOp::Gt),
+                    ]
+                    .into_iter()
+                    .find(|(symbol, _)| self.symbol(symbol))
+                    .ok_or_else(|| invalid("unsupported projection predicate"))?
+                    .1;
+                    (op, self.literal(kind)?)
+                };
+                filters.push(ProjectionFilter { column, op, value });
+                if !self.keyword("AND") {
+                    break;
+                }
+            }
+        }
+        let mut order_by = Vec::new();
+        if self.keyword("ORDER") {
+            self.expect("BY")?;
+            loop {
+                if order_by.len() >= MAX_COLUMNS {
+                    return Err(invalid("too many projection order terms"));
+                }
+                let column = self.name()?;
+                let descending = self.keyword("DESC");
+                if !descending {
+                    self.keyword("ASC");
+                }
+                let nulls_first = if self.keyword("NULLS") {
+                    if self.keyword("FIRST") {
+                        true
+                    } else {
+                        self.expect("LAST")?;
+                        false
+                    }
+                } else {
+                    false
+                };
+                order_by.push(ProjectionOrder {
+                    column,
+                    descending,
+                    nulls_first,
+                });
+                if !self.symbol(",") {
+                    break;
+                }
+            }
+        }
+        self.expect("LIMIT")?;
+        self.0 = self.0.trim_start();
+        let digits = self.0.bytes().take_while(u8::is_ascii_digit).count();
+        let limit = self.0[..digits]
+            .parse()
+            .map_err(|_| invalid("expected an unsigned projection LIMIT"))?;
+        self.0 = &self.0[digits..];
+        self.end()?;
+        Ok(ProjectionQuery {
+            columns,
+            filters,
+            order_by,
+            limit,
+        })
+    }
+
+    fn symbol(&mut self, symbol: &str) -> bool {
+        if let Some(rest) = self.0.trim_start().strip_prefix(symbol) {
+            self.0 = rest;
+            return true;
+        }
+        false
+    }
+
+    fn keyword(&mut self, word: &str) -> bool {
+        let next = self.0.trim_start();
+        if let Some((prefix, tail)) = next.split_at_checked(word.len())
+            && prefix.eq_ignore_ascii_case(word)
+            && !tail.starts_with(identifier_char)
+        {
+            self.0 = tail;
+            return true;
+        }
+        false
+    }
+
+    fn expect(&mut self, word: &str) -> TelemetryResult<()> {
+        if !self.keyword(word) {
+            return Err(invalid(format!("expected {word} in projection query")));
+        }
+        Ok(())
+    }
+
+    fn end(&mut self) -> TelemetryResult<()> {
+        self.symbol(";");
+        if !self.0.trim().is_empty() {
+            return Err(invalid(
+                "unsupported projection clause or multiple statements",
+            ));
+        }
+        Ok(())
+    }
+
+    fn name(&mut self) -> TelemetryResult<String> {
+        self.0 = self.0.trim_start();
+        let quote = if self.symbol("`") {
+            Some('`')
+        } else if self.symbol("\"") {
+            Some('"')
+        } else {
+            None
+        };
+        let length = self.0.chars().take_while(|&c| identifier_char(c)).count();
+        let name = &self.0[..length];
+        validate_name(name)?;
+        self.0 = &self.0[length..];
+        if let Some(quote) = quote {
+            self.0 = self
+                .0
+                .strip_prefix(quote)
+                .ok_or_else(|| invalid("invalid quoted projection identifier"))?;
+        }
+        Ok(name.to_owned())
+    }
+
+    fn literal(&mut self, kind: ProjectionType) -> TelemetryResult<ProjectionValue> {
+        let bad = || invalid("expected a literal of the projection column type");
+        if self.keyword("NULL") {
+            return Ok(ProjectionValue::Null);
+        }
+        match kind {
+            ProjectionType::Bool => {
+                if self.keyword("TRUE") {
+                    return Ok(ProjectionValue::Bool(true));
+                }
+                if self.keyword("FALSE") {
+                    return Ok(ProjectionValue::Bool(false));
+                }
+                return Err(bad());
+            }
+            ProjectionType::String => {
+                if !self.symbol("'") {
+                    return Err(bad());
+                }
+                let mut value = String::new();
+                loop {
+                    let (part, rest) = self.0.split_once('\'').ok_or_else(bad)?;
+                    if part.contains('\\') {
+                        return Err(invalid("unsupported projection string escape"));
+                    }
+                    value.push_str(part);
+                    if let Some(tail) = rest.strip_prefix('\'') {
+                        value.push('\'');
+                        self.0 = tail;
+                    } else {
+                        self.0 = rest;
+                        return Ok(ProjectionValue::String(value));
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.0 = self.0.trim_start();
+        let digits = self
+            .0
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
+            .count();
+        let literal = &self.0[..digits];
+        self.0 = &self.0[digits..];
+        if self.0.starts_with(identifier_char) {
+            return Err(bad());
+        }
+        Ok(match kind {
+            ProjectionType::Int32 => ProjectionValue::Int32(literal.parse().map_err(|_| bad())?),
+            ProjectionType::UInt32 => ProjectionValue::UInt32(literal.parse().map_err(|_| bad())?),
+            ProjectionType::Int64 => ProjectionValue::Int64(literal.parse().map_err(|_| bad())?),
+            ProjectionType::UInt64 => ProjectionValue::UInt64(literal.parse().map_err(|_| bad())?),
+            ProjectionType::Float64 => {
+                ProjectionValue::Float64(literal.parse().map_err(|_| bad())?)
+            }
+            _ => return Err(bad()),
+        })
+    }
+}
+
+fn identifier_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}

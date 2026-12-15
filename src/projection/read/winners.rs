@@ -1,0 +1,242 @@
+//! Retain at most LIMIT rows. Keep hidden sort keys only while comparing
+//! winners, and charge them against the same byte limit as visible fields.
+
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+use super::*;
+
+pub(super) struct Winners<'a> {
+    plan: &'a Plan<'a>,
+    heap: BinaryHeap<Winner<'a>>,
+    bytes: usize,
+    maximum: usize,
+}
+
+struct Winner<'a> {
+    order: &'a [(usize, &'a ProjectionOrder)],
+    row: Vec<ProjectionValue>,
+    offset: u64,
+    charge: usize,
+}
+
+impl Winner<'_> {
+    fn compare<'a>(&self, offset: u64, cell: impl Fn(usize) -> Cell<'a>) -> Ordering {
+        for &(i, order) in self.order {
+            let cmp = self.row[i].cell().compare(cell(i), order);
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+        }
+        self.offset.cmp(&offset)
+    }
+}
+
+impl PartialEq for Winner<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for Winner<'_> {}
+
+impl PartialOrd for Winner<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Winner<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.compare(other.offset, |i| other.row[i].cell())
+    }
+}
+
+impl<'a> Winners<'a> {
+    pub(super) fn new(plan: &'a Plan<'a>, maximum: usize) -> Self {
+        Self {
+            plan,
+            heap: BinaryHeap::new(),
+            bytes: 0,
+            maximum,
+        }
+    }
+
+    /// Return true once an append-ordered page is complete.
+    pub(super) fn offer(&mut self, offset: u64, cells: &[Cell<'_>]) -> TelemetryResult<bool> {
+        let plan = self.plan;
+        if !plan
+            .filters
+            .iter()
+            .all(|&(column, filter)| cells[column].matches(filter))
+        {
+            return Ok(false);
+        }
+        let fields = &plan.retained;
+        let previous = if self.heap.len() == plan.limit {
+            let worst = self.heap.peek().ok_or_else(corrupt)?;
+            if worst.compare(offset, |i| cells[fields[i]]) != Ordering::Greater {
+                return Ok(false);
+            }
+            Some(worst.charge)
+        } else {
+            None
+        };
+        let charge = fields.iter().fold(
+            2 * size_of::<Winner>() + size_of::<Vec<ProjectionValue>>(),
+            |total, &field| total.saturating_add(cells[field].bytes()),
+        );
+        let bytes = (self.bytes - previous.unwrap_or(0)).saturating_add(charge);
+        if bytes > self.maximum {
+            return Err(invalid("projection winner byte capacity exceeded"));
+        }
+        self.bytes = bytes;
+        if previous.is_some() {
+            // Reuse the losing row. First release any variable-width storage
+            // that does not fit the new charge, including hidden sort keys.
+            let mut worst = self.heap.peek_mut().ok_or_else(corrupt)?;
+            for (slot, &field) in worst.row.iter_mut().zip(fields) {
+                if let (ProjectionValue::String(text), Cell::String(next)) =
+                    (&mut *slot, cells[field])
+                    && text.capacity() == next.len()
+                {
+                    text.clear();
+                    text.push_str(next);
+                } else {
+                    *slot = ProjectionValue::Null;
+                }
+            }
+            for (slot, &field) in worst.row.iter_mut().zip(fields) {
+                if matches!(slot, ProjectionValue::Null) {
+                    *slot = cells[field].owned();
+                }
+            }
+            worst.offset = offset;
+            worst.charge = charge;
+            // Dropping PeekMut restores the heap with a single sift.
+            return Ok(false);
+        }
+        // Start with up to four slots so small pages need no growth. The
+        // first row pays for two slots. Borrow only unused budget for the
+        // others until the second row's charge covers them.
+        if self.heap.is_empty() {
+            let spare = (self.maximum - bytes) / size_of::<Winner>();
+            self.heap.reserve_exact(plan.limit.min(2 + spare.min(2)));
+        }
+        self.heap.push(Winner {
+            order: &plan.order,
+            row: fields.iter().map(|&i| cells[i].owned()).collect(),
+            offset,
+            charge,
+        });
+        Ok(plan.order.is_empty() && self.heap.len() == plan.limit)
+    }
+
+    pub(super) fn finish(self) -> Vec<Vec<ProjectionValue>> {
+        self.heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|mut winner| {
+                winner.row.truncate(self.plan.width);
+                winner.row
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_pages_use_one_reservation_within_the_available_budget() {
+        let plan = Plan {
+            width: 1,
+            retained: vec![0],
+            needed: vec![0],
+            filters: Vec::new(),
+            order: Vec::new(),
+            limit: 3,
+        };
+        let mut winners = Winners::new(&plan, 1024);
+        let row = [Cell::UInt64(1)];
+        assert!(!winners.offer(0, &row).expect("first"));
+        let one = winners.bytes;
+        let capacity = winners.heap.capacity();
+        assert_eq!(capacity, plan.limit);
+        assert!(!winners.offer(1, &row).expect("second"));
+        assert!(winners.offer(2, &row).expect("third"));
+        assert_eq!(winners.heap.capacity(), capacity);
+
+        let mut tight = Winners::new(&plan, one);
+        assert!(!tight.offer(0, &row).expect("fits exactly"));
+        assert!(tight.heap.capacity() <= 2);
+        assert!(tight.offer(1, &row).is_err());
+        assert_eq!(tight.bytes, one);
+        assert_eq!(tight.heap.len(), 1);
+    }
+
+    #[test]
+    fn a_full_ordered_page_reuses_the_row_and_charges_new_string_widths() {
+        let order = ProjectionOrder {
+            column: "rank".into(),
+            descending: true,
+            nulls_first: false,
+        };
+        let plan = Plan {
+            width: 1,
+            retained: vec![0, 1],
+            needed: vec![0, 1],
+            filters: Vec::new(),
+            order: vec![(1, &order)],
+            limit: 1,
+        };
+        let mut winners = Winners::new(&plan, 1024);
+        let put = |winners: &mut Winners<'_>, i, text| {
+            winners
+                .offer(i, &[Cell::String(text), Cell::UInt64(i)])
+                .expect("rank")
+        };
+        assert!(!put(&mut winners, 0, "0000"));
+        assert!(winners.heap.capacity() <= 2);
+        let buffers = |winners: &Winners<'_>| {
+            let top = winners.heap.peek().expect("winner");
+            let ProjectionValue::String(text) = &top.row[0] else {
+                panic!("missing text");
+            };
+            (top.row.as_ptr(), text.as_ptr())
+        };
+        let before = buffers(&winners);
+        let exact = winners.bytes;
+        winners.maximum = exact;
+        for i in 1..=1024 {
+            assert!(!put(
+                &mut winners,
+                i,
+                if i & 1 == 0 { "even" } else { "odd!" }
+            ));
+            assert_eq!(buffers(&winners), before);
+            assert_eq!(winners.bytes, exact);
+        }
+        assert_eq!(
+            winners.heap.peek().expect("last row").row,
+            vec![
+                ProjectionValue::String("even".into()),
+                ProjectionValue::UInt64(1024)
+            ]
+        );
+        assert!(
+            winners
+                .offer(1025, &[Cell::String("larger"), Cell::UInt64(1025)])
+                .is_err()
+        );
+        assert_eq!(winners.bytes, exact);
+        assert_eq!(buffers(&winners), before);
+        assert!(!put(&mut winners, 1026, "x"));
+        assert_eq!(winners.bytes, exact - 3);
+        assert_eq!(
+            winners.finish(),
+            vec![vec![ProjectionValue::String("x".into())]]
+        );
+    }
+}

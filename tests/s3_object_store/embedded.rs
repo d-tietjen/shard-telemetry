@@ -19,6 +19,9 @@ use shard_telemetry::{
     TelemetrySignal, TraceId, TraceQuery,
 };
 
+#[path = "projection.rs"]
+mod projection;
+
 #[path = "repack.rs"]
 mod repack;
 
