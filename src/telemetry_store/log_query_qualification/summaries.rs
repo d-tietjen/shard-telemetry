@@ -54,7 +54,10 @@ fn cold_template_counts_and_typed_groups_skip_all_payloads() {
         ))
         .with_timestamp_range(time, time + 512);
     for profile in [EmbeddedMemoryProfile::Reader, EmbeddedMemoryProfile::Writer] {
-        let config = config.clone().with_memory_profile(profile, 256 << 20);
+        let mut config = config.clone().with_memory_profile(profile, 256 << 20);
+        // Share only the immutable object directory. Reusing the first
+        // reader's SSD cache would turn the comparison into a warm scan.
+        config.store.data_directory = config.store.data_directory.join(format!("{profile:?}"));
         let store = open(&config);
         let cache = || {
             store

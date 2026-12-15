@@ -322,6 +322,22 @@ fn shared_templates_mix_legacy_frames_and_bound_both_readers() {
         });
         next += n;
     }
+    let prior = write_group(
+        &appends,
+        &payload,
+        &ix,
+        Some((work(), 4 << 20)),
+        Layout::Pages,
+        None,
+        &mut false,
+    )
+    .expect("prior template layout")
+    .expect("shared templates");
+    let v2 = fs::read(&ix).expect("prior template index");
+    assert!(v2.starts_with(PACK_INDEX_MAGIC));
+    read_all(&v2, &prior).expect("legacy shared template stream");
+    decode_tier_ingest_group_with_work_limits(&v2, &prior, Some(work()))
+        .expect("prior template reader");
     let blocks = write_tier_ingest_group(&appends, &payload, &ix, Some((work(), 4 << 20)), None)
         .expect("write");
     let bytes = Bytes::from(fs::read(&payload).expect("payload"));
@@ -522,6 +538,22 @@ fn page_index_mixes_frame_versions_and_ignores_stale_sizing_hints() {
     );
     let (_, old, old_index) = write(None, None);
     let grouping = Some((work(), 8 << 20));
+    let prior = write_group(
+        &appends,
+        &payload,
+        &ix,
+        grouping,
+        Layout::Pages,
+        None,
+        &mut false,
+    )
+    .expect("prior page layout")
+    .expect("typed pages");
+    let v3 = fs::read(&ix).expect("prior page index");
+    assert!(v3.starts_with(PAGE_INDEX_MAGIC));
+    read_all(&v3, &prior).expect("legacy page stream");
+    decode_tier_ingest_group_with_work_limits(&v3, &prior, Some(work()))
+        .expect("prior page reader");
     let (blocks, bytes, index) = write(grouping, None);
     let (raw, layout) = decode_index_bytes(&index, None).expect("decode");
     assert!(layout == Layout::Summaries && raw[0] == 3, "typed pages");
