@@ -79,6 +79,10 @@ form. `ProjectionSelect::from(&status.definition)` keeps the typed inputs.
   events, links, points and exemplars. A telemetry dimension uses the
   retained analytical scan with deletion and version resolution. A named
   dimension reads its pinned generation and only the needed scalar fields.
+- When a child reads a named destination, it reuses the schema already
+  checked by its active parent in that tenant. Reading through the parent's
+  alias exposes only the selected columns. Both paths pin current data
+  separately from schema binding.
 - A named left input starts at its current generation. Direct
   `append_projection`, named `INSERT VALUES`, historical `INSERT SELECT` and
   other views can all supply blocks. A view alias exposes its selected fields

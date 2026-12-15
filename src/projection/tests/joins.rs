@@ -240,6 +240,52 @@ fn pending_chain_replays_each_insert_across_page_rollover_and_an_interrupted_rew
 }
 
 #[test]
+fn chain_opens_each_target_schema_once_and_keeps_physical_defaults_tenant_local() {
+    use std::sync::atomic::Ordering;
+    let fixture = Fixture::new();
+    let writer = fixture.open("writer");
+    writer.create("demo", &schema()).expect("dimension");
+    let mut parent = trigger("n_only", "logs", "timestamp");
+    parent.target = ViewTarget::To("Events".into());
+    parent.columns[0].name = "n".into();
+    register(&writer, &parent);
+    // The named target has a nullable note, but its writing alias exposes n only.
+    let child = trigger("notes", "Events", "note");
+    register(&writer, &child);
+    assert!(
+        writer
+            .create_view(
+                "demo",
+                &trigger("via_alias", "n_only", "note"),
+                false,
+                || Ok(vec![0])
+            )
+            .is_err()
+    );
+    let mut different = schema();
+    different.columns.truncate(1);
+    writer.create("other", &different).expect("other table");
+    assert!(
+        writer
+            .create_view("other", &child, false, || Ok(vec![0]))
+            .is_err()
+    );
+    publish(&writer, 0, &["live"], 2).expect("forward default");
+    drop(writer);
+
+    let reader = fixture.open("restart");
+    let requests = &fixture.backend.schema_requests;
+    let before = requests.load(Ordering::Relaxed);
+    reader.load_views(1).expect("reopen");
+    let delta = requests.load(Ordering::Relaxed) - before;
+    assert_eq!(delta, 4, "one HEAD and GET for each of the two targets");
+    let value = reader
+        .sql("demo", "SELECT note FROM notes LIMIT 1")
+        .expect("read child");
+    assert_eq!(value.rows, [vec![V::Null]]);
+}
+
+#[test]
 fn joined_directory_preserves_identity_and_requires_the_entire_encoded_frame() {
     let mut view = with_dimension("parent", "logs", "timestamp");
     let ViewSource::Tables { left, .. } = &mut view.source else {

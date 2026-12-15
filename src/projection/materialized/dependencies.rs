@@ -134,6 +134,14 @@ impl Storage {
             let (physical, owned) = catalog.named(tenant, name)?;
             let (schema, summing) = if let Some(view) = catalog.find(tenant, name) {
                 (view.output.clone(), view.definition.view.consolidates())
+            } else if let Some(parent) = catalog.views.iter().find(|parent| {
+                parent.definition.tenant == tenant
+                    && matches!(&parent.definition.view.target, ViewTarget::To(to) if to == name)
+            }) {
+                // Parents bind first. Their active TO binding prevents schema
+                // changes and includes the target's unprojected defaults. Only
+                // reuse that schema. Each scan still pins its own generation.
+                (parent.layout.schema.clone(), false)
             } else {
                 let target = self.open_physical(tenant, &physical, owned, None)?;
                 (target.schema().clone(), false)
