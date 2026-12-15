@@ -193,6 +193,55 @@ the combined savings must cover the uncompressed table and its length.
 The decision is an estimate of index overhead, since the whole index gets
 compressed together.
 
+### Typed log pages
+
+Since 0.10.0, a bounded storage worker can publish a `SLTQIX3` query index
+for a single-tenant log pack. Its compressed prefix includes the template
+table and a pack-local directory for up to 512 exact resource and scope
+definitions (128 KiB expanded). The entire encoded prefix is capped at
+256 KiB. A table miss can keep its definition in the frame. Each `SLP3`
+page still occupies one checksummed payload range with its own embedded
+search index. A pack can also contain `SLP2` and original frames.
+
+Each attribute column groups a key, its string-table index and the original
+value type. A separate layout records presence and order. It distinguishes
+an absent key, a missing value, an explicit empty value and repeated keys.
+Search field columns can reference exact typed bytes or a verified text
+rendering of those bytes. A mismatch keeps the searchable spelling. The
+writer compares compressed representations including their codebooks and
+lengths. Options include direct values, dictionary codes, integers and
+binary encodings for bytes, lowercase hex and UUID strings. Noncanonical
+spellings such as `0042` must round-trip unchanged.
+
+While appending each cell the worker narrows the possible text encodings
+using the length, leading byte and UUID separator. A surviving encoder still
+validates every byte. The first representation that fits stays in the page.
+Only a second valid representation triggers trial compression. A column
+with one viable encoding goes straight to the final page compressor.
+
+The worker reuses bounded buffers during a publication. Additional savings
+over template-only encoding must cover the extra context table. The writer
+also includes the compressed query index and variable manifest fields in
+its comparison with the input. When the new pack already costs less than
+the original payload and descriptors alone, it skips compressing a second
+index. For close decisions, it reuses the private index buffer and released
+encoder allowance to measure the original representation before upload.
+
+Before decoding a run for regrouping, the writer reserves space for the
+attribute keys, field occurrences, expanded typed metadata and embedded
+index. It checks the expanded message sizes before rebuilding term tables.
+When an optional layout exceeds the reader's index or reorder allowance,
+the writer can keep the original append boundaries and payloads.
+
+A successful publication keeps only sizing information for the next
+group in the partition. The writer checks the tenant, checkpoint and
+previous sequence against the catalog it already holds. The hint can
+change reservation sizes only.
+Dictionaries and row references are always local to the current pack.
+There is no dictionary lookup, peer coordination or new object to retire.
+The reader rebuilds the ordinary structural sections within its work limit,
+then uses the existing range, ordering and typed query paths.
+
 ### Single-pass attribute planning
 
 The structural encoder resolves attribute identity once per input field. Its

@@ -38,6 +38,28 @@ fn typed_event(trace: TraceId, time: u64, offset: u64) -> OtlpLogEvent {
     }
 }
 
+fn assert_typed_row(row: &crate::AnalyticsRow, expected: &OtlpLogEvent) {
+    let trace = expected.trace_id.expect("trace").to_string();
+    assert_eq!(row.trace_id.as_deref(), Some(trace.as_str()));
+    assert_eq!(row.message.as_ref(), Some(&expected.message));
+    assert_eq!(
+        row.body_json.as_deref(),
+        Some(
+            serde_json::to_string(&expected.body)
+                .expect("body")
+                .as_str()
+        )
+    );
+    assert_eq!(
+        row.attributes_json.as_deref(),
+        Some(
+            serde_json::to_string(&expected.attributes)
+                .expect("attributes")
+                .as_str()
+        )
+    );
+}
+
 #[test]
 fn dense_scan_releases_cancelled_readers_and_never_holds_ingestion() {
     const PARTS: u32 = 4;
@@ -163,24 +185,7 @@ fn dense_scan_releases_cancelled_readers_and_never_holds_ingestion() {
                     assert_eq!((row.partition, row.offset), (partition, offset));
                     let trace = traces[&partition];
                     let expected = typed_event(trace, time, offset);
-                    assert_eq!(row.trace_id.as_deref(), Some(trace.to_string().as_str()));
-                    assert_eq!(row.message, Some(expected.message));
-                    assert_eq!(
-                        row.body_json.as_deref(),
-                        Some(
-                            serde_json::to_string(&expected.body)
-                                .expect("body")
-                                .as_str()
-                        )
-                    );
-                    assert_eq!(
-                        row.attributes_json.as_deref(),
-                        Some(
-                            serde_json::to_string(&expected.attributes)
-                                .expect("attributes")
-                                .as_str()
-                        )
-                    );
+                    assert_typed_row(row, &expected);
                     seen += 1;
                 }
                 Ok(())
@@ -195,4 +200,105 @@ fn dense_scan_releases_cancelled_readers_and_never_holds_ingestion() {
         drop(store);
         fs::remove_dir_all(config.store.data_directory).expect("cleanup");
     }
+}
+
+#[test]
+fn dense_scan_reopens_mixed_legacy_and_compact_pages_in_durable_order() {
+    const PARTS: u32 = 4;
+    const ROWS: u64 = 512;
+    let mut config = fixture("mixed-ordered-projection");
+    config.store.shard_count = PARTS;
+    config.store.tenant_partitions = PARTS;
+    config.local_limits.object_store_threads = Some(4);
+    config = config.with_memory_profile(EmbeddedMemoryProfile::Writer, 1 << 30);
+    config.object_tier.target_group_payload_bytes = 1 << 20;
+    config.object_tier.max_blocks_per_group = 32;
+    let store = open(&config);
+    let time = now() - 60_000_000_000;
+    let mut traces = BTreeMap::new();
+    for tag in 1..=255 {
+        let trace = TraceId::from_bytes([tag; 16]).expect("trace");
+        let part = store.telemetry_router.log("scan", Some(trace), &[]);
+        traces.entry(part.partition_id.get()).or_insert(trace);
+    }
+    assert_eq!(traces.len(), PARTS as usize);
+    let make = |trace, offset| {
+        let mut row = typed_event(trace, time, offset);
+        let value = offset / 2;
+        let id: Arc<str> = format!("job-{:016x}", value.wrapping_mul(0x8956_1234_9238_7737)).into();
+        Arc::make_mut(&mut row.attributes).push(TelemetryAttribute::new(
+            "id",
+            TelemetryValue::String(Arc::clone(&id)),
+        ));
+        row.fields = Arc::new(vec![crate::MetadataField::new("attr.id", id)]);
+        row
+    };
+    // The first pair straddles the boundary between the single-row pack
+    // and the columnar pack. All later pairs alternate compression cohorts.
+    for &trace in traces.values() {
+        store
+            .append_log_events("scan", vec![make(trace, 0)], true)
+            .expect("single");
+    }
+    store.flush(Duration::from_secs(30)).expect("legacy flush");
+    for &trace in traces.values() {
+        for first in (1..ROWS).step_by(32) {
+            let rows = (first..(first + 32).min(ROWS))
+                .map(|offset| make(trace, offset))
+                .collect();
+            store.append_log_events("scan", rows, true).expect("append");
+        }
+    }
+    store.flush(Duration::from_secs(30)).expect("compact flush");
+    drop(store);
+    let indexes = query_indexes(config.store.object_store_directory.as_ref().expect("tier"));
+    for version in [b'1', b'3'] {
+        assert!(
+            indexes.iter().filter(|(v, _)| *v == version).count() >= PARTS as usize,
+            "{indexes:?}"
+        );
+    }
+    for profile in [EmbeddedMemoryProfile::Writer, EmbeddedMemoryProfile::Reader] {
+        let store = open(&config.clone().with_memory_profile(profile, 1 << 30));
+        let before = store.service.object_store_stats().expect("stats");
+        let mut request = AnalyticsScanRequest::new("scan");
+        request.start_timestamp_unix_nanos = Some(time);
+        request.end_timestamp_unix_nanos = Some(time + ROWS);
+        request.columns = vec![
+            AnalyticsColumn::Offset,
+            AnalyticsColumn::Message,
+            AnalyticsColumn::BodyJson,
+            AnalyticsColumn::AttributesJson,
+            AnalyticsColumn::TraceId,
+        ];
+        let idle = store.scan_readers.as_ref().map_or(0, |r| r.available());
+        if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            assert!(idle >= 2);
+        }
+        for _ in 0..2 {
+            let mut seen = 0;
+            store
+                .scan_analytics(&request, &mut |rows| {
+                    assert_eq!(store.scan_readers.as_ref().map_or(0, |r| r.available()), 0);
+                    for row in rows {
+                        let (part, offset) = ((seen / ROWS) as u32, seen % ROWS);
+                        assert_eq!((row.partition, row.offset), (part, offset));
+                        assert_typed_row(row, &make(traces[&part], offset));
+                        seen += 1;
+                    }
+                    Ok(())
+                })
+                .expect("ordered scan");
+            assert_eq!(seen, u64::from(PARTS) * ROWS);
+            assert_eq!(
+                store.scan_readers.as_ref().map_or(0, |r| r.available()),
+                idle
+            );
+        }
+        let after = store.service.object_store_stats().expect("stats");
+        assert_eq!(before.put_requests, after.put_requests);
+        assert_eq!(before.compare_and_swaps, after.compare_and_swaps);
+        assert_eq!(before.delete_requests, after.delete_requests);
+    }
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
 }

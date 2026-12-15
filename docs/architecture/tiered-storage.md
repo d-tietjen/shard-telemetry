@@ -198,7 +198,7 @@ publishers for one catalog, and conditional `CURRENT` replacement fences stale
 catalog generations.
 
 A crash before `CURRENT` moves leaves an exact ownership record. Once its
-writer lease expires, startup deletes only the keys named by that record and
+writer lease expires, the writer deletes only the keys named by that record and
 then removes `PENDING`. A crash after `CURRENT` moves preserves all selected
 objects and removes only `PENDING`. A fresh lease fails closed, so a second
 process cannot reclaim objects still owned by a live publisher. This is the
@@ -238,8 +238,11 @@ This preserves the existing hot/cold query compatibility contract. Catalog
 and trigram collisions can only create extra reads; reconstruction and exact
 filtering remain authoritative.
 
-`TelemetryObjectTier::open` deliberately validates only `CURRENT` and the immutable
-root. A page is verified when its bounds are touched, a group manifest when
+The low-level writer entry point `TelemetryObjectTier::open` recovers pending
+work and expired references eagerly. Standalone and embedded stores first
+inspect the catalog without modifying the archive. They defer cleanup until
+the local source can write. Detached readers issue no requests per retired key.
+A page is verified when its bounds are touched, a group manifest when
 selected, and a full artifact when read. Verifying every referenced payload on
 startup would turn process recovery into a petabyte scan. A separate
 background auditor should continuously sample or sweep immutable objects
@@ -359,13 +362,15 @@ the write spool is synchronized, with offload continuing in the owning worker.
 The indexed watermark must never advance beyond the selected durability mode's
 data and query index.
 
-On restart:
+On embedded or standalone restart:
 
-1. Resolve `PENDING`: preserve a selected transaction, reject a fresh active
-   writer, or exact-delete an expired uncommitted transaction.
-2. Recover shard-stream and replay any source offsets beyond ShardTelemetry's durable
-   index checkpoint.
-3. Open each known catalog directly; do not list the bucket.
+1. Open known catalogs directly. Validate `PENDING` and respect the writer
+   lease without listing or mutating the bucket.
+2. Check the local source against the selected checkpoints. Keep detached
+   sources read-only. Replay a matching local tail through the writer.
+3. On writer flush, publication or retention, recheck any pending work.
+   Preserve a selected transaction and remove only the exact keys of an
+   expired, uncommitted transaction. Respect retirement grace and live readers.
 4. Reconcile synchronized local spool groups against the selected root.
 5. Retry unpublished groups idempotently.
 6. Remove a local spool group and advance shard-stream's batch-aligned log start

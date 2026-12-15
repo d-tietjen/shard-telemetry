@@ -259,6 +259,9 @@ impl LogScan {
             let mut published = self.window.published;
             while start <= end {
                 decoder.check_deadline()?;
+                // A publication between pulls can join already emitted rows
+                // or later writes to a frame intersecting this window.
+                decoder.window = start..=end;
                 let window = if let Some(lease) = published.take() {
                     ScanWindow {
                         published: Some(lease),
@@ -397,6 +400,7 @@ struct Decoder<'a, 'c> {
     shard: ShardId,
     work: NativeQueryWorkLimits,
     query: &'a LogQuery,
+    window: std::ops::RangeInclusive<u64>,
     typed: bool,
     fields: bool,
     competitive: Option<Competitive<'c>>,
@@ -430,6 +434,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
             shard,
             work,
             query,
+            window: 0..=u64::MAX,
             typed,
             competitive,
             fields: fields
@@ -546,6 +551,10 @@ impl<'a, 'c> Decoder<'a, 'c> {
         let chunk = WINDOW
             .min(self.work.max_winner_records)
             .min((self.work.max_decoded_sidecar_bytes / per_row).max(1));
+        // Restrict candidates before decoding messages, competing for rank
+        // or charging the reorder buffer. Most frames are wholly visible.
+        let check_window = append.first_offset.get() < *self.window.start()
+            || append.last_offset.get() > *self.window.end();
         #[cfg(test)]
         observe_frame(self.structural.capacity());
         for start in (0..n).step_by(chunk) {
@@ -553,6 +562,16 @@ impl<'a, 'c> Decoder<'a, 'c> {
             self.selected.clear();
             for i in start..(start + chunk).min(n) {
                 let ordinal = ordinals.as_ref().map_or(i as u32, |v| v[i]);
+                if check_window {
+                    let offset = append
+                        .first_offset
+                        .get()
+                        .checked_add(offsets[ordinal as usize].get())
+                        .ok_or(TelemetryError::OffsetExhausted(self.query.topic_partition))?;
+                    if !self.window.contains(&offset) {
+                        continue;
+                    }
+                }
                 if self.query.timestamp_matches(timestamps[ordinal as usize]) {
                     self.selected.push(ordinal);
                 }

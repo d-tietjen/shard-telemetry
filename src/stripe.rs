@@ -203,6 +203,7 @@ pub(crate) struct IndexedFrameAppend {
 
 #[derive(Debug, Default)]
 struct IndexedFramePartition {
+    layout_hint: Option<crate::tier_ingest::LayoutHint>,
     // Charged only while the resident append owns the compressed frames.
     pending_work: usize,
     pending_frames: usize,

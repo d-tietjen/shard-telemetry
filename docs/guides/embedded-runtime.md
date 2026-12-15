@@ -195,6 +195,11 @@ it returns. A second parallel scan can receive a capacity error when all
 workers are busy. Returning an error cancels the scan and releases its
 workers before control returns to the caller.
 
+Partition discovery, total counts, filtered counts and grouped counts
+wait for every stripe that accepted the request. If one stripe fails, a
+slow sibling can delay the error. An immediate retry can reuse the slots
+from the failed request. Stripes that rejected the request owe no reply.
+
 ## Log publication
 
 The shard owner seals a complete append prefix at the byte target, at
@@ -215,20 +220,41 @@ schedules a retry after one second. Explicit flush and runtime drain also
 seal partial packs. Indexed acknowledgement retains its original meaning.
 Use a successful drain to confirm publication of the tail before shutdown.
 
+During a background upload, later writes to that partition wait in their
+existing queue slots. The owner can serve reads and apply writes to other
+partitions until the next flush, retention pass or offset snapshot. Completed
+uploads wake the owner even when the write queue is full. A healthy upload
+does not count as a failed delivery. Full queues still apply backpressure,
+and an actual publication failure remains visible in the publication stats.
+
 ### Small log appends
 
-An owner with bounded append and query work can combine consecutive small
-appends into one existing structural frame at publication. Each run stays in
-one partition and tenant and requires one cohort, matching resource, scope
-and field shape, and contiguous offsets. It stops at a gap, a mixed append,
-a changed schema or a work limit. The maximum candidate has 256 rows and
-64 KiB of structural input. Original WAL offsets and the selected checkpoint
-remain unchanged. The owner retains the source frames until publication
-succeeds and keeps the old representation if recompression cannot shrink
-the payload. This trades extra encoding work on fragmented writes for fewer
-stored frames. Large source frames keep their original boundaries.
+A bounded writer can combine consecutive small appends at publication.
+Each run stays in one partition and tenant with contiguous offsets. For a
+single cohort the writer combines up to 256 rows and 64 KiB of matching
+structural input. When submissions interleave cohorts, even one event at a
+time, the writer can combine up to 1,024 rows and 256 KiB of input into one
+frame per cohort. The complete run must fit the reader's reorder window.
+The planner charges the expanded records, including each occurrence of a
+repeated field. A smaller on-disk dictionary cannot increase that allowance.
+It also checks the encoded and expanded sizes of the complete query index.
+
+The writer checks every original offset and preserves each event's resource,
+scope, field types and cohort. The WAL and selected checkpoint are unchanged.
+The owner retains the source frames until publication succeeds. It keeps the
+old representation when a candidate exceeds the work budget or fails the
+size comparison. Large source frames keep their original boundaries.
+If a flush combines appends during a scan, the next pull skips offsets the
+scan has already returned and excludes events written after it opened.
 
 ### Upgrading readers and writers
+
+Install 0.10.0 or later on all readers and recovery hosts before starting a
+0.10.0 writer. Older readers cannot interpret a `SLTQIX3` log pack. New
+readers accept earlier packs alongside [typed pages](../architecture/compression.md#typed-log-pages)
+in the same catalog. No rewrite or external dictionary is needed. Keep a
+compatible reader or restore a separate pre-upgrade snapshot and reconcile
+subsequent writes before rolling back.
 
 Install 0.7.0 or later on every reader and recovery host before upgrading
 an embedded writer to 0.7.0. The writer publishes [compact group manifests](../architecture/tiered-storage.md#compact-group-manifests)
@@ -239,10 +265,8 @@ in the existing query index. New readers handle both `SLTQIX1` and `SLTQIX2`,
 including a mix of packed and original frames after restart. The WAL,
 acknowledgement boundary and object count are unchanged.
 
-A pre-0.6.0 reader cannot open a pack that uses the new index. Keep a
-compatible reader for any prefix containing these packs. To roll back
-every component, restore a pre-upgrade snapshot into a separate prefix
-and reconcile subsequent writes first. See the [format and limits](../architecture/compression.md#pack-local-log-templates).
+A pre-0.6.0 reader cannot open a pack that uses `SLTQIX2`.
+See the [format and limits](../architecture/compression.md#pack-local-log-templates).
 
 ## Query work limits
 
@@ -410,6 +434,10 @@ Appends, Fast Telemetry exporter creation and retention maintenance return a
 recovery error. Lifetime rollup queries use only the saved local summary, which
 can be older than the archive or empty. This applies to all memory profiles.
 The Reader profile can still write when the original source is intact.
+Catalog discovery checks pending transactions without cleaning them up.
+Expired root and page references require no extra requests on a detached
+reader. A writable store retries exact-key cleanup on flush, publication or
+retention. Use the original writer to finish cleanup after an interruption.
 The standalone server also
 keeps detached readers available with retention enabled. Queries respect the
 time window while scheduled flush and physical retention tasks stay off.

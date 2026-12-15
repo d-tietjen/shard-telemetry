@@ -493,6 +493,22 @@ fn profiled_writer_drains_partial_tail_and_reader_can_resume_writes() {
     std::fs::remove_dir_all(dir).expect("cleanup");
 }
 
+fn read_demo_lines(db: &EmbeddedTelemetryRuntime) -> Vec<String> {
+    db.query_native(&NativeQuery {
+        tenant: "demo".into(),
+        labels: BTreeMap::new(),
+        terms: vec![],
+        start_timestamp_unix_nanos: None,
+        end_timestamp_unix_nanos: None,
+        limit: 4,
+        direction: NativeQueryDirection::OldestFirst,
+    })
+    .expect("query")
+    .into_iter()
+    .map(|entry| entry.line.to_string())
+    .collect::<Vec<_>>()
+}
+
 #[test]
 fn detached_archive_requires_the_original_source_before_writing() {
     let nonce = SystemTime::now()
@@ -520,21 +536,6 @@ fn detached_archive_requires_the_original_source_before_writing() {
             indexed,
         )
     };
-    let read = |db: &EmbeddedTelemetryRuntime| {
-        db.query_native(&NativeQuery {
-            tenant: "demo".into(),
-            labels: BTreeMap::new(),
-            terms: vec![],
-            start_timestamp_unix_nanos: None,
-            end_timestamp_unix_nanos: None,
-            limit: 4,
-            direction: NativeQueryDirection::OldestFirst,
-        })
-        .expect("query")
-        .into_iter()
-        .map(|entry| entry.line.to_string())
-        .collect::<Vec<_>>()
-    };
     {
         let original = open("source", EmbeddedMemoryProfile::Writer);
         assert!(!original.is_read_only());
@@ -549,7 +550,7 @@ fn detached_archive_requires_the_original_source_before_writing() {
     ] {
         let detached = open("empty", profile);
         assert!(detached.is_read_only());
-        assert_eq!(read(&detached), ["first"]);
+        assert_eq!(read_demo_lines(&detached), ["first"]);
         assert!(detached.compact_retention().is_err());
         let rollups = root.join("empty/lifetime-metric-rollups-v1.msgpack");
         assert!(!rollups.exists());
@@ -588,8 +589,84 @@ fn detached_archive_requires_the_original_source_before_writing() {
     }
     {
         let observer = open("observer", EmbeddedMemoryProfile::Reader);
-        assert_eq!(read(&observer), ["first", "second"]);
+        assert_eq!(read_demo_lines(&observer), ["first", "second"]);
         observer.drain().expect("close reader");
+    }
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn archive_snapshot_during_drain_reader_profile() {
+    check_archive_snapshot_during_drain(EmbeddedMemoryProfile::Reader);
+}
+
+#[test]
+fn archive_snapshot_during_drain_writer_profile() {
+    check_archive_snapshot_during_drain(EmbeddedMemoryProfile::Writer);
+}
+
+fn check_archive_snapshot_during_drain(profile: EmbeddedMemoryProfile) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos() as u64;
+    let root =
+        std::env::temp_dir().join(format!("snapshot-{profile:?}-{}-{now}", std::process::id()));
+    let open = |name: &str| {
+        let mut config =
+            EmbeddedTelemetryConfig::bounded_local(root.join(name), Duration::from_secs(600))
+                .with_memory_profile(profile, 64 << 20);
+        config.store.object_store_directory = Some(root.join("archive"));
+        // The two runtimes do not share a lease registry.
+        config.object_tier.retirement_grace = Duration::from_secs(60);
+        let plan = config.memory_plan().expect("plan").expect("bounded");
+        assert!(plan.charged_bytes() <= 64 << 20);
+        let start = std::time::Instant::now();
+        let runtime = EmbeddedTelemetryRuntime::open(config).expect("open");
+        runtime.mark_ready().expect("attach");
+        eprintln!(
+            "{profile:?} {name} ready_us={} charged_bytes={}",
+            start.elapsed().as_micros(),
+            plan.charged_bytes()
+        );
+        runtime
+    };
+    {
+        let writer = open("source");
+        let write = |index: u64| {
+            writer
+                .append_log_events(
+                    "demo",
+                    vec![OtlpLogEvent {
+                        timestamp_unix_nanos: now + index,
+                        message: Arc::from(format!("line {index}")),
+                        ..Default::default()
+                    }],
+                    true,
+                )
+                .expect("append");
+        };
+        write(0);
+        writer
+            .store
+            .flush(Duration::from_secs(30))
+            .expect("first generation");
+        let snapshot = open("before");
+        assert!(snapshot.is_read_only());
+        write(1);
+        std::thread::scope(|scope| {
+            let drain = scope.spawn(|| writer.drain());
+            assert_eq!(read_demo_lines(&snapshot), ["line 0"]);
+            drain.join().expect("thread").expect("publish tail");
+        });
+        assert_eq!(read_demo_lines(&snapshot), ["line 0"]);
+        snapshot.drain().expect("close old snapshot");
+    }
+    {
+        let current = open("after");
+        assert!(current.is_read_only());
+        assert_eq!(read_demo_lines(&current), ["line 0", "line 1"]);
+        current.drain().expect("close current snapshot");
     }
     std::fs::remove_dir_all(root).expect("cleanup");
 }

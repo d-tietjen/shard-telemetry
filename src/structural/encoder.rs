@@ -459,6 +459,7 @@ pub(super) fn encode_typed_metadata<R: StructuralRecordView>(
 }
 
 pub(super) fn parse_message(message: &[u8]) -> ParsedMessage<'_> {
+    let ascii = message.is_ascii();
     let mut literals = Vec::new();
     let mut values = Vec::new();
     let mut terms = Vec::new();
@@ -469,7 +470,7 @@ pub(super) fn parse_message(message: &[u8]) -> ParsedMessage<'_> {
         let start = cursor;
         let token = is_template_token_byte(message[cursor]);
         while cursor < message.len() && is_template_token_byte(message[cursor]) == token {
-            if message.is_ascii() {
+            if ascii {
                 match (term_start, message[cursor].is_ascii_alphanumeric()) {
                     (None, true) => term_start = Some(cursor),
                     (Some(start), false) => {
@@ -490,7 +491,7 @@ pub(super) fn parse_message(message: &[u8]) -> ParsedMessage<'_> {
     if let Some(start) = term_start {
         terms.push(start..message.len());
     }
-    if !message.is_ascii() {
+    if !ascii {
         terms = unicode_term_ranges(message);
     }
     literals.push(literal_start..message.len());

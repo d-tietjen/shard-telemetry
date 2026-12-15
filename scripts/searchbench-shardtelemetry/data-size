@@ -1,4 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-du -sb "${ST_ENGINE_DATA_DIR:?ST_ENGINE_DATA_DIR must be set}/data" | awk '{print $1}'
+: "${ST_ENGINE_DATA_DIR:?ST_ENGINE_DATA_DIR must be set}"
+if [[ -z "${ST_S3_BUCKET:-}" ]]; then
+    du -sb "$ST_ENGINE_DATA_DIR/data" | awk '{print $1}'
+    exit
+fi
+
+: "${ST_S3_PREFIX:?Set the S3 prefix for this run}"
+: "${ST_S3_REGION:?Set the S3 bucket region}"
+local_bytes=$(du -sB1 "$ST_ENGINE_DATA_DIR/data" | awk '{print $1}')
+s3_bytes=$(aws s3api list-objects-v2 --region "$ST_S3_REGION" --bucket "$ST_S3_BUCKET" \
+    --prefix "${ST_S3_PREFIX}/" --output json --query 'sum(Contents[].Size || `[]`)')
+[[ "$s3_bytes" =~ ^[0-9]+$ ]]
+printf 'local_allocated_bytes=%s\ns3_current_object_bytes=%s\n' "$local_bytes" "$s3_bytes" >&2
+printf '%s\n' "$s3_bytes"

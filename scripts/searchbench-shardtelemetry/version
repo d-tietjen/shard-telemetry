@@ -1,4 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-"${ST_BINARY:?ST_BINARY must be set}" --version 2>/dev/null || printf '%s\n' 'ShardTelemetry dirty worktree'
+binary=$(type -P -- "${ST_BINARY:?ST_BINARY must be set}")
+[[ -f "$binary" && -x "$binary" ]]
+if label=$("$binary" --version 2>/dev/null) && [[ -n "$label" ]]; then
+    printf '%s\n' "$label"
+else
+    # Some released servers, including 0.4.0, have no --version flag.
+    digest=$(sha256sum < "$binary")
+    printf 'ShardTelemetry sha256:%s\n' "${digest%% *}"
+fi

@@ -217,12 +217,8 @@ impl LogStripe {
             work.encoded(frame.compressed.len())?;
             work.rows(frame.record_count() as usize)?;
             check_log_decoded_bytes(work, frame.structural_bytes, "decoded log frame bytes")?;
-            if frame.templates.is_some() {
-                crate::structural::pack::validate_expansion(
-                    frame.structural_bytes,
-                    frame.record_count(),
-                    Some(work),
-                )?;
+            if let Some(dict) = &frame.templates {
+                dict.validate_frame(frame.structural_bytes, frame.record_count(), Some(work))?;
             }
         } else {
             let mut cache = self

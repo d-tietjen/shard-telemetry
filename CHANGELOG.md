@@ -4,6 +4,91 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.10.1] - Unreleased
+
+### Changed
+
+- Overlap independent log projections and reuse bounded buffers for dense
+  object ranges while preserving partition order. Discovery, count and
+  group queries settle admitted stripes before retry.
+  [#104](https://github.com/d-tietjen/shard-telemetry/pull/104)
+
+## [0.10.0] - Unreleased
+
+### Added
+
+- Bounded log writers can combine small submissions across interleaved
+  cohorts and store typed log, resource and scope attributes in compressed
+  columns. Search fields reuse reversible typed values. Each
+  [log page](docs/architecture/compression.md#typed-log-pages) can be read
+  from its pack without a separate dictionary object. See
+  [#103](https://github.com/d-tietjen/shard-telemetry/pull/103).
+
+### Fixed
+
+- Preserve the original offset window when a flush combines appends
+  between scan pulls. Check expanded row and index costs before choosing
+  a combined layout. [#103](https://github.com/d-tietjen/shard-telemetry/pull/103)
+
+### Upgrading
+
+Upgrade readers and recovery hosts before starting a 0.10.0 writer.
+Readers accept existing packs and new `SLTQIX3` packs together. Earlier
+versions cannot read the new format. The WAL and acknowledgement
+boundary are unchanged.
+
+## [0.9.8] - Unreleased
+
+### Fixed
+
+- Keep pending writes ordered in the bounded shard queue during background
+  publication. Independent partitions can progress without turning normal
+  upload latency into delivery retries. [#111](https://github.com/d-tietjen/shard-telemetry/pull/111)
+
+## [0.9.7] - Unreleased
+
+### Fixed
+
+- Keep embedded and standalone archive discovery read-only after retirement
+  grace expires. Writers recover interrupted cleanup at their next flush,
+  publication or retention pass. [#110](https://github.com/d-tietjen/shard-telemetry/pull/110)
+
+## [0.9.6] - Unreleased
+
+### Changed
+
+- Reduce SearchBench client CPU by reusing strings within Arrow batches and
+  building log attributes directly in the OTLP request. Allow larger opt-in
+  row and Arrow input limits while keeping the OTLP ceiling at 16 MiB or a
+  lower configured receiver limit.
+  ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+
+### Added
+
+- Verify SearchBench Parquet input against streamed, typed log rows from a
+  separate reader. Support bounded reads for large Arrow batches and report
+  the maximum read size and client CPU time on POSIX. Parallel row checks
+  share one stream at a time.
+  ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+
+### Fixed
+
+- Honor the local SearchBench RAM budget with a directory-backed object
+  tier. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+- Identify SearchBench runs by executable SHA-256 when a released server
+  lacks `--version`. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+- Preserve typed log fields in the SearchBench adapter and report ingestion
+  acceptance, S3 settlement, and local and S3 storage separately.
+  ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+- Wait for a successful local flush before running SearchBench queries so
+  pending rows are searchable. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+- Match complete tokens in SearchBench regular expressions so a search for
+  `ord.*` excludes `word`. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+- Bound SearchBench batches and report per-batch acceptance latency separately
+  from the final flush. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+- Use the configured Python interpreter for SearchBench corpus preparation and
+  honor longer query cutoffs in the adapter. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+
 ## [0.9.5] - 2026-12-14
 
 ### Fixed
