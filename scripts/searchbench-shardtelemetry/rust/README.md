@@ -337,6 +337,20 @@ and the same count. Both record into the same type of registered counter.
 Only the enabled process attaches the exporter and checks its single
 durable point. Keep both reports outside corpus results.
 
+The offline regression invokes the compiled loader in two child processes
+with 17 updates each. It checks the recording, export and flush stages.
+After each process exits it reopens the local store in a separate runtime
+and checks the stored point and lifetime rollup. The enabled bridge must
+persist one series with the expected identity and a cumulative value of
+17. The disabled store must contain zero series. This readback takes place
+outside the measured stages.
+
+~~~bash
+cargo test --manifest-path rust/Cargo.toml --locked --test bridge -- --nocapture
+~~~
+
+For separate control receipts, run each mode in a fresh local directory.
+
 ~~~bash
 "$loader" --cores "$PHYSICAL_CORES" --profile writer bridge --count "$count"
 # Select a fresh ST_ENGINE_DATA_DIR and ST_RUN_ID before this command.
