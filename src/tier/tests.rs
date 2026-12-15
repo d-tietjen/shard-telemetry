@@ -1248,6 +1248,7 @@ fn startup_catalog_probes_preserve_transaction_selected_after_probe() {
         )
         .expect("PENDING exists before the startup probes");
 
+    let mut inspected = discover_catalog(store.clone().into()).expect("discover before selection");
     let startup = CatalogStartup::new(store.clone().into(), 2).expect("startup pool");
     let partitions = [
         TopicPartition::new(TopicId::new(91), LogicalPartitionId::new(2)),
@@ -1267,6 +1268,12 @@ fn startup_catalog_probes_preserve_transaction_selected_after_probe() {
     assert!(matches!(
         catalogs.next(),
         Some(Err(TelemetryError::StaleCatalog { .. }))
+    ));
+    // A writer attaching after inspection must also recheck CURRENT before
+    // deleting anything named by the previously uncommitted marker.
+    assert!(matches!(
+        inspected.reclaim_retired_objects(),
+        Err(TelemetryError::StaleCatalog { .. })
     ));
     assert!(store.head(&root).expect("selected root head").is_some());
     assert!(store.head(&pending_key).expect("pending head").is_some());

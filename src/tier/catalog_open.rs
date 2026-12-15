@@ -378,20 +378,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if let Some(recovery) = recovery {
             recovery.retain_root(&tier)?;
         }
+        // Root decode and retention already account for the retired keys.
+        // Discovery never builds a second list. The writer filters it in place.
         let pending = tier.store.head(&tier.pending_key())?;
-        if let Some(recovery) = recovery
-            && !tier.root.retired_objects.is_empty()
-        {
-            recovery.check(
-                tier.root
-                    .retired_objects
-                    .len()
-                    .saturating_mul(2)
-                    .max(4)
-                    .saturating_mul(std::mem::size_of::<RetiredObject>()),
-                "catalog retirement scratch",
-            )?;
-        }
         Ok((tier, pending))
     }
 

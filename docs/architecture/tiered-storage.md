@@ -241,7 +241,7 @@ filtering remain authoritative.
 The low-level writer entry point `TelemetryObjectTier::open` recovers pending
 work and expired references eagerly. Standalone and embedded stores first
 inspect the catalog without modifying the archive. They defer cleanup until
-the local source can write. Detached readers do no work per retired key.
+the local source can write. Detached readers issue no requests per retired key.
 A page is verified when its bounds are touched, a group manifest when
 selected, and a full artifact when read. Verifying every referenced payload on
 startup would turn process recovery into a petabyte scan. A separate
