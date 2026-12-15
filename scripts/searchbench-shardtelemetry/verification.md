@@ -487,9 +487,21 @@ It rechecks all 92 cold and warm results on both sides and rejects stale
 status counts or verified ID lists. Rebuild older admissions from their
 evidence if they lack the reconciled remote control counts or read counters.
 
+Both reports must include the same `pinned_ordered_digest` and each arm's
+`policy.row_order`. Rebuild saved admissions missing these fields from
+their original evidence. Rust checks the framed input digest and iterates
+in source order. The unchanged OTLP hook has only the source pin. Within
+each request it groups records by resource and then scope, so contexts
+A, B, A can produce source indices 0, 2, 1 even with one worker.
+
+Typed readback checks an unordered multiset. The comparison reports
+`stored_row_order` as `unverified` even when sender policies match.
+Independent partitions can have different arrival orders. The
+[query checks](pairs.md) still compare each answer in order, including ties.
+
 The default comparison shows policy differences. Use `--protocol-only`
 only with matching recovery journal, acknowledgement boundary, memory
-policy, submission count and timing boundaries. The check refuses mismatches. A separate
+policy, sender order, submission count and timing boundaries. The check refuses mismatches. A separate
 standalone launch can disable its default journal with
 `--no-recovery-journal`. Retain its exact launch command. Matching the
 journal alone does not align the remaining policies. Keep the unchanged

@@ -64,7 +64,7 @@ def artifacts(arm="declared", observations=None, fragment=None):
     pin = dict(version=1, reference=ref, ordered_digest="c" * 64, source_id="a" * 64, query_sha256="d" * 64,
                batch_rows=4096, arrow_bytes=16 << 20, max_request_bytes=16 << 20,
                null_ids_as_absent={"trace_id": 0, "span_id": 0})
-    cold = {"reference": ref, "observed": dict(ref), "match": True, "arrow_streams": 1,
+    cold = {"reference": ref, "observed": dict(ref), "match": True, "arrow_streams": 1, "row_order": "ignored",
             "conversion_limits": {"batch_rows": pin["batch_rows"], "arrow_bytes": pin["arrow_bytes"]}}
     settings = dict(run="fixture", revision="a" * 40, tenant="t", region="us", shards=1, partitions=1,
                     ram=1 << 31, cpu_set="0,1", cores=1, profile="writer", linger_micros=250,
@@ -866,6 +866,51 @@ class LoaderTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     verify_loader.check_files(witness, pairs=pairs, compare_to=baseline)
                 path.write_bytes(original)
+
+    def test_legacy_regrouping_is_visible_even_with_matching_multisets_and_batch_counts(self):
+        pin, _, cold, costs, witness = artifacts("legacy-otlp")
+        with TemporaryDirectory() as root:
+            path = Path(root) / "legacy.txt"
+            path.write_text(LEGACY_LOG)
+            baseline = verify_loader.check(pin, verify_loader.legacy(path, pin), cold, costs, witness)
+        run = dict(verify_loader.check(*artifacts("logger-otlp")), run="other", scope_sha256="1" * 64)
+        comparison = verify_loader.compare(run, baseline, False)
+        # Even if the timer differences are hidden, regrouping precludes protocol-only comparison.
+        for key in ("latency_start", "throughput_start"):
+            baseline["policy"][key] = run["policy"][key]
+        with self.assertRaisesRegex(ValueError, "protocol-only"):
+            verify_loader.compare(run, baseline, True)
+        self.assertEqual(baseline["pinned_ordered_digest"], pin["ordered_digest"])
+        self.assertEqual(comparison["stored_row_order"], "unverified")
+        self.assertEqual(comparison["policy_differences"]["row_order"], [
+            {"input": "pin_only", "sender": "resource_then_scope_per_request", "readback": "unordered_multiset"},
+            {"input": "digest_checked", "sender": "source_iteration", "readback": "unordered_multiset"},
+        ])
+        baseline["policy"]["row_order"] = run["policy"]["row_order"]
+        with self.assertRaisesRegex(ValueError, "order"):
+            verify_loader.compare(run, baseline, False)
+
+    def test_saved_order_evidence_must_match_the_pin_and_sender_on_both_sides(self):
+        args = artifacts("embedded")
+        run = verify_loader.check(*args)
+        baseline = dict(run, run="other", scope_sha256="1" * 64)
+        for key, value in (("row_order", None), ("input", "pin_only"), ("sender", "unknown"),
+                           ("readback", "ordered"), ("pinned_ordered_digest", None),
+                           ("pinned_ordered_digest", "e" * 64)):
+            saved = json.loads(stream.line(baseline))
+            if key == "row_order":
+                saved["policy"].pop(key, None)
+            elif key == "pinned_ordered_digest":
+                saved[key] = value
+            else:
+                saved["policy"].setdefault("row_order", {})[key] = value
+            for a, b in ((run, saved), (saved, run)):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    verify_loader.compare(a, b, False)
+        for value in (None, "verified"):
+            args[2]["row_order"] = value
+            with self.assertRaises(ValueError):
+                verify_loader.check(*args)
 
     def test_pair_ledger_binds_receipt_and_preserves_both_timings_and_diagnostics(self):
         admission = verify_loader.check(*artifacts())

@@ -60,6 +60,16 @@ def legacy(log, pin):
     }
 
 
+def row_order_policy(arm):
+    """Describe sender iteration separately from any partition's visible offsets."""
+    if arm not in ARMS:
+        raise ValueError("unknown sender order policy")
+    legacy = arm == "legacy-otlp"
+    return {"input": "pin_only" if legacy else "digest_checked",
+            "sender": "resource_then_scope_per_request" if legacy else "source_iteration",
+            "readback": "unordered_multiset"}
+
+
 def deployment(witness, receipt, pin):
     """Bind the actual launch evidence, including settings absent from legacy stdout."""
     arm = receipt["arm"]
@@ -99,6 +109,7 @@ def deployment(witness, receipt, pin):
     # conversion, and its throughput clock includes neutral stream input.
     legacy_timer = arm == "legacy-otlp"
     return {"memory_policy": profile, "recovery_journal": journal, "ack_boundary": boundary,
+            "row_order": row_order_policy(arm),
             "throughput_start": "parquet_iteration" if legacy_timer else "neutral_stream_wait",
             "latency_start": "protobuf_preparation" if legacy_timer else "submission"}
 
@@ -410,7 +421,7 @@ def check(pin, receipt, cold, costs, witness):
             or natural(ref["max_timestamp_ns"]) < natural(ref["min_timestamp_ns"])):
         raise ValueError("invalid typed reference")
     if (cold["match"] is not True or cold["reference"] != ref or cold["observed"] != ref
-            or not natural(cold["arrow_streams"])):
+            or cold.get("row_order") != "ignored" or not natural(cold["arrow_streams"])):
         raise ValueError("independent typed readback differs")
     conversion = readback_limits(cold)
     if any(conversion[key] > pin[key] for key in conversion):
@@ -464,6 +475,7 @@ def check(pin, receipt, cold, costs, witness):
         raise ValueError("missing or inconsistent delivery timings")
     return {
         "arm": arm, "source_id": pin["source_id"], "rows": ref["rows"], "run": costs["run"],
+        "pinned_ordered_digest": pin["ordered_digest"],
         "manifest_sha256": hex_digest(witness["manifest_sha256"]),
         "readback_sha256": hex_digest(witness["readback_sha256"]),
         "costs_sha256": hex_digest(witness["costs_sha256"]),
@@ -552,6 +564,10 @@ def checked_pairs(summary):
 def compare(run, baseline, protocol_only):
     """Keep differing deployment policies visible. Do not rank incompatible runs."""
     for item in (run, baseline):
+        hex_digest(item.get("pinned_ordered_digest"))
+        policy = item.get("policy")
+        if not isinstance(policy, dict) or policy.get("row_order") != row_order_policy(item["arm"]):
+            raise ValueError("repeat admission with the sender's row order policy")
         delivery = item["delivery"]
         batches = natural(delivery["submitted_batches"])
         probe = None
@@ -571,7 +587,8 @@ def compare(run, baseline, protocol_only):
     if (baseline["typed_readback"] is not True or baseline["ready_for_query_checks"] is not True
             or baseline["run"] == run["run"] or baseline["scope_sha256"] == run["scope_sha256"]
             or any(baseline[key] != run[key] for key in (
-                "manifest_sha256", "source_id", "rows", "query_sha256", "resources", "read_interval_ms"))
+                "manifest_sha256", "source_id", "pinned_ordered_digest", "rows", "query_sha256",
+                "resources", "read_interval_ms"))
             or readback_limits(baseline) != readback_limits(run)):
         raise ValueError("comparison requires isolated runs with identical inputs and resources")
     prior, current = baseline["policy"], run["policy"]
@@ -586,9 +603,10 @@ def compare(run, baseline, protocol_only):
     if submissions[0] != submissions[1]:
         differences["submitted_batches"] = submissions
     if protocol_only and differences:
-        raise ValueError("protocol-only comparison requires matched durability, memory policy, batching and timing")
+        raise ValueError("protocol-only comparison requires matched durability, memory policy, sender order, "
+                         "batching and timing")
     result = {"baseline": baseline["run"], "baseline_arm": baseline["arm"],
-              "policy_differences": differences, "protocol_only": protocol_only}
+              "policy_differences": differences, "protocol_only": protocol_only, "stored_row_order": "unverified"}
     if "query_outcomes" in run or "query_outcomes" in baseline:
         if "query_outcomes" not in baseline or "query_outcomes" not in run:
             raise ValueError("both admissions must carry query outcomes")
