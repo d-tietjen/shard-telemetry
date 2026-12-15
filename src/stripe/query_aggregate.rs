@@ -881,7 +881,10 @@ impl LogStripe {
                 field.key.as_ref() == "resource.loki.tenant"
                     && field.value.as_ref() == append.tenant.as_ref()
             })
+            // Field postings can narrow a mixed predicate without proving
+            // its token boundaries. Verify that residual against the row.
             && hot_predicate_candidates_are_exact(&query.predicate)
+            && !needs_original_tokens(&query.predicate)
         {
             let cached = self.cached_indexed_frame(frame)?;
             retain_cached_timestamp_candidates(query, &cached, &mut candidates);

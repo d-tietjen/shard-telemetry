@@ -286,6 +286,9 @@ required terms and exact fields. A missing bit rules out a match. A positive
 bit only admits a candidate. The reader never uses a positive membership
 test to reject the negation of a term. Token searches account for the
 different word boundaries in the term index and the query language.
+When token boundaries or case folding differ, the cached reader verifies
+the original message in windows of at most 128 rows. A limited search
+cannot truncate the cached matches for a later count.
 
 When a frame has an aggregate table, a four-byte mask identifies the
 templates that still need evaluation. The reader compares this mask with

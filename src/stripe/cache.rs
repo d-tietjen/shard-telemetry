@@ -317,6 +317,44 @@ impl CachedFieldPostings {
 }
 
 impl CachedIndexedFrame {
+    /// Verify the message predicate in bounded windows. The cache key is
+    /// independent of limits, time bounds, fields and legacy query terms.
+    pub(super) fn verified_message_ordinals(
+        &self,
+        predicate: &LogPredicate,
+        work: Option<crate::NativeQueryWorkLimits>,
+    ) -> TelemetryResult<Vec<u32>> {
+        let mut candidates = Vec::new();
+        let mut window = [0u32; 128];
+        let rows = self.embedded_index.record_count();
+        let chunk = work.map_or(window.len(), |limits| {
+            let per_row = self.structural.len().saturating_add(size_of::<Arc<str>>());
+            window
+                .len()
+                .min(limits.max_winner_records)
+                .min(limits.max_decoded_sidecar_bytes / per_row)
+                .max(1)
+        });
+        for start in (0..rows).step_by(chunk) {
+            let ordinals = &mut window[..chunk.min((rows - start) as usize)];
+            for (ordinal, i) in ordinals.iter_mut().zip(start..) {
+                *ordinal = i;
+            }
+            let messages = decode_structural_messages_with_embedded_index_and_templates(
+                &self.structural,
+                ordinals,
+                &self.embedded_index,
+                &self.templates,
+            )?;
+            for (&ordinal, message) in ordinals.iter().zip(messages) {
+                if crate::query::message_only_predicate_matches(predicate, &message) == Some(true) {
+                    candidates.push(ordinal);
+                }
+            }
+        }
+        Ok(candidates)
+    }
+
     pub(super) fn cache_bytes(&self) -> usize {
         let field_posting_bytes = self
             .field_postings

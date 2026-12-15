@@ -98,6 +98,59 @@ fn interval(first: u64, end: u64) -> LogQuery {
 }
 
 #[test]
+fn limited_projections_preserve_distinct_term_and_token_semantics_on_cache_reuse() {
+    // First and last rows span three verification windows in one frame.
+    let events: Vec<_> = (0..257)
+        .map(|i| OtlpLogEvent {
+            timestamp_unix_nanos: 100 + i,
+            message: if i % 128 == 0 { "résumé_ok" } else { "other" }.into(),
+            fields: Arc::new(vec![MetadataField::new("service", "edge")]),
+            ..Default::default()
+        })
+        .collect();
+    let prepared = prepare_ingest_pack(&events).expect("prepare");
+    let mut stripe = LogStripe::new(SHARD, StripeConfig::default()).expect("stripe");
+    stripe
+        .apply_indexed_ingest_pack(
+            partition(),
+            LogicalOffset::new(0),
+            events.len() as u32,
+            Bytes::from(prepared.payload),
+        )
+        .expect("index");
+    let token = |s: &'static str| LogPredicate::message_token(s, CaseSensitivity::Insensitive);
+    let at_edge = |term| LogPredicate::and(vec![LogPredicate::field_exists("service"), term]);
+    for (predicate, expected) in [
+        (LogPredicate::term("résumé"), 3),
+        (token("RÉSUMÉ_OK"), 0),
+        (token("résumé_OK"), 3),
+        (
+            LogPredicate::or(vec![token("unknown"), LogPredicate::term("résumé")]),
+            3,
+        ),
+        (LogPredicate::negate(token("RÉSUMÉ_OK")), 257),
+        (at_edge(token("résumé_ok")), 3),
+        (at_edge(token("RÉSUMÉ_OK")), 0),
+        (
+            LogPredicate::message_phrase(["résumé_OK"], 0, CaseSensitivity::Insensitive),
+            3,
+        ),
+    ] {
+        let query = LogQuery::new(partition()).with_predicate(predicate);
+        let limited = stripe
+            .query_checked(&query.clone().with_limit(1))
+            .expect("limit");
+        let all = stripe.query_checked(&query).expect("repeat");
+        let count = stripe.count_query_checked(&query).expect("count");
+        assert_eq!(
+            (limited.len(), all.len(), count),
+            (expected.min(1), expected, expected as u64),
+            "{query:?}"
+        );
+    }
+}
+
+#[test]
 fn dense_scan_crosses_the_small_descriptor_window_without_expanding_sparse_reads() {
     const MANY: u64 = 1_100;
     let fixture = Fixture::published_rows(MANY);

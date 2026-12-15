@@ -855,7 +855,7 @@ fn edit_rows<'a>(
     previous[right.len()] <= max_distance
 }
 
-fn clickhouse_token_is_index_safe(value: &str) -> bool {
+pub(crate) fn clickhouse_token_is_index_safe(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 

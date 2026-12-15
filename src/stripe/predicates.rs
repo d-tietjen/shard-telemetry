@@ -314,6 +314,26 @@ pub(super) fn hot_message_regex_token_candidates(
     Some(postings.collect_in(start, end, QueryOrder::OldestFirst, None))
 }
 
+/// The term index splits on underscores, while token postings keep them and
+/// fold Unicode case. Neither operation defines exact token comparisons.
+pub(super) fn needs_original_tokens(predicate: &LogPredicate) -> bool {
+    use crate::query::clickhouse_token_is_index_safe;
+    match predicate {
+        LogPredicate::Term(value) | LogPredicate::MessageToken { value, .. } => {
+            !clickhouse_token_is_index_safe(value)
+        }
+        LogPredicate::MessageTokenPrefix { value, .. } => !value.is_ascii(),
+        LogPredicate::MessagePhrase { terms, .. } => {
+            terms.iter().any(|t| !clickhouse_token_is_index_safe(t))
+        }
+        LogPredicate::And(parts) | LogPredicate::Or(parts) => {
+            parts.iter().any(needs_original_tokens)
+        }
+        LogPredicate::Not(part) => needs_original_tokens(part),
+        _ => false,
+    }
+}
+
 pub(super) fn cached_message_predicate_is_exact(predicate: &LogPredicate) -> bool {
     match predicate {
         LogPredicate::MatchAll | LogPredicate::MatchNone => true,

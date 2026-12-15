@@ -319,7 +319,7 @@ pub(super) fn embedded_message_predicate_candidates(
         LogPredicate::MatchAll => Some((0..index.record_count()).collect()),
         LogPredicate::MatchNone => Some(Vec::new()),
         LogPredicate::Term(term) | LogPredicate::MessageToken { value: term, .. } => {
-            if term.is_empty() || term.bytes().any(|byte| !byte.is_ascii_alphanumeric()) {
+            if !crate::query::clickhouse_token_is_index_safe(term) {
                 // Unicode terms and tokens with underscores are valid, but the
                 // alphanumeric postings cannot identify their exact ordinals.
                 None

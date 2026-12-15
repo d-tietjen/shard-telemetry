@@ -9,7 +9,8 @@ and protocol interfaces when called out in release notes.
 ### Changed
 
 - Skip cold log frames when the existing index proves a search cannot match.
-  Keep uncertain predicates on the exact reader and preserve durable order.
+  Preserve durable order and check Unicode and underscore tokens against
+  the original message before reusing positions for a count.
   [#113](https://github.com/d-tietjen/shard-telemetry/pull/113)
 
 ## [0.11.0] - Unreleased
