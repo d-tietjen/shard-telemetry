@@ -203,7 +203,6 @@ impl ProjectionSnapshot<'_> {
         let mut payloads = storage.payload.payloads(store, &pack.object_key, &metadata);
         let mut offset = entry.first_offset;
         let mut counts = [0u32; MAX_COLUMNS];
-        let mut ranges = Vec::with_capacity(plan.needed.len());
         let nulls = bytes[header..].chunks_exact(4 * width);
         for (blocks, group) in manifest.blocks.chunks_exact(width).zip(nulls) {
             scratch.check()?;
@@ -227,7 +226,9 @@ impl ProjectionSnapshot<'_> {
                 }
             }
             if plan.possible(&counts, rows) {
+                let ranges = &mut scratch.ranges;
                 ranges.clear();
+                ranges.reserve_exact(plan.needed.len());
                 let mut decoded = 0usize;
                 for &i in &plan.needed {
                     let block = &blocks[i];
@@ -251,7 +252,7 @@ impl ProjectionSnapshot<'_> {
                 let mut lanes = [&[][..]; MAX_COLUMNS];
                 for (position, &i) in plan.needed.iter().enumerate() {
                     let block = &blocks[i];
-                    let compressed = payloads.take(&ranges, position)?;
+                    let compressed = payloads.take(ranges, position)?;
                     work.sidecar(&compressed, block.structural_bytes as usize)?;
                     let (dest, rest) = output.split_at_mut(block.structural_bytes as usize);
                     output = rest;
@@ -289,6 +290,7 @@ impl ProjectionSnapshot<'_> {
 }
 
 struct Scratch {
+    ranges: Vec<std::ops::Range<u64>>,
     decoder: zstd::bulk::Decompressor<'static>,
     decoded: Vec<u8>,
     deadline: Option<Instant>,
@@ -297,6 +299,7 @@ struct Scratch {
 impl Scratch {
     fn new() -> TelemetryResult<Self> {
         Ok(Self {
+            ranges: Vec::new(),
             decoder: zstd::bulk::Decompressor::new().map_err(|_| corrupt())?,
             decoded: Vec::new(),
             deadline: ReadAdmission::current().map(|read| read.deadline()),
