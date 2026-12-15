@@ -193,6 +193,17 @@ fn exact(service: &TelemetryService, id: u32) {
     assert_eq!(rows[0].record.record_ref.topic_partition, partition(id));
 }
 
+fn offsets(service: &TelemetryService) -> Vec<u64> {
+    let mut offsets = service
+        .query_all(&LogQuery::new(partition(0)))
+        .expect("read offsets")
+        .into_iter()
+        .map(|row| row.record.record_ref.offset.get())
+        .collect::<Vec<_>>();
+    offsets.sort_unstable();
+    offsets
+}
+
 // Enqueue synchronously so the following commands are observably behind this
 // offset before the test releases any publication.
 fn enqueue_offset(
@@ -274,15 +285,7 @@ fn busy_partition_waits_in_order_while_other_writes_and_reads_progress() {
     }
     let reader = factory(config, 1);
     let _sink = reader.open_shard(ShardId::new(0)).expect("resume");
-    let mut offsets = reader
-        .service()
-        .query_all(&LogQuery::new(partition(0)))
-        .expect("read all")
-        .into_iter()
-        .map(|row| row.record.record_ref.offset.get())
-        .collect::<Vec<_>>();
-    offsets.sort_unstable();
-    assert_eq!(offsets, [0, 1, 2]);
+    assert_eq!(offsets(&reader.service()), [0, 1, 2]);
     assert_eq!(
         reader
             .load_checkpoint(partition(0))
@@ -579,15 +582,7 @@ fn background_publication_preserves_quiet_selection_across_a_new_append() {
     drop(factory);
     let reader = TelemetrySinkFactory::new([ShardId::new(0)], config).expect("reopen");
     let _sink = reader.open_shard(ShardId::new(0)).expect("reader");
-    let mut offsets = reader
-        .service()
-        .query_all(&LogQuery::new(partition(0)))
-        .expect("readback")
-        .into_iter()
-        .map(|row| row.record.record_ref.offset.get())
-        .collect::<Vec<_>>();
-    offsets.sort_unstable();
-    assert_eq!(offsets, [0, 1]);
+    assert_eq!(offsets(&reader.service()), [0, 1]);
 }
 
 #[test]
@@ -795,6 +790,72 @@ fn quiet_upload_holds_the_next_wal_append_without_delivery_retries() {
     eprintln!("quiet publication drained {stats:?}");
 }
 
+fn wait_for_lease(dir: &TempDir) -> DataDirectoryLease {
+    let started = Instant::now();
+    loop {
+        if let Ok(lease) = DataDirectoryLease::acquire(&dir.0) {
+            return lease;
+        }
+        assert!(started.elapsed() < LIMIT);
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn failed_publication_at_shutdown_recovers_accepted_wal_offsets_once() {
+    let dir = TempDir::new("publisher-outage-replay");
+    let (mut config, files) = fixture(&dir, 1);
+    let (engine, service) = wal_writer(&dir, config.clone());
+    engine.append(request(0, 1)).expect("first WAL");
+    let held = files.recv_timeout(LIMIT).expect("first upload");
+    let tail = engine.append(request(0, 2)).expect("accepted tail");
+    assert_eq!(tail.last_offset.get(), 1);
+    // Stop delivery before the failure can be retried in this process.
+    drop(engine);
+    held.release.send(false).expect("fail in-flight upload");
+    let start = Instant::now();
+    while service.publication_stats().expect("usage").jobs != 0 {
+        assert!(start.elapsed() < LIMIT);
+        thread::yield_now();
+    }
+    let stats = service.publication_stats().expect("settled");
+    assert_eq!((stats.failures, stats.published_groups), (1, 0));
+    drop(service);
+    let lease = wait_for_lease(&dir);
+    config.object_tier.as_mut().expect("tier").store =
+        LocalObjectStore::open(dir.0.join("objects"))
+            .expect("restore store")
+            .into();
+    let stream = super::tests::engine_config(&dir.0.join("stream"));
+    {
+        let recovered = TelemetrySinkFactory::new(stream.shard_ids(), config.clone())
+            .expect("recover store")
+            .with_background_publication(1, 4 << 20, 4 << 20, Some(Arc::new(lease)))
+            .expect("publisher");
+        let service = recovered.service();
+        let writer = StreamEngine::open_with_durable_sink(
+            stream,
+            DurableSinkConfig::new(Arc::new(recovered)),
+        )
+        .expect("replay WAL");
+        service.flush_object_tier().expect("publish recovered tail");
+        assert_eq!(
+            writer
+                .durable_sink_checkpoint(partition(0))
+                .expect("checkpoint")
+                .expect("frontier")
+                .next_offset
+                .get(),
+            2
+        );
+        assert_eq!(offsets(&service), [0, 1]);
+    }
+    let _lease = wait_for_lease(&dir);
+    let reader = TelemetrySinkFactory::new([ShardId::new(0)], config).expect("cold open");
+    let _sink = reader.open_shard(ShardId::new(0)).expect("owner");
+    assert_eq!(offsets(&reader.service()), [0, 1]);
+}
+
 #[test]
 fn background_publication_dispatches_independently_and_holds_directory_until_teardown() {
     let dir = TempDir::new("publisher-dispatch");
@@ -829,14 +890,7 @@ fn background_publication_dispatches_independently_and_holds_directory_until_tea
     drop(engine);
     assert!(DataDirectoryLease::acquire(&dir.0).is_err());
     slow.release.send(true).expect("release held publisher");
-    let started = Instant::now();
-    let _lease = loop {
-        if let Ok(lease) = DataDirectoryLease::acquire(&dir.0) {
-            break lease;
-        }
-        assert!(started.elapsed() < LIMIT);
-        thread::sleep(Duration::from_millis(5));
-    };
+    let _lease = wait_for_lease(&dir);
     let reopened =
         TelemetrySinkFactory::new([ShardId::new(0)], config).expect("reopen after settlement");
     let _sink = reopened.open_shard(ShardId::new(0)).expect("open");
