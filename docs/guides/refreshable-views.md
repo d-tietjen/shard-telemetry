@@ -173,7 +173,10 @@ restart it uses the full durable list of exact keys.
 The [ClickHouse reference](https://github.com/ClickHouse/ClickHouse/blob/v26.3.17.56-lts/docs/en/sql-reference/statements/create/view.md#refreshable-materialized-view)
 and [SYSTEM controls](https://github.com/ClickHouse/ClickHouse/blob/v26.3.17.56-lts/docs/en/sql-reference/statements/system.md#refreshable-materialized-views)
 describe the stock behavior. The [shared SQL fixture](../../tests/data/refresh/control.sql)
-uses explicit ordered inserts. The reference consolidates a ReplacingMergeTree
+uses explicit ordered inserts. ClickHouse resolves table names during CREATE,
+so its driver creates the self-read target first and refreshes into it with
+`TO`. Native refresh binds the declared result directly. Both run the same
+SELECT against the previous result. The reference consolidates a ReplacingMergeTree
 to model a corrected span. The native test inserts two versions of the
 same span. It checks the same ordered [results](../../tests/data/refresh/expected.jsonl)
 after a fresh open and measures cold and warm scans under both memory profiles.

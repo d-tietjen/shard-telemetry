@@ -188,7 +188,11 @@ echo "PASS joined-and-chained-materialized-views"
 # Exercise initial and manual replacement, EMPTY, a self-read and a corrected
 # source. An Atomic database permits ClickHouse to exchange whole results.
 REFRESH_CONTROL=$(cd -- "$VIEW_CONTROL/../refresh" && pwd)
-sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$REFRESH_CONTROL/control.sql" |
+# ClickHouse resolves the self-read during CREATE. Give the previous result
+# a table before binding the view. Keep every SELECT and the target schema.
+sed -E -e 's/^CREATE MATERIALIZED VIEW toggles (REFRESH EVERY [^()]+) (.*) AS SELECT /CREATE TABLE toggles \2; CREATE MATERIALIZED VIEW refresh_toggles \1 TO toggles AS SELECT /' \
+    -e 's/^(SYSTEM (WAIT|REFRESH) VIEW) toggles;$/\1 refresh_toggles;/' \
+    -e '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$REFRESH_CONTROL/control.sql" |
     run_clickhouse local --multiquery | compact_json_rows >"$RESULT_DIR/refresh.jsonl"
 diff -u "$REFRESH_CONTROL/expected.jsonl" "$RESULT_DIR/refresh.jsonl"
 echo "PASS refreshable-materialized-views"
