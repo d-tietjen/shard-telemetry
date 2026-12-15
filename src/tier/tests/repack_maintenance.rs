@@ -554,6 +554,71 @@ fn repack_expired_log_stage_never_issues_a_new_selection() {
 }
 
 #[test]
+fn repack_edge_publication_reuses_the_checked_marker_version() {
+    let dir = TestDirectory::new("repack-marker-cost");
+    let store = FaultingStore::open(&dir.path.join("objects"));
+    let mut owner = open(&store);
+    let mut heads = [0; 3];
+    for (i, count) in heads.iter_mut().enumerate() {
+        let before = owner.store.stats();
+        if i < 2 {
+            let seq = i as u64;
+            owner
+                .publish_group(group_source(&dir.path, seq, seq * 10, (seq + 1) * 1000))
+                .expect("append");
+        } else {
+            let report = owner.retain_since_timestamp(1500).expect("retention");
+            assert_eq!(report.retired_groups, 1);
+        }
+        let after = owner.store.stats();
+        assert_eq!(after.compare_and_swaps - before.compare_and_swaps, 2);
+        *count = after.head_requests - before.head_requests;
+    }
+    let cold = discover(&store);
+    assert_eq!(cold.durable_checkpoint(), owner.durable_checkpoint());
+    assert_eq!(cold.root.generation, 3);
+    // CURRENT is checked before staging and under the marker claim. Only
+    // one PENDING probe is needed, including the initial absent case.
+    assert_eq!(heads, [3, 3, 3]);
+}
+
+#[test]
+fn repack_cannot_claim_a_superseded_marker_after_an_edge_append() {
+    let dir = TestDirectory::new("repack-marker-claim");
+    let store = FaultingStore::open(&dir.path.join("objects"));
+    let mut owner = open(&store);
+    owner
+        .publish_group(group_source(&dir.path, 0, 0, 1_000))
+        .expect("seed");
+    let mut reader = discover(&store);
+    let key = reader.pending_key();
+    let old = store.head(&key).expect("head").expect("seed marker");
+    let inspected = reader.maintenance_marker(old).expect("settled marker");
+    assert!(inspected.is_some());
+
+    owner
+        .publish_group(group_source(&dir.path, 1, 10, 2_000))
+        .expect("edge append");
+    let selected = store.head(&key).expect("head").expect("new marker");
+    let mut delayed = pending(&store, &owner);
+    delayed.reclaim_after_unix_millis += 1;
+    let before = reader.store.stats();
+    assert!(matches!(
+        reader.begin_transaction(&delayed, None, inspected),
+        Err(TelemetryError::StaleCatalog { .. })
+    ));
+    let after = reader.store.stats();
+    assert_eq!(after.head_requests, before.head_requests);
+    assert_eq!(after.put_requests, before.put_requests);
+    assert_eq!(after.compare_and_swaps - before.compare_and_swaps, 1);
+    assert_eq!(store.head(&key).expect("head"), Some(selected));
+    assert_eq!(
+        discover(&store).durable_checkpoint(),
+        owner.durable_checkpoint()
+    );
+}
+
+#[test]
 fn repack_of_a_confirmed_but_unacknowledged_sealed_prefix_allows_one_retry() {
     let dir = TestDirectory::new("repack-sealed");
     let store = FaultingStore::open(&dir.path.join("objects"));

@@ -117,12 +117,14 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         sealed: bool,
         mut replacement: Option<Replacement<'_>>,
     ) -> TelemetryResult<Option<SelectedGroup>> {
-        if replacement.is_none() {
+        let append_marker = if replacement.is_none() {
             self.reclaim_retired_objects()?;
             self.reconcile_deferred_selection()?;
             let _ = self.current_write_base()?;
-            let _ = self.recover_pending_transaction()?;
-        }
+            self.recover_pending_transaction()?
+        } else {
+            None
+        };
         validate_source(&source)?;
         let next_generation =
             self.root.generation.checked_add(1).ok_or_else(|| {
@@ -455,7 +457,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 None
             }
         } else {
-            self.recover_pending_transaction()?
+            append_marker
         };
         let recovery = if self.recovery_reservation.is_some() {
             let metric = if self.partition.topic_id == TelemetrySignal::Metrics.topic_id() {
@@ -498,8 +500,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if replacement.as_ref().is_some_and(Replacement::busy) {
             return Ok(None);
         }
-        let marker =
-            self.begin_transaction(&transaction, recovery, committed_version.as_deref())?;
+        let marker = self.begin_transaction(&transaction, recovery, committed_version)?;
 
         let staged = (|| -> TelemetryResult<()> {
             for (key, path, expected) in &artifact_objects {

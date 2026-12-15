@@ -21,14 +21,15 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         sized_generation: Option<u64>,
     ) -> TelemetryResult<TierRetentionReport> {
         self.reclaim_retired_objects()?;
-        if self.log_partition() && self.sealed_retry.is_none() {
+        let log_marker = if self.log_partition() && self.sealed_retry.is_none() {
             self.reconcile_deferred_selection()?;
             let _ = self.current_write_base()?;
-            let _ = self.recover_pending_transaction()?;
+            self.recover_pending_transaction()?
         } else {
             let _ = self.recover_pending_transaction()?;
             let _ = self.current_write_base()?;
-        }
+            None
+        };
         // Byte retention must never apply a cutoff computed for a larger
         // physical layout to a concurrently repacked, smaller selection.
         if sized_generation.is_some_and(|generation| generation != self.root.generation) {
@@ -235,9 +236,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         } else {
             None
         };
-        let committed_version = self.recover_pending_transaction()?;
-        let marker =
-            self.begin_transaction(&transaction, recovery, committed_version.as_deref())?;
+        let marker = self.begin_transaction(&transaction, recovery, log_marker)?;
         let staged = (|| -> TelemetryResult<()> {
             for (key, bytes, expected) in &replacement_objects {
                 let stored = self.store.put_bytes_if_absent(key, bytes)?;

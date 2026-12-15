@@ -298,6 +298,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         )?;
         let result = self.store.compare_and_swap(&key, Some(token), &bytes)?;
         verify_bytes_metadata(&bytes, &result, "released catalog PENDING")?;
+        if result.version_token.is_empty() || result.version_token == token {
+            return Err(TelemetryError::ObjectStoreUnavailable(
+                "released log marker did not advance its version".into(),
+            ));
+        }
         Ok(Some(result.version_token))
     }
 }

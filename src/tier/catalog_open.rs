@@ -1102,12 +1102,18 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         &mut self,
         transaction: &CatalogTransaction,
         recovery: Option<(RecoveryCharge, Option<RecoveryCharge>)>,
-        committed_version: Option<&str>,
+        log_marker: Option<String>,
     ) -> TelemetryResult<String> {
         let logs = self.partition.topic_id == TelemetrySignal::Logs.topic_id();
-        if !logs {
+        let committed_version = if logs {
+            // Claim exactly the inspected version. If a repacker or edge
+            // writer won meanwhile, CAS fails before any immutable PUT.
+            log_marker
+        } else {
+            let version = self.recover_pending_transaction()?;
             self.verify_current_pointer()?;
-        }
+            version
+        };
         transaction.validate(&self.namespace, self.max_transaction_objects())?;
         let bytes = encode_json(transaction, "catalog PENDING transaction")?;
         ensure_control_size(
@@ -1121,9 +1127,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             reservation.reserve(root.with_control_bytes(&bytes)?, metric)?;
         }
         self.committed_marker = None;
-        let marker = self
-            .store
-            .compare_and_swap(&self.pending_key(), committed_version, &bytes)?;
+        let marker = self.store.compare_and_swap(
+            &self.pending_key(),
+            committed_version.as_deref(),
+            &bytes,
+        )?;
         if marker.version_token.is_empty() {
             return Err(TelemetryError::CorruptTier(
                 "missing PENDING version".into(),

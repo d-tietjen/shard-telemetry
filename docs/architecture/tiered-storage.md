@@ -198,6 +198,13 @@ different content is corruption. The fixed `PENDING` key serializes conforming
 publishers for one catalog, and conditional `CURRENT` replacement fences stale
 catalog generations.
 
+For an uncontended log append or timestamp retention, the publisher
+checks `PENDING` once and carries that version into the conditional write.
+It checks `CURRENT` before preparing the update and again while holding
+the marker. If another publisher advanced the marker, the conditional
+claim fails before uploading any immutable objects. Recovery and stale
+writers may need additional requests.
+
 A crash before `CURRENT` moves leaves an exact ownership record. Once the
 writer lease expires, log recovery first replaces `CURRENT` conditionally,
 keeping its pointer and checkpoint and adding a fresh fence value. Changing
