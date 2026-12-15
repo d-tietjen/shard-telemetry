@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 
 MIB = 1 << 20
+# One STNP header, STM1 prefix and single partition receipt.
+NATIVE_ACK_BYTES = 32 + 8 + 36
 PHASES = {
     "startup", "schema", "ingest", "index", "flush", "recovery", "maintenance",
     "cold_verify", "active_reads", "query_cold", "query_warm", "inventory",
@@ -93,6 +95,33 @@ def local_bytes(path):
     return totals
 
 
+def native_payload(series, failed_frame, sent, received, failed, retry):
+    """Keep one pending write size across interleaved controls and read probes."""
+    # A failed write may have sent only a prefix. A successful
+    # retransmission must send the entire original frame.
+    series["retry_mismatches"] += int(
+        retry != (failed_frame is not None)
+        or (retry and failed)
+        or (failed_frame is not None and sent < failed_frame))
+    series["peak_frame_bytes"] = max(series["peak_frame_bytes"], sent)
+    if failed:
+        return sent
+    if received != NATIVE_ACK_BYTES:
+        raise ValueError("incomplete native partition acknowledgement")
+    series["smallest_frame_bytes"] = min(series.get("smallest_frame_bytes", sent), sent)
+    return None
+
+
+def otlp_payload(series, row, sent, received):
+    """Compare protobuf bodies separately while charging the full HTTP exchange once."""
+    body = natural(row.get("request_body_bytes"))
+    response = natural(row.get("response_body_bytes"))
+    if not 0 < body < sent or response >= received or response > 64 << 10:
+        raise ValueError("invalid OTLP body sizes in payload observation")
+    series.update(otlp_body_bytes=body, otlp_response_bytes=response)
+    series["otlp_peak_body_bytes"] = max(series["otlp_peak_body_bytes"], body)
+
+
 def fold(source, rates, rows):
     """Physical attempts include all retries. An object inventory is a separate snapshot."""
     if not natural(rows):
@@ -111,6 +140,7 @@ def fold(source, rates, rows):
     requests = defaultdict(Decimal)
     end = None
     count = 0
+    failed_frame = None
     for row in records(source):
         if end is not None:
             raise ValueError("data after observation trailer")
@@ -158,8 +188,13 @@ def fold(source, rates, rows):
             successful_uploads=int(not failed and op in {"PUT", "MULTIPART_PART"} and sent > 0),
             useful_gets=int(not failed and op == "GET" and useful > 0),
             wire_exchanges=int(kind == "wire" and not failed and sent > 0 and received > 0))
-        attempts[bucket].update(counts)
+        series = attempts[bucket]
+        series.update(counts)
         phases[phase].update(counts)
+        if bucket == "wire/ingest/payload/NATIVE":
+            failed_frame = native_payload(series, failed_frame, sent, received, failed, retry)
+        elif bucket == "wire/ingest/payload/OTLP" and not failed:
+            otlp_payload(series, row, sent, received)
         for direction, size in (("sent", sent), ("received", received)):
             bound = 0 if size == 0 else 1 << (size - 1).bit_length()
             histograms[f"{bucket}/{direction}"][bound] += 1

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import re
 
-from accounting import INGESTION_PHASES, MIB, flag, natural, read_json, records
+from accounting import INGESTION_PHASES, MIB, NATIVE_ACK_BYTES, flag, natural, read_json, records
 from declared_readback import DECLARED_COLUMNS, checked_coverage
 from stream import digest, files_in, identify, source_identity
 
@@ -134,21 +134,39 @@ def request_limits(receipt, pin):
     """Check load observations separately from network requests and storage."""
     arm, transfers = receipt["arm"], receipt["transfers"]
     limit = pin["max_request_bytes"]
+    batches = natural(receipt["submitted_batches"])
+    source = natural(receipt.get("completed_source_batches"))
+    rows = pin["reference"]["rows"]
+    if (not source <= batches <= rows <= source * pin["batch_rows"]
+            or (arm in {"embedded", "logger-otlp"} and source != batches)
+            or natural(receipt["ack"].get("samples")) != batches
+            or transfers.get("attempted_id") is not None or receipt.get("submission_error") is not None
+            or receipt.get("settlement_error") is not None):
+        raise ValueError("incomplete submissions or inconsistent acknowledgements")
+    ranges = natural(transfers.get("confirmed_ranges"))
+    if arm == "logger-otlp":
+        if ranges:
+            raise ValueError("OTLP does not confirm durable ranges")
+    elif not batches <= ranges <= rows:
+        raise ValueError("confirmed ranges cannot cover the submitted batches")
+    if arm != "native" and any(natural(transfers.get(field)) for field in (
+            "native_retries", "negotiated_columns", "typed_pages")):
+        raise ValueError("unexpected native transfer counters")
     fields = {"otlp_peak_body_bytes", "otlp_body_limit_bytes", "native_frame_limit_bytes"}
     current = "template_input" in receipt
     if fields.intersection(transfers) != (fields if current else set()):
         raise ValueError("incomplete or mixed transfer receipt")
     if arm == "logger-otlp":
-        count = natural(receipt["submitted_batches"])
-        total = natural(transfers["otlp_body_bytes"])
-        if not count <= total <= count * limit:
+        total = natural(transfers.get("otlp_body_bytes"))
+        if not batches <= total <= batches * limit:
             raise ValueError("impossible OTLP body total")
         if current:
             peak = natural(transfers["otlp_peak_body_bytes"])
             if (natural(transfers["otlp_body_limit_bytes"]) != limit or not 0 < peak <= limit
-                    or not peak + count - 1 <= total <= peak * count):
+                    or not peak + batches - 1 <= total <= peak * batches):
                 raise ValueError("inconsistent OTLP body limit or maximum")
-    elif (natural(transfers.get("otlp_body_bytes", 0)) or transfers.get("otlp_peak_body_bytes") is not None
+    elif (natural(transfers.get("otlp_body_bytes")) or natural(transfers.get("otlp_response_bytes"))
+          or transfers.get("otlp_peak_body_bytes") is not None
           or transfers.get("otlp_body_limit_bytes") is not None):
         raise ValueError("unexpected OTLP transfer observation")
     if arm == "native" and current:
@@ -157,6 +175,70 @@ def request_limits(receipt, pin):
     elif transfers.get("native_frame_limit_bytes") is not None:
         raise ValueError("unexpected native transfer observation")
     return {k: transfers[k] for k in fields if transfers.get(k) is not None}
+
+
+def check_payload_counts(arm, wire, batches, rows):
+    """Apply the same count constraints to current and saved admissions."""
+    if not wire:
+        raise ValueError("repeat admission with reconciled physical payload observations")
+    expected, retries = batches, 0
+    if arm == "native":
+        expected = natural(wire.get("confirmed_ranges"))
+        retries = natural(wire.get("retries"))
+        # One STB2 slice covers 1..8192 rows, with at most one retry.
+        if not batches <= expected <= rows <= expected * 8192 or retries > expected:
+            raise ValueError("impossible native slice or retry count")
+    if (natural(wire.get("wire_exchanges")) != expected or natural(wire.get("attempts")) != expected + retries
+            or natural(wire.get("retries")) != retries or natural(wire.get("failures")) != retries):
+        raise ValueError("physical payload attempts differ from successful delivery")
+
+
+def payload_wire(attempts, receipt, pin, batches):
+    """Bind successful delivery to this sender's physical ingestion attempts."""
+    protocol = PROTOCOL.get(receipt["arm"])
+    payloads = {key for key in attempts if key.startswith("wire/ingest/payload/")}
+    key = f"wire/ingest/payload/{protocol}"
+    if payloads != ({key} if protocol else set()):
+        raise ValueError("missing or unexpected ingestion payload transport")
+    if not protocol:
+        return None
+
+    wire = attempts[key]
+    sent = natural(wire.get("sent"))
+    received = natural(wire.get("received"))
+    successful = natural(wire.get("wire_successful_sent"))
+    if protocol == "NATIVE":
+        transfers = receipt["transfers"]
+        expected = natural(transfers["confirmed_ranges"])
+        retries = natural(transfers.get("native_retries"))
+        # Each request includes STNP and STB2 headers, tenant and compressed data.
+        header = 32 + 88 + len(receipt["settings"]["tenant"].encode())
+        smallest = natural(wire.get("smallest_frame_bytes"))
+        peak = natural(wire.get("peak_frame_bytes"))
+        if (natural(wire.get("retries")) != retries or natural(transfers.get("typed_pages")) > expected
+                or natural(wire.get("retry_mismatches"))
+                or not header < smallest <= peak <= min(MIB, pin["max_request_bytes"])
+                or not smallest * expected <= successful <= peak * expected
+                or not successful <= sent <= successful + retries * peak or received < NATIVE_ACK_BYTES * expected):
+            raise ValueError("inconsistent native slices or retransmissions")
+        detail = {"confirmed_ranges": expected, "peak_frame_bytes": peak}
+    else:
+        body = natural(wire.get("otlp_body_bytes"))
+        response = natural(wire.get("otlp_response_bytes"))
+        peak = natural(wire.get("otlp_peak_body_bytes"))
+        if (not 0 < peak <= pin["max_request_bytes"] or not peak + batches - 1 <= body <= peak * batches
+                or sent != successful or sent < body + batches or received < response + batches):
+            raise ValueError("inconsistent OTLP body or exchange sizes")
+        if receipt["arm"] == "logger-otlp":
+            transfers = receipt["transfers"]
+            if (body != transfers["otlp_body_bytes"] or response != natural(transfers.get("otlp_response_bytes"))
+                    or ("template_input" in receipt and peak != transfers["otlp_peak_body_bytes"])):
+                raise ValueError("OTLP body observations differ from the loader")
+        detail = {"otlp_body_bytes": body, "otlp_response_bytes": response, "otlp_peak_body_bytes": peak}
+    result = {"sent": sent, "received": received, **detail,
+              **{k: wire.get(k) for k in ("attempts", "wire_exchanges", "failures", "retries")}}
+    check_payload_counts(receipt["arm"], result, batches, pin["reference"]["rows"])
+    return result
 
 
 def physical(costs, receipt, pin):
@@ -177,14 +259,7 @@ def physical(costs, receipt, pin):
     batches = natural(receipt["submitted_batches"])
     if not batches <= costs["rows"] <= batches * pin["batch_rows"]:
         raise ValueError("submitted batches cannot cover the pinned source")
-    protocol = PROTOCOL.get(receipt["arm"])
-    if protocol:
-        # Each native partition slice has its own receipt and exchange.
-        expected = natural(receipt["transfers"]["confirmed_ranges"]) if protocol == "NATIVE" else batches
-        wire = attempts.get(f"wire/ingest/payload/{protocol}", {})
-        if (expected < batches or natural(wire.get("wire_exchanges", 0)) < expected
-                or wire["wire_successful_sent"] < receipt.get("transfers", {}).get("otlp_body_bytes", 0)):
-            raise ValueError("incomplete physical transport observations")
+    return payload_wire(attempts, receipt, pin, batches)
 
 
 def check(pin, receipt, cold, costs, witness):
@@ -238,7 +313,7 @@ def check(pin, receipt, cold, costs, witness):
         if probe is not None and (natural(probe["failures"]) or not natural(probe["nonempty_during_load"])
                                   or not natural(probe["interval_ms"])):
             raise ValueError("no successful concurrent read during ingestion or read failures observed")
-    physical(costs, receipt, pin)
+    wire = physical(costs, receipt, pin)
     ack_ns = natural(receipt["through_last_ack_ns"])
     settled_ns = natural(receipt["through_flush_ns"])
     p50, p99 = (natural(receipt["ack"][f"p{p}_upper_ns"]) for p in (50, 99))
@@ -254,7 +329,8 @@ def check(pin, receipt, cold, costs, witness):
         "resources": resources(witness, receipt),
         "policy": policy, "read_interval_ms": None if probe is None else probe["interval_ms"],
         "delivery": {"through_last_ack_ns": ack_ns, "through_flush_ns": settled_ns,
-                     "p50_upper_ns": p50, "p99_upper_ns": p99, "submitted_batches": receipt["submitted_batches"]},
+                     "p50_upper_ns": p50, "p99_upper_ns": p99, "submitted_batches": receipt["submitted_batches"],
+                     **({"payload_wire": wire} if wire is not None else {})},
         "typed_readback": True, "ready_for_query_checks": True,
         **({"template_input": templates} if templates is not None else {}),
         **({"request_limits": limits} if limits else {}),
@@ -310,6 +386,11 @@ def pairs(source, admission):
 
 def compare(run, baseline, protocol_only):
     """Keep differing deployment policies visible. Do not rank incompatible runs."""
+    for item in (run, baseline):
+        if item["arm"] in PROTOCOL:
+            delivery = item["delivery"]
+            check_payload_counts(item["arm"], delivery.get("payload_wire"),
+                                 natural(delivery["submitted_batches"]), natural(item["rows"]))
     if (baseline["typed_readback"] is not True or baseline["ready_for_query_checks"] is not True
             or baseline["run"] == run["run"] or baseline["scope_sha256"] == run["scope_sha256"]
             or any(baseline[key] != run[key] for key in (

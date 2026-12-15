@@ -92,8 +92,36 @@ Never record authorization headers, tokens, payloads, bucket names or keys.
 Use `component=payload` for data objects, their GETs, PUTs and multipart
 operations, and each actual `wire/ingest` data exchange. The latter includes
 the complete request and response even for an empty OTLP response body.
-Record control messages separately. The gate requires successful payload
-exchanges for all submitted requests or confirmed native slices.
+Record control messages separately. Preserve send order for the single
+ingestion sender. Separate probes, setup and flush traffic still contribute
+to their own phases. They cannot satisfy an ingestion payload receipt.
+
+Measure each successful OTLP data exchange at the HTTP boundary, including
+headers in both directions. Record the two protobuf lengths separately as
+`request_body_bytes` and `response_body_bytes`, including an explicit zero
+for an empty response. The following example uses synthetic lengths.
+
+~~~json
+{"kind":"wire","phase":"ingest","component":"payload","operation":"OTLP","sent_bytes":238,"received_bytes":76,"request_body_bytes":54,"response_body_bytes":0,"useful_bytes":54,"billable_transfer_bytes":0,"billable_request":false,"retry":false,"failed":false}
+~~~
+
+Both OTLP senders require one successful payload exchange per accepted
+batch. Preserve any additional attempts as diagnostics. These runs cannot
+establish an exact comparison. The Rust mapper also reports both body
+totals and, on current receipts, the request body peak. All must agree
+with the independent measurements. The unchanged legacy hook reports
+only the accepted count and configured limits for this check.
+
+Measure native payloads at the [STNP frame boundary](../../docs/protocols/native.md#negotiated-log-columns).
+One submitted batch can split into several slices. Each successful slice
+returns one partition receipt. A lost exchange records `failed=true` and
+the bytes actually transferred, including any partial write. The sender
+can reconnect and retry that slice once. Record the new authentication
+and negotiation separately, then mark the retransmission `retry=true`.
+The gate requires the exact confirmed range count in successful exchanges
+and one failed attempt per reported retry. The total includes both attempts.
+Keep failed runs and partial receipts for diagnosis. Their completed
+slice counters alone cannot establish the cost of an interrupted submission.
 
 Use `GET`, `HEAD`, `PUT`, `POST`, `COPY`, `LIST`, `DELETE`,
 `MULTIPART_START`, `MULTIPART_PART`, `MULTIPART_COMPLETE` and
@@ -144,6 +172,11 @@ maintenance, verification, queries and inventory. The top-level
 and adds the monthly charge for the captured inventory.
 Document retention overlap and prorate separately for other durations.
 Do not combine different pricing units or count a shared transfer twice.
+The cost report counts physical attempts even on a failed load. Only
+admission reconciles them with a successful receipt. For remote senders,
+`delivery.payload_wire` in the admission contains the reconciled payload
+counts and sizes. Rebuild older admissions from the original observations
+before comparison. Missing observations leave the comparison incomplete.
 
 ## Admit query results
 

@@ -29,6 +29,14 @@ def upload(**options):
                    useful_bytes=7, billable_transfer_bytes=0, **options)
 
 
+def payload(protocol, **options):
+    row = attempt(kind="wire", operation=protocol, phase="ingest", sent_bytes=256, received_bytes=76,
+                  useful_bytes=0, billable_request=False, billable_transfer_bytes=0)
+    if protocol == "OTLP":
+        row.update(request_body_bytes=12, response_body_bytes=0)
+    return dict(row, **options)
+
+
 def inventory(observations, minimum=0, arm="declared", rows=1_000_000):
     rates = {
         "minimum_object_bytes": minimum, "bytes_per_unit": 1000,
@@ -57,11 +65,15 @@ def artifacts(arm="declared", observations=None):
                    readback_sha256="2" * 64, costs_sha256="3" * 64, recovery_journal=bool(protocol))
     receipt = dict(pin, arm=arm, completed=True, eligible_for_cold_verification=True, input_rows=ref["rows"],
                    acknowledged_rows=ref["rows"], mapping={"changed_rows": 0, "transformed_fields": {}},
-                   transfers=dict(negotiated_envelopes=0, partial_confirmed_rows=0, negotiated_columns=1,
-                                  confirmed_ranges=1, otlp_body_bytes=12 if protocol == "OTLP" else 0),
+                   transfers=dict(negotiated_envelopes=0, partial_confirmed_rows=0,
+                                  negotiated_columns=int(arm == "native"),
+                                  confirmed_ranges=int(protocol != "OTLP"), native_retries=0, typed_pages=0,
+                                  otlp_body_bytes=12 if arm == "logger-otlp" else 0, otlp_response_bytes=0,
+                                  attempted_id=None),
+                   completed_source_batches=1, submission_error=None, settlement_error=None,
                    submitted_batches=1, settings=settings, reads=None, through_last_ack_ns=10, through_flush_ns=20,
                    ack_boundary="otlp_acceptance" if protocol == "OTLP" else "durable_indexed",
-                   ack={"p50_upper_ns": 4, "p99_upper_ns": 8})
+                   ack={"samples": 1, "p50_upper_ns": 4, "p99_upper_ns": 8})
     witness["engine_bytes"] = 1 << 30
     if arm != "legacy-otlp":
         receipt["memory"] = dict(engine_bytes=1 << 30, loader_bytes=1 << 30, input_bytes=256 << 20,
@@ -81,8 +93,7 @@ def artifacts(arm="declared", observations=None):
     if observations is None:
         observations = [attempt(), upload()]
         if protocol:
-            observations.append(attempt(kind="wire", phase="ingest", operation=protocol,
-                                        sent_bytes=12, billable_request=False, billable_transfer_bytes=0))
+            observations.append(payload(protocol))
     costs = inventory(observations + [{"kind": "object", "component": "payload", "bytes": 7}],
                       arm=arm, rows=ref["rows"])
     costs["settled_local"] = {"log": {"allocated_bytes": 4096}}
@@ -335,6 +346,97 @@ class LoaderTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     verify_loader.check(*artifacts(arm, [attempt(), upload(), failed, dict(failed, failed=False)]))
 
+    def test_native_slices_reconcile_the_failed_attempt_and_one_retry_in_order(self):
+        good = payload("NATIVE")
+        lost = dict(good, failed=True, received_bytes=0, billable_transfer_bytes=120)
+        retry = dict(good, retry=True)
+        control = dict(good, component="negotiation")
+        probe = dict(good, phase="active_reads")
+
+        def load(rows):
+            args = artifacts("native", [attempt(), upload(), *rows])
+            args[1]["transfers"].update(confirmed_ranges=2, typed_pages=1, native_retries=1)
+            return args
+
+        args = load([good, lost, control, probe, retry])
+        result = verify_loader.check(*args)["delivery"]["payload_wire"]
+        self.assertEqual(result, {"attempts": 3, "wire_exchanges": 2, "retries": 1, "failures": 1,
+                                  "sent": 768, "received": 152, "peak_frame_bytes": 256, "confirmed_ranges": 2})
+        disconnected = dict(lost, sent_bytes=0, billable_transfer_bytes=0)
+        partial = verify_loader.check(*load([disconnected, retry, good]))
+        self.assertEqual(partial["delivery"]["payload_wire"]["sent"], 512)
+        self.assertEqual(args[3]["ingestion"]["counts"]["billable_transfer_bytes"], 120)
+        self.assertEqual(args[3]["by_phase"]["active_reads"]["counts"]["wire_exchanges"], 1)
+        for rows in ([good, good], [good, retry], [good, lost, good], [retry, lost, good],
+                     [good, lost, retry, good], [good, dict(lost, retry=True), good],
+                     [good, dict(lost, phase="active_reads"), retry], [good, lost, probe],
+                     [good, lost, dict(retry, sent_bytes=255)], [good, lost, dict(retry, received_bytes=75)],
+                     [good, lost, dict(retry, sent_bytes=(1 << 20) + 1)], [dict(good, sent_bytes=120), lost, retry]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                verify_loader.check(*load(rows))
+        for key, bad in (("native_retries", 0), ("native_retries", True), ("typed_pages", 3),
+                         ("confirmed_ranges", 1), ("attempted_id", "unconfirmed")):
+            args = load([good, lost, retry])
+            args[1]["transfers"][key] = bad
+            with self.subTest(key=key, bad=bad), self.assertRaises(ValueError):
+                verify_loader.check(*args)
+        failed = load([good, lost, dict(retry, failed=True)])
+        self.assertEqual(failed[3]["ingestion"]["counts"]["failures"], 2)
+        with self.assertRaises(ValueError):
+            verify_loader.check(*failed)
+
+    def test_payload_counts_must_match_the_sender_even_with_successful_readback(self):
+        for arm, op in (("native", "NATIVE"), ("logger-otlp", "OTLP")):
+            row = payload(op)
+            for extra in (row, dict(row, failed=True), dict(row, retry=True)):
+                with self.subTest(arm=arm, extra=extra), self.assertRaises(ValueError):
+                    verify_loader.check(*artifacts(arm, [upload(), attempt(), row, extra]))
+        for arm in ("embedded", "declared", "logger-otlp", "native"):
+            args = artifacts(arm)
+            args[1]["ack"]["samples"] = 2
+            with self.subTest(arm=arm), self.assertRaises(ValueError):
+                verify_loader.check(*args)
+        args = artifacts("native")
+        del args[1]["transfers"]["native_retries"]
+        with self.assertRaises(ValueError):
+            verify_loader.check(*args)
+        for arm in ("embedded", "declared", "native"):
+            with self.subTest(arm=arm), self.assertRaises(ValueError):
+                verify_loader.check(*artifacts(arm, [upload(), attempt(), payload("OTLP")]))
+        baseline = verify_loader.check(*artifacts("native"))
+        baseline.update(run="other", scope_sha256="0" * 64)
+        baseline["delivery"]["payload_wire"]["wire_exchanges"] += 1
+        with self.assertRaisesRegex(ValueError, "physical payload attempts"):
+            verify_loader.compare(verify_loader.check(*artifacts()), baseline, False)
+        del baseline["delivery"]["payload_wire"]
+        with self.assertRaisesRegex(ValueError, "repeat admission"):
+            verify_loader.compare(verify_loader.check(*artifacts()), baseline, False)
+
+    def test_otlp_body_sizes_are_measured_apart_from_headers_controls_and_error_bodies(self):
+        first, second = payload("OTLP", request_body_bytes=8), payload("OTLP", response_body_bytes=2)
+
+        def load(rows):
+            args = artifacts("logger-otlp", [attempt(), upload(), *rows])
+            receipt = args[1]
+            receipt.update(completed_source_batches=2, submitted_batches=2)
+            receipt["ack"]["samples"] = 2
+            receipt["transfers"].update(otlp_body_bytes=20, otlp_response_bytes=2)
+            return verify_loader.check(*args)
+
+        control = dict(first, phase="flush", component="control")
+        measured = load([first, second, control])["delivery"]["payload_wire"]
+        self.assertEqual([measured[k] for k in ("sent", "otlp_body_bytes", "received", "otlp_response_bytes")],
+                         [512, 20, 152, 2])
+        missing = second.copy()
+        del missing["response_body_bytes"]
+        for rows in ([first, missing], [first, dict(second, request_body_bytes=11)],
+                     [first, dict(second, request_body_bytes=13)], [first, dict(second, response_body_bytes=3)],
+                     [dict(first, request_body_bytes=9), dict(second, request_body_bytes=11)],
+                     [first, dict(second, sent_bytes=12)], [first, dict(second, received_bytes=2)],
+                     [first, dict(second, failed=True), control], [first, dict(second, retry=True)]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                load(rows)
+
     def test_unchanged_legacy_hook_requires_exact_allowances_and_preserves_its_boundary(self):
         pin, _, cold, costs, witness = artifacts("legacy-otlp")
         raw = ("S3 settlement elapsed seconds: 0.500000\n"
@@ -350,6 +452,12 @@ class LoaderTest(unittest.TestCase):
             self.assertEqual(report["policy"]["ack_boundary"], "otlp_acceptance")
             self.assertEqual(report["delivery"]["through_flush_ns"], 500_000_000)
             self.assertEqual(report["delivery"]["p99_upper_ns"], 180)
+            self.assertEqual(report["delivery"]["payload_wire"]["otlp_body_bytes"], 12)
+            row = payload("OTLP")
+            for extra in (row, dict(row, failed=True), dict(row, retry=True)):
+                duplicate = artifacts("legacy-otlp", [upload(), attempt(), row, extra])[3]
+                with self.subTest(extra=extra), self.assertRaises(ValueError):
+                    verify_loader.check(pin, receipt, cold, duplicate, witness)
             path.write_text(raw.replace("16777216 OTLP", "1024 OTLP"))
             with self.assertRaises(ValueError):
                 verify_loader.legacy(path, pin)
