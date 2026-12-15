@@ -12,10 +12,14 @@ use serde::{Deserialize, Serialize};
 use shard_stream_core::LogicalOffset;
 
 mod bounded_index;
+mod transfer;
 #[cfg(all(test, any(target_os = "linux", target_os = "android")))]
 pub(crate) use bounded_index::with_recovery_phase;
 #[cfg(unix)]
 pub(crate) use bounded_index::{EmbeddedIndexFailure, EmbeddedIndexState};
+#[cfg(feature = "eden-logger")]
+pub(crate) use transfer::typed_expansion;
+pub(crate) use transfer::{TransferPage, restore_native_page};
 mod decoder;
 pub(crate) mod pack;
 pub(crate) use bounded_index::{

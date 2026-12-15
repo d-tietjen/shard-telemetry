@@ -282,6 +282,12 @@ impl EmbeddedFrameIndex {
     }
 }
 impl EmbeddedIndexState {
+    /// Move a completed value out of an independent transport attempt. Native
+    /// resume attempts still keep their original input and work together.
+    pub(super) fn into_index(self) -> Option<EmbeddedFrameIndex> {
+        self.completed
+    }
+
     pub(crate) fn new(input: Bytes, record_count: u32, limits: EmbeddedIndexDecodeLimits) -> Self {
         Self {
             input,

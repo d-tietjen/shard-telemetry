@@ -140,6 +140,11 @@ pub use metric::{
     decode_metric_chunk, encode_metric_chunk, prometheus_string_labels,
 };
 pub use native_client::{NativeClientConfig, NativeClientError, ShardTelemetryClient};
+#[cfg(feature = "eden-logger")]
+pub use native_client::{
+    NativeLogTransferConfig, NativeLogTransferError, NativeLogTransferFormat,
+    NativeLogTransferReport,
+};
 pub use native_log_page::{
     MAX_NATIVE_LOG_PAGE_BYTES, NativeLogPageQuery, NativeLogQueryPage,
     decode_native_log_page_query, decode_native_log_query_page, encode_native_log_page_query,

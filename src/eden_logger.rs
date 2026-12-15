@@ -16,7 +16,7 @@ mod model;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use encoding::prepare;
+pub(crate) use encoding::{RoutedLogs, prepare};
 pub(crate) use model::recover;
 pub use model::{EdenLogParameter, EdenLogRecord, EdenLogTemplate, EdenLogValue};
 

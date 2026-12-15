@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.13.0] - Unreleased
+
+### Added
+
+- Negotiate compact native log transfers with bounded frames, typed columns,
+  partition receipts and a compatible fallback for existing writers.
+  [#118](https://github.com/d-tietjen/shard-telemetry/pull/118)
+
 ## [0.12.0] - Unreleased
 
 ### Added

@@ -308,40 +308,14 @@ fn append_ingest_group<R: StructuralRecordView>(
         return Err(TelemetryError::RecordTooLarge);
     }
     let compressed = compress_structural(&structural)?;
-    transient_context.extend_from_slice(&cohort.get().to_le_bytes());
-    transient_context.extend_from_slice(
-        &u32::try_from(records.len())
-            .map_err(|_| TelemetryError::RecordTooLarge)?
-            .to_le_bytes(),
-    );
-    transient_context.extend_from_slice(
-        &u32::try_from(structural.len())
-            .map_err(|_| TelemetryError::RecordTooLarge)?
-            .to_le_bytes(),
-    );
-    transient_context.extend_from_slice(
-        &u32::try_from(transient_index.len())
-            .map_err(|_| TelemetryError::RecordTooLarge)?
-            .to_le_bytes(),
-    );
-    transient_context.extend_from_slice(&transient_index);
-    encoded.extend_from_slice(&cohort.get().to_le_bytes());
-    encoded.extend_from_slice(
-        &u32::try_from(records.len())
-            .map_err(|_| TelemetryError::RecordTooLarge)?
-            .to_le_bytes(),
-    );
-    encoded.extend_from_slice(
-        &u32::try_from(structural.len())
-            .map_err(|_| TelemetryError::RecordTooLarge)?
-            .to_le_bytes(),
-    );
-    encoded.extend_from_slice(
-        &u32::try_from(compressed.len())
-            .map_err(|_| TelemetryError::RecordTooLarge)?
-            .to_le_bytes(),
-    );
-    encoded.extend_from_slice(&payload_checksum(&compressed).to_le_bytes());
+    let rows = u32::try_from(records.len()).map_err(|_| TelemetryError::RecordTooLarge)?;
+    append_transient_group(
+        transient_context,
+        cohort,
+        rows,
+        structural.len(),
+        &transient_index,
+    )?;
     let min_timestamp_unix_nanos = records
         .iter()
         .map(StructuralRecordView::structural_timestamp_unix_nanos)
@@ -352,10 +326,97 @@ fn append_ingest_group<R: StructuralRecordView>(
         .map(StructuralRecordView::structural_timestamp_unix_nanos)
         .max()
         .expect("ingest cohort groups are nonempty");
-    encoded.extend_from_slice(&min_timestamp_unix_nanos.to_le_bytes());
-    encoded.extend_from_slice(&max_timestamp_unix_nanos.to_le_bytes());
-    encoded.extend_from_slice(&compressed);
+    append_encoded_group(
+        encoded,
+        cohort,
+        rows,
+        structural.len(),
+        &compressed,
+        min_timestamp_unix_nanos,
+        max_timestamp_unix_nanos,
+    )
+}
+
+fn append_transient_group(
+    out: &mut Vec<u8>,
+    cohort: CompressionCohortId,
+    rows: u32,
+    structural_bytes: usize,
+    index: &[u8],
+) -> TelemetryResult<()> {
+    let word = |value: usize| u32::try_from(value).map_err(|_| TelemetryError::RecordTooLarge);
+    out.extend_from_slice(&cohort.get().to_le_bytes());
+    out.extend_from_slice(&rows.to_le_bytes());
+    out.extend_from_slice(&word(structural_bytes)?.to_le_bytes());
+    out.extend_from_slice(&word(index.len())?.to_le_bytes());
+    out.extend_from_slice(index);
     Ok(())
+}
+
+fn append_encoded_group(
+    out: &mut Vec<u8>,
+    cohort: CompressionCohortId,
+    rows: u32,
+    structural_bytes: usize,
+    compressed: &[u8],
+    min: u64,
+    max: u64,
+) -> TelemetryResult<()> {
+    let word = |value: usize| u32::try_from(value).map_err(|_| TelemetryError::RecordTooLarge);
+    out.extend_from_slice(&cohort.get().to_le_bytes());
+    out.extend_from_slice(&rows.to_le_bytes());
+    out.extend_from_slice(&word(structural_bytes)?.to_le_bytes());
+    out.extend_from_slice(&word(compressed.len())?.to_le_bytes());
+    out.extend_from_slice(&payload_checksum(compressed).to_le_bytes());
+    out.extend_from_slice(&min.to_le_bytes());
+    out.extend_from_slice(&max.to_le_bytes());
+    out.extend_from_slice(compressed);
+    Ok(())
+}
+
+/// Wrap a verified native column transfer in the existing, self-contained WAL
+/// representation. Original compressed frames are forwarded byte for byte.
+pub(crate) fn single_encoded_group(
+    cohort: CompressionCohortId,
+    rows: u32,
+    structural: &[u8],
+    compressed: &[u8],
+    min: u64,
+    max: u64,
+) -> TelemetryResult<PreparedIngestPack> {
+    let (_, index) = crate::structural::structural_embedded_index_range(structural)?;
+    let mut payload =
+        Vec::with_capacity(INGEST_PACK_HEADER_BYTES + INGEST_GROUP_HEADER_BYTES + compressed.len());
+    payload.extend_from_slice(INGEST_PACK_MAGIC);
+    payload.extend_from_slice(&rows.to_le_bytes());
+    payload.extend_from_slice(&1_u16.to_le_bytes());
+    payload.extend_from_slice(&0_u16.to_le_bytes());
+    append_encoded_group(
+        &mut payload,
+        cohort,
+        rows,
+        structural.len(),
+        compressed,
+        min,
+        max,
+    )?;
+    let mut transient_context = Vec::with_capacity(
+        TRANSIENT_PACK_HEADER_BYTES + TRANSIENT_GROUP_HEADER_BYTES + index.len(),
+    );
+    transient_context.extend_from_slice(TRANSIENT_PACK_MAGIC);
+    transient_context.extend_from_slice(&1_u16.to_le_bytes());
+    transient_context.extend_from_slice(&0_u16.to_le_bytes());
+    append_transient_group(
+        &mut transient_context,
+        cohort,
+        rows,
+        structural.len(),
+        &structural[index],
+    )?;
+    Ok(PreparedIngestPack {
+        payload,
+        transient_context,
+    })
 }
 
 pub(crate) fn validate_ingest_pack(

@@ -46,7 +46,7 @@ fn borrowed_keys_and_ids_preserve_changed_labels_and_mixed_case() {
     let mut definitions = HashMap::new();
     for (i, record) in batch.records().enumerate() {
         let row =
-            Row::new(record, &source, "tenant", i, &mut definitions, &mut budget).expect("row");
+            Row::new(&record, &source, "tenant", i, &mut definitions, &mut budget).expect("row");
         assert_eq!(row.structural_field(0), Some((TENANT_FIELD, "tenant")));
         assert_eq!(
             row.structural_field(2),

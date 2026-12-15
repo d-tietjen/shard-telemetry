@@ -193,8 +193,8 @@ impl Builder {
             }
         }
         self.typed_ready = true;
-        let size = typed_size(self.typed.len());
-        let expanded = frame.structural_bytes - (at - before) + varint_length(size as u64) + size;
+        let expanded =
+            frame.structural_bytes - (at - before) + expanded_section_bytes(self.typed.len());
         if expanded > self.limit {
             return Err(invalid());
         }
@@ -270,10 +270,6 @@ impl Builder {
         }
         self.columns.encode(out)
     }
-}
-
-fn typed_size(len: usize) -> usize {
-    if len == 0 { 0 } else { len + 4 }
 }
 
 pub(super) fn charge(length: usize) -> TelemetryResult<usize> {

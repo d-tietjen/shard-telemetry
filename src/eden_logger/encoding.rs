@@ -251,7 +251,13 @@ impl SourceOrdinal {
 }
 
 struct Row<'a> {
-    record: Record<'a>,
+    timestamp: u64,
+    observed: u64,
+    flags: u32,
+    level: LogLevel,
+    audience: LogAudience,
+    template: Option<&'static Template>,
+    raw: Option<&'a str>,
     source: &'a SourceFields<'a>,
     ordinal: LogicalOffset,
     position: SourceOrdinal,
@@ -267,7 +273,7 @@ struct Row<'a> {
 
 impl<'a> Row<'a> {
     fn new(
-        record: Record<'a>,
+        record: &Record<'a>,
         source: &'a SourceFields<'a>,
         tenant: &'a str,
         position: usize,
@@ -391,7 +397,13 @@ impl<'a> Row<'a> {
             attrs.push(TelemetryAttribute::new(key, model::cell(value, false)));
         }
         Ok(Self {
-            record,
+            timestamp: record.timestamp_unix_nanos,
+            observed: record.observed_timestamp_unix_nanos,
+            flags: record.flags,
+            level: record.level,
+            audience: record.audience,
+            template: record.template(),
+            raw: record.raw(),
             source,
             ordinal: LogicalOffset::new(0),
             position: SourceOrdinal::new(position)?,
@@ -413,15 +425,15 @@ impl StructuralRecordView for Row<'_> {
     }
 
     fn structural_timestamp_unix_nanos(&self) -> u64 {
-        self.record.timestamp_unix_nanos
+        self.timestamp
     }
 
     fn structural_message(&self) -> &str {
-        self.record.raw().unwrap_or(&self.message)
+        self.raw.unwrap_or(&self.message)
     }
 
     fn structural_slots(&self) -> Option<&[Range<usize>]> {
-        self.record.template().map(|_| self.slots.as_slice())
+        self.template.map(|_| self.slots.as_slice())
     }
 
     fn structural_field_count(&self) -> usize {
@@ -434,7 +446,7 @@ impl StructuralRecordView for Row<'_> {
                 0 => (TENANT_FIELD, self.tenant),
                 1 => (BATCH_FIELD, self.source.batch_id.as_str()),
                 2 => (ORDINAL, self.position.as_str()),
-                3 => (AUDIENCE, self.record.audience.as_str()),
+                3 => (AUDIENCE, self.audience.as_str()),
                 4 => ("otel.resource.id", self.source.resource_id.as_str()),
                 _ => ("otel.scope.id", self.source.scope_id.as_str()),
             });
@@ -450,24 +462,24 @@ impl StructuralRecordView for Row<'_> {
 
     fn structural_log_metadata(&self) -> Option<StructuralLogMetadataRef<'_>> {
         Some(StructuralLogMetadataRef {
-            observed_timestamp_unix_nanos: self.record.observed_timestamp_unix_nanos,
+            observed_timestamp_unix_nanos: self.observed,
             body: Some(&self.body),
             attributes: &self.attributes,
             resource: &self.source.resource,
             scope: &self.source.scope,
-            severity_number: match self.record.level {
+            severity_number: match self.level {
                 LogLevel::Trace => 1,
                 LogLevel::Debug => 5,
                 LogLevel::Info => 9,
                 LogLevel::Warn => 13,
                 LogLevel::Error => 17,
             },
-            severity_text: self.record.level.as_str(),
+            severity_text: self.level.as_str(),
             dropped_attributes_count: 0,
-            flags: self.record.flags,
+            flags: self.flags,
             trace_id: self.trace_id,
             span_id: self.span_id,
-            event_name: self.record.template().map_or("", |t| t.id),
+            event_name: self.template.map_or("", |t| t.id),
         })
     }
 }
@@ -486,7 +498,7 @@ pub(crate) fn prepare(
     let mut routed = BTreeMap::<TopicPartition, Vec<Row<'_>>>::new();
     for (position, record) in batch.records().enumerate() {
         let mut row = Row::new(
-            record,
+            &record,
             &source,
             &config.tenant,
             position,
@@ -519,4 +531,85 @@ pub(crate) fn prepare(
             })
         })
         .collect()
+}
+
+/// A transfer keeps only borrowed records, route keys and original ordinals
+/// across chunks. The same projection used by the embedded worker is paid for
+/// one partition slice at a time. Splitting never changes a source ordinal.
+pub(crate) struct RoutedLogs<'a> {
+    source: SourceFields<'a>,
+    tenant: &'a str,
+    records: Vec<(TopicPartition, usize, Record<'a>)>,
+    pub(crate) retained: usize,
+}
+
+impl<'a> RoutedLogs<'a> {
+    pub(crate) fn new(
+        router: TelemetryRouter,
+        tenant: &'a str,
+        id: u128,
+        batch: &'a Batch,
+        maximum: usize,
+    ) -> Result<Self, LokiApiError> {
+        let mut budget = Budget(maximum);
+        budget.charge(size_of::<Self>())?;
+        let source = SourceFields::new(batch, id, &mut budget)?;
+        let identity = source.identity.to_le_bytes();
+        let count = batch.records().len();
+        let width = size_of::<(TopicPartition, usize, Record<'_>)>();
+        budget.charge(count.saturating_mul(width))?;
+        let mut records = Vec::new();
+        records.try_reserve_exact(count).map_err(|_| too_large())?;
+        budget.charge((records.capacity() - count).saturating_mul(width))?;
+        for (ordinal, record) in batch.records().enumerate() {
+            let trace = record
+                .trace_id
+                .and_then(decode_hex_id)
+                .and_then(|bytes| TraceId::from_bytes(bytes).ok());
+            records.push((router.log(tenant, trace, &identity), ordinal, record));
+        }
+        records.sort_unstable_by_key(|(topic, ordinal, _)| (*topic, *ordinal));
+        Ok(Self {
+            source,
+            tenant,
+            records,
+            retained: maximum - budget.0,
+        })
+    }
+
+    pub(crate) fn cohort(&self) -> CompressionCohortId {
+        CompressionCohortId::new(self.source.identity as u64)
+    }
+
+    pub(crate) fn slice(&self, start: usize) -> (TopicPartition, usize, usize) {
+        let (topic, ordinal, _) = &self.records[start];
+        let len = self.records[start..].partition_point(|(t, _, _)| t == topic);
+        (*topic, *ordinal, len)
+    }
+
+    pub(crate) fn rows(
+        &self,
+        range: Range<usize>,
+        bytes: usize,
+    ) -> Result<Vec<impl StructuralRecordView + '_>, LokiApiError> {
+        let mut budget = Budget(bytes);
+        if range.len().saturating_mul(size_of::<Row<'_>>()) > bytes {
+            return Err(too_large());
+        }
+        let mut definitions = HashMap::new();
+        let mut rows = Vec::with_capacity(range.len());
+        for (_, ordinal, record) in &self.records[range] {
+            let mut row = Row::new(
+                record,
+                &self.source,
+                self.tenant,
+                *ordinal,
+                &mut definitions,
+                &mut budget,
+            )?;
+            row.ordinal = LogicalOffset::new(rows.len() as u64);
+            rows.push(row);
+        }
+        Ok(rows)
+    }
 }

@@ -165,6 +165,7 @@ pub(super) async fn serve_connection(
     let permits = Arc::new(Semaphore::new(config.max_in_flight_per_connection));
     let connection_outbound = Arc::new(Semaphore::new(config.max_outbound_bytes_per_connection));
     let mut authenticated = config.production.is_none();
+    let mut columns = false;
     let mut shutdown = config
         .production
         .as_ref()
@@ -338,6 +339,53 @@ pub(super) async fn serve_connection(
             .acquire_owned()
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "native server stopped"))?;
+        // A successful explicit offer applies only to this authenticated
+        // socket. Bind it before accepting the next header, even if a peer
+        // pipelines its requests.
+        if header.opcode == NativeOpcode::Describe && payload == compact::PROBE {
+            let response = dispatch_request(
+                header,
+                payload,
+                payload_hash,
+                Arc::clone(&store),
+                &config,
+                None,
+            )
+            .await;
+            let response = bounded_response(response, config.max_outbound_bytes_per_connection);
+            columns = response.header.status == NativeStatus::Ok
+                && response.payload.starts_with(compact::OFFER);
+            enqueue_response(
+                &responses,
+                response,
+                Arc::clone(&connection_outbound),
+                Arc::clone(&outbound_budget),
+                None,
+                config.max_outbound_bytes_per_connection,
+            )
+            .await?;
+            continue;
+        }
+        let expansion =
+            if header.opcode == NativeOpcode::Append && payload.starts_with(compact::MAGIC) {
+                match reserve_columns(columns, header, &payload, &config, &store, &inbound_budget) {
+                    Ok(permit) => Some(permit),
+                    Err(frame) => {
+                        enqueue_response(
+                            &responses,
+                            frame,
+                            Arc::clone(&connection_outbound),
+                            Arc::clone(&outbound_budget),
+                            None,
+                            config.max_outbound_bytes_per_connection,
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
         let responses = responses.clone();
         let store = Arc::clone(&store);
         let request_config = config.clone();
@@ -345,6 +393,7 @@ pub(super) async fn serve_connection(
         let outbound_budget = Arc::clone(&outbound_budget);
         tokio::spawn(async move {
             let _inbound_permit = inbound_permit;
+            let _expansion = expansion;
             // Reserve a whole per-connection response window before executing
             // a query. This bounds work whose exact encoded result size is not
             // known until after stripe execution completes.
@@ -380,6 +429,55 @@ pub(super) async fn serve_connection(
     writer_task
         .await
         .map_err(|error| io::Error::other(format!("native writer task failed: {error}")))?
+}
+
+fn reserve_columns(
+    negotiated: bool,
+    header: NativeFrameHeader,
+    payload: &[u8],
+    config: &NativeServerConfig,
+    store: &DurableTelemetryStore,
+    inbound: &Arc<Semaphore>,
+) -> Result<OwnedSemaphorePermit, NativeFrame> {
+    if !negotiated {
+        return Err(error_frame(
+            header,
+            NativeStatus::Unsupported,
+            "log columns require negotiation",
+        ));
+    }
+    let invalid = |e: crate::NativeProtocolError| {
+        error_frame(header, NativeStatus::BadRequest, &e.to_string())
+    };
+    let page = compact::ColumnBatch::parse(payload).map_err(invalid)?;
+    if config
+        .production
+        .as_ref()
+        .is_some_and(|runtime| runtime.tenant() != page.tenant)
+    {
+        return Err(error_frame(
+            header,
+            NativeStatus::Unauthorized,
+            "column tenant mismatch",
+        ));
+    }
+    if page.partition >= store.telemetry_partition_count() {
+        return Err(error_frame(
+            header,
+            NativeStatus::BadRequest,
+            "invalid column partition",
+        ));
+    }
+    let work = page.charge(config.log_allowance(store)).map_err(invalid)?;
+    Arc::clone(inbound)
+        .try_acquire_many_owned(work as u32)
+        .map_err(|_| {
+            error_frame(
+                header,
+                NativeStatus::TooManyRequests,
+                "column expansion allowance exhausted",
+            )
+        })
 }
 
 async fn dispatch_request(
