@@ -10,6 +10,7 @@ mod predicate;
 mod tests;
 
 const LAYOUTS: usize = 32;
+const _: () = assert!(LAYOUTS <= u32::BITS as usize);
 const CELLS: usize = 48;
 const NANOS_PER_MINUTE: u64 = 60_000_000_000;
 pub(crate) const MAX_SUMMARY: usize = 2048;
@@ -19,6 +20,23 @@ const SHARED: u8 = 0x80;
 const DIGITS: u8 = 1;
 const TOKEN: u8 = 2;
 const SERVICE: &str = "resource.service.name";
+
+/// Template IDs belong to one frame. Keep only one machine word during
+/// range planning, then use the existing packed layout IDs during decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LayoutMask(u32);
+
+impl LayoutMask {
+    pub(crate) const ALL: Self = Self(u32::MAX);
+    pub(crate) const NONE: Self = Self(0);
+
+    pub(crate) fn includes(self, index: &EmbeddedFrameIndex, ordinal: u32) -> bool {
+        self == Self::ALL || {
+            let id = packed_id(&index.layout_ids, ordinal);
+            id >= u32::BITS || self.0 & (1 << id) != 0
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Dimensions<'a> {
@@ -182,19 +200,20 @@ impl<'a> Summary<'a> {
         Ok(())
     }
 
-    pub(crate) fn aggregate(
+    /// Return layouts that still need exact verification. If a complete
+    /// aggregate is allowed, emit it once and request no payload.
+    pub(crate) fn select(
         self,
         index: &EmbeddedFrameIndex,
         query: &LogQuery,
-        keys: &[AnalyticsGroupKey],
+        aggregate: Option<&[AnalyticsGroupKey]>,
         times: (u64, u64),
         mut emit: impl FnMut(Dimensions<'_>, u64, u64) -> TelemetryResult<()>,
-    ) -> TelemetryResult<bool> {
-        if keys.contains(&AnalyticsGroupKey::Minute)
-            && times.0 / NANOS_PER_MINUTE != times.1 / NANOS_PER_MINUTE
-        {
-            return Ok(false);
-        }
+    ) -> TelemetryResult<LayoutMask> {
+        let keys = aggregate.unwrap_or_default();
+        let mut complete = aggregate.is_some()
+            && (!keys.contains(&AnalyticsGroupKey::Minute)
+                || times.0 / NANOS_PER_MINUTE == times.1 / NANOS_PER_MINUTE);
         let mut shapes = [Shape::default(); LAYOUTS];
         let mut cells = [Cell::default(); CELLS];
         let (count, n) = self.parse(index, &mut shapes, &mut cells)?;
@@ -203,6 +222,7 @@ impl<'a> Summary<'a> {
             *answer = shape.matches(query)?;
         }
         let mut total = 0;
+        let mut mask = 0u32;
         for cell in &mut cells[..n] {
             let mut hit = answers[cell.layout as usize];
             for field in &query.exact_fields {
@@ -214,11 +234,21 @@ impl<'a> Summary<'a> {
                     _ => {}
                 }
             }
+            if hit != Some(false) {
+                mask |= 1 << cell.layout;
+            }
             match hit {
                 Some(true) => total += u64::from(cell.rows),
                 Some(false) => cell.rows = 0,
-                None => return Ok(false),
+                None => complete = false,
             }
+        }
+        if !complete {
+            return Ok(if mask.count_ones() as usize == count {
+                LayoutMask::ALL
+            } else {
+                LayoutMask(mask)
+            });
         }
         if keys.is_empty() {
             if total > 0 {
@@ -231,6 +261,6 @@ impl<'a> Summary<'a> {
                 }
             }
         }
-        Ok(true)
+        Ok(LayoutMask::NONE)
     }
 }

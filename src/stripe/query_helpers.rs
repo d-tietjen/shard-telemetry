@@ -320,7 +320,9 @@ pub(super) fn embedded_message_predicate_candidates(
         LogPredicate::MatchNone => Some(Vec::new()),
         LogPredicate::Term(term) | LogPredicate::MessageToken { value: term, .. } => {
             if term.is_empty() || term.bytes().any(|byte| !byte.is_ascii_alphanumeric()) {
-                Some(Vec::new())
+                // Unicode terms and tokens with underscores are valid, but the
+                // alphanumeric postings cannot identify their exact ordinals.
+                None
             } else {
                 Some(index.term_candidate_ordinals(term))
             }

@@ -279,6 +279,30 @@ The same checksummed object carries the index, so no extra object, lookup
 or retirement operation is needed. See the
 [upgrade sequence](../guides/embedded-runtime.md#upgrading-readers-and-writers).
 
+### Skipping payload reads
+
+Before issuing a range request, the reader checks the existing frame index for
+required terms and exact fields. A missing bit rules out a match. A positive
+bit only admits a candidate. The reader never uses a positive membership
+test to reject the negation of a term. Token searches account for the
+different word boundaries in the term index and the query language.
+
+When a frame has an aggregate table, a four-byte mask identifies the
+templates that still need evaluation. The reader compares this mask with
+the packed template IDs before expanding messages. A frame with no possible
+matches can be skipped even inside a partial time window. The reader
+checks remaining rows against the original query and preserves the order
+of records across interleaved cohorts. Missing summaries, unsupported
+conditions and ambiguous variables still permit exact reads. No new files,
+fields or writer settings are required.
+
+For a pack with one frame, the writer knows the full cost of the typed
+dictionary before discarding the template layout. If that dictionary
+would erase the savings, it keeps the template payload and reuses the
+decoded typed metadata to build the optional summary. The same index
+limits apply. Existing packs keep their original coverage. A saturated
+membership filter with no summary can still require a payload read.
+
 ### Single-pass attribute planning
 
 The structural encoder resolves attribute identity once per input field. Its

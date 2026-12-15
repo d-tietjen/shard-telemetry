@@ -6,14 +6,20 @@ use crate::tier::{CachedObjectRange, Payloads};
 use std::ops::Range;
 use std::time::Instant;
 
-use crate::structural::pack::summary::{Dimensions, READ_BYTES};
+use crate::structural::pack::summary::{Dimensions, LayoutMask, READ_BYTES};
 
 pub(in crate::stripe) enum FrameInput<'a> {
     Payload(IndexedIngestFrame),
     Aggregate(Dimensions<'a>, u64, u64),
 }
 
-type Visitor<'a> = dyn FnMut(&IndexedFrameAppend, Option<FrameInput<'_>>, bool, Vec<u32>) -> TelemetryResult<()>
+type Visitor<'a> = dyn FnMut(
+        &IndexedFrameAppend,
+        Option<FrameInput<'_>>,
+        bool,
+        Vec<u32>,
+        LayoutMask,
+    ) -> TelemetryResult<()>
     + 'a;
 
 #[derive(Clone, Copy)]
@@ -69,6 +75,7 @@ struct Selected {
     cold: DecodedTierIngestFrame,
     last: bool,
     ordinals: Vec<u32>,
+    layouts: LayoutMask,
 }
 
 impl Selected {
@@ -96,6 +103,7 @@ impl Selected {
             Some(FrameInput::Payload(frame)),
             self.last,
             self.ordinals,
+            self.layouts,
         )
     }
 }
@@ -264,7 +272,11 @@ pub(in crate::stripe) fn visit_cold_frames(
     query: &LogQuery,
     work: NativeQueryWorkLimits,
     buffer: &mut Vec<u8>,
-    mut visit: impl FnMut(&IndexedFrameAppend, Option<IndexedIngestFrame>, bool) -> TelemetryResult<()>,
+    mut visit: impl FnMut(
+        &IndexedFrameAppend,
+        Option<(IndexedIngestFrame, LayoutMask)>,
+        bool,
+    ) -> TelemetryResult<()>,
 ) -> TelemetryResult<()> {
     read(
         tier,
@@ -273,8 +285,8 @@ pub(in crate::stripe) fn visit_cold_frames(
         query,
         work,
         ReadMode::Projected(buffer),
-        &mut |append, frame, last, _| match frame {
-            Some(FrameInput::Payload(frame)) => visit(append, Some(frame), last),
+        &mut |append, frame, last, _, layouts| match frame {
+            Some(FrameInput::Payload(frame)) => visit(append, Some((frame, layouts)), last),
             None => visit(append, None, last),
             Some(FrameInput::Aggregate(..)) => unreachable!("projected scan requests payloads"),
         },
@@ -297,7 +309,7 @@ pub(in crate::stripe) fn visit_indexed_cold_frames(
         query,
         work,
         ReadMode::Indexed(selection),
-        &mut |append, frame, _, ordinals| match frame {
+        &mut |append, frame, _, ordinals, _| match frame {
             Some(frame) => visit(append, frame, ordinals),
             None => Ok(()),
         },
@@ -324,7 +336,6 @@ fn read(
         ReadMode::Indexed(selection) => (Some(selection), &mut scratch),
     };
     let indexed = selection.is_some();
-    let ranked = matches!(selection, Some(IndexedScan::Ranked));
     let range = TierQueryRange {
         first_offset: query.start_offset.map(LogicalOffset::get),
         last_offset: query.end_offset.map(LogicalOffset::get),
@@ -335,7 +346,14 @@ fn read(
     // A leased scan pins offsets to its published watermark even when the
     // caller asked for the full partition. Keep its existing chunk reuse.
     let pages = &tier.root().pages;
+    let filtered = !query.terms.is_empty()
+        || query.predicate != LogPredicate::MatchAll
+        || query
+            .exact_fields
+            .iter()
+            .any(|f| f.key.as_ref() != "resource.loki.tenant");
     let full = !indexed
+        && !filtered
         && range
             .first_offset
             .is_none_or(|start| pages.first().is_some_and(|page| start <= page.first_offset))
@@ -350,19 +368,19 @@ fn read(
             .exact_fields
             .iter()
             .all(|field| field.key.as_ref() != "resource.loki.tenant");
-    let scan = indexed
-        || query.limit.is_none()
-            && query.after.is_none()
-            && query.terms.is_empty()
-            && query.predicate == LogPredicate::MatchAll
-            && query
-                .exact_fields
-                .iter()
-                .all(|f| f.key.as_ref() == "resource.loki.tenant");
+    let scan = indexed || query.limit.is_none() && query.after.is_none() && !filtered;
     let mut window = Window::new(payload_cache, work, selection, scan, buffer);
     for_each_admitted_log_group(tier, control_cache, range, work, |group, key, metadata| {
         let mut payloads = payload_cache.payloads(tier.object_store(), key, metadata);
         group.frames(|append, cold, last, summary| {
+            if window
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Err(TelemetryError::QueryWorkerUnavailable(
+                    "cold log read deadline exceeded".into(),
+                ));
+            }
             if !append_matches_query_bounds(query, &append)
                 || !log_append_tenant_matches(query, &append.tenant)
                 || !timestamp_bounds_overlap(
@@ -371,41 +389,43 @@ fn read(
                     cold.max_timestamp_unix_nanos,
                 )
             {
-                // Even a skipped final frame can release a reordered append.
-                if !indexed || ranked || window.scan {
+                // Do not span a visibility boundary when joining nearby
+                // candidate ranges. The final frame also ends a reordered append.
+                if !indexed || window.scan || matches!(selection, Some(IndexedScan::Ranked)) {
                     window.flush(&mut payloads, visit)?;
                 }
-                if !indexed {
-                    visit(&append, None, last, Vec::new())?;
+                if !indexed && last {
+                    visit(&append, None, last, Vec::new(), LayoutMask::NONE)?;
                 }
                 return Ok(());
             }
             work.rows(cold.record_count as usize)?;
-            // A summary has no per-row visibility information. Recheck the
-            // entire append for offsets, since physical frames can interleave.
-            if let Some(IndexedScan::Aggregate(keys)) = selection
-                && let Some(summary) = summary
-                && query.after.is_none()
-                && query
-                    .start_offset
-                    .is_none_or(|start| start <= append.first_offset)
-                && query.end_offset.is_none_or(|end| end > append.last_offset)
-                && query.timestamp_matches(cold.min_timestamp_unix_nanos)
-                && query.timestamp_matches(cold.max_timestamp_unix_nanos)
+            let layouts = if filtered && !cold.index.might_match(query) {
+                LayoutMask::NONE
+            } else if let Some(summary) = summary
                 && work.max_decoded_sidecar_bytes >= READ_BYTES
+                && (filtered || matches!(selection, Some(IndexedScan::Aggregate(_))))
             {
-                if window
-                    .deadline
-                    .is_some_and(|deadline| Instant::now() >= deadline)
-                {
-                    return Err(TelemetryError::QueryWorkerUnavailable(
-                        "aggregate log read deadline exceeded".into(),
-                    ));
-                }
-                if summary.aggregate(
+                // Absence holds in a subrange too. Positive counts require the
+                // entire append to be visible, since cohorts may interleave.
+                let aggregate = match selection {
+                    Some(IndexedScan::Aggregate(keys))
+                        if query.after.is_none()
+                            && query
+                                .start_offset
+                                .is_none_or(|start| start <= append.first_offset)
+                            && query.end_offset.is_none_or(|end| end > append.last_offset)
+                            && query.timestamp_matches(cold.min_timestamp_unix_nanos)
+                            && query.timestamp_matches(cold.max_timestamp_unix_nanos) =>
+                    {
+                        Some(keys)
+                    }
+                    _ => None,
+                };
+                summary.select(
                     &cold.index,
                     query,
-                    keys,
+                    aggregate,
                     (cold.min_timestamp_unix_nanos, cold.max_timestamp_unix_nanos),
                     |dims, time, rows| {
                         visit(
@@ -413,19 +433,32 @@ fn read(
                             Some(FrameInput::Aggregate(dims, time, rows)),
                             last,
                             Vec::new(),
+                            LayoutMask::NONE,
                         )
                     },
-                )? {
-                    return Ok(());
+                )?
+            } else {
+                LayoutMask::ALL
+            };
+            if layouts == LayoutMask::NONE {
+                // A skipped final frame still releases any earlier matches
+                // waiting for this append's durable offset order.
+                if !indexed && last {
+                    window.flush(&mut payloads, visit)?;
+                    visit(&append, None, last, Vec::new(), LayoutMask::NONE)?;
                 }
+                return Ok(());
             }
             let ordinals = if indexed {
-                let candidates = indexed_frame_candidates_for_append(
+                let mut candidates = indexed_frame_candidates_for_append(
                     query,
                     &cold.index,
                     cold.record_count,
                     &append.tenant,
                 );
+                if layouts != LayoutMask::ALL {
+                    candidates.retain(|&i| layouts.includes(&cold.index, i));
+                }
                 if candidates.is_empty() {
                     return Ok(());
                 }
@@ -447,6 +480,7 @@ fn read(
                 cold,
                 last,
                 ordinals,
+                layouts,
             };
             if full && !window.scan {
                 let bytes =

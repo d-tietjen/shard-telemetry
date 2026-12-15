@@ -58,7 +58,7 @@ fn typed_slots_preserve_exact_bytes_across_seek_boundaries() {
     let mut packer = Packer::new(1 << 20, work);
     assert!(packer.eligible(&frame));
     let packed = packer
-        .pack(&frame, &original)
+        .pack(&frame, &original, false)
         .expect("transpose")
         .expect("smaller");
     frame.compressed = bytes::Bytes::copy_from_slice(packed);
@@ -181,7 +181,10 @@ fn packed_scan_reuses_one_bounded_buffer_after_a_larger_legacy_frame() {
     crate::ingest_pack::decompress_scan_frame(&old, &mut scan).expect("larger frame");
     assert_eq!(scan, legacy.structural);
     let mut packer = Packer::new(1 << 20, NativeQueryWorkLimits::for_ram_budget(64 << 20, 1));
-    let packed = packer.pack(&frame, &bytes).expect("pack").expect("smaller");
+    let packed = packer
+        .pack(&frame, &bytes, false)
+        .expect("pack")
+        .expect("smaller");
     frame.compressed = bytes::Bytes::copy_from_slice(packed);
     frame.templates = Some(Templates::parse(packer.dictionary().to_vec()).expect("templates"));
     prepare_scan_buffer(&mut scan, &frame, work).expect("admitted");
@@ -298,13 +301,13 @@ fn compact_pages_restore_typed_values_search_projections_and_reused_contexts() {
     let mut packer = Packer::with_pages(8 << 20, work);
     let old = frame.compressed.len();
     let page = packer
-        .pack(&frame, &bytes)
+        .pack(&frame, &bytes, false)
         .expect("page")
         .expect("compressed")
         .to_vec();
     assert!(packer.has_pages(), "expected field columns");
     let repeated = packer
-        .pack(&frame, &bytes)
+        .pack(&frame, &bytes, false)
         .expect("repeat")
         .expect("compressed again");
     assert_eq!(repeated, page);

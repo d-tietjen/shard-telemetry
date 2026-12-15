@@ -4,6 +4,7 @@ use super::*;
 use crate::NativeQueryWorkLimits;
 use crate::production::ReadAdmission;
 use crate::query_work::LogQueryWorkBudget;
+use crate::structural::pack::summary::LayoutMask;
 use crate::tier::QueryGroupLayout;
 use crate::tier_ingest::{DecodedTierIngestFrame, TierIngestIndexReader};
 use std::cmp::Ordering;
@@ -395,8 +396,15 @@ impl LogStripe {
             work,
             &mut Vec::new(),
             |bounds, frame, _| {
-                if let Some(frame) = frame {
-                    self.visit_bounded_log_frame(&row_query, bounds, &frame, typed, fields, emit)?;
+                if let Some((frame, layouts)) = frame {
+                    self.visit_bounded_log_frame(
+                        &row_query,
+                        bounds,
+                        (&frame, layouts),
+                        typed,
+                        fields,
+                        emit,
+                    )?;
                 }
                 Ok(())
             },
@@ -472,7 +480,12 @@ impl LogStripe {
                 for frame in &append.frames {
                     if frame_matches_query_bounds(query, frame) {
                         self.visit_bounded_log_frame(
-                            &row_query, append, frame, typed, fields, emit,
+                            &row_query,
+                            append,
+                            (frame, LayoutMask::ALL),
+                            typed,
+                            fields,
+                            emit,
                         )?;
                     }
                 }
@@ -485,7 +498,7 @@ impl LogStripe {
         &self,
         query: &LogQuery,
         append: &IndexedFrameAppend,
-        frame: &IndexedIngestFrame,
+        (frame, layouts): (&IndexedIngestFrame, LayoutMask),
         typed: bool,
         fields: bool,
         emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
@@ -500,6 +513,10 @@ impl LogStripe {
                     "compressed ingest record ordinal is out of range",
                 ));
             }
+            let ordinal = u32::try_from(ordinal).map_err(|_| TelemetryError::RecordTooLarge)?;
+            if !layouts.includes(&frame.index, ordinal) {
+                continue;
+            }
             let offset = append
                 .first_offset
                 .get()
@@ -510,7 +527,7 @@ impl LogStripe {
                 self.stream_shard_id,
                 query.topic_partition,
                 offset,
-                cached.timestamps[ordinal],
+                cached.timestamps[ordinal as usize],
                 Arc::from(""),
                 frame.cohort,
             );
@@ -520,7 +537,6 @@ impl LogStripe {
             // A structural template plus one row's variable bytes cannot exceed
             // the admitted frame. Project one ordinal so expanded messages never
             // accumulate for the whole frame before applying predicates/top-K.
-            let ordinal = u32::try_from(ordinal).map_err(|_| TelemetryError::RecordTooLarge)?;
             for mut matched in self.decode_decompressed_frame_candidates(
                 query,
                 append,

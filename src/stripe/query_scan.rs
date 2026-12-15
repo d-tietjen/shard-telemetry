@@ -9,6 +9,7 @@ use super::*;
 use crate::NativeQueryWorkLimits;
 use crate::production::ReadAdmission;
 use crate::query_work::LogQueryWorkBudget;
+use crate::structural::pack::summary::LayoutMask;
 
 const WINDOW: usize = 128;
 
@@ -298,7 +299,13 @@ impl LogScan {
                                 let super::query_bounded::FrameInput::Payload(frame) = frame else {
                                     unreachable!("ranked scan requests payloads")
                                 };
-                                decoder.decode(append, &frame, Some(ordinals), &mut offer)
+                                decoder.decode(
+                                    append,
+                                    &frame,
+                                    Some(ordinals),
+                                    LayoutMask::ALL,
+                                    &mut offer,
+                                )
                             },
                         )?;
                     } else {
@@ -310,7 +317,12 @@ impl LogScan {
                             self.work,
                             payload,
                             |append, frame, last| {
-                                decoder.frame(append, frame.as_ref(), last, &mut offer)
+                                decoder.frame(
+                                    append,
+                                    frame.as_ref().map(|(f, mask)| (f, *mask)),
+                                    last,
+                                    &mut offer,
+                                )
                             },
                         )?;
                     }
@@ -334,7 +346,8 @@ impl LogScan {
                         for (i, frame) in append.frames.iter().enumerate() {
                             decoder.frame(
                                 append,
-                                frame_matches_query_bounds(query, frame).then_some(frame),
+                                frame_matches_query_bounds(query, frame)
+                                    .then_some((frame, LayoutMask::ALL)),
                                 i + 1 == append.frames.len(),
                                 &mut offer,
                             )?;
@@ -489,11 +502,11 @@ impl<'a, 'c> Decoder<'a, 'c> {
     fn frame(
         &mut self,
         append: &IndexedFrameAppend,
-        frame: Option<&IndexedIngestFrame>,
+        frame: Option<(&IndexedIngestFrame, LayoutMask)>,
         last: bool,
         emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
-        if let Some(frame) = frame {
+        if let Some((frame, layouts)) = frame {
             // The indexed cold visitor already supplies its candidate list.
             // Only resident frames need to look it up here.
             if self.indexed {
@@ -505,11 +518,11 @@ impl<'a, 'c> Decoder<'a, 'c> {
                     &append.tenant,
                 );
                 if !ordinals.is_empty() {
-                    self.decode(append, frame, Some(ordinals), emit)?;
+                    self.decode(append, frame, Some(ordinals), layouts, emit)?;
                 }
                 return Ok(());
             }
-            self.decode(append, frame, None, emit)?;
+            self.decode(append, frame, None, layouts, emit)?;
         }
         // Cohorts in one append can be physically interleaved. Only those
         // appends need a bounded reorder buffer, never the whole partition.
@@ -529,6 +542,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
         append: &IndexedFrameAppend,
         frame: &IndexedIngestFrame,
         mut ordinals: Option<Vec<u32>>,
+        layouts: LayoutMask,
         emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         self.check_deadline()?;
@@ -582,6 +596,9 @@ impl<'a, 'c> Decoder<'a, 'c> {
             self.selected.clear();
             for i in start..(start + chunk).min(n) {
                 let ordinal = ordinals.as_ref().map_or(i as u32, |v| v[i]);
+                if !layouts.includes(&frame.index, ordinal) {
+                    continue;
+                }
                 if check_window {
                     let offset = append
                         .first_offset

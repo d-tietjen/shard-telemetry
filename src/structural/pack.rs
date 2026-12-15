@@ -263,6 +263,7 @@ impl Packer {
     pub(crate) fn finish(&mut self) -> TelemetryResult<bool> {
         if let Some(pages) = &mut self.pages
             && pages.used()
+            && pages.dictionary.is_empty()
         {
             match pages.finish(&self.templates.bytes) {
                 Err(TelemetryError::InvalidBlockEncoding(_) | TelemetryError::RecordTooLarge) => {
@@ -306,6 +307,7 @@ impl Packer {
         &mut self,
         frame: &IndexedIngestFrame,
         structural: &[u8],
+        single_frame: bool,
     ) -> TelemetryResult<Option<&[u8]>> {
         let mark = (self.templates.entries.len(), self.templates.bytes.len());
         self.expanded = frame.structural_bytes;
@@ -325,6 +327,8 @@ impl Packer {
         if let Some(pages) = &mut self.pages
             && let Some(expanded) =
                 pages.pack(frame, if slots { &self.encoded } else { structural }, best)?
+            && (!single_frame
+                || pages.accept_single(&self.templates.bytes, frame.compressed.len())?)
         {
             self.expanded = expanded;
             self.saved += frame.compressed.len() - pages.compressed.len();
