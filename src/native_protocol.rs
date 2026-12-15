@@ -12,6 +12,7 @@ use shard_stream_core::{LogicalPartitionId, TopicId, TopicPartition};
 use crate::{LokiEntry, TelemetryEnvelope};
 
 mod batch;
+pub(crate) mod compact;
 mod frame;
 pub use batch::is_native_telemetry_batch;
 mod log_query;
@@ -55,7 +56,7 @@ const TRACE_QUERY_RESULT_MAGIC: [u8; 4] = *b"STR3";
 const CAPABILITIES_MAGIC: [u8; 4] = *b"STC1";
 const LOG_QUERY_RESULT_HEADER_BYTES: usize = 16;
 const QUERY_HEADER_BYTES: usize = 32;
-const MAX_TENANT_BYTES: usize = 1_024;
+pub(crate) const MAX_TENANT_BYTES: usize = 1_024;
 const MAX_STREAMS: usize = 65_535;
 const MAX_LABELS_PER_STREAM: usize = 256;
 const MAX_METADATA_PER_ENTRY: usize = 256;

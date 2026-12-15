@@ -451,9 +451,13 @@ pub(super) fn encode_typed_metadata<R: StructuralRecordView>(
     };
     let raw = rmp_serde::to_vec(&packed)
         .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))?;
+    compress_typed_metadata(&raw)
+}
+
+pub(super) fn compress_typed_metadata(raw: &[u8]) -> TelemetryResult<Vec<u8>> {
     let compressed = TYPED_METADATA_COMPRESSOR.with_borrow_mut(|compressor| {
         compressor
-            .compress(&raw)
+            .compress(raw)
             .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))
     })?;
     let mut encoded = Vec::with_capacity(4 + compressed.len());

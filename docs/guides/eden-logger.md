@@ -150,3 +150,74 @@ submit the last partial batches, finish the worker with `shutdown()` and
 follow the [runtime drain and recovery procedure](embedded-runtime.md#what-a-successful-write-means).
 Retry failed publication through the writer with its original directory.
 Keep the receipt and the original batch identity when checking delivery.
+
+## Sending a declared batch to a remote writer
+
+When a separate writer is needed, use the same `eden-logger` feature and
+borrow an `eden_logger::declared::Batch` directly from the producer sink.
+The embedded adapter remains independent of the network. Install a
+[compatible native listener](../protocols/native.md#negotiated-log-columns)
+and use loopback or a local encrypted tunnel.
+
+~~~rust
+use eden_logger::declared::Batch;
+use shard_telemetry::{
+    NativeLogTransferConfig, NativeLogTransferError, NativeLogTransferReport,
+    ShardTelemetryClient,
+};
+
+async fn forward(
+    client: &ShardTelemetryClient,
+    batch: &Batch,
+    id: u128,
+) -> Result<NativeLogTransferReport, NativeLogTransferError> {
+    let mut limits = NativeLogTransferConfig::new("example");
+    limits.max_sender_bytes = 32 << 20;
+    limits.max_frame_bytes = 256 << 10;
+    limits.max_rows = 512;
+    limits.max_latency = std::time::Duration::from_secs(5);
+    client.append_eden_batch(id, batch, &limits).await
+}
+~~~
+
+The sender uses the first connection slot exclusively for the submission.
+It starts immediately, groups records by partition and preserves their
+original ordinals. Each frame has its own durable receipt. A smaller sender
+budget, row cap or receiver allowance can split a partition across frames.
+On older peers set the complete frame limit to the known receiver ceiling,
+including the header. The report distinguishes columns from the negotiated
+ordinary envelope fallback and counts typed pages and retries.
+
+With column-capable peers, the sender defaults to `prefer_typed_pages = true`.
+It measures the expanded typed section and the rest of the indexed frame.
+If the result exceeds the 512 KiB storage page limit, it tries a smaller
+slice and reuses the successful size within that partition. A single large
+row can still use the ordinary frame if it fits the negotiated limits.
+Set `prefer_typed_pages = false` when fewer durable round trips matter more
+than wire size. Larger slices can then fall back to ordinary compression.
+Keep this setting unchanged on retry.
+
+Reserve the producer pool separately. The sender charges the route and
+receipt directories, bounded control replies, conversion including rendered
+values, codec buffers and one complete outstanding frame. These logical
+limits exclude allocator overhead, thread stacks, internal codec contexts
+and kernel buffers. A source batch must fit the routing and receipt directory
+even if its records need several frames. Choose smaller source batches when
+necessary. The receipt budget covers one acknowledgement per record, but
+the sender initially allocates for the observed slice size when it has room
+to grow. Retries reuse the outstanding frame without repeating conversion.
+The latency deadline includes connection wait, negotiation,
+conversion, sends and retry. It prevents additional sends after expiry.
+An individual synchronous conversion can finish after the deadline.
+
+Keep the borrowed batch until settlement. `Setup` precedes any append.
+`RowTooLarge` identifies the original ordinal that cannot fit by itself.
+An `Interrupted` result with an attempted ID can mean the writer already
+committed the slice. Both partial outcomes return the confirmed ranges.
+Cancellation can also leave a committed prefix. Preserve the tenant, batch
+ID, source data, routing, encoder version and limits on retry. One lost
+exchange reconnects, checks the same offer and resends the original frame
+once. Each request ID binds the tenant, producer batch ID, partition and
+starting source ordinal. The retained receipt rejects different bytes for
+the same ID. After receipt expiry, loss of the writer directory, or a change
+of routing or limits, reconcile existing rows before resubmitting.

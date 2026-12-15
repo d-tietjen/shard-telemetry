@@ -17,10 +17,29 @@ const MAX_BYTES: usize = 32 * 1024;
 const MAX_DEFINITIONS: usize = 256;
 const MAX_LOCAL: usize = 64;
 const MAX_SLOTS: usize = 64;
-const MAX_ROWS: usize = 8192;
-const MAX_FRAME: usize = 512 * 1024;
+pub(crate) const MAX_ROWS: usize = 8192;
+pub(crate) const MAX_FRAME: usize = 512 * 1024;
+
+fn typed_size(len: usize) -> usize {
+    if len == 0 { 0 } else { len + 4 }
+}
+
+/// Exact bytes occupied by the restored lane, including its section length.
+pub(super) fn expanded_section_bytes(raw: usize) -> usize {
+    let size = typed_size(raw);
+    varint_length(size as u64) + size
+}
 
 pub(crate) const FIXED_BYTES: usize = size_of::<Plan>() + 1024;
+pub(crate) const PAGE_SCRATCH: usize = FIXED_BYTES + page::FIXED;
+
+/// Slices into the packer's completed single-page output.
+#[cfg(feature = "eden-logger")]
+pub(crate) struct PackedPage<'a> {
+    pub(crate) compressed: &'a [u8],
+    pub(crate) dictionary: &'a [u8],
+    pub(crate) expanded: usize,
+}
 
 pub(crate) fn validate_expansion(
     bytes: usize,
@@ -294,6 +313,30 @@ impl Packer {
 
     pub(crate) fn eligible(&self, frame: &IndexedIngestFrame) -> bool {
         self.slots_eligible(frame) || self.pages.as_ref().is_some_and(|p| p.eligible(frame))
+    }
+
+    /// Borrow a winning single-page encoding and its finalized dictionary
+    /// from the existing publication buffers until the native frame is built.
+    #[cfg(feature = "eden-logger")]
+    pub(crate) fn transfer_page(
+        &mut self,
+        frame: &IndexedIngestFrame,
+        structural: &[u8],
+    ) -> TelemetryResult<Option<PackedPage<'_>>> {
+        if !self.eligible(frame)
+            || self.pack(frame, structural, true)?.is_none()
+            || !self.has_pages()
+            || !self.finish()?
+            || !self.profitable()
+        {
+            return Ok(None);
+        }
+        let pages = self.pages.as_deref().ok_or_else(invalid)?;
+        Ok(Some(PackedPage {
+            compressed: &pages.compressed,
+            dictionary: self.dictionary(),
+            expanded: self.expanded,
+        }))
     }
 
     fn slots_eligible(&self, frame: &IndexedIngestFrame) -> bool {

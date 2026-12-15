@@ -46,7 +46,14 @@ pub(super) async fn dispatch(
             if let Some(gate) = &config.request_gate {
                 capabilities = gate.capabilities(capabilities);
             }
-            match encode_native_capabilities(&capabilities) {
+            let encoded = encode_native_capabilities(&capabilities).and_then(|value| {
+                if payload == compact::PROBE && capabilities.append_v1 {
+                    config.log_allowance(&store).offer(&value)
+                } else {
+                    Ok(value)
+                }
+            });
+            match encoded {
                 Ok(encoded)
                     if capabilities.query_logs
                         || capabilities.query_metrics
@@ -88,7 +95,40 @@ pub(super) async fn dispatch(
                 None => None,
             };
             let source_bytes = payload.len();
-            if !is_native_telemetry_batch(&payload) {
+            // The connection reader holds the additional expansion permit.
+            // Keep the original frame hash as the durable idempotency digest.
+            let (columns, payload) = if header.opcode == NativeOpcode::Append
+                && payload.starts_with(compact::MAGIC)
+            {
+                let Some(deadline) = std::time::Instant::now().checked_add(config.write_timeout)
+                else {
+                    return error_frame(
+                        header,
+                        NativeStatus::BadRequest,
+                        "invalid column deadline",
+                    );
+                };
+                let converted = tokio::task::spawn_blocking(move || {
+                    compact::ColumnBatch::parse(&payload)?.into_append(deadline)
+                })
+                .await;
+                match converted {
+                    Ok(Ok((batch, bytes))) => (Some(batch), bytes),
+                    Ok(Err(error)) => {
+                        return error_frame(header, NativeStatus::BadRequest, &error.to_string());
+                    }
+                    Err(_) => {
+                        return error_frame(
+                            header,
+                            NativeStatus::Internal,
+                            "log page conversion failed",
+                        );
+                    }
+                }
+            } else {
+                (None, payload)
+            };
+            if columns.is_none() && !is_native_telemetry_batch(&payload) {
                 return error_frame(
                     header,
                     NativeStatus::BadRequest,
@@ -99,8 +139,13 @@ pub(super) async fn dispatch(
             let multi_partition_untracked = !retryable
                 && payload.len() >= 6
                 && u16::from_le_bytes([payload[4], payload[5]]) > 1;
-            let validated = if config.request_gate.is_some() {
-                let (telemetry_batch, wire_ranges) = if retryable {
+            let validated = if config.request_gate.is_some() || columns.is_some() {
+                let (telemetry_batch, wire_ranges) = if let Some(batch) = columns {
+                    // The page worker produced one verified STEL allocation.
+                    // Send it straight to storage without building a second
+                    // transport envelope or repeating its checksum.
+                    (batch, vec![(0..payload.len(), None)])
+                } else if retryable {
                     let (batch, envelope_range) =
                         match NativeTelemetryBatch::decode_native_append_with_envelope_range(
                             &payload,

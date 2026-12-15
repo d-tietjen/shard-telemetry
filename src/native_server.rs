@@ -22,6 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::loki_api::LokiApiError;
+use crate::native_protocol::compact;
 use crate::native_protocol::{
     NativeEncodedPartitionAppend, NativeResponseEncodingError, encode_native_log_query_matches,
     encode_native_log_query_matches_with_limit, encode_native_log_query_result_with_limit,
@@ -83,7 +84,7 @@ pub trait NativeRequestGate: Send + Sync + std::fmt::Debug + 'static {
     /// Returns `Ok` only when this process may append every routed partition.
     ///
     /// The default preserves coordinator-only gates. HA products override this
-    /// method to fence each signal partition after the complete STB1 request is
+    /// method to fence each signal partition after the complete request is
     /// decoded and before any partition append starts.
     fn check_partitions(&self, _partitions: &[crate::NativePartitionAppend]) -> Result<(), String> {
         self.check()
@@ -152,6 +153,14 @@ impl Default for NativeServerConfig {
 }
 
 impl NativeServerConfig {
+    fn log_allowance(&self, store: &DurableTelemetryStore) -> compact::Allowance {
+        compact::Allowance {
+            frame: self.max_frame_bytes + NATIVE_FRAME_HEADER_BYTES,
+            inbound: self.max_inbound_bytes_total,
+            append: store.maximum_append_bytes().min(MAX_NATIVE_FRAME_BYTES),
+        }
+    }
+
     /// Validates listener memory, concurrency, and response-write bounds.
     ///
     /// Product constructors call this during preflight so a deployment cannot

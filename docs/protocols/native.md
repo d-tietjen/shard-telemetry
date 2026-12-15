@@ -1,6 +1,6 @@
 # ShardTelemetry native protocol
 
-The native protocol is ShardTelemetry's high-throughput binary interface on TCP port `3101`. This pre-release repository ships exactly one protocol and one durable format: native protocol v1 carrying checksummed `STEL` v1 envelopes. There is no legacy append decoder or dual-format storage path.
+The native protocol is ShardTelemetry's high-throughput binary interface on TCP port `3101`. Native protocol v1 accepts checksummed `STEL` envelopes and can negotiate compact log transfer. Both paths use the same durable `STEL` v1 format.
 
 ## Frame
 
@@ -32,7 +32,7 @@ actual dependencies.
 
 ## Signal-aware append
 
-An append payload is one `STB1` batch containing 1–256 routed partitions. Its header contains the partition count and reserved zero bytes. Each partition stores:
+The ordinary `STB1` payload carries exactly one partition for retryable append, or 1–256 for untracked append. Its header contains the partition count and reserved zero bytes. Each partition stores the following fields.
 
 | Bytes | Field |
 | ---: | --- |
@@ -60,11 +60,64 @@ A successful append returns one `STM1` acknowledgement entry per input partition
 
 The frame request ID is also the durable retry identity for append. The server
 persists the accepted `STM1` receipt with a BLAKE3 digest of the complete `STB1`
-payload. Retrying the same ID and bytes after a reconnect or server restart
+or negotiated `STB2` payload. Retrying the same ID and bytes after a reconnect or server restart
 returns that receipt without appending another copy. Reusing an ID with different
 bytes is rejected. Receipt records follow the local retention window; upstream
 store-and-forward clients therefore derive a stable ID from their source
 partition, offset range, and envelope bytes.
+
+### Negotiated log columns
+
+After authentication, send `Describe` with the four bytes `STL2`. A supporting
+peer returns `STC2`, three little-endian u32 limits and its usual `STC1`
+capabilities. The limits are the maximum complete request frame, shared
+inbound working bytes and maximum durable envelope size. A v1 peer returning
+only `STC1` selects ordinary `STB1` when it advertises append. Check the
+partition count and required acknowledgement level in either case. Empty
+`Describe` keeps its existing response. An error or malformed offer stops
+the transfer. Negotiate again on every replacement connection.
+
+Only a successful offer on that connection enables `STB2` with opcode 1.
+One request carries a single log partition and 1–8,192 records. Integers
+are little-endian. The complete batch has the following layout.
+
+| Offset | Bytes | Field |
+| ---: | ---: | --- |
+| 0 | 4 | `STB2` |
+| 4 | 2 | 0 for an unchanged compressed structural block, 3 for a typed `SLP3` page |
+| 6 | 2 | UTF-8 tenant length |
+| 8 | 4 | Logical log partition |
+| 12 | 4 | Row count |
+| 16 | 8 | Compression cohort |
+| 24 | 16 | Minimum and maximum event times in nanoseconds |
+| 40 | 12 | Expanded structural, embedded index and uncompressed typed lane lengths, each u32 |
+| 52 | 4 | Dictionary length, zero for format 0 |
+| 56 | 32 | Full BLAKE3 digest of the exact dictionary, including the empty dictionary |
+| 88 | variable | Tenant, dictionary and one complete Zstandard frame |
+
+Each page carries its immutable dictionary. Changing the template, resource
+or scope can select a new digest without invalidating an outstanding retry.
+The Rust sender sizes typed slices by their restored length before trying
+the [storage page encoder](../architecture/compression.md#typed-log-pages).
+The default targets a maximum expanded page of 512 KiB independently of
+the negotiated frame ceiling. This is a sender preference. The standard
+compressed frame remains valid for a larger slice within the negotiated
+limits. The encoder keeps that frame when the page and dictionary do
+not pay for themselves. The embedded index stays inside the page. The
+receiver validates the dictionary, index, declared sizes and expansion,
+then restores changed lanes for the ordinary self-contained WAL. Original
+compressed blocks pass through unchanged. A successful transfer returns
+the existing single-partition `STM1` receipt.
+
+The receiver reserves the payload before reading it. Before expansion it
+reserves framing, the dictionary and decoded table, index input and output,
+expanded page and typed data, staging and compression buffers, durable
+envelope copies and an acknowledgement from the same shared inbound window.
+Other connections can consume this window after negotiation. Insufficient
+live capacity yields backpressure. An oversized page, invalid dictionary,
+truncated frame or mismatched count cannot produce a successful receipt.
+Existing tenant, partition, lifecycle and durable-append gates still apply.
+The negotiated format does not change query formats or catalog compatibility.
 
 ## Indexed log query
 

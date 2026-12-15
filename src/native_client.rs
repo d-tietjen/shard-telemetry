@@ -9,6 +9,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, MutexGuard};
 
+#[cfg(feature = "eden-logger")]
+mod transfer;
+#[cfg(feature = "eden-logger")]
+pub use transfer::{
+    NativeLogTransferConfig, NativeLogTransferError, NativeLogTransferFormat,
+    NativeLogTransferReport,
+};
+
 use crate::{
     MAX_NATIVE_FRAME_BYTES, NATIVE_FRAME_HEADER_BYTES, NativeCapabilities, NativeFrame,
     NativeFrameHeader, NativeLogQueryResult, NativeOpcode, NativeProtocolError, NativeQuery,
@@ -472,6 +480,14 @@ impl ShardTelemetryClient {
     }
 
     async fn open_connection(&self) -> Result<TcpStream, NativeClientError> {
+        self.open_connection_with_limit(self.config.max_frame_bytes)
+            .await
+    }
+
+    async fn open_connection_with_limit(
+        &self,
+        limit: usize,
+    ) -> Result<TcpStream, NativeClientError> {
         let mut stream = tokio::time::timeout(
             self.config.request_timeout,
             TcpStream::connect(self.config.endpoint),
@@ -490,7 +506,7 @@ impl ShardTelemetryClient {
             )?;
             let response = tokio::time::timeout(
                 self.config.request_timeout,
-                exchange(&mut stream, request, self.config.max_frame_bytes),
+                exchange(&mut stream, request, limit),
             )
             .await
             .map_err(|_| NativeClientError::new("native authentication deadline exceeded"))??;
@@ -532,6 +548,14 @@ fn request_id_prefix(config: &NativeClientConfig) -> u64 {
 async fn exchange(
     stream: &mut TcpStream,
     request: NativeFrame,
+    max_frame_bytes: usize,
+) -> Result<Vec<u8>, NativeClientError> {
+    exchange_frame(stream, &request, max_frame_bytes).await
+}
+
+async fn exchange_frame(
+    stream: &mut TcpStream,
+    request: &NativeFrame,
     max_frame_bytes: usize,
 ) -> Result<Vec<u8>, NativeClientError> {
     stream
