@@ -82,7 +82,7 @@ impl Ranking<'_> {
             for _ in 1..depth {
                 if let Err(error) = std::thread::Builder::new()
                     .name("shard-telemetry-ranking".into())
-                    .spawn_scoped(scope, &run)
+                    .spawn_scoped(scope, run)
                 {
                     cancel(LokiApiError::internal(error.to_string()));
                     return;
@@ -133,6 +133,23 @@ impl Ranking<'_> {
         let mut fallback = Vec::new();
         for (scan, query) in jobs {
             let partition = Reverse(query.topic_partition.partition_id.get());
+            // A stale cutoff can admit extra work. The heap always checks
+            // the current cutoff before projecting the row.
+            let evaluate = |message: &str, timestamp: u64, offset: u64, buffer: &mut Vec<u32>| {
+                let score = self.scorer.score_with_scratch(message, buffer);
+                if let (Some(worst), Ok(timestamp_unix_nanos)) =
+                    (cutoff.get(), i64::try_from(timestamp))
+                    && (RelevanceKey {
+                        score,
+                        timestamp_unix_nanos,
+                        offset,
+                        partition,
+                    }) <= worst
+                {
+                    return None;
+                }
+                Some(score)
+            };
             let mut failure = None;
             let result = scan.visit_unordered(
                 query,
@@ -145,30 +162,23 @@ impl Ranking<'_> {
                         self.limit
                     },
                     score: &mut |message, timestamp, offset| {
-                        let score = self.scorer.score_with_scratch(message, &mut scratch);
-                        // A stale cutoff can admit extra work. The heap always
-                        // checks the current cutoff before projecting the row.
-                        if let (Some(worst), Ok(timestamp_unix_nanos)) =
-                            (cutoff.get(), i64::try_from(timestamp))
-                            && (RelevanceKey {
-                                score,
-                                timestamp_unix_nanos,
-                                offset,
-                                partition,
-                            }) <= worst
-                        {
-                            return None;
-                        }
-                        Some(score)
+                        evaluate(message, timestamp, offset, &mut scratch)
                     },
                 },
                 &mut |matched, score| {
                     // Direct rows and predicates that need fields arrive here
                     // without a score. Never rescore a decoded message.
-                    let score = score.unwrap_or_else(|| {
-                        self.scorer
-                            .score_with_scratch(&matched.record.message, &mut fallback)
-                    });
+                    let Some(score) = score.or_else(|| {
+                        let record = &matched.record;
+                        evaluate(
+                            &record.message,
+                            record.timestamp_unix_nanos,
+                            record.record_ref.offset.get(),
+                            &mut fallback,
+                        )
+                    }) else {
+                        return Ok(());
+                    };
                     let next = offer(matched, score).map_err(|error| {
                         failure = Some(error);
                         crate::TelemetryError::InvalidQuery("ranked scan stopped".into())

@@ -126,6 +126,11 @@ impl LogStripe {
 type Pull = dyn Fn(ScanRequest) -> TelemetryResult<ScanWindow> + Send;
 type Offer<'a> = &'a mut dyn FnMut(LogMatch, Option<f64>) -> TelemetryResult<()>;
 
+struct RankWindow<'a> {
+    candidates: RankedCandidates<'a>,
+    scores: &'a mut [f64; WINDOW],
+}
+
 pub(crate) struct LogScan {
     window: ScanWindow,
     pull: Box<Pull>,
@@ -218,7 +223,10 @@ impl LogScan {
             query,
             typed,
             fields,
-            Some(competitive),
+            Some(RankWindow {
+                candidates: competitive,
+                scores: &mut [0.0; WINDOW],
+            }),
             &mut Vec::new(),
             emit,
         )
@@ -229,7 +237,7 @@ impl LogScan {
         query: &LogQuery,
         typed: bool,
         fields: bool,
-        competitive: Option<RankedCandidates<'_>>,
+        competitive: Option<RankWindow<'_>>,
         payload: &mut Vec<u8>,
         emit: Offer<'_>,
     ) -> TelemetryResult<()> {
@@ -437,7 +445,7 @@ struct Decoder<'a, 'c> {
     window: std::ops::RangeInclusive<u64>,
     typed: bool,
     fields: bool,
-    competitive: Option<RankedCandidates<'c>>,
+    competitive: Option<RankWindow<'c>>,
     indexed: bool,
     deadline: Option<std::time::Instant>,
     structural: Vec<u8>,
@@ -453,7 +461,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
         query: &'a LogQuery,
         typed: bool,
         fields: bool,
-        competitive: Option<RankedCandidates<'c>>,
+        competitive: Option<RankWindow<'c>>,
     ) -> Self {
         // Only a supported token shape may exclude entire payloads. Use the
         // original query here, before pinning a scan window's offset bounds.
@@ -592,7 +600,6 @@ impl<'a, 'c> Decoder<'a, 'c> {
             || append.last_offset.get() > *self.window.end();
         #[cfg(test)]
         observe_frame(self.structural.capacity());
-        let mut scores = [0.0; WINDOW];
         for start in (0..n).step_by(chunk) {
             self.check_deadline()?;
             self.selected.clear();
@@ -637,10 +644,10 @@ impl<'a, 'c> Decoder<'a, 'c> {
                     timestamps: &timestamps,
                 }
                 .select(
-                    competitive,
+                    &mut competitive.candidates,
                     &mut self.selected,
                     &mut messages,
-                    &mut scores,
+                    competitive.scores,
                 )?;
                 if messages.is_empty() {
                     continue;
@@ -688,7 +695,11 @@ impl<'a, 'c> Decoder<'a, 'c> {
                     self.budget.replace(None, &matched.record, 0)?;
                     self.reordered.push(matched);
                 } else {
-                    emit(matched, messages.as_ref().map(|_| scores[index]))?;
+                    let score = messages
+                        .as_ref()
+                        .and(self.competitive.as_ref())
+                        .map(|window| window.scores[index]);
+                    emit(matched, score)?;
                 }
             }
         }
