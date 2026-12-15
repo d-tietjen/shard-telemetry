@@ -146,6 +146,16 @@ SYSTEM WAIT VIEW toggles;
 SELECT label FROM toggles ORDER BY label LIMIT 20;
 ~~~
 
+## Reading across a replacement
+
+To open a detached reader from an empty directory, first publish a source
+checkpoint with data. A refresh can finish before that checkpoint exists.
+For a controlled handoff, drain the writer and reopen it with its original
+directory. Give the reader a separate directory and the same archive.
+Check [`is_read_only()`](embedded-runtime.md#resuming-an-archived-writer)
+before attaching it as a reader. The Reader profile sets a memory budget.
+It does not enforce read-only access.
+
 The same process can hold older `ProjectionSnapshot` handles across
 refreshes, even from separate local directories. A charged lease protects
 each pinned transaction. The reader confirms CURRENT after registering
@@ -154,9 +164,12 @@ Dropping the last pin permits reclamation at a subsequent refresh.
 
 **Other processes** must finish reading a snapshot within
 `ObjectTierConfig::retirement_grace` after replacement. Set this window
-longer than the maximum time a remote reader can hold its pin. The default
-is ten minutes. Zero grace is appropriate only when all readers share a
-process with the writer. Cross-process readers have no shared Rust lease.
+longer than the maximum time a remote reader can hold its pin. The S3
+default is ten minutes. `EmbeddedTelemetryConfig::bounded_local` sets it
+to zero for a single process. If separate processes share an object
+directory, set a positive grace period on the writer before opening it.
+Readers in another process cannot share the writer's Rust lease.
+
 The new root carries the exact old page, manifest, artifact and root keys.
 Grace and active pins keep those keys live. If the configured
 `max_retired_objects` or control-byte budget cannot cover them, refresh
