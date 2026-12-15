@@ -21,6 +21,8 @@ mod winners;
 pub(crate) use value::Cell;
 use winners::Winners;
 
+type ObserveRefresh<'a> = &'a dyn Fn(u64) -> Result<(), LokiApiError>;
+
 struct Plan<'a> {
     width: usize,
     retained: Vec<usize>,
@@ -132,6 +134,51 @@ impl<'a> Plan<'a> {
             ProjectionOp::IsNull => counts[i] != 0,
             ProjectionOp::IsNotNull => counts[i] < rows,
             _ => counts[i] < rows && filter.value != ProjectionValue::Null,
+        })
+    }
+}
+
+impl Storage {
+    pub(crate) fn view_refreshes(
+        &self,
+        tenant: &str,
+        query: &ProjectionQuery,
+        detached: Option<usize>,
+    ) -> Result<ProjectionResult, LokiApiError> {
+        let schema = materialized::Registry::refresh_schema();
+        self.select_refreshes(tenant, query, detached, &schema)
+    }
+
+    pub(super) fn select_refreshes(
+        &self,
+        tenant: &str,
+        query: &ProjectionQuery,
+        detached: Option<usize>,
+        schema: &ProjectionSchema,
+    ) -> Result<ProjectionResult, LokiApiError> {
+        let plan = Plan::bind(schema, query, self.work).map_err(api_error)?;
+        if let Some(partitions) = detached {
+            self.load_views(partitions)?;
+        }
+        let _slot = self.reader()?;
+        let columns = plan.retained[..plan.width]
+            .iter()
+            .map(|&i| schema.columns[i].clone())
+            .collect();
+        let mut winners = Winners::new(&plan, self.work.max_winner_bytes);
+        let version = self
+            .views
+            .visit_refreshes(tenant, detached.is_some(), |offset, cells| {
+                if plan.limit == 0 {
+                    return Ok(true);
+                }
+                self.work.rows(offset as usize + 1)?;
+                winners.offer(offset, cells)
+            })?;
+        Ok(ProjectionResult {
+            version,
+            columns,
+            rows: winners.finish(),
         })
     }
 }

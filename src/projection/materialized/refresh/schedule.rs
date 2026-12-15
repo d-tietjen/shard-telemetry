@@ -77,6 +77,9 @@ pub struct RefreshSchedule {
     /// Width of a centered random window around each nominal slot.
     #[serde(default, skip_serializing_if = "is_default")]
     pub randomize_for: RefreshInterval,
+    /// Same-tenant scheduled views whose completed slots gate automatic EVERY runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
     /// Retry count and backoff.
     #[serde(default, skip_serializing_if = "is_default")]
     pub settings: RefreshSettings,
@@ -139,6 +142,7 @@ impl RefreshSchedule {
             every,
             offset: None,
             randomize_for: RefreshInterval::default(),
+            depends_on: Vec::new(),
             settings: RefreshSettings::default(),
             append: false,
             empty: false,
@@ -157,12 +161,28 @@ impl RefreshSchedule {
     pub(super) fn legacy_replacement(&self) -> bool {
         !self.append
             && !matches!(self.every, RefreshEvery::After(_))
+            && self.depends_on.is_empty()
             && self.offset.is_none()
             && self.randomize_for == RefreshInterval::default()
             && self.settings == RefreshSettings::default()
     }
 
     pub(in crate::projection) fn validate(&self, at: u64) -> TelemetryResult<()> {
+        if !self.depends_on.is_empty() && matches!(self.every, RefreshEvery::After(_)) {
+            return Err(invalid("DEPENDS ON requires REFRESH EVERY"));
+        }
+        if self.columns.len() > MAX_COLUMNS {
+            return Err(invalid("too many declared refresh columns"));
+        }
+        if self.depends_on.len() > MAX_VIEWS {
+            return Err(invalid("too many refresh dependencies"));
+        }
+        for (i, name) in self.depends_on.iter().enumerate() {
+            validate_name(name)?;
+            if self.depends_on[..i].contains(name) {
+                return Err(invalid("duplicate refresh dependency"));
+            }
+        }
         if self.settings.refresh_retries < -1 {
             return Err(invalid("refresh_retries must be -1 or nonnegative"));
         }
@@ -196,6 +216,16 @@ impl RefreshSchedule {
 
     /// First nominal millisecond strictly after the supplied time.
     pub(super) fn next_slot(&self, at: u64) -> TelemetryResult<u64> {
+        self.boundary(at, true)
+    }
+
+    // A delayed automatic attempt also covers periods missed while blocked.
+    // Do not mark a newer child period complete on an older parent's input.
+    pub(super) fn current_slot(&self, at: u64) -> TelemetryResult<u64> {
+        self.boundary(at, false)
+    }
+
+    fn boundary(&self, at: u64, next: bool) -> TelemetryResult<u64> {
         let time = i64::try_from(at).map_err(|_| bad())?;
         let offset = self.offset.unwrap_or_default();
         let slot = match self.every {
@@ -210,10 +240,12 @@ impl RefreshSchedule {
                 let elapsed = time.checked_sub(EPOCH).ok_or_else(bad)?;
                 let floor = time - elapsed % period;
                 let shifted = offset.advance(floor)?;
-                if shifted > time {
+                if (shifted > time) == next {
                     shifted
-                } else {
+                } else if next {
                     offset.advance(floor.checked_add(period).ok_or_else(bad)?)?
+                } else {
+                    offset.advance(floor.checked_sub(period).ok_or_else(bad)?)?
                 }
             }
             RefreshEvery::Months(period) => {
@@ -228,17 +260,23 @@ impl RefreshSchedule {
                     offset.advance(date.and_utc().timestamp_millis())
                 };
                 let candidate = shifted(floor)?;
-                if candidate > time {
+                if (candidate > time) == next {
                     candidate
-                } else {
+                } else if next {
                     shifted(floor.checked_add(period).ok_or_else(bad)?)?
+                } else {
+                    floor
+                        .checked_sub(period)
+                        .map(shifted)
+                        .transpose()?
+                        .unwrap_or_default()
                 }
             }
         };
-        if slot <= time {
+        if (slot > time) != next {
             return Err(bad());
         }
-        Ok(slot as u64)
+        Ok(slot.max(0) as u64)
     }
 
     // The random definition ID supplies independent entropy to each view.

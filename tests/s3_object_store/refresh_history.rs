@@ -179,7 +179,7 @@ fn contract(open: impl Fn(&str, EmbeddedMemoryProfile) -> EmbeddedTelemetryRunti
             warm,
             start,
         );
-        assert_eq!(warm.1.range_requests, read.1.range_requests);
+        assert_eq!(warm, read, "a warm query must stay local");
 
         let insert = sql.next().expect("late insert");
         let before = stats(&writer);
@@ -205,12 +205,21 @@ fn contract(open: impl Fn(&str, EmbeddedMemoryProfile) -> EmbeddedTelemetryRunti
         );
         assert_eq!(before.1, after.1, "no insert trigger");
         assert_eq!(sql.next(), Some(HISTORY));
+        let before = stats(&reader);
+        assert_eq!(before, warm, "the concurrent pinned read must stay local");
+        let start = Instant::now();
         let unchanged = reader
             .query_projection_sql("demo", HISTORY)
             .expect("no trigger");
+        let mut previous = stats(&reader);
+        record(
+            &format!("{profile:?} history refresh before manual"),
+            before,
+            previous,
+            start,
+        );
         assert_eq!(unchanged, cold);
         results(&unchanged, prior, &mut actual);
-        let mut previous = stats(&reader);
 
         for (read_sql, expected, label) in [
             (HISTORY, prior + source_rows, "append"),
@@ -237,6 +246,8 @@ fn contract(open: impl Fn(&str, EmbeddedMemoryProfile) -> EmbeddedTelemetryRunti
             );
             assert_eq!(version.rows, expected as u64);
             assert_eq!(sql.next(), Some(read_sql));
+            let before = stats(&reader);
+            assert_eq!(before, previous, "pinned reads must stay local");
             let start = Instant::now();
             let current = reader
                 .query_projection_sql("demo", read_sql)
@@ -245,7 +256,7 @@ fn contract(open: impl Fn(&str, EmbeddedMemoryProfile) -> EmbeddedTelemetryRunti
             let after = stats(&reader);
             record(
                 &format!("{profile:?} history refresh {label} latest"),
-                previous,
+                before,
                 after,
                 start,
             );

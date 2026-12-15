@@ -69,6 +69,19 @@ impl Catalog {
                     .retain(|old| old.definition.id != view.definition.id);
                 view
             }
+            Some(Edit::Refresh {
+                index,
+                definition,
+                task,
+                upcoming,
+                due,
+            }) => {
+                // The directory fence excludes all edits until confirmation.
+                // Keep the live task, its queued work and the target pin.
+                self.views[index].definition = definition;
+                task.replan(upcoming, due);
+                return;
+            }
             Some(Edit::Create(view)) => view,
         };
         self.views.push(active);

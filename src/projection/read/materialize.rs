@@ -213,7 +213,7 @@ impl ViewPlan {
         block: &Block,
         work: NativeQueryWorkLimits,
     ) -> Result<Vec<Vec<ProjectionValue>>, LokiApiError> {
-        self.evaluate(view, work, |columns, offer| {
+        self.evaluate(view, work, None, |columns, offer| {
             let mut count = 0;
             let ViewSource::Signal(signal) = view.source else {
                 return Err(api_error(corrupt()));
@@ -230,6 +230,7 @@ impl ViewPlan {
         &self,
         view: &MaterializedView<S>,
         work: NativeQueryWorkLimits,
+        observe: Option<ObserveRefresh<'_>>,
         visit: impl FnOnce(
             &[AnalyticsColumn],
             &mut dyn FnMut(&AnalyticsRow) -> Result<bool, LokiApiError>,
@@ -240,6 +241,9 @@ impl ViewPlan {
                 let mut cells = [Cell::Null; MAX_COLUMNS];
                 for (&i, &field) in needed.iter().zip(&self.inputs) {
                     cells[i] = field.projected_cell(row, self.schema.columns[i].kind);
+                }
+                if let Some(check) = observe {
+                    check(needed.iter().map(|&i| cells[i].encoded_bytes()).sum())?;
                 }
                 offer(&cells)
             })

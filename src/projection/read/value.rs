@@ -116,6 +116,19 @@ impl<'a> Cell<'a> {
         }
     }
 
+    // Logical bytes in the projection codec. Do not count temporary heap
+    // capacities or transport compression as SQL read_bytes.
+    pub(super) fn encoded_bytes(self) -> u64 {
+        match self {
+            Self::Null => 1,
+            Self::Bool(_) => 2,
+            Self::Int32(_) | Self::UInt32(_) => 5,
+            Self::Int64(_) | Self::UInt64(_) | Self::Float64(_) => 9,
+            Self::String(s) => 5 + s.len() as u64,
+            Self::State(s) => 5 + s.len() as u64,
+        }
+    }
+
     pub(in crate::projection) fn bytes(self) -> usize {
         size_of::<ProjectionValue>()
             + match self {

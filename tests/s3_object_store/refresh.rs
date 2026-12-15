@@ -191,7 +191,7 @@ fn contract(open: impl Fn(&str, EmbeddedMemoryProfile) -> EmbeddedTelemetryRunti
         assert_eq!(pin.select(&query).expect("warm"), cold);
         let warm = stats(&reader);
         record(&format!("{profile:?} refresh warm"), read, warm, start);
-        assert_eq!(warm.1.range_requests, read.1.range_requests);
+        assert_eq!(warm, read, "a warm query must stay local");
         let insert = statements.next().expect("live");
         let before = stats(&writer);
         let start = Instant::now();
@@ -214,9 +214,19 @@ fn contract(open: impl Fn(&str, EmbeddedMemoryProfile) -> EmbeddedTelemetryRunti
             start,
         );
         assert_eq!(statements.next(), Some(READ));
+        let before = stats(&reader);
+        assert_eq!(before, warm, "the concurrent pinned read must stay local");
+        let start = Instant::now();
         let unchanged = reader
             .query_projection_sql("demo", READ)
             .expect("no trigger");
+        let prior = stats(&reader);
+        record(
+            &format!("{profile:?} refresh before manual"),
+            before,
+            prior,
+            start,
+        );
         assert_eq!(unchanged, cold);
         observe(&unchanged, n, &mut actual);
         let before = stats(&writer);
@@ -237,11 +247,13 @@ fn contract(open: impl Fn(&str, EmbeddedMemoryProfile) -> EmbeddedTelemetryRunti
         assert_eq!(new.generation, cold.version.generation + 1);
         assert_eq!(pin.select_sql(READ).expect("pinned"), cold);
         assert_eq!(statements.next(), Some(READ));
+        let before = stats(&reader);
+        assert_eq!(before, prior, "the old pin must stay local across refresh");
         let start = Instant::now();
         let current = reader.query_projection_sql("demo", READ).expect("current");
         record(
             &format!("{profile:?} refresh latest"),
-            warm,
+            before,
             stats(&reader),
             start,
         );

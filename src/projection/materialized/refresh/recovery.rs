@@ -21,11 +21,7 @@ impl Position {
         // A regular first attempt and every finished attempt keep the
         // original five-word selection.
         let fields = match progress.next.as_slice() {
-            [_, _, _, _, 1, failures, slot, due]
-                if (*slot == 0 && *due == 0 && *failures > 0) || (*slot > 0 && *due > 0) =>
-            {
-                &progress.next[..5]
-            }
+            [_, _, _, _, 1, _, slot, due] if (*slot == 0) == (*due == 0) => &progress.next[..5],
             next => next,
         };
         let position = match *fields {
@@ -91,47 +87,79 @@ impl Attempt {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Upcoming {
+pub(in crate::projection::materialized) struct Upcoming {
     pub slot: u64,
     pub due: u64,
     pub failures: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Outcome {
-    generation: u64,
-    serial: u64,
-    anchor: u64,
-    completed: u64,
-    failures: u64,
+pub(super) struct Outcome {
+    pub(super) generation: u64,
+    pub(super) serial: u64,
+    pub(super) anchor: u64,
+    pub(super) completed: u64,
+    pub(super) failures: u64,
     // An out-of-schedule failure does not consume a regular attempt.
     manual_slot: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manual_due: Option<u64>,
-    error: Option<String>,
+    // Keep the period origin as well as the old deadline. A subsequent
+    // MODIFY REFRESH must apply its new interval after a failed manual run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manual_origin: Option<u64>,
+    pub(super) error: Option<String>,
 }
 
 impl Outcome {
-    fn upcoming(&self, id: &str, schedule: &RefreshSchedule) -> TelemetryResult<Upcoming> {
-        if let (Some(slot), Some(due)) = (self.manual_slot, self.manual_due) {
+    pub(super) fn origin(&self, schedule: &RefreshSchedule, retrying: bool) -> u64 {
+        let completed = self.manual_origin.unwrap_or(self.completed);
+        if retrying || matches!(schedule.every, RefreshEvery::After(_)) {
+            completed
+        } else if self.failures > 0 {
+            completed.max(self.manual_slot.unwrap_or(self.anchor))
+        } else {
+            self.manual_origin.unwrap_or(self.anchor)
+        }
+    }
+
+    pub(super) fn upcoming(
+        &self,
+        id: &str,
+        schedule: &RefreshSchedule,
+    ) -> TelemetryResult<Upcoming> {
+        if self.manual_slot == Some(0)
+            || (!schedule.empty && self.serial == 0 && self.error.is_none())
+        {
+            return Ok(Upcoming {
+                slot: 0,
+                due: 0,
+                failures: 0,
+            });
+        }
+        if self.manual_origin.is_none()
+            && let (Some(slot), Some(due)) = (self.manual_slot, self.manual_due)
+        {
             return Ok(Upcoming {
                 slot,
                 due,
                 failures: self.failures,
             });
         }
-        // Older manual outcomes did not preserve the pending deadline.
         if self.failures > 0
             && let Some(delay) = schedule.settings.retry(self.failures)
         {
             return Ok(Upcoming {
-                slot: self.anchor,
-                due: self.completed.saturating_add(delay),
+                slot: self.manual_slot.unwrap_or(self.anchor),
+                due: self.origin(schedule, true).saturating_add(delay),
                 failures: self.failures,
             });
         }
-        if let Some(slot) = self.manual_slot {
+        if let Some(slot) = self.manual_slot
+            && self.manual_origin.is_none()
+        {
+            // An older failed manual request stored just the original slot.
             return Ok(Upcoming {
                 slot,
                 due: schedule.deadline(id, slot)?,
@@ -140,14 +168,7 @@ impl Outcome {
         }
         // A long EVERY attempt is followed by at most one overdue refresh.
         // A failed attempt with no retries skips the exhausted slot.
-        let origin = if matches!(schedule.every, RefreshEvery::After(_)) {
-            self.completed
-        } else if self.failures > 0 {
-            self.completed.max(self.anchor)
-        } else {
-            self.anchor
-        };
-        let slot = schedule.next_slot(origin)?;
+        let slot = schedule.next_slot(self.origin(schedule, false))?;
         let due = schedule.deadline(id, slot)?;
         Ok(Upcoming {
             slot,
@@ -164,10 +185,11 @@ fn outcome_key(id: &str) -> String {
 impl Storage {
     pub(in crate::projection::materialized) fn load_refresh(
         &self,
-        id: &str,
+        definition: &Definition,
         schedule: &RefreshSchedule,
         progress: &mut Progress,
     ) -> Result<Arc<Task>, LokiApiError> {
+        let id = &definition.id;
         let position = Position::from(progress)?;
         if (position.partial && (!schedule.append || position.generation == 0))
             || (!schedule.append && position.generation != position.serial)
@@ -179,10 +201,17 @@ impl Storage {
         // A crash after the CURRENT switch but before recording an AFTER
         // completion cannot replay that result. Conservatively start the delay
         // from recovery if we cannot prove the actual completion instant.
-        let completed = if position.serial == 0 {
+        let altered_completion =
+            definition
+                .refresh_completion
+                .and_then(|(generation, serial, at)| {
+                    (position.generation == generation && position.serial == serial).then_some(at)
+                });
+        let completed = if position.serial == 0 || !matches!(schedule.every, RefreshEvery::After(_))
+        {
             position.anchor
         } else {
-            now
+            altered_completion.unwrap_or(now)
         };
         let mut outcome = Outcome {
             generation: position.generation,
@@ -192,15 +221,27 @@ impl Storage {
             failures: u64::from(position.partial),
             manual_slot: None,
             manual_due: None,
+            manual_origin: None,
             error: position
                 .partial
                 .then(|| "APPEND interrupted after a visible prefix".into()),
         };
         if let [_, _, _, _, 1, failures, slot, due] = progress.next.as_slice() {
+            // A forced first run can leave a prefix while the original
+            // dependency-gated initial attempt (slot zero) is still pending.
+            let manual = *slot != 0 || *failures == 0;
+            if manual && *slot == 0 && schedule.empty {
+                return Err(api_error(corrupt()));
+            }
             outcome.failures = *failures;
-            outcome.manual_slot = (*slot != 0).then_some(*slot);
-            outcome.manual_due = (*slot != 0).then_some(*due);
+            outcome.manual_slot = manual.then_some(*slot);
+            outcome.manual_due = manual.then_some(*due);
         }
+        // Recovery time and a jittered nominal slot are both scheduler inputs,
+        // never evidence that a refresh actually ran at that instant.
+        let mut last_attempt = altered_completion
+            .map(|at| at / 1000)
+            .or_else(|| (position.serial != 0).then_some(position.start));
         let key = outcome_key(id);
         if self.objects.head(&key).map_err(api_error)?.is_some() {
             let data = self
@@ -211,11 +252,12 @@ impl Storage {
                 // Version one stored only partition, generation and message.
                 let entries: Vec<(usize, u64, String)> =
                     serde_json::from_slice(&data).map_err(|_| api_error(corrupt()))?;
-                if progress.next.len() == 2
+                if !schedule.append
                     && let Some((_, _, message)) = entries
                         .into_iter()
                         .find(|(i, g, _)| *i == 0 && *g == position.generation)
                 {
+                    last_attempt = None;
                     outcome.error = Some(message);
                     outcome.failures = 1;
                     // Legacy errors do not timestamp the failure. Preserve
@@ -227,32 +269,37 @@ impl Storage {
                     serde_json::from_slice(&data).map_err(|_| api_error(corrupt()))?;
                 if saved.generation == position.generation && saved.serial == position.serial {
                     if saved.error.is_some() != (saved.failures > 0 || saved.manual_slot.is_some())
-                        || saved.manual_slot == Some(0)
-                        || saved.manual_due == Some(0)
+                        || (saved.manual_slot == Some(0)) != (saved.manual_due == Some(0))
+                        || (saved.manual_slot == Some(0)
+                            && (schedule.empty
+                                || saved.failures != 0
+                                || (saved.serial != 0 && !position.partial)))
                         || (saved.manual_due.is_some() && saved.manual_slot.is_none())
+                        || (saved.manual_origin.is_some() && saved.manual_slot.is_none())
                         || (position.partial && saved.error.is_none())
                     {
                         return Err(api_error(corrupt()));
                     }
+                    last_attempt = Some(saved.completed / 1000);
                     outcome = saved;
                 }
             }
         }
-        let result = if let Some(message) = &outcome.error {
+        if let Some(message) = &outcome.error {
             progress.errors.insert(0, message.clone());
-            Err(message.clone())
-        } else {
-            Ok(progress.target)
-        };
-        let upcoming = if !schedule.empty && position.serial == 0 && result.is_ok() {
-            Some(Upcoming::default())
-        } else {
-            outcome.upcoming(id, schedule).ok()
-        };
+        }
+        let upcoming = outcome.upcoming(id, schedule).ok();
         if upcoming.is_none() {
             progress.errors.insert(0, DEADLINE_ERROR.into());
         }
-        Ok(Task::new(upcoming, now, result))
+        Ok(Task::new(
+            upcoming,
+            now,
+            progress.target,
+            position,
+            outcome,
+            last_attempt,
+        ))
     }
 
     pub(super) fn complete_refresh(
@@ -265,12 +312,12 @@ impl Storage {
     ) -> Result<(), LokiApiError> {
         let completed = self.views.clock_ms();
         let result = result.map_err(|e| e.to_string().chars().take(256).collect::<String>());
-        let position = {
+        let (position, target) = {
             let mut progress = view.progress()?;
             if let Err(error) = &result {
                 progress.errors.insert(0, error.clone());
             }
-            Position::from(&progress)?
+            (Position::from(&progress)?, progress.target)
         };
         let id = &view.definition.id;
         let outcome = Outcome {
@@ -292,6 +339,7 @@ impl Storage {
                 .manual_slot
                 .filter(|_| result.is_err())
                 .map(|_| attempt.manual_due),
+            manual_origin: attempt.manual_origin.filter(|_| result.is_err()),
             error: result.as_ref().err().cloned(),
         };
         // Completion is durable even when the next slot no longer fits.
@@ -307,7 +355,7 @@ impl Storage {
         if upcoming.is_none() {
             view.progress()?.errors.insert(0, DEADLINE_ERROR.into());
         }
-        task.finish(upcoming, result)
+        task.finish(upcoming, outcome, target)
     }
 
     fn save_outcome(

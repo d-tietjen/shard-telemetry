@@ -12,6 +12,8 @@ use crate::{
     TelemetryObjectStore,
 };
 
+pub(super) const MAX_VIEWS: usize = 64;
+
 mod catalog;
 mod chain;
 mod dependencies;
@@ -165,6 +167,10 @@ pub enum ViewStatement {
     Waited(ProjectionVersion),
     /// Whether SYSTEM CANCEL VIEW interrupted a running refresh.
     Cancelled(bool),
+    /// Whether SYSTEM STOP VIEW disabled a running schedule.
+    Stopped(bool),
+    /// Whether SYSTEM START VIEW re-enabled a disabled schedule.
+    Started(bool),
     /// DROP changed the catalog.
     Dropped(bool),
     /// DETACH changed visibility.
@@ -200,6 +206,10 @@ struct Definition {
     detached: Option<DetachMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refresh: Option<RefreshSchedule>,
+    // Generation, attempt serial and UTC completion in milliseconds, pinned
+    // by ALTER when the previous EVERY selection has no AFTER timing record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_completion: Option<(u64, u64, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

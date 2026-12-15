@@ -6,8 +6,37 @@ mod materialized;
 pub(crate) use materialized::{execute, mutating};
 
 impl Storage {
+    #[cfg(test)]
     pub(crate) fn sql(&self, tenant: &str, sql: &str) -> Result<ProjectionResult, LokiApiError> {
-        let statement = Statement::parse(sql).map_err(api_error)?;
+        self.query_sql(tenant, sql, None)
+    }
+
+    pub(crate) fn query_sql(
+        &self,
+        tenant: &str,
+        sql: &str,
+        detached: Option<usize>,
+    ) -> Result<ProjectionResult, LokiApiError> {
+        let mut statement = Statement::parse(sql).map_err(api_error)?;
+        if statement.name == "system.view_refreshes" {
+            let schema = super::materialized::Registry::refresh_schema();
+            if statement.describe {
+                statement.tail.end().map_err(api_error)?;
+                if let Some(partitions) = detached {
+                    self.load_views(partitions)?;
+                }
+                let version = self
+                    .views
+                    .visit_refreshes(tenant, detached.is_some(), |_, _| Ok(true))?;
+                return schema.describe(self.work, version).map_err(api_error);
+            }
+            return statement.row_query(&schema, Some(super::materialized::MAX_VIEWS), |query| {
+                self.select_refreshes(tenant, query, detached, &schema)
+            });
+        }
+        if let Some(partitions) = detached {
+            self.load_views(partitions)?;
+        }
         let snapshot = self.open(tenant, &statement.name)?;
         statement.execute(&snapshot)
     }
@@ -19,10 +48,15 @@ impl ProjectionSnapshot<'_> {
     pub fn select_sql(&self, sql: &str) -> Result<ProjectionResult, LokiApiError> {
         Statement::parse(sql).map_err(api_error)?.execute(self)
     }
+}
 
-    fn describe(&self) -> TelemetryResult<ProjectionResult> {
-        let work = self.storage.work;
-        work.winners(self.schema().columns.len())?;
+impl ProjectionSchema {
+    fn describe(
+        &self,
+        work: crate::NativeQueryWorkLimits,
+        version: ProjectionVersion,
+    ) -> TelemetryResult<ProjectionResult> {
+        work.winners(self.columns.len())?;
         let columns = ["name", "type"]
             .map(|name| ProjectionColumn {
                 name: name.into(),
@@ -32,7 +66,7 @@ impl ProjectionSnapshot<'_> {
             .to_vec();
         let mut bytes = 0usize;
         let mut rows = Vec::new();
-        for field in &self.schema().columns {
+        for field in &self.columns {
             let signature;
             let kind = match field.kind {
                 ProjectionType::Bool => "Bool",
@@ -65,7 +99,7 @@ impl ProjectionSnapshot<'_> {
             ]);
         }
         Ok(ProjectionResult {
-            version: self.version,
+            version,
             columns,
             rows,
         })
@@ -111,7 +145,11 @@ impl<'a> Statement<'a> {
             }
             parser.expect("FROM")?;
         }
-        let name = parser.name()?;
+        let mut name = parser.name()?;
+        if name.eq_ignore_ascii_case("system") && parser.symbol(".") {
+            parser.expect("view_refreshes")?;
+            name = "system.view_refreshes".into();
+        }
         Ok(Self {
             name,
             describe,
@@ -129,7 +167,10 @@ impl<'a> Statement<'a> {
         }
         if self.describe {
             self.tail.end().map_err(api_error)?;
-            return snapshot.describe().map_err(api_error);
+            return snapshot
+                .schema()
+                .describe(snapshot.storage.work, snapshot.version)
+                .map_err(api_error);
         }
         if self.columns.iter().any(ViewColumn::computed) {
             let (filters, order_by, limit) = self
@@ -143,13 +184,18 @@ impl<'a> Statement<'a> {
                 limit,
             });
         }
+        self.row_query(snapshot.schema(), None, |query| snapshot.select(query))
+    }
+
+    fn row_query(
+        mut self,
+        schema: &ProjectionSchema,
+        default_limit: Option<usize>,
+        run: impl FnOnce(&ProjectionQuery) -> Result<ProjectionResult, LokiApiError>,
+    ) -> Result<ProjectionResult, LokiApiError> {
         for column in &self.columns {
             if column.source != column.name
-                && snapshot
-                    .schema()
-                    .columns
-                    .iter()
-                    .any(|field| field.name == column.name)
+                && schema.columns.iter().any(|field| field.name == column.name)
             {
                 return Err(api_error(invalid(
                     "projection alias shadows a stored column",
@@ -160,9 +206,9 @@ impl<'a> Statement<'a> {
             self.columns.into_iter().map(|c| (c.source, c.name)).unzip();
         let query = self
             .tail
-            .query(snapshot.schema(), columns)
+            .query(schema, columns, default_limit)
             .map_err(api_error)?;
-        let mut result = snapshot.select(&query)?;
+        let mut result = run(&query)?;
         for (field, name) in result.columns.iter_mut().zip(output) {
             field.name = name;
         }
@@ -302,9 +348,12 @@ impl Parser<'_> {
         &mut self,
         schema: &ProjectionSchema,
         columns: Vec<String>,
+        default_limit: Option<usize>,
     ) -> TelemetryResult<ProjectionQuery> {
         let (filters, order_by, limit) = self.clauses(schema, &[])?;
-        let limit = limit.ok_or_else(|| invalid("expected LIMIT in projection query"))?;
+        let limit = limit
+            .or(default_limit)
+            .ok_or_else(|| invalid("expected LIMIT in projection query"))?;
         Ok(ProjectionQuery {
             columns,
             filters,

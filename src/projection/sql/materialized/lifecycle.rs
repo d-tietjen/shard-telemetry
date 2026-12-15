@@ -35,6 +35,14 @@ impl Parser<'_> {
         self.expect("TABLE")?;
         let target = self.name()?;
         if self.keyword("MODIFY") {
+            if self.keyword("REFRESH") {
+                let schedule = self.schedule()?;
+                if !schedule.columns.is_empty() {
+                    return Err(invalid("MODIFY REFRESH cannot declare output columns"));
+                }
+                self.end()?;
+                return Ok(Command::ModifyRefresh(target, schedule));
+            }
             self.expect("QUERY")?;
             self.expect("SELECT")?;
             return Ok(if let Ok(query) = Parser(self.0).selection() {

@@ -15,7 +15,12 @@ impl Definition {
     }
 
     pub(super) fn reads(&self, tenant: &str, name: &str) -> bool {
-        self.tenant == tenant && self.view.source.tables().any(|t| t.name == name)
+        self.tenant == tenant
+            && (self.view.source.tables().any(|t| t.name == name)
+                || self
+                    .refresh
+                    .as_ref()
+                    .is_some_and(|s| s.depends_on.iter().any(|d| d == name)))
     }
 }
 
@@ -58,6 +63,27 @@ impl Directory {
                     if writer.tenant == def.tenant && writer.destination() == destination {
                         parents.push(i);
                     }
+                }
+            }
+            if let Some(schedule) = &def.refresh {
+                // A scheduling edge need not be a FROM input. Validate both
+                // graphs together before the first DDL write or reader open.
+                for name in &schedule.depends_on {
+                    let i = self
+                        .definitions
+                        .iter()
+                        .position(|other| {
+                            other.tenant == def.tenant
+                                && other.view.name == *name
+                                && other.refresh.is_some()
+                                && other.detached.is_none()
+                        })
+                        .ok_or_else(|| {
+                            api_error(invalid(
+                                "DEPENDS ON requires an existing tenant-local refreshable view",
+                            ))
+                        })?;
+                    parents.push(i);
                 }
             }
             edges.push(parents);
