@@ -4,6 +4,42 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.9.6] - Unreleased
+
+### Changed
+
+- Reduce SearchBench client CPU by reusing strings within Arrow batches and
+  building log attributes directly in the OTLP request. Allow larger opt-in
+  row and Arrow input limits while keeping the OTLP ceiling at 16 MiB or a
+  lower configured receiver limit.
+  ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+
+### Added
+
+- Verify SearchBench Parquet input against streamed, typed log rows from a
+  separate reader. Support bounded reads for large Arrow batches and report
+  the maximum read size and client CPU time on POSIX. Parallel row checks
+  share one stream at a time.
+  ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+
+### Fixed
+
+- Honor the local SearchBench RAM budget with a directory-backed object
+  tier. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+- Identify SearchBench runs by executable SHA-256 when a released server
+  lacks `--version`. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+- Preserve typed log fields in the SearchBench adapter and report ingestion
+  acceptance, S3 settlement, and local and S3 storage separately.
+  ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+- Wait for a successful local flush before running SearchBench queries so
+  pending rows are searchable. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+- Match complete tokens in SearchBench regular expressions so a search for
+  `ord.*` excludes `word`. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+- Bound SearchBench batches and report per-batch acceptance latency separately
+  from the final flush. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+- Use the configured Python interpreter for SearchBench corpus preparation and
+  honor longer query cutoffs in the adapter. ([#90](https://github.com/d-tietjen/shard-telemetry/pull/90))
+
 ## [0.9.5] - 2026-12-14
 
 ### Fixed
