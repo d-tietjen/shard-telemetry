@@ -32,7 +32,7 @@ impl ProjectionValue {
     }
 }
 
-fn take<'a, const N: usize>(bytes: &mut &'a [u8]) -> TelemetryResult<[u8; N]> {
+fn take<const N: usize>(bytes: &mut &[u8]) -> TelemetryResult<[u8; N]> {
     let (value, tail) = bytes.split_first_chunk::<N>().ok_or_else(corrupt)?;
     *bytes = tail;
     Ok(*value)
