@@ -146,6 +146,8 @@ def resources(witness, receipt):
 
 def request_limits(receipt, pin):
     """Check load observations separately from network requests and storage."""
+    if receipt.get("s3_capture_error") is not None:
+        raise ValueError("failed S3 client observation")
     arm, transfers = receipt["arm"], receipt["transfers"]
     limit = pin["max_request_bytes"]
     batches = natural(receipt["submitted_batches"])

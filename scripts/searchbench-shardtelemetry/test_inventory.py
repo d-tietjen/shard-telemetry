@@ -74,6 +74,15 @@ class InventoryTest(unittest.TestCase):
                 self.assertNotIn("private", json.dumps(totals))
             self.assertEqual(sum(t["files"] for t in totals.values()), 4)
 
+    def test_store_metadata_is_only_recognized_at_the_store_root(self):
+        from inventory import local_component
+
+        for name in ("LOCK", "FORMAT"):
+            self.assertEqual(local_component((name,)), "store_metadata")
+            self.assertEqual(local_component(("server", name)), "store_metadata")
+            self.assertEqual(local_component(("private", name)), "unknown")
+            self.assertEqual(local_component((name, "other")), "unknown")
+
     def test_refuse_shared_symlink_or_unmeasured_local_data(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -214,6 +223,28 @@ class InventoryTest(unittest.TestCase):
             report(split(), extra=[dict(kind="object", component="payload", bytes=7)])
         with self.assertRaises(ValueError):
             accounting.fold(ledger(), RATES, 1000, versions=BytesIO(lines(split()).read()[:-1]))
+
+    def test_opaque_version_cursor_and_cache_suffix_must_continue_exactly(self):
+        first, last = split()
+        tail = first["NextKeyMarker"]
+        marked = tail + "[minio_cache:v2,return:]"
+        for key in (tail, marked):
+            start = dict(first, NextKeyMarker=key, NextVersionIdMarker="opaque")
+            end = dict(last, KeyMarker=key, VersionIdMarker="opaque")
+            self.assertEqual(report([start, end])["inventory_coverage"]["versions"], 3)
+            for bad in (dict(end, KeyMarker=tail + "x"), dict(end, VersionIdMarker="stale")):
+                with self.assertRaises(ValueError):
+                    report([start, bad])
+            again = dict(start, KeyMarker=key, VersionIdMarker="opaque",
+                         Versions=[version(identifier="older", current=False)])
+            with self.assertRaises(ValueError):
+                report([start, again, end])
+        for suffix in ("wrong", "[minio_cache:]", "[minio_cache:open", "[minio_cache:ok]extra"):
+            with self.assertRaises(ValueError):
+                report([dict(first, NextKeyMarker=tail + suffix), dict(last, KeyMarker=tail + suffix)])
+        for marker in ("", None, "v" * 1025):
+            with self.assertRaises(ValueError):
+                report([dict(first, NextVersionIdMarker=marker), dict(last, VersionIdMarker=marker)])
 
     def test_limits_bound_each_page_and_one_key_even_when_split_across_pages(self):
         with self.assertRaises(ValueError):

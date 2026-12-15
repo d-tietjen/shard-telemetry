@@ -269,6 +269,15 @@ class LoaderTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "reservation"):
                 verify_loader.check(*plain)
 
+    def test_failed_s3_capture_overrides_stale_success_flags(self):
+        for arm in ("embedded", "declared"):
+            args = artifacts(arm)
+            args[1]["s3_capture_error"] = None
+            verify_loader.check(*args)
+            args[1]["s3_capture_error"] = "incomplete"
+            with self.subTest(arm=arm), self.assertRaisesRegex(ValueError, "S3"):
+                verify_loader.check(*args)
+
     def test_remote_controls_required_without_sender_fragment(self):
         with TemporaryDirectory() as root:
             path = Path(root) / "legacy.txt"

@@ -2,11 +2,13 @@
 //! A task-local scope follows a single SDK operation through retries, including
 //! streaming GET resumes. Credential traffic uses a separate, unobserved client.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Mutex, Weak};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures_util::future::Either;
 use http_body::{Body, Frame, SizeHint};
@@ -48,6 +50,7 @@ struct Attempt {
 struct Output {
     writer: BufWriter<File>,
     records: u64,
+    closed: SyncSender<()>,
 }
 
 impl Output {
@@ -63,8 +66,27 @@ impl Output {
     }
 }
 
-// Only the adapter and its outstanding work own the file. The detached runtime
-// holds a weak reference, so a settled writer can close it before process exit.
+// The two executables open one observed store on the main thread. The final
+// adapter can be released by a detached owner *after* the public store drops.
+// Retain only the completion signal here, never an owner of the file.
+thread_local! {
+    static CLOSING: Cell<Option<Receiver<()>>> = const { Cell::new(None) };
+}
+
+impl S3ObjectStore {
+    /// Wait on the opening thread after releasing the store and its runtime.
+    /// Use once per observed launch, before opening another observed store.
+    /// A timeout or incomplete file fails observation, never an object write.
+    pub fn finish_client_observations() -> TelemetryResult<()> {
+        if let Some(closed) = CLOSING.take() {
+            closed.recv_timeout(Duration::from_secs(5)).map_err(|_| {
+                TelemetryError::ObjectStore("S3 client observations did not finish".into())
+            })?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Capture(Mutex<Option<Output>>);
 
 impl Capture {
@@ -82,13 +104,17 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        if let Ok(Some(out)) = self.0.get_mut() {
-            let _ = writeln!(
+        if let Ok(Some(out)) = self.0.get_mut()
+            && out.records != 0
+            && writeln!(
                 out.writer,
                 "{{\"kind\":\"s3_client_end\",\"records\":{}}}",
                 out.records
             )
-            .and_then(|()| out.writer.flush());
+            .and_then(|()| out.writer.flush())
+            .is_ok()
+        {
+            let _ = out.closed.send(());
         }
     }
 }
@@ -122,9 +148,12 @@ pub(super) fn configure(
     let file = options.open(path).map_err(|_| {
         TelemetryError::InvalidConfiguration("expected a fresh S3 client observation file".into())
     })?;
+    let (closed, completion) = sync_channel(1);
+    CLOSING.set(Some(completion));
     let capture = Arc::new(Capture(Mutex::new(Some(Output {
         writer: BufWriter::with_capacity(64 << 10, file),
         records: 0,
+        closed,
     }))));
     let builder = builder
         .with_credentials(Arc::clone(plain.credentials()))
@@ -320,6 +349,43 @@ mod tests {
         .await
         .expect("operation");
         assert!(!active);
+    }
+
+    #[test]
+    fn shutdown_waits_for_detached_owner_and_rejects_an_incomplete_file() {
+        let path = std::env::temp_dir().join(format!("shard-s3-close-{}", std::process::id()));
+        S3ObjectStore::finish_client_observations().expect("disabled");
+        for complete in [true, false] {
+            let builder = AmazonS3Builder::new()
+                .with_bucket_name("fixture")
+                .with_skip_signature(true);
+            let (_, capture) = configure(builder, Some(&path)).expect("fresh capture");
+            let capture = capture.expect("enabled");
+            let mut request = Request {
+                operation: Operation::Head,
+                pending: None,
+            };
+            request.begin(Arc::clone(&capture), 0);
+            drop(request);
+            assert_eq!(std::fs::metadata(&path).expect("file").len(), 0);
+            let owner = std::thread::spawn(move || {
+                if !complete {
+                    // The recorder failed after a buffered attempt.
+                    *capture.0.lock().expect("output") = None;
+                }
+                drop(capture);
+            });
+            let result = S3ObjectStore::finish_client_observations();
+            assert_eq!(result.is_ok(), complete);
+            let data = std::fs::read_to_string(&path).expect("settled file");
+            assert_eq!(data.lines().count(), 1 + usize::from(complete));
+            assert_eq!(
+                data.ends_with("{\"kind\":\"s3_client_end\",\"records\":1}\n"),
+                complete
+            );
+            owner.join().expect("owner");
+            std::fs::remove_file(&path).expect("cleanup");
+        }
     }
 
     #[test]

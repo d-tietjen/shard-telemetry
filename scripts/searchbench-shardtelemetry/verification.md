@@ -89,6 +89,12 @@ Record a fresh path, process role and digest with that launch. Keep writer,
 reader and restart captures separate. Check each file against the SHA-256
 saved at collection time.
 
+On an observed launch, the loader and server release the runtime, then
+wait up to five seconds for the last S3 owner to flush the terminal count.
+This wait is outside the loader's delivery timing. A timeout, empty capture
+or write failure fails the process and prevents a completed load report.
+Keep the capture outside retained data and account for its overhead separately.
+
 ~~~bash
 python3 -B s3_client.py writer.jsonl --sha256 "$WRITER_CAPTURE_SHA256"
 ~~~
@@ -275,8 +281,10 @@ inventory format.
   versions. The scope hash must match the trailer. Use decoded keys
   and no delimiter, grouped prefixes or current-only listing.
 * Start with empty or absent markers. Each truncated page's
-  `NextKeyMarker` and `NextVersionIdMarker` must identify a page tail and
-  match the following page's `KeyMarker` and `VersionIdMarker`. Finish with
+  `NextKeyMarker` and opaque `NextVersionIdMarker` must advance and
+  match the following page's `KeyMarker` and `VersionIdMarker` exactly.
+  The key must identify the page tail, optionally with MinIO's bounded
+  listing-cache suffix. Preserve the suffix across pages. Finish with
   one terminal page and a newline. The reducer rejects duplicates, missing
   or repeated current versions, ordering gaps in this chain, and trailing
   data. Keep each page within 4 MiB and 1,000 entries. The reducer tracks
@@ -302,7 +310,8 @@ bytes even when historical versions remain.
 
 `settled_local` groups regular files in the writer's data directory by
 stream, spool, journal, caches, receipts, known metadata and local object
-role. `local_coverage` reports file counts, apparent bytes and allocated
+role. The root format marker and directory lock count as
+`store_metadata`. `local_coverage` reports file counts, apparent bytes and allocated
 bytes from 512-byte block counts. Unrecognized files remain under
 `unknown`. The walk excludes directory metadata and rejects linked files,
 special entries, filesystem crossings and depths beyond 64 directories.

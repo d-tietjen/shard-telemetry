@@ -18,6 +18,7 @@ DIRECTORIES = {
     "native-append-receipts-v2": "receipts",
 }
 ROOT_FILES = {
+    "LOCK": "store_metadata", "FORMAT": "store_metadata",
     "native-append-receipts-v1.json": "receipts", "delete-catalog-v1.json": "delete_catalog",
     "lifetime-metric-rollups-v1.msgpack": "rollups",
 }
@@ -117,13 +118,16 @@ def page_entries(page, scope, cursor):
                 or type(row.get("IsLatest")) is not bool):
             raise ValueError("invalid object version or marker")
         text(row.get("VersionId"))
-    # The two arrays are independently ordered by key. The opaque version IDs
-    # have no usable ordering. The continuation must identify a page tail.
+    # Version markers are opaque. MinIO can append a listing-cache token to
+    # the tail key. Validate the suffix without stripping it from the cursor.
     following = page.get("NextKeyMarker", ""), page.get("NextVersionIdMarker", "")
     if page["IsTruncated"]:
-        tails = {(items[-1]["Key"], items[-1]["VersionId"]) for items in (versions, markers) if items}
-        if (not all(isinstance(value, str) for value in following)
-                or following not in tails or following[0] != max(key for key, _ in tails)):
+        tail = max(items[-1]["Key"] for items in (versions, markers) if items)
+        key, version = following
+        text(version)
+        if (not isinstance(key, str) or not key.startswith(tail) or following == cursor
+                or (key != tail and not re.fullmatch(
+                    r"\[minio_cache:[^\[\]\x00-\x1f]{1,128}\]", key[len(tail):]))):
             raise ValueError("invalid inventory continuation")
     elif following != ("", ""):
         raise ValueError("unexpected continuation on terminal page")
@@ -133,10 +137,11 @@ def page_entries(page, scope, cursor):
 
 
 def version_rows(pages, scope, storage_class, coverage):
-    """Stream in key order. Only the active key's version IDs span page boundaries."""
+    """Stream in key order, keeping only the active key's version and cursor hashes."""
     cursor = ("", "")
     previous = ""
     seen = set()
+    cursors = set()
     has_latest = False
     priced = isinstance(storage_class, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", storage_class)
     coverage.update(pages=0, keys=0, versions=0, delete_markers=0, unpriced_versions=0)
@@ -151,6 +156,7 @@ def version_rows(pages, scope, storage_class, coverage):
                 if key < previous or (previous and not has_latest):
                     raise ValueError("unordered keys or missing current version")
                 seen.clear()
+                cursors.clear()
                 previous, has_latest = key, False
                 coverage["keys"] += 1
             version = sha256(row["VersionId"].encode()).digest()
@@ -167,5 +173,10 @@ def version_rows(pages, scope, storage_class, coverage):
             yield component(key[len(prefix):]), row.get("Size"), row["IsLatest"]
         if not has_latest:
             raise ValueError("missing current version in inventory")
+        if cursor is not None:
+            marker = sha256(cursor[0].encode() + b"\0" + cursor[1].encode()).digest()
+            if marker in cursors:
+                raise ValueError("repeated inventory continuation")
+            cursors.add(marker)
     if cursor is not None:
         raise ValueError("missing or truncated inventory")

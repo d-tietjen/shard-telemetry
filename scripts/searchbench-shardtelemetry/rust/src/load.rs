@@ -435,9 +435,20 @@ pub fn run(options: &crate::Load, cfg: &Config, pin: &Pin) -> Result<()> {
         };
     let process_result = process.report();
     stats.storage = target.health()?;
+    // Keep observer teardown outside delivery timing. Detached workers can
+    // retain the last adapter even after the embedded runtime is released.
+    let s3_capture_error = if cfg.s3 && target.db.is_some() {
+        drop(target.db.take());
+        shard_telemetry::S3ObjectStore::finish_client_observations()
+            .err()
+            .map(|error| error.to_string())
+    } else {
+        None
+    };
     let rows = stats.acknowledged.load(Ordering::Acquire);
     let completed = stats.submission_error.is_none()
         && stats.settlement_error.is_none()
+        && s3_capture_error.is_none()
         && capture_error.is_none();
     let exact =
         completed && stats.mapping.changed_rows == 0 && stats.transfer.negotiated_envelopes == 0;
@@ -449,6 +460,7 @@ pub fn run(options: &crate::Load, cfg: &Config, pin: &Pin) -> Result<()> {
             "input_rows":src.rows,"acknowledged_rows":rows,"completed_source_batches":stats.completed_source_batches,
             "submitted_batches":stats.submitted_batches,"mapping":stats.mapping,"transfers":stats.transfer,
             "wire_capture":capture,"wire_capture_error":capture_error,
+            "s3_capture_error":s3_capture_error,
             "template_input":target.templates.receipt(&stats.coverage),
             "memory":target.memory,
             "ack_boundary": if options.arm == Arm::LoggerOtlp { "otlp_acceptance" } else { "durable_indexed" },
