@@ -1,6 +1,6 @@
 [package]
 name = "shard-telemetry"
-version = "0.11.4"
+version = "0.12.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Signal-native, object-tiered observability storage for shard-stream"
@@ -27,6 +27,9 @@ all-features = true
 # an unrelated Cargo workspace (as on a dedicated benchmark host).
 [workspace]
 
+[workspace.dependencies]
+eden_logger = { git = "https://github.com/eden-dev-inc/eden-logger.git", rev = "3a125a70b3474d45690d21a2a36de5c94d15944b", version = "=0.2.0", default-features = false, features = ["declared"] }
+
 [[example]]
 name = "embedded"
 path = "docs/skills/shard-telemetry/references/embedded-example.rs"
@@ -34,6 +37,7 @@ path = "docs/skills/shard-telemetry/references/embedded-example.rs"
 [features]
 default = []
 dial9 = ["dep:dial9"]
+eden-logger = ["dep:eden_logger"]
 fast-telemetry = ["dep:fast-telemetry"]
 
 [dependencies]
@@ -51,6 +55,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4.5", features = ["derive"] }
 crc32c = "0.6"
 dial9 = { version = "0.5.1", optional = true, features = ["tokio", "cpu-profiling", "process-resource"] }
+eden_logger = { workspace = true, optional = true }
 foldhash = "0.2"
 fast-telemetry = { version = "=0.9.0", default-features = false, features = ["runtime"], optional = true }
 futures-util = "0.3"
@@ -94,6 +99,10 @@ zlib-rs = "0.6"
 zopfli = "0.8"
 zstd = { version = "0.14", features = ["zdict_builder"] }
 zrip = "0.8"
+
+[dev-dependencies]
+# Applications choose their own logging levels and audiences.
+eden_logger = { workspace = true, features = ["log-info", "log-internal"] }
 
 [lints.rust]
 unsafe_code = "deny"

@@ -61,6 +61,10 @@ object-storage and recovery guidance in [Security](../../SECURITY.md) and
 
 ## Bounded embedded recent history
 
+The optional [Eden Logger adapter](eden-logger.md) accepts producer-local
+batches with declared arguments and ordinary logs. It uses one bounded
+worker and reports local WAL or indexed delivery per submission.
+
 An embedded runtime can retain an exact recent window for local decisions while
 the central telemetry service continues to receive the normal durable stream.
 Enable the crate's `fast-telemetry` feature for the direct snapshot bridge. The

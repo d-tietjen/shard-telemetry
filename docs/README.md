@@ -8,6 +8,8 @@ Use the [repository README](../README.md) to build and run ShardTelemetry.
   reopens all three signals, with optional Fast Telemetry counter export.
 - [Embedded runtime](guides/embedded-runtime.md) covers deployment, retention,
   memory limits, object storage, and the Fast Telemetry bridge.
+- [Eden Logger](guides/eden-logger.md) covers typed batches, delivery outcomes
+  and recovery through the embedded log store.
 - [Embedded usage ledger](guides/embedded-usage.md) covers offline product usage
   under a hard file quota.
 - [Host engine integration](guides/host-integration.md) covers attachment,

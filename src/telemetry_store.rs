@@ -55,6 +55,8 @@ mod catalog_recovery;
 pub use catalog_recovery::TelemetryRecoveredCatalogs;
 #[cfg(test)]
 mod correlation_qualification;
+#[cfg(feature = "eden-logger")]
+mod eden_logger;
 #[cfg(test)]
 mod log_query_qualification;
 mod loki;

@@ -32,10 +32,20 @@ test "$documentation" = "https://docs.rs/shard-telemetry" || fail "docs.rs packa
 
 expected_shard_stream_rev="1763e510704badd19d88505e8b839858a5f19551"
 expected_shard_stream_version="=0.4.2"
+expected_logger_rev="3a125a70b3474d45690d21a2a36de5c94d15944b"
+expected_logger_version="=0.2.0"
+logger_dependencies=0
 shard_stream_dependencies=0
 while IFS=$'\t' read -r dependency requirement source; do
   test -n "$dependency" || continue
   case "$dependency" in
+    eden_logger)
+      test "$requirement" = "$expected_logger_version" || fail "$dependency must require $expected_logger_version"
+      test "$source" = "git+https://github.com/eden-dev-inc/eden-logger.git?rev=$expected_logger_rev" \
+        || fail "$dependency is not pinned to eden-logger $expected_logger_rev"
+      logger_dependencies=$((logger_dependencies + 1))
+      continue
+      ;;
     shard-stream-core|shard-stream-engine|shard-stream-protocol) ;;
     *) fail "unexpected Git dependency: $dependency" ;;
   esac
@@ -54,6 +64,12 @@ done < <(
     | @tsv' "$metadata_file"
 )
 test "$shard_stream_dependencies" -eq 3 || fail "expected exactly three pinned shard-stream dependencies"
+test "$logger_dependencies" -eq 2 || fail "expected pinned optional and test logger dependencies"
+jq -e '.packages[] | select(.name == "shard-telemetry")
+  | [.dependencies[] | select(.name == "eden_logger" and .kind == null)]
+  | length == 1 and .[0].optional and (.[0].uses_default_features | not)
+    and .[0].features == ["declared"]' "$metadata_file" >/dev/null \
+  || fail "the logger adapter must be opt-in and leave logging gates to the application"
 
 package_args=(--locked)
 if test "${SHARD_TELEMETRY_ALLOW_DIRTY_PACKAGE:-0}" = "1"; then
@@ -67,6 +83,7 @@ required_files=(
   docs/README.md
   docs/guides/embedded-usage.md
   docs/guides/embedded-runtime.md
+  docs/guides/eden-logger.md
   docs/skills/shard-telemetry/references/embedded-Cargo.toml.example
   docs/skills/shard-telemetry/references/embedded-example.rs
   docs/skills/shard-telemetry/references/embedded.md
@@ -74,6 +91,7 @@ required_files=(
   NOTICE
   README.md
   THIRD_PARTY_NOTICES
+  src/eden_logger.rs
   src/embedded.rs
   src/fast_telemetry.rs
   src/lib.rs
@@ -99,4 +117,5 @@ do
 done
 
 printf 'Crates.io manifest and file list are ready for shard-telemetry %s.\n' "$package_version"
-printf 'Run cargo publish --dry-run only after shard-stream %s is in crates.io.\n' "${expected_shard_stream_version#=}"
+printf 'Run cargo publish --dry-run only after shard-stream %s and eden_logger %s are in crates.io.\n' \
+  "${expected_shard_stream_version#=}" "${expected_logger_version#=}"

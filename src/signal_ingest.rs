@@ -13,9 +13,9 @@ use crate::{
     TelemetrySignal, TelemetryValue, encode_metric_chunk, encode_trace_block,
 };
 
-const LABEL_PREFIX: &str = "resource.loki.label.";
+pub(crate) const LABEL_PREFIX: &str = "resource.loki.label.";
 const METADATA_PREFIX: &str = "attr.loki.metadata.";
-const TENANT_FIELD: &str = "resource.loki.tenant";
+pub(crate) const TENANT_FIELD: &str = "resource.loki.tenant";
 
 /// Stream value from a Docker `json-file` record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,7 +318,7 @@ fn compression_cohort_for_labels(labels: &BTreeMap<String, String>) -> Compressi
     ))
 }
 
-fn decode_hex_id<const N: usize>(value: &str) -> Option<[u8; N]> {
+pub(crate) fn decode_hex_id<const N: usize>(value: &str) -> Option<[u8; N]> {
     if value.len() != N * 2 {
         return None;
     }

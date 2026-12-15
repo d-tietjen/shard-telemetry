@@ -54,4 +54,4 @@ jobs:
           AWS_DEFAULT_REGION: ${{ vars.SHARD_TELEMETRY_S3_TEST_REGION }}
           SHARD_TELEMETRY_S3_TEST_BUCKET: ${{ vars.SHARD_TELEMETRY_S3_TEST_BUCKET }}
           SHARD_TELEMETRY_S3_TEST_PREFIX: ${{ vars.SHARD_TELEMETRY_S3_TEST_PREFIX }}
-        run: cargo test --locked --test s3_object_store -- --ignored
+        run: cargo test --locked --features eden-logger --test s3_object_store -- --ignored

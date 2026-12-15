@@ -13,6 +13,8 @@ mod block;
 mod correlation;
 mod deletion;
 mod dictionary;
+#[cfg(feature = "eden-logger")]
+mod eden_logger;
 mod embedded;
 mod envelope;
 mod error;
@@ -77,6 +79,11 @@ pub use deletion::DeleteRequest;
 pub use dictionary::{
     CompressionCohortId, DictionaryCache, DictionaryCatalog, DictionaryCatalogSnapshot,
     DictionaryId, DictionaryInsert, DictionaryPublication,
+};
+#[cfg(feature = "eden-logger")]
+pub use eden_logger::{
+    EdenLogAck, EdenLogBatch, EdenLogParameter, EdenLogRecord, EdenLogTemplate, EdenLogValue,
+    EdenLogger, EdenLoggerConfig,
 };
 pub use embedded::{
     EmbeddedEvictionPolicy, EmbeddedMaintenanceWorker, EmbeddedMemoryPlan, EmbeddedMemoryProfile,

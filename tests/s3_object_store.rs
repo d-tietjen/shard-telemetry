@@ -15,6 +15,9 @@ impl Drop for ExactCleanup {
     }
 }
 
+#[cfg(feature = "eden-logger")]
+#[path = "s3_object_store/eden_logger.rs"]
+mod eden_logger;
 #[path = "s3_object_store/embedded.rs"]
 mod embedded;
 #[path = "s3_object_store/manifest.rs"]

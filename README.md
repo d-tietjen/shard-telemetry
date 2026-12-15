@@ -82,6 +82,9 @@ feature counts and active time under a hard file quota.
 
 ## Related projects
 
+- [Eden Logger](https://github.com/eden-dev-inc/eden-logger) can send
+  [declared and ordinary logs](docs/guides/eden-logger.md) directly to
+  the embedded store through the optional `eden-logger` feature.
 - [Fast Telemetry](https://crates.io/crates/fast-telemetry) provides Rust
   instrumentation. The optional ShardTelemetry feature bridges metric snapshots
   into the embedded runtime.

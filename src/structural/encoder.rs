@@ -38,10 +38,18 @@ pub(super) fn select_templates(
 
     let mut entries = Vec::new();
     for group in &mut groups {
-        if group.count < 2 {
+        let message = &messages.layouts[group.representative];
+        // The on-disk index reserves one raw layout and bounds the total
+        // layout count by the row count. If every declaration is unique,
+        // use that raw layout for the last searchable message. Its typed
+        // body still carries the full declaration and ordered arguments.
+        #[cfg(feature = "eden-logger")]
+        let keep_singleton = message.declared && entries.len() + 1 < messages.layout_ids.len();
+        #[cfg(not(feature = "eden-logger"))]
+        let keep_singleton = false;
+        if group.count < 2 && !keep_singleton {
             continue;
         }
-        let message = &messages.layouts[group.representative];
         let id = entries.len();
         entries.push(TemplateEntry {
             literals: message
@@ -249,7 +257,7 @@ pub(super) fn encode_body(
 ) -> TelemetryResult<()> {
     match template_id {
         Some(_) => {
-            for value in &message.values {
+            for value in message.values.iter() {
                 append_bytes(encoded, &message.message[value.clone()])?;
             }
         }
@@ -497,9 +505,14 @@ pub(super) fn parse_message(message: &[u8]) -> ParsedMessage<'_> {
     literals.push(literal_start..message.len());
     let signature_hash = template_hash(message, &literals);
     ParsedMessage {
+        #[cfg(feature = "eden-logger")]
+        declared: false,
         message,
         signature_hash,
         literals,
+        #[cfg(feature = "eden-logger")]
+        values: std::borrow::Cow::Owned(values),
+        #[cfg(not(feature = "eden-logger"))]
         values,
         terms,
     }
@@ -534,6 +547,35 @@ pub(super) fn parse_messages<R: StructuralRecordView>(
     let mut cache = [EMPTY_MESSAGE_LAYOUT; MESSAGE_LAYOUT_CACHE_ENTRIES];
     for record in records {
         let message = record.structural_message().as_bytes();
+        #[cfg(feature = "eden-logger")]
+        if let Some(values) = record.structural_slots() {
+            // Equal rendered strings can have different declared layouts.
+            // Never consult or populate the raw message inference cache here.
+            let mut literals = Vec::with_capacity(values.len() + 1);
+            let mut cursor = 0;
+            for slot in values {
+                if slot.start < cursor || record.structural_message().get(slot.clone()).is_none() {
+                    return Err(TelemetryError::InvalidBlockEncoding(
+                        "invalid declared slot",
+                    ));
+                }
+                literals.push(cursor..slot.start);
+                cursor = slot.end;
+            }
+            literals.push(cursor..message.len());
+            layout_ids
+                .push(u32::try_from(layouts.len()).map_err(|_| TelemetryError::RecordTooLarge)?);
+            layout_counts.push(1);
+            layouts.push(ParsedMessage {
+                declared: true,
+                message,
+                signature_hash: template_hash(message, &literals),
+                literals,
+                values: std::borrow::Cow::Borrowed(values),
+                terms: unicode_term_ranges(message),
+            });
+            continue;
+        }
         let cache_slot = message_layout_cache_slot(message);
         let cached_layout = cache[cache_slot];
         let cached_layout_id = cached_layout as usize;

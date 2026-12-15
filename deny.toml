@@ -38,4 +38,7 @@ highlight = "all"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/d-tietjen/shard-stream.git"]
+allow-git = [
+    "https://github.com/d-tietjen/shard-stream.git",
+    "https://github.com/eden-dev-inc/eden-logger.git",
+]

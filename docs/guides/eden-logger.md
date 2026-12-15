@@ -1,0 +1,152 @@
+# Embedded logs from Eden Logger
+
+Enable the `eden-logger` feature to attach a separate bounded destination.
+Other logger outputs, filters and ordinary ShardTelemetry callers keep their
+current behavior. The producer stages borrowed values in reusable storage.
+One worker handles text indexing, encoding, durable appends and callbacks.
+It sends the declared slots directly to the structural encoder. Events skip
+JSON serialization, OTLP translation and native protocol framing.
+
+## Source dependencies
+
+For an application beside a ShardTelemetry checkout, use the same logger
+source as the checkout and select your application's levels and audiences.
+The adapter itself requests only `declared`. Use `cargo tree -i eden_logger`
+to check that the application and adapter share one crate identity.
+
+~~~toml
+[dependencies]
+shard-telemetry = { path = "../shard-telemetry", features = ["eden-logger"] }
+eden_logger = { git = "https://github.com/eden-dev-inc/eden-logger.git", rev = "3a125a70b3474d45690d21a2a36de5c94d15944b", version = "=0.2.0", default-features = false, features = ["declared", "log-info", "log-internal"] }
+~~~
+
+## One submission
+
+This example uses a new local store and one caller-supplied batch identity.
+A long-running host keeps the logger and registration, submits partial
+batches when its own latency limit expires, and handles results continuously.
+
+~~~rust
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use eden_logger::{LogAudience, LogLevel};
+use eden_logger::declared::{Context, Kind, Limits, Outcome, Parameter, Render, Source, Template, Value};
+use shard_telemetry::{
+    EdenLogAck, EdenLogger, EdenLoggerConfig, EmbeddedTelemetryConfig, EmbeddedTelemetryRuntime,
+};
+
+static READ: Template = Template {
+    id: "read.v1",
+    level: LogLevel::Info,
+    audience: LogAudience::Internal,
+    literals: &["read ", " bytes"],
+    parameters: &[Parameter {
+        name: "size", kind: Kind::U64, unit: Some("By"), missing: None, render: Render::Display,
+    }],
+};
+
+fn run(directory: &std::path::Path, id: u128) -> Result<(), Box<dyn std::error::Error>> {
+    let db = Arc::new(EmbeddedTelemetryRuntime::open(
+        EmbeddedTelemetryConfig::bounded_local(directory, Duration::from_secs(3600)),
+    )?);
+    let limits = Limits { templates: 8, batches: 2, records: 64, values: 256, bytes: 8192 };
+    let options = EdenLoggerConfig {
+        tenant: "example".into(),
+        limits,
+        max_buffer_bytes: 128 * 1024,
+        max_batch_bytes: 256 * 1024,
+        wait_for_index: true,
+    };
+    let (tx, rx) = mpsc::sync_channel(1);
+    let logger = db.attach(|| EdenLogger::start(Arc::clone(&db), options, move |key, _, ack| {
+        let _ = tx.send((key, ack));
+    }))?;
+    let read = logger.register(&READ)?;
+    db.mark_ready()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+    let context = Context {
+        timestamp_unix_nanos: now,
+        observed_timestamp_unix_nanos: now,
+        ..Context::default()
+    };
+    let mut batch = logger.batch(id, Source::default())?;
+    assert_eq!(batch.push(&read, context, &[Value::U64(4096)])?, Outcome::Staged);
+    assert_eq!(batch.push_raw(LogLevel::Info, LogAudience::Internal, context, "done")?,
+               Outcome::Staged);
+    batch.submit().map_err(|(error, _batch)| error)?;
+    let (key, ack) = rx.recv()?;
+    assert_eq!(key, id);
+    logger.shutdown()?;
+    db.drain()?;
+    match ack {
+        EdenLogAck::Indexed(_) => {
+            let rows = db.query_eden_batch("example", id, 64)?;
+            assert_eq!(rows[0].log.message.as_ref(), "read 4096 bytes");
+            assert_eq!(rows[1].log.message.as_ref(), "done");
+        }
+        other => return Err(format!("inspect submission {key} before retrying: {other:?}").into()),
+    }
+    Ok(())
+}
+~~~
+
+## Capacity and settlement
+
+- `EdenLoggerConfig::buffer_bytes(limits)` counts the preallocated producer
+  pool, ready queue and ordered batch IDs. Set `max_buffer_bytes` at or above
+  this figure. Checkout returns `Error::Full` immediately while all buffers
+  are held. Each batch has its own record, value and variable byte limits.
+  Rejected pushes preserve earlier rows. A filtered push adds nothing.
+- `max_batch_bytes` limits the worker's logical input to the encoder,
+  including formatting expansion from static literals and arguments. A
+  conversion failure rejects the batch before storage. Account separately
+  for handles, thread stacks, codec scratch, allocator overhead, application
+  callbacks, query results and the [engine memory plan](embedded-runtime.md).
+  The engine also enforces its encoded envelope and ingest limits.
+- `push_log` accepts an existing `EdenLog` with its original event time and
+  caller-supplied observation time. `push_raw` stages ordinary text. Supply
+  IDs and timestamps once and preserve them on retries. Use a new template
+  ID when changing the declaration.
+- `submit` transfers a nonempty batch into memory. A failed submission
+  returns the lease. The callback borrows the submitted batch until it
+  returns, then the worker recycles the storage. Keep the callback bounded
+  and handle every outcome. A blocked callback backpressures producers.
+- `Rejected` signals pre-append failure for this attempt. `Wal` confirms local
+  durable offsets. `Indexed` also confirms the local index. `Uncertain`
+  exposes the partitions already confirmed and the attempted partition
+  whose outcome needs reconciliation. Partitions commit independently.
+  Preserve the source on ambiguous failure, including a failed receipt
+  write. A missing read result cannot rule out a durable append.
+- Use one unique `u128` per tenant and logical batch. A retry with the
+  identical ordered records, clocks, context, routing and acknowledgement
+  setting can recover the original offsets from the writer's local receipt
+  catalog across restart. It retains up to 65,536 partition receipts for
+  up to 24 hours. Reusing a retained ID with different content is rejected.
+  After eviction or loss of the writer directory, recover the source and
+  reconcile existing events before attempting delivery again.
+
+## Reading and shutdown
+
+`query_eden_batch(tenant, id, max_records)` returns retained rows in source
+order across trace partitions. Pass the original record limit or larger.
+The result contains exact typed arguments, labels and context, plus a
+`DurableLog` with its clocks, flags, searchable text and binary IDs.
+The original ID strings survive even when no canonical binary ID exists.
+The shared typed-body dictionary carries the declaration once per distinct
+definition in a frame. Ordered argument columns preserve missing values,
+all unsigned bits, signed values, binary data and exact floating-point bits.
+Ordinary logs retain their original text. Existing text queries still
+return timestamp-ordered results. A `service.name` resource is searchable
+as `resource.service.name` and `service.name`, including in trace joins.
+Both fields use the batch's original service value without adding a label.
+The encoder borrows declared argument ranges and reuses repeated label names
+within a batch. Changing the order of labels, adding a key or repeating a key
+preserves the order and values supplied on that record.
+
+A queued or indexed record may still be awaiting publication. Submitted
+partial batches follow the existing `log_seal_interval` even on a quiet
+shard. An independent S3 reader sees the selected catalog. Stop producers,
+submit the last partial batches, finish the worker with `shutdown()` and
+follow the [runtime drain and recovery procedure](embedded-runtime.md#what-a-successful-write-means).
+Retry failed publication through the writer with its original directory.
+Keep the receipt and the original batch identity when checking delivery.
