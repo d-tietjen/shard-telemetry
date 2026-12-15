@@ -186,6 +186,8 @@ For an unlimited log projection across multiple partitions, the store can
 overlap reads and decoding on up to four workers. Timestamp bounds still
 prune frames before the reader joins adjacent ranges. A single available
 thread or an insufficient query allowance keeps the scan serial.
+Partitions with unpublished data on the same shard take turns using its
+read slot. Fully published partitions can overlap even on one shard.
 
 Both memory profiles fund these workers from query work alone. Each active
 worker reserves capacity for encoded data, control data, decoding,

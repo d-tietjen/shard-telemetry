@@ -181,6 +181,18 @@ impl LogScan {
         self.window.published.is_some()
     }
 
+    /// A fully published partition needs no further owner commands. A hot
+    /// tail or direct records share the physical owner's single read slot.
+    pub(crate) fn pull_owner(&self) -> Option<ShardId> {
+        let through = self
+            .window
+            .published
+            .as_ref()
+            .and_then(|p| p.tier.root().pages.last())
+            .map(|p| p.last_offset);
+        (self.window.record_end.is_some() || self.window.frame_end > through).then_some(self.shard)
+    }
+
     pub(crate) fn visit(
         self,
         query: &LogQuery,
@@ -358,6 +370,11 @@ impl RawCursor<'_> {
                 break;
             }
             if self.page.peek().is_none() {
+                if ReadAdmission::scan_stopped() {
+                    return Err(TelemetryError::QueryWorkerUnavailable(
+                        "scan consumer stopped".into(),
+                    ));
+                }
                 let window = (self.pull)(ScanRequest::Records(
                     self.query.topic_partition,
                     self.next,

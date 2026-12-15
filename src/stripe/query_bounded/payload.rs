@@ -19,6 +19,21 @@ const MAX_CANDIDATE_GAP: u64 = 64 << 10;
 const PAYLOAD_COPIES: usize = 4;
 const MAX_SCAN_SPAN: usize = 8 << 20;
 
+fn recycle_span(bytes: Bytes, limit: usize) -> Vec<u8> {
+    let Ok(mut view) = bytes.try_into_mut() else {
+        return Vec::new();
+    };
+    // A suffix into a larger cache hit can report only the tail capacity.
+    // Clear it before conversion to avoid moving data we already consumed.
+    view.clear();
+    let allocation = Vec::from(view);
+    if allocation.capacity() <= limit {
+        allocation
+    } else {
+        Vec::new()
+    }
+}
+
 // Only join a gapped selection if it saves at least three gaps averaging at
 // most 16 KiB. Counts need at least 64 KiB of candidates and half the bytes
 // selected. Ranked queries retain their existing one-third density rule.
@@ -170,13 +185,8 @@ impl<'a> Window<'a> {
         }
         if self.scan
             && let Some((_, bytes)) = dense
-            && let Ok(buffer) = bytes.try_into_mut()
         {
-            // All frame views have expired. Only reclaim an exclusively owned
-            // allocation, never a cached chunk or an oversized provider view.
-            if buffer.capacity() <= MAX_SCAN_SPAN.min(self.budget / PAYLOAD_COPIES) {
-                *self.buffer = buffer.into();
-            }
+            *self.buffer = recycle_span(bytes, MAX_SCAN_SPAN.min(self.budget / PAYLOAD_COPIES));
         }
         self.ranges.clear();
         self.used = 0;
@@ -397,7 +407,20 @@ fn read(
 
 #[cfg(test)]
 mod tests {
-    use super::candidate_span;
+    use super::{Bytes, candidate_span, recycle_span};
+
+    #[test]
+    fn recycled_span_charges_the_allocation_including_a_sliced_prefix() {
+        let suffix = Bytes::from(vec![0; 3 << 20]).slice((3 << 19)..);
+        assert_eq!(recycle_span(suffix, 2 << 20).capacity(), 0);
+        let shared = Bytes::from(vec![7; 1024]);
+        assert_eq!(recycle_span(shared.clone(), 1024).capacity(), 0);
+        let pointer = shared.as_ptr();
+        let owned = recycle_span(shared, 1024);
+        assert!(owned.is_empty());
+        assert_eq!(owned.as_ptr(), pointer);
+        assert_eq!(owned.capacity(), 1024);
+    }
 
     #[test]
     fn count_spans_require_substantial_selected_bytes_and_small_holes() {

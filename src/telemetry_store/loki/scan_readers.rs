@@ -74,6 +74,7 @@ type Job = (TopicPartition, LogScan);
 type Batch = Result<Option<Rows>, LokiApiError>;
 
 struct Reader {
+    owner: Option<ShardId>,
     work: SyncSender<Job>,
     ready: Receiver<Batch>,
     recycle: SyncSender<Rows>,
@@ -129,6 +130,7 @@ impl Reader {
             })
             .map_err(|e| LokiApiError::internal(e.to_string()))?;
         Ok(Self {
+            owner: None,
             work,
             ready,
             recycle,
@@ -162,23 +164,105 @@ pub(super) fn project(
         // Dropping the channels on error wakes blocked handoffs. Closing the
         // watch also interrupts pending S3 requests before the scope joins.
         let (_alive, stop) = watch::channel(());
-        let mut pending = VecDeque::<Reader>::with_capacity(depth);
+        // The idle prefix holds reusable workers. Drain busy workers from
+        // the front in partition order. Two resident pulls in this scan
+        // must never compete for the same owner's one read slot.
+        let mut readers = VecDeque::<Reader>::with_capacity(depth);
+        let mut idle = 0;
         for job in scans {
-            let reader = if pending.len() == depth {
-                let reader = pending.pop_front().expect("full queue");
-                reader.drain(emit)?;
-                reader
+            let owner = job.1.pull_owner();
+            while (idle == 0 && readers.len() == depth)
+                || (owner.is_some() && readers.iter().skip(idle).any(|r| r.owner == owner))
+            {
+                readers[idle].drain(emit)?;
+                idle += 1;
+            }
+            let mut reader = if idle > 0 {
+                idle -= 1;
+                readers.pop_front().expect("idle reader")
             } else {
                 Reader::spawn(scope, stop.clone(), request, typed, fields)?
             };
+            reader.owner = owner;
             reader.work.send(job).map_err(|_| stopped())?;
-            pending.push_back(reader);
+            readers.push_back(reader);
         }
-        for reader in pending {
+        for reader in readers.into_iter().skip(idle) {
             reader.drain(emit)?;
         }
         Ok(())
     })
+}
+
+#[test]
+fn dense_scan_overlaps_independent_pulls_and_orders_same_owner_tails() {
+    use crate::stripe::ScanRequest;
+    use crate::{CompressionCohortId, DurableLog, LogStripe};
+
+    let (started, wait) = sync_channel(1);
+    let mut wait = Some(wait);
+    let consumed = Arc::new(AtomicU64::new(0));
+    let mut scans = Vec::new();
+    for id in [0, 1, 4, 5, 6, 8] {
+        let partition = TopicPartition::new(crate::LOGS_TOPIC_ID, LogicalPartitionId::new(id));
+        let owner = ShardId::new(id % 4);
+        let mut stripe = LogStripe::new(owner, StripeConfig::default()).expect("stripe");
+        stripe
+            .apply_durable(
+                DurableLog::new(
+                    owner,
+                    partition,
+                    LogicalOffset::new(0),
+                    100,
+                    "resident",
+                    CompressionCohortId::new(0),
+                )
+                .with_field(TENANT_FIELD, "scan"),
+            )
+            .expect("direct record");
+        let wait = wait.take();
+        let started = started.clone();
+        let consumed = Arc::clone(&consumed);
+        let scan = LogScan::open(partition, owner, None, move |request| {
+            if matches!(request, ScanRequest::Records(..)) {
+                if let Some(wait) = &wait {
+                    wait.recv_timeout(Duration::from_secs(5))
+                        .expect("independent owner can start");
+                } else if id == 1 {
+                    started.send(()).expect("notify first owner");
+                }
+                if matches!(id, 4 | 5 | 8) {
+                    assert_ne!(
+                        consumed.load(Ordering::Acquire) & (1 << (id - 4)),
+                        0,
+                        "the earlier partition on this owner must be drained"
+                    );
+                }
+            }
+            stripe.scan_window(request)
+        })
+        .expect("snapshot");
+        scans.push((partition, scan));
+    }
+    let slots = Semaphore::new(3);
+    let mut ids = Vec::new();
+    project(
+        slots.try_acquire_many(3).expect("permit"),
+        scans,
+        &AnalyticsScanRequest::new("scan"),
+        false,
+        false,
+        &mut |rows| {
+            for row in rows {
+                consumed.fetch_or(1 << row.partition, Ordering::Release);
+                ids.push(row.partition);
+            }
+            Ok(())
+        },
+    )
+    .expect("parallel projection");
+    assert_eq!(ids, [0, 1, 4, 5, 6, 8]);
+    assert_eq!(slots.available_permits(), 3);
 }
 
 /// The serial and concurrent paths use the same per-row accounting, output
