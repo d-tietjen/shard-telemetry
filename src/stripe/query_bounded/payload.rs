@@ -425,7 +425,11 @@ fn read(
             .all(|field| field.key.as_ref() != "resource.loki.tenant");
     let scan = indexed || query.limit.is_none() && query.after.is_none() && !filtered;
     let mut window = Window::new(payload_cache, work, selection, newest, scan, buffer);
+    let observer = tier.object_store().repack_scan();
     for_each_admitted_log_group(tier, control, range, work, newest, |group, key, meta| {
+        let sequence = group.sequence;
+        let mut selected_bytes = 0u64;
+        let mut selected_frames = 0usize;
         let mut payloads = payload_cache.payloads(tier.object_store(), key, meta);
         group.frames(|append, cold, last, summary| {
             if window
@@ -534,6 +538,10 @@ fn read(
                 .checked_add(cold.payload_bytes)
                 .ok_or(TelemetryError::RecordTooLarge)?;
             let range = cold.payload_offset..end;
+            if observer.is_some() {
+                selected_bytes = selected_bytes.saturating_add(cold.payload_bytes);
+                selected_frames += 1;
+            }
             let frame = Selected {
                 append,
                 cold,
@@ -552,7 +560,13 @@ fn read(
             }
             window.push(frame, range, &mut payloads, visit)
         })?;
-        window.flush(&mut payloads, visit)
+        window.flush(&mut payloads, visit)?;
+        if selected_frames > 1
+            && let Some(scan) = &observer
+        {
+            scan.record(tier, sequence, meta.bytes, selected_bytes);
+        }
+        Ok(())
     })
 }
 

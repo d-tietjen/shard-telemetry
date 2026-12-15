@@ -116,6 +116,22 @@ fn read_all(encoded: &[u8], blocks: &[TierBlockEntry]) -> TelemetryResult<()> {
 }
 
 #[test]
+fn repack_checks_cached_index_expansion_without_changing_query_admission() {
+    let (encoded, blocks) = fixture(0);
+    let mut ordinary = TierIngestIndexReader::cached(&encoded, work(), false).expect("index");
+    let mut maintenance = TierIngestIndexReader::cached(&encoded, work(), false).expect("index");
+    let limit = ordinary.decoder_bytes + 128;
+    ordinary.work.max_control_object_bytes = limit;
+    maintenance.work.max_control_object_bytes = limit;
+    ordinary.read_frame(&blocks[0]).expect("query frame");
+    assert!(matches!(
+        maintenance.read_repack_frame(&blocks[0]),
+        Err(TelemetryError::InvalidQuery(_))
+    ));
+    assert!(maintenance.previous_block_id.is_none());
+}
+
+#[test]
 fn streaming_indexes_reuse_admitted_field_storage_between_appends() {
     let (encoded, blocks) = fixture(3);
     let mut reader = stream(&encoded, work()).expect("stream");

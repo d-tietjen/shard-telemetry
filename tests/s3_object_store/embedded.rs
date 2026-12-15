@@ -19,6 +19,9 @@ use shard_telemetry::{
     TelemetrySignal, TraceId, TraceQuery,
 };
 
+#[path = "repack.rs"]
+mod repack;
+
 pub(super) struct Fixture {
     pub(super) directory: std::path::PathBuf,
     pub(super) s3: S3ObjectStoreConfig,

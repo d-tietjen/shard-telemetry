@@ -192,6 +192,23 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         &mut self,
         block: &TierBlockEntry,
     ) -> TelemetryResult<LegacyTierIngestFrame<'_>> {
+        self.read_inner(block, false)
+    }
+
+    /// Maintenance retains multiple decoded indexes. Admit the transient
+    /// expansion of each one before allocating it, even for a cached input.
+    pub(crate) fn read_repack_frame(
+        &mut self,
+        block: &TierBlockEntry,
+    ) -> TelemetryResult<LegacyTierIngestFrame<'_>> {
+        self.read_inner(block, true)
+    }
+
+    fn read_inner(
+        &mut self,
+        block: &TierBlockEntry,
+        repacking: bool,
+    ) -> TelemetryResult<LegacyTierIngestFrame<'_>> {
         if self.failed {
             return Err(corrupt("reader has already failed"));
         }
@@ -263,8 +280,10 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             record_count,
             Some(self.work),
         )?;
-        if matches!(self.decoder, Source::Stream(_)) {
+        if repacking || matches!(self.decoder, Source::Stream(_)) {
             self.check_frame_bytes(append.tenant.len(), index_bytes, rows)?;
+        }
+        if matches!(self.decoder, Source::Stream(_)) {
             // A summary borrows the index field only until the next pull.
             // Keep that allocation when the entire capacity still fits.
             let capacity = self.streamed_field.capacity();

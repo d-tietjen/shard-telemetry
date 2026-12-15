@@ -175,7 +175,7 @@ The owning shard worker is the only normal publisher for a
 
 1. Seal a bounded set of compressed blocks and its independent query index.
 2. Compute the complete, bounded set of transaction-owned object keys and
-   conditionally create `PENDING` with those exact keys, the target root, and a
+   conditionally claim `PENDING` with those exact keys, the target root, and a
    writer-lease deadline.
 3. Write and synchronize a local payload pack. `write_staged_payload_pack`
    records every block's exact range and checksum without buffering the whole
@@ -187,8 +187,9 @@ The owning shard worker is the only normal publisher for a
 7. Put a new immutable catalog root that references the new page generation.
 8. Compare-and-swap `CURRENT` from the writer's observed object version token to the new root
    pointer.
-9. Delete `PENDING`; if this idempotent cleanup is interrupted, recovery sees
-   that its target is selected and removes only `PENDING`.
+9. In log catalogs, keep the committed `PENDING` record. The next publisher
+   replaces it using its exact version. Other signals delete the marker after
+   selection.
 10. Call `mark_group_offloaded` only after step 8 succeeds. This records object
    ranges and releases staged block payloads.
 
@@ -197,15 +198,28 @@ different content is corruption. The fixed `PENDING` key serializes conforming
 publishers for one catalog, and conditional `CURRENT` replacement fences stale
 catalog generations.
 
-A crash before `CURRENT` moves leaves an exact ownership record. Once its
-writer lease expires, the writer deletes only the keys named by that record and
-then removes `PENDING`. A crash after `CURRENT` moves preserves all selected
-objects and removes only `PENDING`. A fresh lease fails closed, so a second
-process cannot reclaim objects still owned by a live publisher. This is the
-storage equivalent of Rust ownership: transaction keys have one owner, catalog
-roots share immutable reachability through leases, and cleanup occurs when
-ownership ends. It requires no bucket listing, reachability sweep, or tracing
-garbage collector.
+A crash before `CURRENT` moves leaves an exact ownership record. Once the
+writer lease expires, log recovery first replaces `CURRENT` conditionally,
+keeping its pointer and checkpoint and adding a fresh fence value. Changing
+the body changes the precondition even on stores with content-derived
+version tokens. Recovery of an interrupted first publication writes a
+standard generation-zero root with no pages or checkpoint at the fixed
+`EMPTY` key. This immutable control belongs to the namespace, so a crash
+before the conditional create or repeated takeovers still use one object.
+Readers that only understand the original catalog pointer can follow it.
+Regular publications never create this extra control. A publisher whose
+log lease expires during upload cleans up its exact staging keys before
+attempting a new selection.
+A delayed selection then loses its original
+compare, including a create-if-absent. If selection wins the race, recovery
+cannot install the fence and preserves the staged keys.
+
+After fencing, recovery deletes only the abandoned transaction's exact keys
+and conditionally replaces its marker with a released record. A delayed
+cleanup cannot remove a newer publisher's marker. A live lease prevents
+takeover. A selected log root remains readable throughout staging. Other
+signals retain their single-writer cleanup protocol. No recovery path needs
+bucket listing or a reachability scan.
 
 `LocalObjectStore` implements these rules with synchronized temporary writes,
 atomic rename, parent-directory synchronization, BLAKE3 verification, and a
@@ -217,6 +231,53 @@ catalog. A hard host failure can strand provider-internal, incomplete multipart
 parts before an object key exists; configure the bucket's bounded
 abort-incomplete-multipart lifecycle rule for those hidden parts. That rule is
 not catalog garbage collection and must never expire completed catalog objects.
+
+## Log repacking
+
+An [explicitly enabled detached reader](../guides/embedded-runtime.md#optional-log-repacking-on-a-detached-reader)
+can replace one immutable log group within its existing page. A bounded
+sampler records partition, generation, sequence, observed payload bytes
+and scan count. Contended or full samples may be dropped. Summary-only
+hits contribute no payload observations. Cached scans count as scan work,
+so these observations describe the bytes processed by the reader.
+
+The worker projects up to 64 comparable future scans. Each pays for a
+whole replacement payload even when the original scan selected only part
+of its group. A trial must shrink the combined payload, index and manifest.
+Projected scan savings must exceed the input group, page and marker reads, all
+replacement bytes including page, root and both mutable controls, a
+24-operation allowance including eventual deletes, and the extra storage
+through staging and grace as a fraction of the remaining useful lifetime.
+Set `minimum_billable_object_bytes` for a storage class with a size minimum.
+The cost model applies the minimum separately to the payload, index,
+manifest, catalog page, root and each mutable record. It charges the
+difference above physical write bytes and applies the minimum to retained
+copies during overlap. For example, three objects smaller than a 128 KiB
+minimum incur 384 KiB of storage charges even when their total physical
+size is only a few KiB. Scan work and reported bytes saved use physical
+lengths. The default minimum is zero.
+The worker reserves a full transaction lease before the grace deadline so
+readers can acquire the old generation during upload. Groups
+outside the reader's memory, page, retirement or recovery limits stay as
+they are. A rejected trial can spend local work and reads but writes no
+objects.
+
+When a competing transaction still owns a marker, maintenance skips it.
+The writer handles recovery of abandoned attempts separately.
+The worker verifies frame checksums, restores packed templates, and uses
+the ordinary log encoder. It checks summary coverage, row count, logical
+and time bounds, and keeps the group sequence, checkpoint and block ID
+frontier. The transaction rechecks the observed generation before claiming
+`PENDING` and again under that claim. The usual `CURRENT` compare-and-swap
+selects the replacement and records its predecessor's five retirement keys.
+The optional `repacked` field on `CURRENT` allows an edge writer to adopt
+the newer root after verifying ancestry, page coverage and the unchanged
+frontier. A writer that lost its append acknowledgement can confirm the
+exact retired root and unchanged coverage through a subsequent repack.
+Byte-based retention recomputes its cutoff against the selected layout.
+A changed logical checkpoint still fences the writer. All
+coordination uses the object store. Recovery follows the same exact-key
+transaction rules as append publication.
 
 ## Cold query path
 
@@ -364,8 +425,9 @@ data and query index.
 
 On embedded or standalone restart:
 
-1. Open known catalogs directly. Validate `PENDING` and respect the writer
-   lease without listing or mutating the bucket.
+1. Open known catalogs directly without listing or mutating the bucket.
+   A selected log root can serve reads immediately. The writer validates
+   the latest `PENDING` record before mutating the archive.
 2. Check the local source against the selected checkpoints. Keep detached
    sources read-only. Replay a matching local tail through the writer.
 3. On writer flush, publication or retention, recheck any pending work.

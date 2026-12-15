@@ -12,9 +12,28 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         &mut self,
         cutoff_timestamp_unix_nanos: u64,
     ) -> TelemetryResult<TierRetentionReport> {
+        self.retain_selected(cutoff_timestamp_unix_nanos, None)
+    }
+
+    fn retain_selected(
+        &mut self,
+        cutoff_timestamp_unix_nanos: u64,
+        sized_generation: Option<u64>,
+    ) -> TelemetryResult<TierRetentionReport> {
         self.reclaim_retired_objects()?;
-        let _ = self.recover_pending_transaction()?;
-        self.verify_current_pointer()?;
+        if self.log_partition() && self.sealed_retry.is_none() {
+            self.reconcile_deferred_selection()?;
+            let _ = self.current_write_base()?;
+            let _ = self.recover_pending_transaction()?;
+        } else {
+            let _ = self.recover_pending_transaction()?;
+            let _ = self.current_write_base()?;
+        }
+        // Byte retention must never apply a cutoff computed for a larger
+        // physical layout to a concurrently repacked, smaller selection.
+        if sized_generation.is_some_and(|generation| generation != self.root.generation) {
+            return Ok(TierRetentionReport::default());
+        }
         let Some(final_group_sequence) =
             self.root.pages.last().map(|page| page.last_group_sequence)
         else {
@@ -173,6 +192,8 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             content_digest: root_checksum,
         };
         let selection = CatalogSelection {
+            repacked: false,
+            fence: None,
             pointer: CatalogPointer {
                 format_version: TIER_FORMAT_VERSION,
                 generation: next_root.generation,
@@ -198,6 +219,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 u64::try_from(self.config.transaction_lease.as_millis()).unwrap_or(u64::MAX),
             ),
             owned_objects,
+            released: false,
         };
         let recovery = if self.recovery_reservation.is_some() {
             let root = published_root_charge(
@@ -213,7 +235,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         } else {
             None
         };
-        self.begin_transaction(&transaction, recovery)?;
+        let committed_version = self.recover_pending_transaction()?;
+        let marker =
+            self.begin_transaction(&transaction, recovery, committed_version.as_deref())?;
         let staged = (|| -> TelemetryResult<()> {
             for (key, bytes, expected) in &replacement_objects {
                 let stored = self.store.put_bytes_if_absent(key, bytes)?;
@@ -226,7 +250,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             Ok(())
         })();
         if let Err(error) = staged {
-            return Err(self.abort_transaction(&transaction, error));
+            return Err(self.abort_transaction(&transaction, &marker, error));
+        }
+        if self.log_partition() && unix_time_millis() >= transaction.reclaim_after_unix_millis {
+            let error = TelemetryError::ObjectStoreUnavailable(
+                "log retention lease expired before catalog selection".into(),
+            );
+            return Err(self.abort_transaction(&transaction, &marker, error));
         }
         let current_metadata = self.select_current(&selection, &pointer_bytes)?;
         let retired_root = Arc::clone(&self.root);
@@ -240,7 +270,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 .insert(retired.object_key, Weak::clone(&retired_lease));
         }
         drop(retired_root);
-        self.complete_transaction();
+        self.complete_transaction(&marker);
         self.reclaim_retired_objects()?;
         Ok(report)
     }
@@ -260,7 +290,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 "object-tier payload budget must be nonzero",
             ));
         }
-        if self.deferred_selection.is_some() {
+        if self.log_partition() && self.sealed_retry.is_none() {
+            self.reconcile_deferred_selection()?;
+            let _ = self.current_write_base()?;
+        } else if self.deferred_selection.is_some() {
             let _ = self.recover_pending_transaction()?;
             self.verify_current_pointer()?;
         }
@@ -297,7 +330,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             cutoff = Some(timestamp.saturating_add(1));
         }
         cutoff.map_or(Ok(TierRetentionReport::default()), |cutoff| {
-            self.retain_since_timestamp(cutoff)
+            self.retain_selected(cutoff, Some(self.root.generation))
         })
     }
 }

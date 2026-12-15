@@ -134,6 +134,15 @@ pub(super) struct CatalogRecoveryReservation {
 }
 
 impl CatalogRecoveryReservation {
+    /// Bound a remotely replaced control before allocating its body or arrays.
+    /// Every partition's resident charge remains live while we inspect it.
+    pub(super) fn read_budget(&self) -> TelemetryResult<CatalogRecoveryBudget> {
+        let total = self.budget.charges.lock().map_err(|_| {
+            TelemetryError::StorageIo("catalog recovery admission is unavailable".into())
+        })?;
+        CatalogRecoveryBudget::new(self.budget.max_bytes.saturating_sub(total.retained), 0)
+    }
+
     pub(super) fn new(
         budget: Arc<CatalogPublicationBudget>,
         selected: RecoveryCharge,
@@ -173,6 +182,17 @@ impl CatalogRecoveryReservation {
     pub(super) fn reserve_checkpoint(&mut self, pointer: &[u8]) -> TelemetryResult<()> {
         let selected = self.selected.with_control_bytes(pointer)?;
         self.reserve(selected, None)
+    }
+
+    /// A dispatched selection can beat a fence or lose its reply. Widen the
+    /// base charge without releasing that candidate until either CAS wins.
+    pub(super) fn reserve_fence(&mut self, charge: RecoveryCharge) -> TelemetryResult<()> {
+        let selected = self.selected.either(charge);
+        let selectable = self.selectable().either(selected.serial(self.metric));
+        self.budget
+            .replace(Some(self.selectable()), selectable, true)?;
+        self.selected = selected;
+        Ok(())
     }
 
     fn selectable(&self) -> RecoveryCharge {

@@ -449,7 +449,8 @@ Appends, Fast Telemetry exporter creation and retention maintenance return a
 recovery error. Lifetime rollup queries use only the saved local summary, which
 can be older than the archive or empty. This applies to all memory profiles.
 The Reader profile can still write when the original source is intact.
-Catalog discovery checks pending transactions without cleaning them up.
+Catalog discovery leaves pending transactions intact. A detached reader
+can open a selected log catalog while a publisher stages its next version.
 Expired root and page references require no extra requests on a detached
 reader. A writable store retries exact-key cleanup on flush, publication or
 retention. Use the original writer to finish cleanup after an interruption.
@@ -462,6 +463,60 @@ lost, keep the old archive for reads and start a separate writer with a new
 directory and unused prefix. Never reuse an unrelated directory with matching
 offsets. These counters cannot identify the original writer or coordinate
 multiple writers on one prefix.
+
+### Optional log repacking on a detached reader
+
+Upgrade the edge writer and all readers to a release supporting repacking,
+and check [log index compatibility](#upgrading-readers-and-writers) on
+every recovery host. Leave repacking disabled on ordinary readers. For one
+maintenance reader, use an independent data directory, a bounded memory
+profile, and an archive adapter with conditional writes. Configure
+`object_tier.retirement_grace` on all publishers to exceed the longest
+time any other process keeps a catalog snapshot, including idle time.
+Reopen those readers within the grace window. A local store defaults to
+zero grace and requires an explicit positive value for this operation.
+
+With a ready `Arc<EmbeddedTelemetryRuntime>` named `reader`, start one
+worker and keep its handle until shutdown. These example prices are
+deployment assumptions. Set the request charge to cover your highest
+logical object operation, including multipart transfers, retries and
+encoding overhead, in equivalent bytes of scan work.
+Choose a conservative estimate of the remaining useful lifetime. Set
+`minimum_billable_object_bytes` to the storage class minimum for each object,
+such as `128 * 1024` for a 128 KiB floor. Its default of zero uses actual sizes.
+
+~~~rust
+use shard_telemetry::LogRepackPolicy;
+use std::time::Duration;
+
+let worker = reader.spawn_log_repacking(
+    Duration::from_secs(60),
+    LogRepackPolicy {
+        minimum_scans: 12,
+        request_cost_bytes: 16 * 1024,
+        minimum_billable_object_bytes: 0,
+        retention_horizon: Duration::from_secs(24 * 3600),
+    },
+)?;
+// Serve queries and sample worker.log_repack_stats() during operation.
+worker.shutdown()?;
+reader.drain()?;
+~~~
+
+The worker uses the detached reader's idle append allowance. It samples
+up to 32 groups from successful multi-frame payload reads. Queries add
+no object requests or encoding. A tick tries at most one group and defers
+under scan, backlog or disk pressure. An interrupted trial that already
+read the group needs fresh observations to justify another attempt. Shutdown
+signals the worker to skip unclaimed trials and waits for any publication
+already in progress. The worker drops samples on restart,
+rejects stale generations and leaves ingestion and retention disabled.
+Only this worker needs mutation access on a detached reader. Check
+`log_repack_stats()` for skipped trials, failures, successful publications
+and physical group bytes saved. Old copies occupy space until the writer
+reclaims their exact keys after grace. See the
+[repacking protocol](../architecture/tiered-storage.md#log-repacking)
+for the cost model and publication checks.
 
 ### Upgrade and rollback
 

@@ -727,6 +727,13 @@ enum SinkCommand {
         request: crate::stripe::ScanRequest,
         response: SyncSender<TelemetryResult<crate::stripe::ScanWindow>>,
     },
+    ExchangeLogTier {
+        partition: TopicPartition,
+        returning: Option<Box<TelemetryObjectTier<SharedTelemetryObjectStore>>>,
+        response: SyncSender<
+            TelemetryResult<Option<Box<TelemetryObjectTier<SharedTelemetryObjectStore>>>>,
+        >,
+    },
     QueryProjectedSingle {
         query: LogQuery,
         include_typed_metadata: bool,

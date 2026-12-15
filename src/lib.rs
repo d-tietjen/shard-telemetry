@@ -252,6 +252,7 @@ pub use telemetry_store::{
     TelemetryEngineAttachment, TelemetryHostAttachment, TelemetryRecoveredCatalogs,
 };
 pub use tempo_api::{TempoApiConfig, TempoService, tempo_router};
+pub use tier::repack::{LogRepackPolicy, LogRepackStats};
 pub use tier::{
     CachedObjectRange, CachedRangeBatch, CatalogGroupEntry, CatalogLease, CatalogPage,
     CatalogPageRef, CatalogPointer, CatalogRoot, LocalObjectStore, ObjectMetadata,

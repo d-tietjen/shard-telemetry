@@ -22,6 +22,7 @@ use crate::{
 
 mod cache;
 pub(crate) use cache::Payloads;
+mod catalog_fence;
 mod catalog_open;
 mod catalog_publish;
 mod catalog_query;
@@ -34,6 +35,7 @@ mod legacy_catalog;
 mod legacy_control;
 mod legacy_json;
 mod object_store;
+pub(crate) mod repack;
 mod signal_recovery;
 pub(crate) use catalog_open::CatalogStartup;
 pub(crate) use catalog_query::{GroupFilter, QueryGroupLayout};
@@ -1052,6 +1054,8 @@ impl CatalogRoot {
             if !retired.object_key.starts_with(&namespace_prefix)
                 || retired.object_key.ends_with("/CURRENT")
                 || retired.object_key.ends_with("/PENDING")
+                || (partition.topic_id == TelemetrySignal::Logs.topic_id()
+                    && retired.object_key.strip_prefix(&namespace_prefix) == Some("EMPTY"))
                 || self.retired_objects[index + 1..]
                     .iter()
                     .any(|other| other.object_key == retired.object_key)
@@ -1109,6 +1113,14 @@ struct CatalogSelection {
     pointer: CatalogPointer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     checkpoint_override: Option<TierCheckpoint>,
+    // Enables an attached writer to recognize a physical-only replacement.
+    // Older readers ignore this optional field and retain the same frontier.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    repacked: bool,
+    // Change the conditional write token without changing logical coverage.
+    // A body-derived ETag can repeat on a byte-identical CURRENT rewrite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fence: Option<String>,
 }
 
 impl CatalogSelection {
@@ -1151,6 +1163,10 @@ struct CatalogTransaction {
     target_root_key: String,
     reclaim_after_unix_millis: u64,
     owned_objects: Vec<String>,
+    // A conditional replacement relinquishes a failed log transaction without
+    // allowing a delayed unconditional DELETE to drop a successor's marker.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    released: bool,
 }
 
 impl CatalogTransaction {
@@ -1164,6 +1180,8 @@ impl CatalogTransaction {
                 .all(|byte| byte.is_ascii_hexdigit())
             || self.target_generation == 0
             || self.reclaim_after_unix_millis == 0
+            || (self.released
+                && (self.reclaim_after_unix_millis != 1 || self.owned_objects.len() != 1))
             || self.owned_objects.is_empty()
             || self.owned_objects.len() > max_objects
             || !self
@@ -1410,6 +1428,8 @@ pub struct TelemetryObjectTier<S> {
     // Discovery precedes source attachment. Only a writer may finish an
     // interrupted transaction, using a fresh observation of PENDING.
     pending_on_open: bool,
+    // Warm publications can reuse a matching committed log marker after HEAD.
+    committed_marker: Option<blake3::Hash>,
     root: Arc<CatalogRoot>,
     current_root_key: Option<String>,
     current_version: Option<String>,

@@ -41,7 +41,17 @@ impl EmbeddedTelemetryRuntime {
         let data_directory = config.store.data_directory.clone();
         let max_ssd_bytes = config.max_ssd_bytes;
         let max_lifetime_rollup_bytes = config.local_limits.max_lifetime_rollup_bytes;
-        let catalog = config.memory_plan()?.map_or(0, |plan| plan.catalog);
+        let plan = config.memory_plan()?;
+        let catalog = plan.map_or(0, |plan| plan.catalog);
+        let repack_limits = plan
+            .zip(config.local_limits.native_query_work)
+            .map(|(plan, work)| {
+                (
+                    work,
+                    usize_from_u64(plan.append_work),
+                    config.object_tier.retirement_grace,
+                )
+            });
         let store = DurableTelemetryStore::open_configured(
             config.store,
             config.object_tier,
@@ -58,6 +68,7 @@ impl EmbeddedTelemetryRuntime {
             shutdown_flush_timeout: config.shutdown_flush_timeout,
             last_successful_maintenance_unix_seconds: AtomicU64::new(0),
             maintenance_running: Arc::new(AtomicBool::new(false)),
+            repack_limits,
             state: AtomicU8::new(EmbeddedTelemetryState::Recovering as u8),
             lifecycle_gate: Mutex::new(()),
             #[cfg(test)]
@@ -211,6 +222,14 @@ impl EmbeddedTelemetryRuntime {
         interval: Duration,
     ) -> Result<EmbeddedMaintenanceWorker, LokiApiError> {
         self.require_writable_source()?;
+        self.start_maintenance(interval, None)
+    }
+
+    pub(super) fn start_maintenance(
+        self: &Arc<Self>,
+        interval: Duration,
+        repack: Option<Arc<crate::tier::repack::Queue>>,
+    ) -> Result<EmbeddedMaintenanceWorker, LokiApiError> {
         if interval.is_zero() {
             return Err(LokiApiError::configuration(
                 "embedded maintenance interval must be nonzero",
@@ -223,6 +242,10 @@ impl EmbeddedTelemetryRuntime {
             })?;
         let runtime = Arc::downgrade(self);
         let running = Arc::clone(&self.maintenance_running);
+        if let Some(queue) = &repack {
+            self.store.log_repack_service().observe_repacks(queue);
+        }
+        let task = repack.clone();
         let (shutdown, receiver) = mpsc::channel();
         let thread = match std::thread::Builder::new()
             .name("shard-telemetry-maintenance".into())
@@ -236,7 +259,11 @@ impl EmbeddedTelemetryRuntime {
                         break;
                     };
                     if runtime.state() == EmbeddedTelemetryState::Ready {
-                        let _ = runtime.compact_retention();
+                        if let Some(queue) = &task {
+                            runtime.repack_one(queue);
+                        } else {
+                            let _ = runtime.compact_retention();
+                        }
                     }
                 }
             }) {
@@ -252,6 +279,7 @@ impl EmbeddedTelemetryRuntime {
             shutdown: Some(shutdown),
             thread: Some(thread),
             running,
+            repack,
         })
     }
 

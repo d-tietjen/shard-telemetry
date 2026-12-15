@@ -51,6 +51,7 @@ pub trait TelemetryObjectStore: Send + Sync {
 
 #[derive(Debug, Default)]
 struct ObjectStoreCounters {
+    repack: std::sync::OnceLock<Mutex<Weak<repack::Queue>>>,
     put_requests: AtomicU64,
     put_bytes: AtomicU64,
     get_requests: AtomicU64,
@@ -99,6 +100,16 @@ pub struct SharedTelemetryObjectStore {
 }
 
 impl SharedTelemetryObjectStore {
+    pub(crate) fn observe_repacks(&self, queue: &Arc<repack::Queue>) {
+        let slot = self.counters.repack.get_or_init(Mutex::default);
+        *slot.lock().unwrap_or_else(|err| err.into_inner()) = Arc::downgrade(queue);
+    }
+
+    pub(crate) fn repack_scan(&self) -> Option<repack::Scan> {
+        let queue = self.counters.repack.get()?.try_lock().ok()?.upgrade()?;
+        Some(repack::Scan::new(queue))
+    }
+
     /// Wraps an object-store adapter for use by independently owned stripes.
     #[must_use]
     pub fn new(store: Arc<dyn TelemetryObjectStore>) -> Self {

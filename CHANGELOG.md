@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.14.0] - Unreleased
+
+### Added
+
+- Allow an opt-in maintenance reader to repack frequently scanned log groups
+  when the measured savings cover the rewrite. Preserve selected generations,
+  durable offsets and writer receipts during concurrent publication.
+  [#119](https://github.com/d-tietjen/shard-telemetry/pull/119)
+
 ## [0.13.0] - Unreleased
 
 ### Added

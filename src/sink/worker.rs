@@ -183,6 +183,7 @@ impl OwnerCommand {
                 let _ = response.send(expired());
             }
             SinkCommand::Apply(_)
+            | SinkCommand::ExchangeLogTier { .. }
             | SinkCommand::Flush { .. }
             | SinkCommand::SelectedSourceOffsets { .. }
             | SinkCommand::RetainObjectTier { .. } => {
@@ -266,6 +267,7 @@ impl ReservedCommands {
         if matches!(
             command,
             SinkCommand::Apply(_)
+                | SinkCommand::ExchangeLogTier { .. }
                 | SinkCommand::Flush { .. }
                 | SinkCommand::SelectedSourceOffsets { .. }
                 | SinkCommand::RetainObjectTier { .. }
@@ -644,6 +646,13 @@ pub(super) fn run_sink_worker(
             }
             SinkCommand::ScanLogs { request, response } => {
                 let _ = response.send(stripe.logs.scan_window(request));
+            }
+            SinkCommand::ExchangeLogTier {
+                partition,
+                returning,
+                response,
+            } => {
+                let _ = response.send(stripe.logs.exchange_log_tier(partition, returning));
             }
             SinkCommand::QueryProjectedSingle {
                 query,

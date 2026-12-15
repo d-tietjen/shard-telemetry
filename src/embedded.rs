@@ -1,6 +1,7 @@
 //! Embedded ownership: configuration, runtime lifecycle, and filesystem accounting live in `embedded/`.
 mod config;
 mod filesystem;
+mod repack;
 mod runtime;
 use filesystem::*;
 #[cfg(test)]
@@ -183,15 +184,26 @@ pub struct EmbeddedMaintenanceWorker {
     shutdown: Option<mpsc::Sender<()>>,
     thread: Option<JoinHandle<()>>,
     running: Arc<AtomicBool>,
+    repack: Option<Arc<crate::tier::repack::Queue>>,
 }
 
 impl EmbeddedMaintenanceWorker {
+    /// Current counters for a worker started by
+    /// [`EmbeddedTelemetryRuntime::spawn_log_repacking`].
+    #[must_use]
+    pub fn log_repack_stats(&self) -> Option<crate::LogRepackStats> {
+        self.repack.as_ref().map(|queue| queue.stats())
+    }
+
     /// Stops the maintenance task and waits for its thread to exit.
     pub fn shutdown(mut self) -> Result<(), LokiApiError> {
         self.stop()
     }
 
     fn stop(&mut self) -> Result<(), LokiApiError> {
+        if let Some(queue) = &self.repack {
+            queue.stop();
+        }
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -239,6 +251,7 @@ pub struct EmbeddedTelemetryRuntime {
     shutdown_flush_timeout: Duration,
     last_successful_maintenance_unix_seconds: AtomicU64,
     maintenance_running: Arc<AtomicBool>,
+    repack_limits: Option<(crate::NativeQueryWorkLimits, usize, Duration)>,
     state: AtomicU8,
     /// Serializes exporter attachment, readiness, and drain transitions. The
     /// atomic state remains cheap for steady-state ingestion checks, while this
