@@ -116,10 +116,12 @@ impl<'a> Winners<'a> {
             // Dropping PeekMut restores the heap with a single sift.
             return Ok(false);
         }
-        // The first geometric allocation can reserve four slots for one
-        // winner. Keep capacity inside the two-slots-per-row charge.
+        // Start with up to four slots so small pages need no growth. The
+        // first row pays for two slots. Borrow only unused budget for the
+        // others until the second row's charge covers them.
         if self.heap.is_empty() {
-            self.heap.reserve_exact(plan.limit.min(2));
+            let spare = (self.maximum - bytes) / size_of::<Winner>();
+            self.heap.reserve_exact(plan.limit.min(2 + spare.min(2)));
         }
         self.heap.push(Winner {
             order: &plan.order,
@@ -145,6 +147,34 @@ impl<'a> Winners<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_pages_use_one_reservation_within_the_available_budget() {
+        let plan = Plan {
+            width: 1,
+            retained: vec![0],
+            needed: vec![0],
+            filters: Vec::new(),
+            order: Vec::new(),
+            limit: 3,
+        };
+        let mut winners = Winners::new(&plan, 1024);
+        let row = [Cell::UInt64(1)];
+        assert!(!winners.offer(0, &row).expect("first"));
+        let one = winners.bytes;
+        let capacity = winners.heap.capacity();
+        assert_eq!(capacity, plan.limit);
+        assert!(!winners.offer(1, &row).expect("second"));
+        assert!(winners.offer(2, &row).expect("third"));
+        assert_eq!(winners.heap.capacity(), capacity);
+
+        let mut tight = Winners::new(&plan, one);
+        assert!(!tight.offer(0, &row).expect("fits exactly"));
+        assert!(tight.heap.capacity() <= 2);
+        assert!(tight.offer(1, &row).is_err());
+        assert_eq!(tight.bytes, one);
+        assert_eq!(tight.heap.len(), 1);
+    }
 
     #[test]
     fn a_full_ordered_page_reuses_the_row_and_charges_new_string_widths() {
