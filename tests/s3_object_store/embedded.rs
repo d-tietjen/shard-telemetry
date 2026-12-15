@@ -33,6 +33,8 @@ mod measure;
 mod projection;
 #[path = "refresh.rs"]
 mod refresh;
+#[path = "refresh_history.rs"]
+mod refresh_history;
 #[path = "summing.rs"]
 mod summing;
 

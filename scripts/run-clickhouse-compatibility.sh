@@ -197,6 +197,14 @@ sed -E -e 's/^CREATE MATERIALIZED VIEW toggles (REFRESH EVERY [^()]+) (.*) AS SE
 diff -u "$REFRESH_CONTROL/expected.jsonl" "$RESULT_DIR/refresh.jsonl"
 echo "PASS refreshable-materialized-views"
 
+# Equal snapshots and late rows must appear again with APPEND. Compare
+# their multiplicities with a replacement view over the identical inputs.
+HISTORY_REFRESH_CONTROL=$(cd -- "$VIEW_CONTROL/../refresh-history" && pwd)
+sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$HISTORY_REFRESH_CONTROL/control.sql" |
+    run_clickhouse local --multiquery | compact_json_rows >"$RESULT_DIR/refresh-history.jsonl"
+diff -u "$HISTORY_REFRESH_CONTROL/expected.jsonl" "$RESULT_DIR/refresh-history.jsonl"
+echo "PASS refresh-history"
+
 queries=(
     "row-count|SELECT count() AS rows FROM __TABLE__"
     "group-map|SELECT labels['app'] AS app, count() AS rows FROM __TABLE__ GROUP BY app ORDER BY app"

@@ -106,6 +106,18 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         Ok(Some(manifest))
     }
 
+    /// Each APPEND block has its own conditional publication. Only previous
+    /// root and page metadata can retire. All old groups remain selected.
+    pub(crate) fn append_refresh_block(
+        &mut self,
+        source: TierGroupSource,
+        before_select: refresh::BeforeSelect<'_>,
+    ) -> TelemetryResult<()> {
+        self.publish_with_selection(source, None, false, None, Vec::new(), Some(before_select))?
+            .expect("append is mandatory");
+        Ok(())
+    }
+
     pub(crate) fn reclaim_after_selection(&mut self) {
         if let Err(error) = self.reclaim_retired_objects() {
             eprintln!("selected group has deferred retirement work: {error}");

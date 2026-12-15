@@ -22,7 +22,7 @@ mod lifecycle;
 mod merge;
 mod publish;
 mod refresh;
-pub use refresh::{RefreshEvery, RefreshSchedule};
+pub use refresh::{RefreshEvery, RefreshInterval, RefreshSchedule, RefreshSettings};
 mod rows;
 pub(in crate::projection) use publish::Intent;
 pub(in crate::projection) use rows::Block;
@@ -242,6 +242,8 @@ pub(in crate::projection) struct Catalog {
 #[derive(Debug, Default)]
 pub(crate) struct Registry {
     catalog: RwLock<Catalog>,
+    #[cfg(test)]
+    refresh_clock_ms: std::sync::atomic::AtomicU64,
     // The physical source commit and the matching view dispatch must observe
     // the same order. No publication lock is taken without a matching view.
     applying: Mutex<()>,
@@ -331,7 +333,11 @@ impl Registry {
                     definition: view.definition.view.clone(),
                     refresh: view.definition.refresh.clone(),
                     activation_offsets: view.definition.start.clone(),
-                    next_offsets: state.next.clone(),
+                    next_offsets: if view.task.is_some() {
+                        state.next[..2].to_vec()
+                    } else {
+                        state.next.clone()
+                    },
                     target: state.target,
                     last_error: state.errors.values().next().cloned(),
                 })

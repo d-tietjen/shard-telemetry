@@ -11,8 +11,8 @@ use crate::{CatalogPage, LokiApiError, TelemetryError, TelemetryObjectTier, Tele
 pub(crate) mod materialized;
 pub use materialized::{
     InsertSettings, MaterializedView, MaterializedViewStatus, ProjectionSelect, RefreshEvery,
-    RefreshSchedule, ViewColumn, ViewJoin, ViewJoinKind, ViewSource, ViewStatement, ViewTable,
-    ViewTarget,
+    RefreshInterval, RefreshSchedule, RefreshSettings, ViewColumn, ViewJoin, ViewJoinKind,
+    ViewSource, ViewStatement, ViewTable, ViewTarget,
 };
 mod aggregate;
 pub use aggregate::{ProjectionAggregate, ProjectionBucket};

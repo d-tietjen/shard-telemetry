@@ -1,29 +1,65 @@
-//! Scheduled SELECTs operate on retained rows, never on the insert path.
-//! Hold a shared catalog fence to keep source and target identities stable.
-//! Ordinary ingestion can advance during evaluation. The only publication
-//! point is the replacement target's conditional CURRENT switch.
+//! One bounded scheduler per writer, independent of inserts. Keep a shared
+//! catalog fence while selecting a complete result. Replacement has one
+//! commit point. APPEND publishes each packed group independently.
 
 use super::*;
 use crate::DurableTelemetryStore;
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod recovery;
+pub(super) use recovery::POSITION_WIDTH;
+use recovery::{Position, Upcoming};
 mod schedule;
-pub use schedule::{RefreshEvery, RefreshSchedule};
+pub use schedule::{RefreshEvery, RefreshInterval, RefreshSchedule, RefreshSettings};
 mod task;
 pub(super) use task::Task;
 
-pub(super) fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+#[derive(Clone, Copy)]
+struct Attempt {
+    at: u64,
+    // At least the nominal slot even when jitter triggered an early run.
+    anchor: u64,
+    failures: u64,
+    manual_slot: Option<u64>,
+    manual_due: u64,
+}
+
+const DEADLINE_ERROR: &str = "next refresh deadline is out of range";
+
+enum Poll {
+    Busy,
+    Due(u64),
+    Ready(Attempt),
+}
+
+impl Registry {
+    pub(super) fn clock_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let at @ 1.. = self
+            .refresh_clock_ms
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return at;
+        }
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .try_into()
+            .unwrap_or(u64::MAX)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_refresh_time(&self, at: u64) {
+        self.refresh_clock_ms
+            .store(at, std::sync::atomic::Ordering::Release);
+    }
 }
 
 impl Storage {
-    /// Run at most one ready task. Rotate the starting position to keep a
-    /// slow, overdue view from starving other schedules. A zero deadline
-    /// asks the worker to look for more work before parking.
+    /// Run at most one ready task. Rotate ready views. Return the next UTC
+    /// millisecond deadline or zero when the worker should immediately recheck.
     pub(crate) fn run_refresh(
         &self,
         store: &DurableTelemetryStore,
@@ -32,7 +68,7 @@ impl Storage {
     ) -> Result<Option<u64>, LokiApiError> {
         let catalog = self.views.read()?;
         let mut deadline = None;
-        let at = now();
+        let at = self.views.clock_ms();
         let count = catalog.views.len();
         for step in 0..count {
             let index = (*cursor + step) % count;
@@ -40,34 +76,32 @@ impl Storage {
             let (Some(task), Some(schedule)) = (&view.task, &view.definition.refresh) else {
                 continue;
             };
-            if let Some(due) = task.start(at, schedule.every)? {
-                deadline = Some(deadline.map_or(due, |next: u64| next.min(due)));
-                continue;
-            }
-            *cursor = index + 1;
-            let result = self.replace_selection(store, view, task, stop, at);
-            match result {
-                Ok(version) => task.finish(Ok(version))?,
-                Err(error) => {
-                    let message = error.to_string().chars().take(256).collect::<String>();
-                    let recorded = self.mark_failed(view, 0, &message);
-                    task.finish(Err(message))?;
-                    recorded?;
+            let attempt = match task.start(at)? {
+                Poll::Busy => continue,
+                Poll::Due(due) => {
+                    deadline = Some(deadline.map_or(due, |next: u64| next.min(due)));
+                    continue;
                 }
-            }
+                Poll::Ready(attempt) => attempt,
+            };
+            *cursor = index + 1;
+            let result = self.refresh_selection(store, view, task, stop, attempt, schedule);
+            self.complete_refresh(view, task, schedule, attempt, result)?;
             return Ok(Some(0));
         }
         Ok(deadline)
     }
 
-    fn replace_selection(
+    fn refresh_selection(
         &self,
         store: &DurableTelemetryStore,
         view: &Bound,
         task: &Task,
         stop: &AtomicBool,
-        at: u64,
+        attempt: Attempt,
+        schedule: &RefreshSchedule,
     ) -> Result<ProjectionVersion, LokiApiError> {
+        let append = schedule.append;
         let check = || task.check(stop).map_err(api_error);
         check()?;
         let tenant = &view.definition.tenant;
@@ -85,9 +119,9 @@ impl Storage {
         if target.digest != view.layout.digest {
             return Err(api_error(corrupt()));
         }
-        let old = target.version();
+        let mut version = target.version();
         view.definition
-            .check_cursor(old.generation, target.tier.view_positions.as_deref())
+            .check_selection(&target)
             .map_err(api_error)?;
         if let Some(mut receipt) = task.pending()? {
             let opened = target.tier.object_store().opening_digest();
@@ -101,27 +135,47 @@ impl Storage {
                 }
             };
             if confirmed {
-                let position = target
+                let selected = target
                     .tier
                     .view_positions
                     .as_ref()
                     .and_then(|map| map.get(&view.definition.id))
                     .ok_or_else(|| api_error(corrupt()))?;
-                let mut progress = view.progress()?;
-                progress.next.clone_from(position);
-                progress.target = old;
-                progress.errors.clear();
-                return Ok(old);
+                view.selected_refresh(selected.clone(), version)?;
+                // A confirmed final block (even a zero-row APPEND) completes
+                // the prior SELECT. A prefix only anchors the next eligible
+                // attempt, which runs the full query against that prefix.
+                if !Position::from(&*view.progress()?)?.partial {
+                    return Ok(version);
+                }
             }
             task.clear_pending()?;
         }
-        if view.progress()?.target != old {
-            return Err(LokiApiError::backend_unavailable(
-                "refresh target changed outside its owner, reopen the writer",
-            ));
-        }
-        // The writer owns the current selection under the catalog guard.
-        // Only independent readers should block reclamation of older parts.
+        let mut position = {
+            let progress = view.progress()?;
+            let selected = target
+                .tier
+                .view_positions
+                .as_deref()
+                .and_then(|map| map.get(&view.definition.id))
+                .unwrap_or(&view.definition.start);
+            if progress.target != version || *selected != progress.next {
+                return Err(LokiApiError::backend_unavailable(
+                    "refresh target changed outside its owner, reopen the writer",
+                ));
+            }
+            Position::from(&progress)?
+        };
+        position.serial = position
+            .serial
+            .checked_add(1)
+            .ok_or_else(|| api_error(corrupt()))?;
+        position.start = (attempt.at / 1000).max(position.start);
+        // A manual refresh between an early jittered run and its nominal
+        // slot must never make that slot eligible again.
+        position.anchor = attempt.anchor.max(position.anchor);
+        // Release only the replacement owner's pin. A history pin contains
+        // its decoded tail and never takes the single-group replacement lease.
         drop(target._summing.take());
         target.tier.view_cleanup = view.cleanup();
         target.tier.reclaim_refresh().map_err(api_error)?;
@@ -137,63 +191,115 @@ impl Storage {
         let rows =
             self.historical_rows(ctx, query, &view.source, view.relations.as_ref(), &cutoff)?;
         check()?;
-        let next = ProjectionVersion {
-            generation: old
-                .generation
-                .checked_add(1)
-                .ok_or_else(|| api_error(corrupt()))?,
-            rows: rows.len() as u64,
+        // Only a replacement retires data. APPEND keeps every prior group.
+        let retired = if append {
+            Vec::new()
+        } else {
+            let mut retired = target.tier.summing_retirements().map_err(api_error)?;
+            if let Some(page) = &target.tail {
+                let [entry] = page.groups.as_slice() else {
+                    return Err(api_error(corrupt()));
+                };
+                let manifest = target
+                    .tier
+                    .load_group_cached(entry, &self.control)
+                    .map_err(api_error)?;
+                retired.group(entry, &manifest).map_err(api_error)?;
+            }
+            retired.finish().map_err(api_error)?
         };
-        // Validate the exact manifest and two artifacts against this
-        // selected page. Self-reads can reuse the cached group.
-        let mut retired = target.tier.summing_retirements().map_err(api_error)?;
-        if let Some(page) = &target.tail {
-            let [entry] = page.groups.as_slice() else {
-                return Err(api_error(corrupt()));
-            };
-            let manifest = target
-                .tier
-                .load_group_cached(entry, &self.control)
-                .map_err(api_error)?;
-            retired.group(entry, &manifest).map_err(api_error)?;
-        }
-        let retired = retired.finish().map_err(api_error)?;
-        check()?;
-        let slot = self.writer()?;
-        let staged = pack::stage(
-            self,
-            &view.layout,
-            &rows,
-            ProjectionVersion {
-                generation: old.generation,
-                rows: 0,
-            },
-            target.tier.root().next_block_id,
-        )
-        .map_err(api_error)?;
-        drop(rows);
-        drop(work);
-        check()?;
-        let (source, files) = staged.unzip();
         let mut tier = target.tier;
-        let position = vec![next.generation, at.max(view.progress()?.next[1])];
-        tier.view_positions = Some(Arc::new(std::collections::BTreeMap::from([(
-            view.definition.id.clone(),
-            position.clone(),
-        )])));
-        // A cancellation during upload aborts the staged transaction. Once
-        // selection starts, resolve the exact candidate even on a lost reply.
-        let mut selected = tier
-            .replace_refresh_rows(source, retired, &|receipt| task.selecting(stop, receipt))
+        let mut start = 0;
+        loop {
+            check()?;
+            // Borrow one slice of the bounded SELECT. Release the full
+            // result allowance as soon as the final slice is staged.
+            let end = if append {
+                (start + pack::ROWS).min(rows.len())
+            } else {
+                rows.len()
+            };
+            let slot = self.writer()?;
+            let base = ProjectionVersion {
+                generation: version.generation,
+                rows: if append { version.rows } else { 0 },
+            };
+            let staged = pack::stage(
+                self,
+                &view.layout,
+                &rows[start..end],
+                base,
+                tier.root().next_block_id,
+            )
             .map_err(api_error)?;
-        drop(files);
-        drop(slot);
-        let mut progress = view.progress()?;
-        progress.target = next;
-        progress.next = position;
+            let (source, files) = staged.unzip();
+            check()?;
+            version = ProjectionVersion {
+                generation: base
+                    .generation
+                    .checked_add(u64::from(!append || source.is_some()))
+                    .ok_or_else(|| api_error(corrupt()))?,
+                rows: base
+                    .rows
+                    .checked_add((end - start) as u64)
+                    .ok_or_else(|| api_error(corrupt()))?,
+            };
+            position.generation = version.generation;
+            position.partial = end < rows.len();
+            let next = if schedule.legacy_replacement() {
+                vec![position.generation, position.start]
+            } else {
+                position.encode(attempt)
+            };
+            tier.view_positions = Some(Arc::new(std::collections::BTreeMap::from([(
+                view.definition.id.clone(),
+                next.clone(),
+            )])));
+            let before = |receipt| task.selecting(stop, receipt, position.partial);
+            if position.partial {
+                tier.append_refresh_block(source.ok_or_else(|| api_error(corrupt()))?, &before)
+                    .map_err(api_error)?;
+                drop(files);
+                drop(slot);
+                view.selected_refresh(next, version)?;
+                task.clear_pending()?;
+                tier.reclaim_refresh().map_err(api_error)?;
+                start = end;
+                continue;
+            }
+            drop(rows);
+            drop(work);
+            if append {
+                if let Some(source) = source {
+                    tier.append_refresh_block(source, &before)
+                } else {
+                    tier.publish_positions(Some(&before))
+                }
+                .map_err(api_error)?;
+            } else {
+                tier = tier
+                    .replace_refresh_rows(source, retired, &before)
+                    .map_err(api_error)?;
+            }
+            drop(files);
+            drop(slot);
+            view.selected_refresh(next, version)?;
+            tier.reclaim_after_selection();
+            return Ok(version);
+        }
+    }
+}
+
+impl Bound {
+    fn selected_refresh(
+        &self,
+        next: Vec<u64>,
+        version: ProjectionVersion,
+    ) -> Result<(), LokiApiError> {
+        let mut progress = self.progress()?;
+        progress.target = version;
+        progress.next = next;
         progress.errors.clear();
-        drop(progress);
-        selected.reclaim_after_selection();
-        Ok(next)
+        Ok(())
     }
 }

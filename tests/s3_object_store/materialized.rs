@@ -446,6 +446,15 @@ fn materialized_uses_physical_signal_rows_including_new_span_versions() {
             ),
         );
         execute(&writer, &format!("SYSTEM WAIT VIEW refreshed_{name}"));
+        execute(
+            &writer,
+            &format!(
+                "CREATE MATERIALIZED VIEW history_{name} REFRESH AFTER 1 YEAR APPEND ENGINE = MergeTree ORDER BY tuple() AS SELECT {projection} FROM {relation}"
+            ),
+        );
+        execute(&writer, &format!("SYSTEM WAIT VIEW history_{name}"));
+        execute(&writer, &format!("SYSTEM REFRESH VIEW history_{name}"));
+        execute(&writer, &format!("SYSTEM WAIT VIEW history_{name}"));
     }
     writer.drain().expect("flush");
     drop(writer);
@@ -503,12 +512,14 @@ fn materialized_uses_physical_signal_rows_including_new_span_versions() {
         ("samples", 1),
     ] {
         let inserted = rows(name);
+        let once = &inserted[inserted.len() - retained..];
+        assert_eq!(
+            rows(&format!("history_{name}")),
+            [once, once].concat(),
+            "{name}"
+        );
         for prefix in ["visible", "refreshed"] {
-            assert_eq!(
-                rows(&format!("{prefix}_{name}")),
-                inserted[inserted.len() - retained..],
-                "{prefix}_{name}"
-            );
+            assert_eq!(rows(&format!("{prefix}_{name}")), once, "{prefix}_{name}");
         }
     }
     let mut actual = String::new();

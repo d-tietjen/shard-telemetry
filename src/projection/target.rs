@@ -64,7 +64,7 @@ impl ProjectionSchema {
                 size.saturating_add(size_of::<ProjectionColumn>())
                     .saturating_add(column.name.len())
             });
-            let lease = if refresh {
+            let lease = if refresh && self.name.starts_with("refresh_") {
                 crate::tier::SummingLease::BYTES
             } else {
                 0
@@ -371,8 +371,13 @@ impl Storage {
         logical: Option<ProjectionSchema>,
         summing: bool,
     ) -> Result<ProjectionSnapshot<'_>, LokiApiError> {
-        let target = self.target(tenant, name, owned).map_err(api_error)?;
-        let refresh = target.opening.is_some();
+        let mut target = self.target(tenant, name, owned).map_err(api_error)?;
+        let replacement = target.opening.is_some();
+        // The history owner confirms the exact opening bytes as well.
+        // APPEND keeps all groups, so it never takes a replacement lease.
+        if owned && logical.is_none() && name.starts_with("history_") {
+            target.opening = Some(OnceLock::new());
+        }
         let pin = || -> TelemetryResult<_> {
             let (tier, retained) = TelemetryObjectTier::open_bounded(
                 target.clone(),
@@ -394,7 +399,7 @@ impl Storage {
                 .transpose()?;
             let (definition, digest) =
                 target.definition(tenant, name, tier.projection_schema_revision)?;
-            let lease = if refresh {
+            let lease = if replacement {
                 tier.pin_refresh(tail.as_ref())?
             } else if summing {
                 tier.pin_summing(tail.as_ref())?

@@ -69,6 +69,27 @@ enum Activation<'a> {
     ),
 }
 
+impl Definition {
+    pub(super) fn check_selection(&self, target: &ProjectionSnapshot<'_>) -> TelemetryResult<()> {
+        let positions = target.tier.view_positions.as_deref();
+        self.check_cursor(target.version().generation, positions)?;
+        // Only activation or a synthetic first fence can lack an APPEND
+        // serial. A real zero-row publication already consumed its slot.
+        if self
+            .refresh
+            .as_ref()
+            .is_some_and(|schedule| schedule.append)
+            && target.tier.has_selected_root()
+            && positions
+                .and_then(|map| map.get(&self.id))
+                .is_none_or(|next| next.len() == 2)
+        {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+}
+
 impl Catalog {
     // A detached trigger still owns the last selected offset. Only DROP
     // releases its identity for removal from a shared target.
@@ -300,10 +321,10 @@ impl Storage {
             ViewTarget::MergeTree { .. }
             | ViewTarget::SummingMergeTree { .. }
             | ViewTarget::AggregatingMergeTree { .. } => {
-                let prefix = if definition.refresh.is_some() {
-                    "refresh"
-                } else {
-                    "part"
+                let prefix = match &definition.refresh {
+                    Some(schedule) if schedule.append => "history",
+                    Some(_) => "refresh",
+                    None => "part",
                 };
                 format!("{prefix}_{}", definition.id)
             }
@@ -314,10 +335,10 @@ impl Storage {
                     "REFRESH requires an owned MergeTree target",
                 )));
             }
-            schedule
-                .every
-                .next(definition.start[1])
-                .map_err(api_error)?;
+            let created = definition.start[1]
+                .checked_mul(1000)
+                .ok_or_else(|| api_error(corrupt()))?;
+            schedule.validate(created).map_err(api_error)?;
             // Recheck persisted declarations before binding a self-read.
             schedule.validate_columns().map_err(api_error)?;
             let result = self.bind_relations(
@@ -369,12 +390,7 @@ impl Storage {
                     })
             })
             .collect();
-        definition
-            .check_cursor(
-                target.version().generation,
-                target.tier.view_positions.as_deref(),
-            )
-            .map_err(api_error)?;
+        definition.check_selection(&target).map_err(api_error)?;
         if owned && schema.columns.len() != view.columns.len() {
             return Err(api_error(invalid(
                 "MODIFY QUERY must preserve owned view columns",
@@ -391,7 +407,8 @@ impl Storage {
             .as_deref()
             .and_then(|map| map.get(&definition.id))
             .unwrap_or(&definition.start);
-        if next.len() != definition.start.len()
+        if (next.len() != definition.start.len()
+            && !(definition.refresh.is_some() && matches!(next.len(), 5 | refresh::POSITION_WIDTH)))
             || next
                 .iter()
                 .zip(&definition.start)
@@ -399,17 +416,17 @@ impl Storage {
         {
             return Err(api_error(corrupt()));
         }
-        let errors = self.load_view_errors(&definition.id, next)?;
-        let progress = Progress {
+        let mut progress = Progress {
             next: next.clone(),
             target: target.version(),
-            errors,
+            errors: Default::default(),
         };
-        let task = definition
-            .refresh
-            .as_ref()
-            .map(|schedule| refresh::Task::new(schedule, &progress))
-            .transpose()?;
+        let task = if let Some(schedule) = &definition.refresh {
+            Some(self.load_refresh(&definition.id, schedule, &mut progress)?)
+        } else {
+            progress.errors = self.load_view_errors(&definition.id, next)?;
+            None
+        };
         let bound = Bound {
             definition,
             cleanup: Default::default(),
@@ -470,7 +487,12 @@ impl Storage {
             tenant,
             view,
             if_not_exists,
-            || Ok(vec![0, refresh::now()]),
+            || {
+                let now = self.views.clock_ms();
+                // Validate before rounding the legacy directory cursor to seconds.
+                schedule.validate(now).map_err(api_error)?;
+                Ok(vec![0, now / 1000])
+            },
             Activation::Scheduled(schedule, &wake),
         )
     }
@@ -513,7 +535,11 @@ impl Storage {
         // initial vector consists entirely of zeros. A shared target stores
         // each trigger's cursor in the same 64 KiB selection.
         let charge = |width: usize| 72usize.saturating_add(width.saturating_mul(21));
-        let mut bytes = charge(start.len());
+        let mut bytes = charge(if refresh.is_some() {
+            refresh::POSITION_WIDTH
+        } else {
+            start.len()
+        });
         if let ViewTarget::To(name) = &view.target {
             for old in catalog
                 .views

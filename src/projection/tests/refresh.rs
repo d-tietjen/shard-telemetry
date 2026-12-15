@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 
 mod first;
 mod retirement;
+mod schedule;
 mod scheduler;
 
 const READ: &str = "SELECT n FROM selected ORDER BY n LIMIT 32";
@@ -16,17 +17,27 @@ fn setup(storage: &Storage) {
 }
 
 fn setup_source(storage: &Storage, self_read: bool) {
-    storage.create("demo", &schema()).expect("schema");
-    storage
-        .append("demo", "Events", 0, &rows(&[1, 2]))
-        .expect("source");
-    let view = scheduled_view(self_read);
     let mut schedule = RefreshSchedule::new(RefreshEvery::Seconds(86_400));
     if self_read {
         schedule.columns.push(schema().columns.remove(0));
     }
+    configure_source(storage, &schedule, &[1, 2], self_read);
+}
+
+fn configure(storage: &Storage, schedule: &RefreshSchedule, seed: &[i64]) {
+    configure_source(storage, schedule, seed, false);
+}
+
+fn configure_source(storage: &Storage, schedule: &RefreshSchedule, seed: &[i64], self_read: bool) {
+    storage.create("demo", &schema()).expect("schema");
+    if !seed.is_empty() {
+        storage
+            .append("demo", "Events", 0, &rows(seed))
+            .expect("source");
+    }
+    let view = scheduled_view(self_read);
     storage
-        .create_scheduled("demo", &view, &schedule, false, || Ok(()))
+        .create_scheduled("demo", &view, schedule, false, || Ok(()))
         .expect("definition");
 }
 

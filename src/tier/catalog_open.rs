@@ -537,6 +537,14 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// the generation and target checkpoint unchanged. A deterministic empty
     /// root is the anchor until the first payload-bearing append.
     pub(crate) fn publish_view_positions(&mut self) -> TelemetryResult<()> {
+        self.publish_positions(None)
+    }
+
+    /// A zero-row APPEND advances the refresh serial on the same immutable root.
+    pub(crate) fn publish_positions(
+        &mut self,
+        before_select: Option<refresh::BeforeSelect<'_>>,
+    ) -> TelemetryResult<()> {
         let _ = self.recover_pending_transaction()?;
         let pointer = if let Some(metadata) = self.checked_current_metadata()? {
             let key = format!("{}/CURRENT", self.namespace);
@@ -578,6 +586,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let candidate = selection.encode()?;
         if let Some(reservation) = &mut self.recovery_reservation {
             reservation.reserve_checkpoint(&candidate)?;
+        }
+        if let Some(check) = before_select {
+            check(self.refresh_receipt(&candidate))?;
         }
         let current = self.select_current(&selection, &candidate)?;
         self.current_version = Some(current.version_token);

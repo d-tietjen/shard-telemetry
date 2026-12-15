@@ -64,7 +64,7 @@ impl Worker {
                             let now = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
                                 .unwrap_or_default();
-                            let delay = Duration::from_secs(at).saturating_sub(now);
+                            let delay = Duration::from_millis(at).saturating_sub(now);
                             thread::park_timeout(delay.min(Duration::from_secs(60)));
                         }
                         Ok(None) => thread::park(),
@@ -176,6 +176,7 @@ impl DurableTelemetryStore {
     }
 
     /// Request an immediate refresh. Duplicate queued requests coalesce.
+    /// APPEND repeats the entire SELECT, including any earlier selected prefix.
     pub fn refresh_materialized_view(&self, tenant: &str, name: &str) -> Result<(), LokiApiError> {
         self.projection_writer()?
             .views
@@ -193,8 +194,8 @@ impl DurableTelemetryStore {
         self.projection_writer()?.views.wait_refresh(tenant, name)
     }
 
-    /// Cancel a running refresh before selection. Returns false when idle
-    /// or once the final conditional publication has started.
+    /// Cancel a running refresh before the final selection. Already published
+    /// APPEND groups remain. Returns false when idle or during final selection.
     pub fn cancel_materialized_view(&self, tenant: &str, name: &str) -> Result<bool, LokiApiError> {
         self.projection_writer()?.views.cancel_refresh(tenant, name)
     }

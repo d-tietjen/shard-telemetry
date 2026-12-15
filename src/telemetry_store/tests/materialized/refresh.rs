@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::{
-    MaterializedView, ProjectionVersion, RefreshEvery, RefreshSchedule, ViewColumn, ViewTarget,
+    MaterializedView, ProjectionVersion, RefreshEvery, RefreshInterval, RefreshSchedule,
+    RefreshSettings, ViewColumn, ViewTarget,
 };
 
 const PREPARE: &str = "CREATE MATERIALIZED VIEW snapshot REFRESH EVERY 1 DAY ENGINE = MergeTree ORDER BY tuple() AS SELECT message FROM logs";
@@ -278,13 +279,24 @@ fn unsupported_refresh_syntax_and_mutation_change_no_selected_state() {
     let before = store.projection_object_stats().expect("counters");
     for clause in [
         "EVERY 0 SECOND",
-        "AFTER 1 DAY",
-        "EVERY 1 DAY APPEND",
+        "AFTER 1 DAY OFFSET 0 SECOND",
+        "EVERY 1 DAY APPEND APPEND",
         "EVERY 1 MONTH 2 DAYS",
+        "EVERY 1 MONTH 2 MONTHS",
+        "AFTER 1 MONTH OFFSET 1 DAY",
+        "AFTER 2 DAYS RANDOMIZE FOR 1 MINUTE 2 MINUTES",
         "EVERY 1 MONTH DEPENDS ON x",
-        "EVERY 1 HOUR OFFSET 2 MINUTES",
-        "EVERY 2 HOURS RANDOMIZE FOR 5 MINUTES",
-        "EVERY 1 SECOND SETTINGS refresh_retries=1",
+        "EVERY 1 HOUR OFFSET 60 MINUTES",
+        "EVERY 1 MONTH OFFSET 28 DAYS",
+        "EVERY 2 HOURS RANDOMIZE 5 MINUTES",
+        "EVERY 1 DAY RANDOMIZE FOR 18446744073709551615 SECONDS",
+        "AFTER 0 SECOND",
+        "EVERY 1 SECOND SETTINGS refresh_retries=-2",
+        "EVERY 1 SECOND SETTINGS refresh_retries=9223372036854775808",
+        "EVERY 1 SECOND SETTINGS refresh_retry_initial_backoff_ms=-1",
+        "EVERY 1 SECOND SETTINGS refresh_retry_max_backoff_ms=18446744073709551616",
+        "EVERY 1 SECOND SETTINGS refresh_retries=1,refresh_retries=1",
+        "EVERY 1 SECOND SETTINGS max_threads=2",
         "EVERY 18446744073709551615 YEARS",
         "EVERY 1 DAY (message UInt64)",
     ] {
@@ -368,4 +380,115 @@ fn refresh_groups_and_limits_one_selection_across_separate_inserts() {
     check("b", 3);
     run(&store, "SYSTEM REFRESH VIEW snapshot");
     check("a", 4);
+}
+
+#[test]
+fn refresh_sql_round_trips_intervals_retry_settings_and_append_policy() {
+    let root = Temp::new();
+    let store = root.open(32);
+    let mut monthly = RefreshSchedule::new(RefreshEvery::Months(1));
+    monthly.offset = Some(RefreshInterval {
+        months: 0,
+        seconds: 5 * 86400 + 7200,
+    });
+    let mut fortnight = RefreshSchedule::new(RefreshEvery::Seconds(14 * 86400));
+    fortnight.offset = Some(RefreshInterval {
+        months: 0,
+        seconds: 5 * 86400 + 15 * 3600 + 600,
+    });
+    let mut history = RefreshSchedule::after(RefreshInterval {
+        months: 13,
+        seconds: 86400 + 60,
+    });
+    history.append = true;
+    history.randomize_for.seconds = 3600;
+    history.settings = RefreshSettings {
+        refresh_retries: -1,
+        refresh_retry_initial_backoff_ms: 50,
+        refresh_retry_max_backoff_ms: 300,
+    };
+    for (clause, mut expected) in [
+        ("EVERY 1 MONTH OFFSET 5 DAY 2 HOUR", monthly),
+        ("EVERY 2 WEEK OFFSET 5 DAY 15 HOUR 10 MINUTE", fortnight),
+        (
+            "EVERY 1 WEEK 2 DAYS",
+            RefreshSchedule::new(RefreshEvery::Seconds(9 * 86400)),
+        ),
+        (
+            "EVERY 5 MONTHS",
+            RefreshSchedule::new(RefreshEvery::Months(5)),
+        ),
+        (
+            "AFTER 1 YEAR 1 MONTH 1 DAY 1 MINUTE RANDOMIZE FOR 1 HOUR SETTINGS refresh_retries=-1, refresh_retry_initial_backoff_ms=50, refresh_retry_max_backoff_ms=300 APPEND",
+            history,
+        ),
+    ] {
+        expected.empty = true;
+        let sql = PREPARE
+            .replace("EVERY 1 DAY", clause)
+            .replace(" AS SELECT", " EMPTY AS SELECT");
+        assert_eq!(run(&store, &sql), ViewStatement::Created(true));
+        let ViewStatement::Definition(rendered) = run(&store, "SHOW CREATE TABLE snapshot") else {
+            panic!("definition")
+        };
+        run(&store, "DROP VIEW snapshot");
+        run(&store, &rendered);
+        let status = store
+            .materialized_views("demo")
+            .expect("typed policy")
+            .remove(0);
+        assert_eq!(status.refresh, Some(expected), "{clause} -> {rendered}");
+        run(&store, "DROP VIEW snapshot");
+    }
+}
+
+#[test]
+fn refresh_typed_append_waits_for_an_explicit_run_and_preserves_an_older_pin() {
+    let root = Temp::new();
+    let store = root.open(32);
+    store
+        .append_telemetry_batch(&insert(), true)
+        .expect("source");
+    let view = MaterializedView {
+        name: "snapshot".into(),
+        target: ViewTarget::MergeTree { order_by: vec![] },
+        source: AnalyticsRelation::Logs,
+        columns: vec![ViewColumn::key("message")],
+        distinct: false,
+        filters: vec![],
+        order_by: vec![],
+        limit: None,
+    };
+    let mut schedule = RefreshSchedule::after(RefreshInterval {
+        months: 1,
+        seconds: 0,
+    });
+    schedule.empty = true;
+    schedule.append = true;
+    assert!(
+        store
+            .create_refreshable_view("demo", &view, &schedule, false)
+            .expect("typed")
+    );
+    assert_eq!(wait(&store), ProjectionVersion::default());
+    for _ in 0..2 {
+        store
+            .refresh_materialized_view("demo", "snapshot")
+            .expect("request");
+        wait(&store);
+    }
+    assert_eq!(read(&store), results(&["a", "a", "b", "b", "c", "c"]));
+    let pin = store.open_projection("demo", "snapshot").expect("old");
+    run(
+        &store,
+        "INSERT INTO logs (timestamp,message) VALUES (1,'earlier')",
+    );
+    assert_eq!(wait(&store).rows, 6);
+    run(&store, "SYSTEM REFRESH VIEW snapshot");
+    assert_eq!(wait(&store).rows, 10);
+    assert_eq!(pin.select_sql(READ).expect("immutable").rows.len(), 6);
+    assert_eq!(
+        read(&store),
+        results(&["a", "a", "a", "b", "b", "b", "c", "c", "c", "earlier"])
+    );
 }

@@ -29,6 +29,11 @@ impl RefreshReceipt {
 pub(super) type BeforeSelect<'a> = &'a dyn Fn(RefreshReceipt) -> TelemetryResult<()>;
 
 impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
+    /// A synthetic first fence has a CURRENT token but no selected root.
+    pub(crate) fn has_selected_root(&self) -> bool {
+        self.current_root_key.is_some()
+    }
+
     fn current_token_hash(&self) -> Option<blake3::Hash> {
         self.current_version
             .as_ref()

@@ -29,6 +29,8 @@ pub(super) struct Backend {
     pub(super) fail_nth_page: AtomicUsize,
     pub(super) fail_nth_current: AtomicUsize,
     pub(super) fail_directory: AtomicBool,
+    pub(super) fail_outcome: AtomicBool,
+    pub(super) skip_uploads: AtomicUsize,
     pub(super) lose_ack: AtomicBool,
     pub(super) fail_readback: AtomicBool,
     pub(super) pause: Mutex<Option<(Sender<()>, Receiver<()>)>>,
@@ -92,6 +94,8 @@ impl Fixture {
                 fail_nth_page: 0.into(),
                 fail_nth_current: 0.into(),
                 fail_directory: false.into(),
+                fail_outcome: false.into(),
+                skip_uploads: 0.into(),
                 lose_ack: false.into(),
                 fail_readback: false.into(),
                 pause: Mutex::default(),
@@ -185,6 +189,10 @@ impl TelemetryObjectStore for Backend {
         }
         let stored = self.local.put_bytes_if_absent(key, bytes)?;
         if key.contains("/roots/")
+            && self
+                .skip_uploads
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_err()
             && let Some((signal, release)) = self.pause_upload.lock().expect("pause upload").take()
         {
             signal.send(()).expect("uploaded");
@@ -302,6 +310,11 @@ impl TelemetryObjectStore for Backend {
         {
             send.send((key.to_owned(), expected.map(str::to_owned), bytes.to_vec()))
                 .expect("defer selection");
+            return Err(unavailable());
+        }
+        if key.starts_with("catalog/materialized-v1/errors/")
+            && self.fail_outcome.swap(false, Ordering::Relaxed)
+        {
             return Err(unavailable());
         }
         if key == DIRECTORY {
