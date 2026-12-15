@@ -41,20 +41,37 @@ impl Drop for Files {
     }
 }
 
-fn bind(schema: &ProjectionSchema, batch: &ProjectionBatch) -> TelemetryResult<Vec<usize>> {
+/// Immutable while a view is attached. Each physical column maps to a
+/// position in the block produced by that view's compiled SELECT.
+#[derive(Debug)]
+pub(super) struct Layout {
+    pub(super) schema: ProjectionSchema,
+    pub(super) digest: [u8; 32],
+    pub(super) order: Vec<usize>,
+}
+
+pub(super) fn bind(
+    schema: ProjectionSchema,
+    digest: [u8; 32],
+    columns: &[String],
+) -> TelemetryResult<Layout> {
     let width = schema.columns.len();
-    if batch.columns.len() != width {
+    if columns.len() != width {
         return Err(invalid("projection batch must supply every column once"));
     }
     let mut order = vec![usize::MAX; width];
-    for (i, name) in batch.columns.iter().enumerate() {
+    for (i, name) in columns.iter().enumerate() {
         let column = schema.index(name)?;
         if order[column] != usize::MAX {
             return Err(invalid("duplicate projection batch column"));
         }
         order[column] = i;
     }
-    Ok(order)
+    Ok(Layout {
+        schema,
+        digest,
+        order,
+    })
 }
 
 impl ProjectionValue {
@@ -149,21 +166,24 @@ fn row_group(
 
 pub(super) fn stage(
     storage: &Storage,
-    schema: &ProjectionSchema,
-    digest: [u8; 32],
-    batch: &ProjectionBatch,
+    layout: &Layout,
+    rows: &[Vec<ProjectionValue>],
     previous: ProjectionVersion,
     first_block: u64,
 ) -> TelemetryResult<Option<(TierGroupSource, Files)>> {
-    let order = bind(schema, batch)?;
-    if batch.rows.is_empty() {
+    let Layout {
+        schema,
+        digest,
+        order,
+    } = layout;
+    if rows.is_empty() {
         return Ok(None);
     }
     let overflow = || invalid("projection batch exceeds target capacity");
     let generation = previous.generation.checked_add(1).ok_or_else(overflow)?;
     let next_offset = previous
         .rows
-        .checked_add(batch.rows.len() as u64)
+        .checked_add(rows.len() as u64)
         .ok_or_else(overflow)?;
     let config = storage.config;
     let work = storage.work;
@@ -177,7 +197,7 @@ pub(super) fn stage(
     let max_blocks = config
         .max_blocks_per_group
         .min(work.max_control_object_bytes / size_of::<TierBlockEntry>());
-    if (batch.rows.len().div_ceil(max_rows)).saturating_mul(order.len()) > max_blocks {
+    if (rows.len().div_ceil(max_rows)).saturating_mul(order.len()) > max_blocks {
         return Err(overflow());
     }
     let files = Files::new(&storage.spool)?;
@@ -192,19 +212,19 @@ pub(super) fn stage(
         work.max_control_object_bytes,
     )?;
     directory.extend_from_slice(MAGIC);
-    directory.extend_from_slice(&digest);
+    directory.extend_from_slice(digest);
     let mut compressor = zstd::bulk::Compressor::new(ZSTD_LEVEL).map_err(io)?;
     let mut raw = Vec::new();
     let mut encoded = Vec::new();
     let mut blocks = Vec::new();
     let mut start = 0;
     let mut payload_offset = 0u64;
-    while start < batch.rows.len() {
-        let remaining = &batch.rows[start..];
+    while start < rows.len() {
+        let remaining = &rows[start..];
         let (count, widest) = row_group(
             &remaining[..remaining.len().min(max_rows)],
             schema,
-            &order,
+            order,
             max_bytes,
         )?;
         let entries = blocks.len().saturating_add(order.len());
@@ -228,7 +248,7 @@ pub(super) fn stage(
             encoded.resize(bound, 0);
         }
         let first_offset = previous.rows + start as u64;
-        for &input in &order {
+        for &input in order {
             raw.clear();
             let mut nulls = 0u32;
             for row in &remaining[..count] {

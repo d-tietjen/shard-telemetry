@@ -86,7 +86,7 @@ impl Registry {
     ) -> Result<Option<(String, bool, ProjectionSchema)>, LokiApiError> {
         Ok(self.read()?.find(tenant, name).map(|view| {
             (
-                view.physical.clone(),
+                view.layout.schema.name.clone(),
                 view.definition.view.owned(),
                 view.output.clone(),
             )
@@ -207,19 +207,24 @@ impl Storage {
             }
             column.nullable = found.nullable;
         }
-        let mut fields = output.columns.clone();
-        fields.extend(
-            schema
-                .columns
-                .iter()
-                .filter(|field| {
-                    !output
-                        .columns
-                        .iter()
-                        .any(|projected| projected.name == field.name)
-                })
-                .cloned(),
-        );
+        // Physical fields can be in a different order from the SELECT. The
+        // unprojected defaults follow the projected values in storage order.
+        let mut extra = output.columns.len();
+        let order = schema
+            .columns
+            .iter()
+            .map(|field| {
+                output
+                    .columns
+                    .iter()
+                    .position(|p| p.name == field.name)
+                    .unwrap_or_else(|| {
+                        let index = extra;
+                        extra += 1;
+                        index
+                    })
+            })
+            .collect();
         let next = target
             .tier
             .view_positions
@@ -242,8 +247,11 @@ impl Storage {
         });
         Ok(Bound {
             definition,
-            physical,
-            fields,
+            layout: pack::Layout {
+                schema: target.schema,
+                digest: target.digest,
+                order,
+            },
             output,
             source,
             progress,

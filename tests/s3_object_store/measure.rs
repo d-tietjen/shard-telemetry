@@ -92,6 +92,32 @@ pub(super) fn output(result: &ProjectionResult) {
     }
 }
 
+// A detached publisher owns the directory until its worker exits, which
+// can be later than drain returning and the caller dropping the runtime.
+// Only wait for a prior owner's file lock. Never retry a failed store open.
+pub(super) fn wait_for_publisher(path: &std::path::Path) {
+    use std::fs::{OpenOptions, TryLockError};
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path.join("LOCK"))
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => panic!("inspect directory lock: {e}"),
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return,
+            Err(TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("publisher did not release {}: {e}", path.display()),
+        }
+    }
+}
+
 impl Local {
     pub(super) fn open(
         &self,
@@ -104,6 +130,7 @@ impl Local {
         config.store.object_store_directory = Some(self.0.join("objects"));
         config.object_tier.retirement_grace = Duration::ZERO;
         config.object_tier.target_group_payload_bytes = 1;
+        wait_for_publisher(&config.store.data_directory);
         let runtime = EmbeddedTelemetryRuntime::open(config).expect("open");
         runtime.mark_ready().expect("ready");
         runtime

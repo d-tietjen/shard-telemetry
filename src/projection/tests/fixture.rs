@@ -27,6 +27,7 @@ pub(super) struct Backend {
     pub(super) pause: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     pub(super) payloads: Mutex<Vec<Range<u64>>>,
     pub(super) damage: AtomicBool,
+    pub(super) schema_requests: AtomicUsize,
     pub(super) directory: DirectoryFaults,
 }
 
@@ -76,6 +77,7 @@ impl Fixture {
                 pause: Mutex::default(),
                 payloads: Mutex::default(),
                 damage: false.into(),
+                schema_requests: 0.into(),
                 directory: DirectoryFaults::default(),
             }),
         }
@@ -139,6 +141,9 @@ impl TelemetryObjectStore for Backend {
         self.local.put_file_if_absent(key, path)
     }
     fn get(&self, key: &str, max: u64) -> TelemetryResult<Vec<u8>> {
+        if key.ends_with("/SCHEMA") {
+            self.schema_requests.fetch_add(1, Ordering::Relaxed);
+        }
         if key == DIRECTORY {
             self.directory.operations.fetch_add(1, Ordering::Relaxed);
             if self.directory.fail_get.load(Ordering::Relaxed) {
@@ -158,6 +163,9 @@ impl TelemetryObjectStore for Backend {
         Ok(bytes)
     }
     fn head(&self, key: &str) -> TelemetryResult<Option<ObjectMetadata>> {
+        if key.ends_with("/SCHEMA") {
+            self.schema_requests.fetch_add(1, Ordering::Relaxed);
+        }
         if key.ends_with("/PENDING") && self.fail_pending_head.load(Ordering::Relaxed) {
             return Err(unavailable());
         }

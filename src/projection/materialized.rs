@@ -111,8 +111,7 @@ struct Definition {
 #[derive(Debug)]
 pub(in crate::projection) struct Bound {
     definition: Definition,
-    physical: String,
-    fields: Vec<ProjectionColumn>,
+    pub(in crate::projection) layout: pack::Layout,
     output: ProjectionSchema,
     source: read::ViewPlan,
     progress: Mutex<Progress>,

@@ -43,6 +43,7 @@ impl Fixture {
         )
         .with_memory_profile(profile, 256 << 20);
         config.object_tier.target_group_payload_bytes = 1;
+        measure::wait_for_publisher(&config.store.data_directory);
         let runtime = EmbeddedTelemetryRuntime::open(config).expect("open");
         runtime.mark_ready().expect("ready");
         runtime

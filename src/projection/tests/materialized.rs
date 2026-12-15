@@ -242,6 +242,68 @@ fn only_recovery_reports_a_failed_cursor_write_for_another_tenant() {
 }
 
 #[test]
+fn trigger_reuses_only_its_bound_schema_until_reopen() {
+    let fixture = Fixture::new();
+    let storage = fixture.open("writer");
+    storage
+        .create_view("demo", &incremental("copy"), false, || Ok(vec![0]))
+        .expect("view");
+    let counter = &fixture.backend.schema_requests;
+    let first = counter.load(Ordering::Relaxed);
+    assert!(first > 0);
+    publish(&storage, 0, &["one"], 3).expect("selected");
+    publish(&storage, 1, &["no"], 0).expect("filtered");
+    publish(&storage, 2, &["two"], 3).expect("selected");
+    assert_eq!(
+        counter.load(Ordering::Relaxed) - first,
+        0,
+        "schema requests during three inserts"
+    );
+    drop(storage);
+    let writer = fixture.open("restarted");
+    writer.load_views(1).expect("bind once after restart");
+    let rebound = counter.load(Ordering::Relaxed);
+    assert!(rebound > first);
+    publish(&writer, 3, &["three"], 3).expect("after restart");
+    assert_eq!(counter.load(Ordering::Relaxed), rebound);
+    assert_eq!(
+        writer
+            .sql("demo", "SELECT value FROM copy LIMIT 5")
+            .expect("stored")
+            .rows,
+        ["one", "two", "three"].map(|s| vec![V::String(s.into())])
+    );
+    assert!(counter.load(Ordering::Relaxed) > rebound);
+}
+
+#[test]
+fn distinct_and_the_result_share_one_byte_allowance() {
+    let fixture = Fixture::new();
+    let mut storage = fixture.open("writer");
+    let mut view = incremental("unique");
+    view.distinct = true;
+    view.limit = Some(2);
+    storage
+        .create_view("demo", &view, false, || Ok(vec![0]))
+        .expect("view");
+    let normal = storage.work.max_winner_bytes;
+    // Two short DISTINCT keys and their index alone fit under 640 bytes.
+    // The two output rows alone fit too, but they must coexist.
+    storage.work.max_winner_bytes = 640;
+    let error = publish(&storage, 0, &["a", "a", "b"], 3).expect_err("combined limit");
+    assert!(error.to_string().contains("capacity"), "{error}");
+    let status = storage.views.list("demo").expect("status").remove(0);
+    assert_eq!(status.next_offsets, [0]);
+    assert_eq!(status.target.rows, 0);
+    storage.work.max_winner_bytes = normal;
+    publish(&storage, 0, &["a", "a", "b"], 3).expect("same block");
+    let status = storage.views.list("demo").expect("status").remove(0);
+    assert_eq!(status.next_offsets, [3]);
+    assert_eq!(status.target.rows, 2);
+    assert!(status.last_error.is_none());
+}
+
+#[test]
 fn external_defaults_and_retained_text_share_the_winner_limit() {
     let fixture = Fixture::new();
     let mut storage = fixture.open("writer");

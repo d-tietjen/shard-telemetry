@@ -6,7 +6,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 pub(in crate::projection) enum Intent<'a> {
-    Manual(u64),
+    Manual(u64, &'a [String]),
     View {
         view: &'a Bound,
         active: &'a [Bound],
@@ -25,8 +25,8 @@ impl Intent<'_> {
         previous: ProjectionVersion,
     ) -> TelemetryResult<bool> {
         let (view, active, ack) = match self {
-            Self::Manual(generation) if *generation == previous.generation => return Ok(true),
-            Self::Manual(_) => {
+            Self::Manual(generation, _) if *generation == previous.generation => return Ok(true),
+            Self::Manual(..) => {
                 return Err(invalid(format!(
                     "projection generation changed to {}",
                     previous.generation
@@ -258,7 +258,7 @@ impl Dispatch<'_> {
                         "waiting for an earlier source block",
                     ));
                 }
-                let batch = if matching {
+                let rows = if matching {
                     let block = decoded.get_or_insert_with(|| {
                         Block::decode(tenant, ack, count, payload, self.storage.work)
                     });
@@ -269,7 +269,7 @@ impl Dispatch<'_> {
                 } else {
                     // A physical partition can interleave tenants. Advance only
                     // the cursor, without exposing the other tenant's payload.
-                    view.empty()
+                    Vec::new()
                 };
                 let _slot = self.storage.writer()?;
                 let intent = Intent::View {
@@ -278,7 +278,12 @@ impl Dispatch<'_> {
                     ack,
                 };
                 self.storage
-                    .publish(&view.definition.tenant, &view.physical, intent, &batch)
+                    .publish(
+                        &view.definition.tenant,
+                        &view.layout.schema.name,
+                        intent,
+                        &rows,
+                    )
                     .map_err(api_error)
             };
             match publish() {

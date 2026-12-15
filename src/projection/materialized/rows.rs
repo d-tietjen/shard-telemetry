@@ -132,34 +132,34 @@ impl Block {
 }
 
 impl Bound {
-    pub(super) fn empty(&self) -> ProjectionBatch {
-        ProjectionBatch {
-            columns: self.fields.iter().map(|field| field.name.clone()).collect(),
-            rows: Vec::new(),
-        }
+    fn extras(&self) -> impl Iterator<Item = &ProjectionColumn> + Clone {
+        self.layout
+            .schema
+            .columns
+            .iter()
+            .zip(&self.layout.order)
+            .filter_map(|(field, &slot)| (slot >= self.output.columns.len()).then_some(field))
     }
 
     pub(super) fn evaluate(
         &self,
         block: &Block,
         work: NativeQueryWorkLimits,
-    ) -> Result<ProjectionBatch, LokiApiError> {
+    ) -> Result<Vec<Vec<ProjectionValue>>, LokiApiError> {
         let view = &self.definition.view;
-        let mut batch = self.empty();
-        batch.rows = self.source.execute(view, block, work)?;
-        // The common owned case needs no second vector or value copy. The
-        // pack writer already binds the destination layout by field name.
+        // The column mapping already lives on this view. Keep the result
+        // in place without copying column names into each block.
+        let mut rows = self.source.execute(view, block, work)?;
         if view.owned() {
-            return Ok(batch);
+            return Ok(rows);
         }
-        let extra = &self.fields[self.output.columns.len()..];
+        let extra = self.layout.order.len() - self.output.columns.len();
         let defaults = size_of::<Vec<ProjectionValue>>()
-            .saturating_add(extra.len().saturating_mul(size_of::<ProjectionValue>()));
-        let expansion = batch
-            .rows
+            .saturating_add(extra.saturating_mul(size_of::<ProjectionValue>()));
+        let expansion = rows
             .iter()
             .flatten()
-            .fold(batch.rows.len().saturating_mul(defaults), |bytes, value| {
+            .fold(rows.len().saturating_mul(defaults), |bytes, value| {
                 bytes.saturating_add(value.cell().bytes())
             });
         if expansion > work.max_winner_bytes {
@@ -167,16 +167,18 @@ impl Bound {
                 "view target rows exceed winner capacity",
             )));
         }
-        for row in &mut batch.rows {
+        for row in &mut rows {
             for (value, column) in row.iter_mut().zip(&self.output.columns) {
                 if *value == ProjectionValue::Null && !column.nullable {
                     *value = column.default_value();
                 }
             }
-            row.reserve_exact(extra.len());
-            row.extend(extra.iter().map(ProjectionColumn::default_value));
+            if extra != 0 {
+                row.reserve_exact(extra);
+                row.extend(self.extras().map(ProjectionColumn::default_value));
+            }
         }
-        Ok(batch)
+        Ok(rows)
     }
 }
 

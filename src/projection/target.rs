@@ -186,8 +186,8 @@ impl Storage {
         self.publish(
             tenant,
             name,
-            materialized::Intent::Manual(expected_generation),
-            batch,
+            materialized::Intent::Manual(expected_generation, &batch.columns),
+            &batch.rows,
         )
         .map_err(api_error)
     }
@@ -197,10 +197,20 @@ impl Storage {
         tenant: &str,
         name: &str,
         intent: materialized::Intent<'_>,
-        batch: &ProjectionBatch,
+        rows: &[Vec<ProjectionValue>],
     ) -> TelemetryResult<ProjectionVersion> {
         let target = self.target(tenant, name, intent.owned())?;
-        let (schema, digest) = target.definition(tenant, name)?;
+        // A trigger holds the directory guard from source commit through
+        // publication. Its validated schema cannot change in this interval.
+        let manual;
+        let layout = match &intent {
+            materialized::Intent::View { view, .. } => &view.layout,
+            materialized::Intent::Manual(_, columns) => {
+                let (schema, digest) = target.definition(tenant, name)?;
+                manual = pack::bind(schema, digest, columns)?;
+                &manual
+            }
+        };
         let partition = target.partition;
         let (mut tier, _) = TelemetryObjectTier::open_bounded(
             target,
@@ -213,14 +223,7 @@ impl Storage {
         if !intent.advance(&mut tier.view_positions, previous)? {
             return Ok(previous);
         }
-        let Some(staged) = pack::stage(
-            self,
-            &schema,
-            digest,
-            batch,
-            previous,
-            tier.root().next_block_id,
-        )?
+        let Some(staged) = pack::stage(self, layout, rows, previous, tier.root().next_block_id)?
         else {
             if matches!(intent, materialized::Intent::View { .. }) {
                 tier.publish_view_positions()?;

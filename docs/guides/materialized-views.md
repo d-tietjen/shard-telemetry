@@ -102,7 +102,9 @@ producers use the same durable append path. An incoming span version contributes
 a new row. Physical source retention and logical deletions do not retract
 previous results. Filters, DISTINCT, ordering and the optional LIMIT operate
 inside each block in that sequence. Output rows are matched by name, regardless
-of the order of destination fields.
+of the order of destination fields. The writer binds those names to physical
+columns and validates the target schema when it loads the view. Inserts reuse
+that mapping without fetching the schema again. Reopening validates it anew.
 
 The source commits first. The view publishes its result and exclusive source
 position through the same conditional target pointer update. A block already
@@ -162,8 +164,9 @@ tuples, packed output and reader snapshots are bounded by the embedded
 runtime's work limits. The pack writer measures column widths while validating
 each row group and reuses its staging buffers across columns. Reader scratch
 growth stops at the smaller of the configured decode limit and 256 KiB.
-External target defaults and retained string bytes
-share the winner byte limit. Exceeding a bound reports an error. An omitted
+DISTINCT keys, their scratch buffer and the output rows share one winner
+byte limit. External target defaults and retained strings count against
+that limit too. Exceeding a bound reports an error. An omitted
 view LIMIT never silently truncates an output block. The recorder performs
 no view work. With no matching definition, direct appends skip payload cloning,
 decoding and object requests for views.

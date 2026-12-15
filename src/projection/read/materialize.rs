@@ -172,7 +172,6 @@ impl ViewPlan {
         let mut winners = Winners::new(&plan, work.max_winner_bytes);
         let mut seen = BTreeSet::new();
         let mut key = Vec::new();
-        let mut charged = 0usize;
         let mut visited = 0usize;
         let mut selected = 0usize;
         block.visit(view.source, &self.inputs, |row| {
@@ -191,22 +190,30 @@ impl ViewPlan {
             }
             if view.distinct {
                 key.clear();
-                for &i in &plan.retained[..plan.width] {
-                    let value = cells[i];
-                    if value.bytes().saturating_add(key.len()) > work.max_winner_bytes {
-                        return Err(api_error(invalid("DISTINCT field exceeds view capacity")));
-                    }
-                    value.append_key(&mut key);
+                let fields = &plan.retained[..plan.width];
+                let width = fields
+                    .iter()
+                    .fold(0usize, |n, &i| n.saturating_add(cells[i].key_bytes()));
+                if width > key.capacity() {
+                    winners
+                        .retain_key(width - key.capacity())
+                        .map_err(api_error)?;
+                    key.try_reserve_exact(width)
+                        .map_err(|_| api_error(invalid("unable to reserve DISTINCT key")))?;
                 }
+                for &i in fields {
+                    cells[i].append_key(&mut key);
+                }
+                debug_assert_eq!(key.len(), width);
                 if seen.contains(&key) {
                     return Ok(false);
                 }
-                charged = charged
-                    .saturating_add(key.len())
-                    .saturating_add(12 * size_of::<Vec<u8>>());
-                if charged > work.max_winner_bytes || seen.len() >= work.max_winner_records {
+                if seen.len() >= work.max_winner_records {
                     return Err(api_error(invalid("DISTINCT exceeds view capacity")));
                 }
+                winners
+                    .retain_key(key.len().saturating_add(12 * size_of::<Vec<u8>>()))
+                    .map_err(api_error)?;
                 seen.insert(key.clone());
             }
             selected += 1;
@@ -218,6 +225,8 @@ impl ViewPlan {
                 .map_err(api_error)?;
             Ok(complete && view.limit.is_some())
         })?;
+        drop(seen);
+        drop(key);
         let mut rows = winners.finish();
         if !self.keys.is_empty() {
             rows.sort_by(|left, right| {
@@ -235,6 +244,16 @@ impl ViewPlan {
 }
 
 impl Cell<'_> {
+    fn key_bytes(self) -> usize {
+        1 + match self {
+            Self::Null => 0,
+            Self::Bool(_) => 1,
+            Self::Int32(_) | Self::UInt32(_) => 4,
+            Self::Int64(_) | Self::UInt64(_) | Self::Float64(_) => 8,
+            Self::String(s) => size_of::<usize>() + s.len(),
+        }
+    }
+
     // Per-position types are fixed. Frame strings and NULLs so no two
     // unequal tuples can collide, even when strings contain zero bytes.
     fn append_key(self, key: &mut Vec<u8>) {
