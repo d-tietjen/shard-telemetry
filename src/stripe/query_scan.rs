@@ -473,7 +473,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
             fields: fields
                 || typed
                 || !query.exact_fields.is_empty()
-                || query.has_residual_predicate(),
+                || !message_predicate_is_message_only(&query.predicate),
             deadline: ReadAdmission::current().map(|read| read.deadline()),
             structural: Vec::new(),
             selected: Vec::new(),

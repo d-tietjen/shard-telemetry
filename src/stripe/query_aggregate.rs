@@ -305,7 +305,7 @@ impl LogStripe {
             return Ok(());
         }
         let cached = self.cached_indexed_frame(frame)?;
-        retain_cached_timestamp_candidates(query, &cached, &mut candidates);
+        cached.retain_visible(query, append.first_offset, &mut candidates);
         if candidates.is_empty() {
             return Ok(());
         }
@@ -735,7 +735,7 @@ impl LogStripe {
                 }
             }
             let mut exact_candidates = exact_candidates.unwrap_or_default();
-            retain_cached_timestamp_candidates(query, &cached, &mut exact_candidates);
+            cached.retain_visible(query, append.first_offset, &mut exact_candidates);
             let count = exact_candidates.len();
             return u64::try_from(count).map_err(|_| TelemetryError::RecordTooLarge);
         }
@@ -771,7 +771,7 @@ impl LogStripe {
                     return Ok(0);
                 }
             }
-            retain_cached_timestamp_candidates(query, &cached, &mut candidates);
+            cached.retain_visible(query, append.first_offset, &mut candidates);
             let count = candidates.len();
             return u64::try_from(count).map_err(|_| TelemetryError::RecordTooLarge);
         }
@@ -805,7 +805,7 @@ impl LogStripe {
                     return Ok(0);
                 }
             }
-            retain_cached_timestamp_candidates(query, &cached, &mut candidates);
+            cached.retain_visible(query, append.first_offset, &mut candidates);
             let count = candidates.len();
             return u64::try_from(count).map_err(|_| TelemetryError::RecordTooLarge);
         }
@@ -824,7 +824,7 @@ impl LogStripe {
         {
             let cached = self.cached_indexed_frame(frame)?;
             let mut candidates = candidates.to_vec();
-            retain_cached_timestamp_candidates(query, &cached, &mut candidates);
+            cached.retain_visible(query, append.first_offset, &mut candidates);
             let count = candidates.len();
             return u64::try_from(count).map_err(|_| TelemetryError::RecordTooLarge);
         }
@@ -887,13 +887,13 @@ impl LogStripe {
             && !needs_original_tokens(&query.predicate)
         {
             let cached = self.cached_indexed_frame(frame)?;
-            retain_cached_timestamp_candidates(query, &cached, &mut candidates);
+            cached.retain_visible(query, append.first_offset, &mut candidates);
             let count = candidates.len();
             return u64::try_from(count).map_err(|_| TelemetryError::RecordTooLarge);
         }
         if query.terms.is_empty() && cached_message_candidates.is_some() {
             let cached = self.cached_indexed_frame(frame)?;
-            retain_cached_timestamp_candidates(query, &cached, &mut candidates);
+            cached.retain_visible(query, append.first_offset, &mut candidates);
             if candidates.is_empty() {
                 return Ok(0);
             }
@@ -1272,6 +1272,7 @@ impl LogStripe {
                             )
                         && let Some(count) = self.count_cached_message_predicate_candidates(
                             query,
+                            bounds.first_offset,
                             cold_frame.frame_id,
                             &candidates,
                         )

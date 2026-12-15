@@ -317,6 +317,33 @@ impl CachedFieldPostings {
 }
 
 impl CachedIndexedFrame {
+    pub(super) fn position_matches(
+        &self,
+        query: &LogQuery,
+        first: LogicalOffset,
+        ordinal: u32,
+    ) -> bool {
+        let i = ordinal as usize;
+        self.offsets
+            .get(i)
+            .and_then(|o| first.get().checked_add(o.get()))
+            .zip(self.timestamps.get(i))
+            .is_some_and(|(offset, &time)| query.matches_position(LogicalOffset::new(offset), time))
+    }
+
+    pub(super) fn retain_visible(
+        &self,
+        query: &LogQuery,
+        first: LogicalOffset,
+        candidates: &mut Vec<u32>,
+    ) {
+        if query.needs_absolute_position() {
+            candidates.retain(|&i| self.position_matches(query, first, i));
+        } else {
+            retain_cached_timestamp_candidates(query, self, candidates);
+        }
+    }
+
     /// Verify the message predicate in bounded windows. The cache key is
     /// independent of limits, time bounds, fields and legacy query terms.
     pub(super) fn verified_message_ordinals(

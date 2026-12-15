@@ -523,15 +523,7 @@ impl LogStripe {
                 .checked_add(relative.get())
                 .map(LogicalOffset::new)
                 .ok_or(TelemetryError::OffsetExhausted(query.topic_partition))?;
-            let position = DurableLog::new_projected(
-                self.stream_shard_id,
-                query.topic_partition,
-                offset,
-                cached.timestamps[ordinal as usize],
-                Arc::from(""),
-                frame.cohort,
-            );
-            if !query.matches_index_bounds(&position) {
+            if !query.matches_position(offset, cached.timestamps[ordinal as usize]) {
                 continue;
             }
             // A structural template plus one row's variable bytes cannot exceed
@@ -550,7 +542,9 @@ impl LogStripe {
                 &cached,
                 std::slice::from_ref(&ordinal),
                 typed,
-                fields || !query.exact_fields.is_empty() || query.has_residual_predicate(),
+                fields
+                    || !query.exact_fields.is_empty()
+                    || !message_predicate_is_message_only(&query.predicate),
                 None,
                 metadata.as_ref().map(|metadata| metadata.packed.as_ref()),
                 false,

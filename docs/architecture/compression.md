@@ -289,6 +289,11 @@ different word boundaries in the term index and the query language.
 When token boundaries or case folding differ, the cached reader verifies
 the original message in windows of at most 128 rows. A limited search
 cannot truncate the cached matches for a later count.
+For example, `résumé_ok` contains the term `ok` and the single message
+token `résumé_ok`. A token search for `ok` must skip it. The same boundary
+rules apply to unflushed records and packs. A cache entry must describe
+every part of a compound filter. Counts reapply the time range, absolute
+offset range and continuation cursor to the cached positions.
 
 When a frame has an aggregate table, a four-byte mask identifies the
 templates that still need evaluation. The reader compares this mask with

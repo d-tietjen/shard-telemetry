@@ -23,9 +23,7 @@ impl LogQuery {
     /// range, legacy exact constraint, Boolean predicate, and page cursor.
     #[must_use]
     pub fn matches<R: StructuralRecordView>(&self, record: &R) -> bool {
-        self.offset_matches(record.structural_offset())
-            && self.timestamp_matches(record.structural_timestamp_unix_nanos())
-            && self.cursor_matches(record)
+        self.matches_index_bounds(record)
             && self.legacy_terms_match(record)
             && self.legacy_fields_match(record)
             && predicate_matches(&self.predicate, record)
@@ -135,7 +133,7 @@ impl LogQuery {
             || self.end_timestamp_unix_nanos.is_some()
             || self.after.is_some()
             || self.sort == QuerySort::Timestamp
-            || !predicate_is_index_only_conjunction(&self.predicate)
+            || !matches!(self.predicate, LogPredicate::MatchAll)
     }
 
     #[allow(dead_code)]
@@ -249,9 +247,14 @@ impl LogQuery {
     }
 
     pub(crate) fn matches_index_bounds<R: StructuralRecordView>(&self, record: &R) -> bool {
-        self.offset_matches(record.structural_offset())
-            && self.timestamp_matches(record.structural_timestamp_unix_nanos())
-            && self.cursor_matches(record)
+        self.matches_position(
+            record.structural_offset(),
+            record.structural_timestamp_unix_nanos(),
+        )
+    }
+
+    pub(crate) fn needs_absolute_position(&self) -> bool {
+        self.start_offset.is_some() || self.end_offset.is_some() || self.after.is_some()
     }
 
     pub(crate) fn has_invalid_range(&self) -> bool {
@@ -277,17 +280,22 @@ impl LogQuery {
                 .is_none_or(|end| timestamp_unix_nanos < end)
     }
 
-    fn cursor_matches<R: StructuralRecordView>(&self, record: &R) -> bool {
+    pub(crate) fn matches_position(
+        &self,
+        offset: shard_stream_core::LogicalOffset,
+        timestamp: u64,
+    ) -> bool {
+        if !self.offset_matches(offset) || !self.timestamp_matches(timestamp) {
+            return false;
+        }
         let Some(cursor) = self.after else {
             return true;
         };
         let ordering = match self.sort {
-            QuerySort::Offset => record.structural_offset().cmp(&cursor.offset),
-            QuerySort::Timestamp => (
-                record.structural_timestamp_unix_nanos(),
-                record.structural_offset(),
-            )
-                .cmp(&(cursor.timestamp_unix_nanos, cursor.offset)),
+            QuerySort::Offset => offset.cmp(&cursor.offset),
+            QuerySort::Timestamp => {
+                (timestamp, offset).cmp(&(cursor.timestamp_unix_nanos, cursor.offset))
+            }
         };
         if self.order == QueryOrder::NewestFirst {
             ordering == Ordering::Less
@@ -424,10 +432,29 @@ pub(crate) fn regex_required_literals(pattern: &str) -> Option<Vec<&str>> {
 }
 
 fn predicate_is_index_only_conjunction(predicate: &LogPredicate) -> bool {
+    // A whole-token posting can answer a pure token conjunction. A term
+    // posting used to narrow a mixed filter cannot prove token boundaries.
     match predicate {
+        LogPredicate::MessageToken {
+            case_sensitivity: CaseSensitivity::Insensitive,
+            value,
+        } => clickhouse_token_is_index_safe(value),
+        LogPredicate::And(parts)
+            if parts
+                .iter()
+                .all(|p| matches!(p, LogPredicate::MessageToken { .. })) =>
+        {
+            parts.iter().all(predicate_is_index_only_conjunction)
+        }
+        _ => term_and_field_conjunction(predicate),
+    }
+}
+
+fn term_and_field_conjunction(predicate: &LogPredicate) -> bool {
+    match predicate {
+        LogPredicate::Term(term) => clickhouse_token_is_index_safe(term),
         LogPredicate::MatchAll
         | LogPredicate::MatchNone
-        | LogPredicate::Term(_)
         | LogPredicate::Field {
             matcher:
                 TextMatcher {
@@ -437,12 +464,8 @@ fn predicate_is_index_only_conjunction(predicate: &LogPredicate) -> bool {
                 },
             ..
         } => true,
-        LogPredicate::And(predicates) => predicates.iter().all(predicate_is_index_only_conjunction),
-        LogPredicate::MessageToken {
-            case_sensitivity: CaseSensitivity::Insensitive,
-            ..
-        } => true,
-        LogPredicate::Not(predicate) => predicate_is_index_only_conjunction(predicate),
+        LogPredicate::And(predicates) => predicates.iter().all(term_and_field_conjunction),
+        LogPredicate::Not(predicate) => term_and_field_conjunction(predicate),
         LogPredicate::MessageToken { .. }
         | LogPredicate::Message(_)
         | LogPredicate::MessageRegex(_)

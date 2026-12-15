@@ -198,14 +198,18 @@ impl LogStripe {
     pub(super) fn count_cached_message_predicate_candidates(
         &self,
         query: &LogQuery,
+        first_offset: LogicalOffset,
         frame_id: u64,
         candidates: &[u32],
     ) -> Option<u64> {
-        if query.start_timestamp_unix_nanos.is_none() && query.end_timestamp_unix_nanos.is_none() {
-            return Some(u64::try_from(candidates.len()).unwrap_or(u64::MAX));
+        if !query.needs_absolute_position() {
+            return self.count_cached_exact_candidates(query, frame_id, candidates);
         }
         let cached = self.cached_indexed_frame_if_present(frame_id)?;
-        let count = count_cached_timestamp_candidates(query, &cached, candidates);
+        let count = candidates
+            .iter()
+            .filter(|&&ordinal| cached.position_matches(query, first_offset, ordinal))
+            .count();
         Some(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
@@ -816,35 +820,20 @@ impl LogStripe {
                     matcher.value
                 )))
             }
-            LogPredicate::And(predicates) => {
-                let parts = predicates
-                    .iter()
-                    .filter_map(Self::cached_message_predicate_key)
-                    .collect::<Vec<_>>();
-                (!parts.is_empty()).then(|| {
-                    Arc::from(format!(
-                        "and:{}",
-                        parts
-                            .iter()
-                            .map(AsRef::as_ref)
-                            .collect::<Vec<&str>>()
-                            .join("\u{1f}")
-                    ))
-                })
-            }
-            LogPredicate::Or(predicates) => {
-                let parts = predicates
-                    .iter()
-                    .map(Self::cached_message_predicate_key)
-                    .collect::<Option<Vec<_>>>()?;
-                Some(Arc::from(format!(
-                    "or:{}",
-                    parts
-                        .iter()
-                        .map(AsRef::as_ref)
-                        .collect::<Vec<&str>>()
-                        .join("\u{1f}")
-                )))
+            LogPredicate::And(parts) | LogPredicate::Or(parts) => {
+                use std::fmt::Write;
+                // Omitted children and unframed nested expressions can alias
+                // different predicates. Only cache a complete expression.
+                let mut key = String::from(if matches!(predicate, LogPredicate::And(_)) {
+                    "and:"
+                } else {
+                    "or:"
+                });
+                for part in parts {
+                    let child = Self::cached_message_predicate_key(part)?;
+                    write!(key, "{}:{child}", child.len()).ok()?;
+                }
+                (!parts.is_empty()).then(|| Arc::from(key))
             }
             LogPredicate::Not(predicate) => Self::cached_message_predicate_key(predicate)
                 .map(|part| Arc::from(format!("not:{part}"))),
