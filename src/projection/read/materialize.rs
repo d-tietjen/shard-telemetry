@@ -340,25 +340,23 @@ impl Cell<'_> {
 
     // Per-position types are fixed. Frame strings and NULLs so no two
     // unequal tuples can collide, even when strings contain zero bytes.
-    pub(super) fn append_key(self, key: &mut Vec<u8>) {
-        key.push(u8::from(self != Self::Null));
+    pub(super) fn append_key(self, key: &mut impl bytes::BufMut) {
+        key.put_u8(u8::from(self != Self::Null));
         match self {
             Self::Null => {}
-            Self::Bool(value) => key.push(u8::from(value)),
-            Self::Int32(value) => key.extend(value.to_le_bytes()),
-            Self::UInt32(value) => key.extend(value.to_le_bytes()),
-            Self::Int64(value) => key.extend(value.to_le_bytes()),
-            Self::UInt64(value) => key.extend(value.to_le_bytes()),
-            Self::Float64(value) => {
-                key.extend(if value == 0.0 { 0.0 } else { value }.to_le_bytes())
-            }
+            Self::Bool(value) => key.put_u8(u8::from(value)),
+            Self::Int32(value) => key.put_i32_le(value),
+            Self::UInt32(value) => key.put_u32_le(value),
+            Self::Int64(value) => key.put_i64_le(value),
+            Self::UInt64(value) => key.put_u64_le(value),
+            Self::Float64(value) => key.put_f64_le(if value == 0.0 { 0.0 } else { value }),
             Self::String(value) => {
-                key.extend(value.len().to_le_bytes());
-                key.extend(value.as_bytes());
+                key.put_slice(&value.len().to_le_bytes());
+                key.put_slice(value.as_bytes());
             }
             Self::State(value) => {
-                key.extend(value.len().to_le_bytes());
-                key.extend(value);
+                key.put_slice(&value.len().to_le_bytes());
+                key.put_slice(value);
             }
         }
     }

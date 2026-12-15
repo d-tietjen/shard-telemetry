@@ -256,6 +256,21 @@ impl Relations {
     }
 }
 
+/// One buffer for both sides of a join. A single string can borrow the
+/// input bytes. Scalar keys and short tuples fit on the stack.
+#[derive(Default)]
+struct JoinKey {
+    inline: [u8; 32],
+    spill: Vec<u8>,
+}
+
+fn charge(remaining: &mut usize, bytes: usize) -> TelemetryResult<()> {
+    *remaining = remaining
+        .checked_sub(bytes)
+        .ok_or_else(|| invalid("join dimension exceeds view byte capacity"))?;
+    Ok(())
+}
+
 impl Table {
     fn matches(&self, cells: &[Cell<'_>]) -> bool {
         self.filters
@@ -263,74 +278,106 @@ impl Table {
             .all(|(i, filter)| cells[*i].matches(filter))
     }
 
-    fn key(&self, cells: &[Cell<'_>], key: &mut Vec<u8>, limit: usize) -> TelemetryResult<bool> {
-        key.clear();
+    fn key<'a>(
+        &self,
+        cells: &[Cell<'a>],
+        scratch: &'a mut JoinKey,
+        building: Option<&mut usize>,
+    ) -> TelemetryResult<Option<&'a [u8]>> {
+        if let [i] = self.keys.as_slice()
+            && let Cell::String(text) = cells[*i]
+        {
+            return Ok(Some(text.as_bytes()));
+        }
+        let mut width = 0usize;
         for &i in &self.keys {
             let value = cells[i];
             if value == Cell::Null {
-                return Ok(false);
+                return Ok(None);
             }
-            if key.len().saturating_add(value.bytes()) > limit {
-                return Err(invalid("join key exceeds view capacity"));
-            }
-            value.append_key(key);
+            width = width.saturating_add(value.key_bytes());
         }
-        Ok(true)
+        if width <= scratch.inline.len() {
+            let mut out = &mut scratch.inline[..width];
+            for &i in &self.keys {
+                cells[i].append_key(&mut out);
+            }
+            return Ok(Some(&scratch.inline[..width]));
+        }
+        let key = &mut scratch.spill;
+        key.clear();
+        if width > key.capacity() {
+            // Only dimension rows can grow the buffer. A wider probe
+            // cannot equal any stored key, even for a LEFT join.
+            let Some(remaining) = building else {
+                return Ok(None);
+            };
+            charge(remaining, width - key.capacity())?;
+            key.try_reserve_exact(width)
+                .map_err(|_| invalid("unable to reserve join key"))?;
+            charge(remaining, key.capacity() - width)?;
+        }
+        for &i in &self.keys {
+            cells[i].append_key(key);
+        }
+        Ok(Some(key))
     }
 }
 
 #[derive(Default)]
 struct Index {
     matches: HashMap<Vec<u8>, Vec<Vec<ProjectionValue>>>,
-    bytes: usize,
+    widest: usize,
     defaults: Vec<ProjectionValue>,
 }
 
 impl Table {
-    fn index(&self, ctx: &Evaluation<'_>, historical: bool) -> Result<Index, LokiApiError> {
+    fn index(
+        &self,
+        ctx: &Evaluation<'_>,
+        historical: bool,
+        kind: ViewJoinKind,
+        key: &mut JoinKey,
+        remaining: &mut usize,
+    ) -> Result<Index, LokiApiError> {
         let work = ctx.work;
-        let mut index = Index {
-            defaults: self
+        let mut index = Index::default();
+        if kind == ViewJoinKind::Left {
+            // Empty states and strings have no separate payload.
+            charge(remaining, self.output.len() * size_of::<ProjectionValue>())
+                .map_err(api_error)?;
+            index.defaults = self
                 .output
                 .iter()
                 .map(|&(i, _)| self.fields[i].default_value())
-                .collect(),
-            ..Default::default()
-        };
-        let mut key = Vec::new();
+                .collect();
+        }
         let mut visited = 0usize;
         let mut retained = 0usize;
         self.snapshot(ctx, historical, &mut |cells| {
             visited += 1;
             work.rows(visited).map_err(api_error)?;
-            if !self.matches(cells)
-                || !self
-                    .key(cells, &mut key, work.max_winner_bytes)
-                    .map_err(api_error)?
-            {
+            if !self.matches(cells) {
                 return Ok(false);
             }
+            let Some(encoded) = self.key(cells, key, Some(remaining)).map_err(api_error)? else {
+                return Ok(false);
+            };
             retained += 1;
             work.winners(retained).map_err(api_error)?;
             // Charge every row as a new bucket. Covers spare map and vector
             // capacity even when a key has thousands of identical matches.
-            index.bytes = index
-                .bytes
-                .saturating_add(key.len())
-                .saturating_add(8 * size_of::<Vec<u8>>());
+            let mut bytes = encoded.len().saturating_add(8 * size_of::<Vec<u8>>());
             for &(i, _) in &self.output {
-                index.bytes = index.bytes.saturating_add(cells[i].bytes());
+                bytes = bytes.saturating_add(cells[i].bytes());
             }
-            if index.bytes > work.max_winner_bytes {
-                return Err(api_error(invalid(
-                    "join dimension exceeds view byte capacity",
-                )));
-            }
+            charge(remaining, bytes).map_err(api_error)?;
+            index.widest = index.widest.max(encoded.len());
             let row = self.output.iter().map(|&(i, _)| cells[i].owned()).collect();
-            if let Some(rows) = index.matches.get_mut(&key) {
+            if let Some(rows) = index.matches.get_mut(encoded) {
                 rows.push(row);
             } else {
-                index.matches.insert(key.clone(), vec![row]);
+                index.matches.insert(encoded.to_vec(), vec![row]);
             }
             Ok(false)
         })?;
@@ -358,14 +405,19 @@ impl Relations {
             return Ok(Vec::new());
         }
         let mut work = ctx.work;
+        let mut key = JoinKey::default();
         let lookup = if let Some((kind, right)) = &self.right {
-            let index = right.index(&ctx, matches!(&block, InputBlock::History))?;
-            work.max_winner_bytes -= index.bytes;
+            let index = right.index(
+                &ctx,
+                matches!(&block, InputBlock::History),
+                *kind,
+                &mut key,
+                &mut work.max_winner_bytes,
+            )?;
             Some((*kind, right, index))
         } else {
             None
         };
-        let mut key = Vec::new();
         let mut visited = 0usize;
         let mut expanded = 0usize;
         plan.evaluate_cells(view, work, |_, offer| {
@@ -382,15 +434,12 @@ impl Relations {
                 let Some((kind, right, index)) = &lookup else {
                     return offer(&cells);
                 };
-                let matched = self
+                let matches = self
                     .left
-                    .key(left, &mut key, ctx.work.max_winner_bytes)
-                    .map_err(api_error)?;
-                let matches = if matched {
-                    index.matches.get(&key)
-                } else {
-                    None
-                };
+                    .key(left, &mut key, None)
+                    .map_err(api_error)?
+                    .filter(|bytes| bytes.len() <= index.widest)
+                    .and_then(|bytes| index.matches.get(bytes));
                 let rows = match matches {
                     Some(rows) => rows.as_slice(),
                     None if *kind == ViewJoinKind::Left => std::slice::from_ref(&index.defaults),

@@ -126,7 +126,11 @@ form. `ProjectionSelect::from(&status.definition)` keeps the typed inputs.
 
 Each matching dimension row is charged even when its key repeats.
 Retained dimension rows, DISTINCT keys and selected rows share the byte
-allowance. A live parent reserves row and string capacities until the
+allowance. A single text key borrows the current row during lookup. Small
+tuples fit on the stack. Larger tuples reuse one buffer charged to the
+dimension before growth. A probe wider than every stored key is a miss
+and cannot grow that buffer. Only LEFT joins reserve a default row.
+A live parent reserves row and string capacities until the
 downstream stage finishes. Short aggregate states fit in their row slots.
 Each retained copy of a longer state also reserves its heap buffer. Direct
 batches reserve their column names. View inserts reuse the bound target layout.

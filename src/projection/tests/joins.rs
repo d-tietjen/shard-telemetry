@@ -511,6 +511,88 @@ fn cyclic_directory_is_rejected_before_any_activation() {
     );
 }
 
+fn by_message(kind: ViewJoinKind, also_time: bool) -> MaterializedView<ViewSource> {
+    let mut view = trigger("joined", "logs", "n");
+    let ViewSource::Tables { join, .. } = &mut view.source else {
+        panic!("tables")
+    };
+    let mut keys = vec![("message".into(), "note".into())];
+    if also_time {
+        keys.push(("timestamp".into(), "n".into()));
+    }
+    *join = Some(Box::new(ViewJoin {
+        kind,
+        right: ViewTable::named("Events"),
+        keys,
+    }));
+    view
+}
+
+#[test]
+fn a_wide_unmatched_key_needs_no_extra_probe_storage() {
+    let oversized = "z".repeat(16 * 1024);
+    for composite in [false, true] {
+        let fixture = Fixture::new();
+        let mut storage = fixture.open(if composite { "tuple" } else { "text" });
+        storage.create("demo", &schema()).expect("dimension");
+        storage
+            .append(
+                "demo",
+                "Events",
+                0,
+                &batch(vec![
+                    vec![V::Int64(1), V::String("a\0b".into())],
+                    vec![V::Int64(1), V::Null],
+                ]),
+            )
+            .expect("dimension rows");
+        register(&storage, &by_message(ViewJoinKind::Left, composite));
+        storage.work.max_winner_bytes = 1024;
+        publish(&storage, 0, &[&oversized, "a\0b", "a\0b"], 1).expect("miss then two matches");
+        let rows = storage
+            .sql("demo", "SELECT n FROM joined LIMIT 3")
+            .expect("selected");
+        assert_eq!(
+            rows.rows,
+            [vec![V::Int64(0)], vec![V::Int64(1)], vec![V::Int64(1)]]
+        );
+    }
+}
+
+#[test]
+fn a_composite_join_charges_one_reused_key_alongside_the_index_and_output() {
+    let fixture = Fixture::new();
+    let mut storage = fixture.open("tuple");
+    storage.create("demo", &schema()).expect("dimension");
+    let text = "z".repeat(4096);
+    storage
+        .append(
+            "demo",
+            "Events",
+            0,
+            &batch(vec![vec![V::Int64(1), V::String(text.clone())]]),
+        )
+        .expect("dimension row");
+    register(&storage, &by_message(ViewJoinKind::Inner, true));
+    let key = 1 + size_of::<usize>() + text.len() + 9;
+    let budget = 2 * key + 8 * size_of::<Vec<u8>>() + size_of::<V>() + one_winner(size_of::<V>());
+    storage.work.max_winner_bytes = budget - 1;
+    let error = publish(&storage, 0, &[&text], 1).expect_err("one byte short");
+    assert!(error.to_string().contains("winner byte"), "{error}");
+    assert_eq!(
+        storage.views.list("demo").expect("pending")[0].next_offsets,
+        [0]
+    );
+    storage.work.max_winner_bytes = budget;
+    publish(&storage, 0, &[&text], 1).expect("exact capacity");
+    publish(&storage, 0, &[&text], 1).expect("same receipt");
+    let rows = storage
+        .sql("demo", "SELECT n FROM joined LIMIT 1")
+        .expect("selected");
+    assert_eq!(rows.version.rows, 1);
+    assert_eq!(rows.rows, [vec![V::Int64(1)]]);
+}
+
 #[test]
 fn joined_dimension_and_match_expansion_are_charged_before_publication() {
     let fixture = Fixture::new();
