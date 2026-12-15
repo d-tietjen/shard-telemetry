@@ -10,8 +10,7 @@ pub(super) fn index_apply(
     journal: Option<&SinkJournal>,
     validated_signal_cache: &ValidatedSignalCache,
     command: &mut SinkApplyCommand,
-    publisher: Option<&Publisher>,
-    can_flush: bool,
+    mut background: Option<&mut Background>,
 ) -> EngineResult<Option<DurableSinkApply>> {
     let expected = command.expected;
     let next = command.next;
@@ -61,21 +60,18 @@ pub(super) fn index_apply(
                     .is_some_and(|tier| tier.sealed_retry_checkpoint().is_some())
             })
         {
-            if !can_flush {
-                // Outstanding completions can hold the permits this retry
-                // needs. Return to the owner loop so it can retire them.
-                return Err(EngineError::DurableSinkUnavailable(
-                    "another partition is publishing".into(),
-                ));
-            }
-            match publisher {
-                Some(pool) => pool.flush(stripe, partition, Some(expected)),
+            match background.as_deref_mut() {
+                Some(owner) => owner.before_flush(stripe, checkpoints, journal).flush(
+                    stripe,
+                    partition,
+                    Some(expected),
+                ),
                 None => offload_signal_partition(stripe, partition, expected, true),
             }
             .map_err(log_error_to_engine)?;
         }
         if let Some(journal) = journal {
-            append_to_journal(stripe, checkpoints, journal, command, publisher, can_flush)?;
+            append_to_journal(stripe, checkpoints, journal, command, background)?;
         }
         // StreamEngine validated this unchanged payload before delivery.
         // Remember successful full indexing before any fallible offload:
@@ -158,8 +154,7 @@ fn append_to_journal(
     checkpoints: &Mutex<HashMap<TopicPartition, DurableSinkCheckpoint>>,
     journal: &SinkJournal,
     command: &SinkApplyCommand,
-    publisher: Option<&Publisher>,
-    can_flush: bool,
+    background: Option<&mut Background>,
 ) -> EngineResult<()> {
     let append = || {
         journal
@@ -176,11 +171,16 @@ fn append_to_journal(
     if matches!(append()?, LegacyJournalAppendOutcome::Appended) {
         return Ok(());
     }
-    if !can_flush {
-        return Err(EngineError::DurableSinkUnavailable(
-            "journal is waiting for an active publication".into(),
-        ));
-    }
+    let publisher = if let Some(owner) = background {
+        let pool = owner.before_flush(stripe, checkpoints, Some(journal));
+        // Completion may have returned enough journal space on its own.
+        if matches!(append()?, LegacyJournalAppendOutcome::Appended) {
+            return Ok(());
+        }
+        Some(pool)
+    } else {
+        None
+    };
     let publication = flush_object_tiers(stripe, publisher, checkpoints);
     release_journal_publications(stripe, journal).map_err(log_error_to_engine)?;
     match append()? {
