@@ -14,6 +14,13 @@ import stream
 import verify_loader
 
 
+LEGACY_LOG = ("S3 settlement elapsed seconds: 0.500000\n"
+              "batch limits: 4096 rows, 16777216 Arrow bytes, 16777216 OTLP bytes\n"
+              "accepted batches: 1\nbatch acceptance p50 upper ns: 120\n"
+              "batch acceptance p95 upper ns: 160\nbatch acceptance p99 upper ns: 180\n"
+              "loaded rows: 1000\nload elapsed seconds: 0.100000\nrows per second: 10000.00\n")
+
+
 def lines(rows):
     return BytesIO(b"".join(stream.line(row) for row in rows))
 
@@ -95,7 +102,7 @@ def artifacts(arm="declared", observations=None, fragment=None):
     if observations is None:
         observations = [attempt(), upload()]
         if protocol:
-            observations.append(payload(protocol))
+            observations.extend([payload(protocol), *controls(arm)])
     costs = inventory(observations + [{"kind": "object", "component": "payload", "bytes": 7}],
                       arm=arm, rows=ref["rows"], fragment=fragment)
     costs["settled_local"] = {"log": {"allocated_bytes": 4096}}
@@ -112,10 +119,10 @@ def sender(rows):
     return evidence, fragment
 
 
-def observed(arm, rows, client):
+def observed(arm, rows, client, probes=()):
     evidence, fragment = sender(rows)
     raw = lines(fragment)
-    args = artifacts(arm, [attempt(), upload(), *evidence, payload("NATIVE", phase="active_reads")], raw)
+    args = artifacts(arm, [attempt(), upload(), *evidence, *probes], raw)
     receipt = args[1]
     receipt.update(wire_capture={"client": client, "records": len(rows),
                                  "sha256": hashlib.sha256(raw.getvalue()).hexdigest()}, wire_capture_error=None)
@@ -127,6 +134,20 @@ def observed(arm, rows, client):
 
 def flush():
     return payload("HTTP", phase="flush", component="control", request_body_bytes=0, response_body_bytes=0)
+
+
+def controls(arm):
+    if arm == "native":
+        return [payload("NATIVE", phase="startup", component="authentication"),
+                payload("NATIVE", phase="startup", component="describe"),
+                payload("NATIVE", component="negotiation"), flush()]
+    return [flush()]
+
+
+def reads(**kwargs):
+    return dict({"interval_ms": 100, "successes": 1, "failures": 0, "nonempty": 1,
+                 "nonempty_during_load": 1, "reads_spanning_an_ack": 1, "first_error": None,
+                 "elapsed_histogram": {"samples": 1}}, **kwargs)
 
 
 def ledger(report):
@@ -239,6 +260,84 @@ class LoaderTest(unittest.TestCase):
             plan["headroom_bytes"] += plan.pop("observation_bytes")
             with self.assertRaisesRegex(ValueError, "reservation"):
                 verify_loader.check(*plain)
+
+    def test_remote_controls_required_without_sender_fragment(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "legacy.txt"
+            path.write_text(LEGACY_LOG)
+            for arm, protocol in verify_loader.PROTOCOL.items():
+                required = controls(arm)
+
+                def admit(events, null_capture=False):
+                    args = list(artifacts(arm, [attempt(), upload(), payload(protocol), *events]))
+                    if arm == "legacy-otlp":
+                        args[1] = verify_loader.legacy(path, args[0])
+                    elif null_capture:
+                        args[1].update(wire_capture=None, wire_capture_error=None)
+                        args[1]["memory"]["observation_bytes"] = 512 << 10
+                        args[1]["memory"]["headroom_bytes"] -= 512 << 10
+                    return verify_loader.check(*args)
+
+                for capture in ([False] if arm == "legacy-otlp" else [False, True]):
+                    self.assertEqual(admit(required, capture)["arm"], arm)
+                    for i, event in enumerate(required):
+                        for replacement in ([], [dict(event, failed=True)], [dict(event, retry=True)],
+                                            [dict(event, received_bytes=0)], [event, event]):
+                            with self.subTest(arm=arm, capture=capture, index=i, count=len(replacement)), \
+                                    self.assertRaises(ValueError):
+                                admit([*required[:i], *replacement, *required[i + 1:]], capture)
+
+    def test_independent_read_probe_needs_its_own_authentication_and_pages(self):
+        page = payload("NATIVE", phase="active_reads")
+        auth = dict(page, component="authentication")
+        for arm, client in (("native", "native+hyper-http1"), ("logger-otlp", "hyper-http1")):
+            *setup, settle = controls(arm)
+            rows = [*setup, payload(verify_loader.PROTOCOL[arm]), settle]
+
+            def admit(probes, summary):
+                args = observed(arm, rows, client, probes)
+                args[1]["reads"] = summary
+                return verify_loader.check(*args)
+
+            self.assertEqual(admit([auth, page], reads())["read_interval_ms"], 100)
+            self.assertEqual(admit([auth, page, page], reads(
+                successes=2, elapsed_histogram={"samples": 2}))["read_interval_ms"], 100)
+            for probes in ([], [page], [auth], [auth, auth, page], [auth, page, page],
+                           [auth, dict(page, failed=True)], [auth, dict(page, retry=True)],
+                           [dict(auth, sent_bytes=0), page], [auth, dict(page, phase="query_cold")],
+                           [auth, dict(page, operation="OTLP")]):
+                with self.subTest(arm=arm, probes=len(probes)), self.assertRaises(ValueError):
+                    admit(probes, reads())
+            for summary in (None, reads(nonempty=0), reads(successes=0), reads(nonempty_during_load=2),
+                            reads(reads_spanning_an_ack=2), reads(reads_spanning_an_ack=0),
+                            reads(first_error="failed"), reads(interval_ms=60001),
+                            reads(elapsed_histogram={"samples": 2})):
+                with self.subTest(arm=arm, summary=summary), self.assertRaises(ValueError):
+                    admit([auth, page], summary)
+
+    def test_saved_control_and_probe_counts_are_checked_on_both_sides(self):
+        def report(arm):
+            observed_reads = [payload("NATIVE", phase="active_reads", component=kind)
+                              for kind in ("authentication", "payload")]
+            args = artifacts(arm, [attempt(), upload(), payload(verify_loader.PROTOCOL[arm]),
+                                   *controls(arm), *observed_reads])
+            args[1]["reads"] = reads()
+            return verify_loader.check(*args)
+
+        current = report("native")
+        previous = dict(report("logger-otlp"), run="other", scope_sha256="1" * 64)
+        self.assertEqual(verify_loader.compare(current, previous, False)["baseline"], "other")
+        for item in (current, previous):
+            delivery = item["delivery"]
+            for data, key in ((delivery, "wire_controls"), (delivery, "reads"),
+                              (delivery["wire_controls"], "wire/active_reads/authentication/NATIVE"),
+                              (delivery["reads"], "failures")):
+                original = data.pop(key)
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    verify_loader.compare(current, previous, False)
+                data[key] = original
+            self.assertEqual(delivery["reads"]["failures"], 0)
+            self.assertEqual(verify_loader.compare(current, previous, False)["baseline"], "other")
 
     def test_capture_requires_native_setup_and_reconnect_for_retried_slice(self):
         auth = payload("NATIVE", component="authentication", phase="startup")
@@ -461,7 +560,7 @@ class LoaderTest(unittest.TestCase):
     def test_gate_requires_independent_cold_service_and_exact_source(self):
         pin, receipt, cold, costs, witness = artifacts()
         self.assertTrue(verify_loader.check(pin, receipt, cold, costs, witness)["typed_readback"])
-        receipt["reads"] = {"failures": 0, "nonempty_during_load": 1, "interval_ms": 100}
+        receipt["reads"] = reads()
         self.assertTrue(verify_loader.check(pin, receipt, cold, costs, witness)["typed_readback"])
         for obj, key, new in [(witness, "fresh_reader", False), (costs, "cold_verification_gets", 0),
                               (receipt["reads"], "nonempty_during_load", 0), (receipt["reads"], "failures", 1),
@@ -504,15 +603,21 @@ class LoaderTest(unittest.TestCase):
         good = payload("NATIVE")
         lost = dict(good, failed=True, received_bytes=0, billable_transfer_bytes=120)
         retry = dict(good, retry=True)
-        control = dict(good, component="negotiation")
+        auth, describe, offer, settle = controls("native")
         probe = dict(good, phase="active_reads")
 
         def load(rows):
-            args = artifacts("native", [attempt(), upload(), *rows])
+            observations = [attempt(), upload(), auth, describe, offer]
+            for row in rows:
+                if row["retry"]:
+                    observations.extend([dict(auth, phase="ingest"), offer])
+                observations.append(row)
+            args = artifacts("native", [*observations, settle])
             args[1]["transfers"].update(confirmed_ranges=2, typed_pages=1, native_retries=1)
             return args
 
-        args = load([good, lost, control, probe, retry])
+        args = load([good, lost, dict(probe, component="authentication"), probe, retry])
+        args[1]["reads"] = reads()
         result = verify_loader.check(*args)["delivery"]["payload_wire"]
         self.assertEqual(result, {"attempts": 3, "wire_exchanges": 2, "retries": 1, "failures": 1,
                                   "sent": 768, "received": 152, "peak_frame_bytes": 256, "confirmed_ranges": 2})
@@ -520,7 +625,7 @@ class LoaderTest(unittest.TestCase):
         partial = verify_loader.check(*load([disconnected, retry, good]))
         self.assertEqual(partial["delivery"]["payload_wire"]["sent"], 512)
         self.assertEqual(args[3]["ingestion"]["counts"]["billable_transfer_bytes"], 120)
-        self.assertEqual(args[3]["by_phase"]["active_reads"]["counts"]["wire_exchanges"], 1)
+        self.assertEqual(args[3]["by_phase"]["active_reads"]["counts"]["wire_exchanges"], 2)
         for rows in ([good, good], [good, retry], [good, lost, good], [retry, lost, good],
                      [good, lost, retry, good], [good, dict(lost, retry=True), good],
                      [good, dict(lost, phase="active_reads"), retry], [good, lost, probe],
@@ -544,7 +649,7 @@ class LoaderTest(unittest.TestCase):
             row = payload(op)
             for extra in (row, dict(row, failed=True), dict(row, retry=True)):
                 with self.subTest(arm=arm, extra=extra), self.assertRaises(ValueError):
-                    verify_loader.check(*artifacts(arm, [upload(), attempt(), row, extra]))
+                    verify_loader.check(*artifacts(arm, [upload(), attempt(), row, extra, *controls(arm)]))
         for arm in ("embedded", "declared", "logger-otlp", "native"):
             args = artifacts(arm)
             args[1]["ack"]["samples"] = 2
@@ -570,15 +675,14 @@ class LoaderTest(unittest.TestCase):
         first, second = payload("OTLP", request_body_bytes=8), payload("OTLP", response_body_bytes=2)
 
         def load(rows):
-            args = artifacts("logger-otlp", [attempt(), upload(), *rows])
+            args = artifacts("logger-otlp", [attempt(), upload(), *rows, flush()])
             receipt = args[1]
             receipt.update(completed_source_batches=2, submitted_batches=2)
             receipt["ack"]["samples"] = 2
             receipt["transfers"].update(otlp_body_bytes=20, otlp_response_bytes=2)
             return verify_loader.check(*args)
 
-        control = dict(first, phase="flush", component="control")
-        measured = load([first, second, control])["delivery"]["payload_wire"]
+        measured = load([first, second])["delivery"]["payload_wire"]
         self.assertEqual([measured[k] for k in ("sent", "otlp_body_bytes", "received", "otlp_response_bytes")],
                          [512, 20, 152, 2])
         missing = second.copy()
@@ -587,20 +691,15 @@ class LoaderTest(unittest.TestCase):
                      [first, dict(second, request_body_bytes=13)], [first, dict(second, response_body_bytes=3)],
                      [dict(first, request_body_bytes=9), dict(second, request_body_bytes=11)],
                      [first, dict(second, sent_bytes=12)], [first, dict(second, received_bytes=2)],
-                     [first, dict(second, failed=True), control], [first, dict(second, retry=True)]):
+                     [first, dict(second, failed=True)], [first, dict(second, retry=True)]):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 load(rows)
 
     def test_unchanged_legacy_hook_requires_exact_allowances_and_preserves_its_boundary(self):
         pin, _, cold, costs, witness = artifacts("legacy-otlp")
-        raw = ("S3 settlement elapsed seconds: 0.500000\n"
-               "batch limits: 4096 rows, 16777216 Arrow bytes, 16777216 OTLP bytes\n"
-               "accepted batches: 1\nbatch acceptance p50 upper ns: 120\n"
-               "batch acceptance p95 upper ns: 160\nbatch acceptance p99 upper ns: 180\n"
-               "loaded rows: 1000\nload elapsed seconds: 0.100000\nrows per second: 10000.00\n")
         with TemporaryDirectory() as root:
             path = Path(root) / "legacy.txt"
-            path.write_text(raw)
+            path.write_text(LEGACY_LOG)
             receipt = verify_loader.legacy(path, pin)
             report = verify_loader.check(pin, receipt, cold, costs, witness)
             self.assertEqual(report["policy"]["ack_boundary"], "otlp_acceptance")
@@ -609,10 +708,10 @@ class LoaderTest(unittest.TestCase):
             self.assertEqual(report["delivery"]["payload_wire"]["otlp_body_bytes"], 12)
             row = payload("OTLP")
             for extra in (row, dict(row, failed=True), dict(row, retry=True)):
-                duplicate = artifacts("legacy-otlp", [upload(), attempt(), row, extra])[3]
+                duplicate = artifacts("legacy-otlp", [upload(), attempt(), row, extra, flush()])[3]
                 with self.subTest(extra=extra), self.assertRaises(ValueError):
                     verify_loader.check(pin, receipt, cold, duplicate, witness)
-            path.write_text(raw.replace("16777216 OTLP", "1024 OTLP"))
+            path.write_text(LEGACY_LOG.replace("16777216 OTLP", "1024 OTLP"))
             with self.assertRaises(ValueError):
                 verify_loader.legacy(path, pin)
 
@@ -652,6 +751,31 @@ class LoaderTest(unittest.TestCase):
         rows[4]["cold"]["answer_sha256"] = "a" * 64
         with self.assertRaises(ValueError):
             verify_loader.pairs(lines(rows), admission)
+
+    def test_comparison_rebuilds_eligibility_from_each_saved_pair(self):
+        run = verify_loader.check(*artifacts())
+        baseline = dict(verify_loader.check(*artifacts("embedded")), run="other", scope_sha256="1" * 64)
+        for item in (run, baseline):
+            item["query_outcomes"] = verify_loader.pairs(lines(ledger(item)), item)
+        # Exercise the on-disk representation, where counts are a plain dict.
+        saved = json.loads(stream.line(baseline))
+        summary = saved["query_outcomes"]
+        previous = summary["pairs"]["7"]["warm"]
+        for bad in ({"status": "timeout", "reason": "deadline"}, dict(previous, answers_verified=False),
+                    dict(previous, answer_sha256="c" * 64), dict(previous, elapsed_ns=0)):
+            summary["pairs"]["7"]["warm"] = bad
+            with self.subTest(outcome=bad), self.assertRaises(ValueError):
+                verify_loader.compare(run, saved, False)
+        summary["pairs"]["7"]["warm"] = {"status": "timeout", "reason": "deadline"}
+        summary["verified_pairs"].remove(7)
+        with self.assertRaises(ValueError):
+            verify_loader.compare(run, saved, False)
+        summary["counts"].update(warm_ok=91, warm_timeout=1)
+        common = verify_loader.compare(run, saved, False)["comparable_pairs"]
+        self.assertEqual(common, [i for i in range(1, 93) if i != 7])
+        summary["verified_pairs"].append(7)
+        with self.assertRaises(ValueError):
+            verify_loader.compare(saved, run, False)
 
     def test_comparisons_require_identical_resources_and_disclose_durability(self):
         run = verify_loader.check(*artifacts())

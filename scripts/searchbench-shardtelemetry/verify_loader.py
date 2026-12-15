@@ -244,8 +244,63 @@ def payload_wire(attempts, receipt, pin, batches):
     return result
 
 
-def sender_capture(costs, receipt, payload):
-    """Match the exact producer fragment and account for every setup and control."""
+def read_summary(probe, batches):
+    """The single reader records one sample per page, including failed reads."""
+    if not isinstance(probe, dict):
+        raise ValueError("missing read probe counters")
+    counts = {key: natural(probe.get(key)) for key in (
+        "interval_ms", "successes", "failures", "nonempty", "nonempty_during_load", "reads_spanning_an_ack")}
+    successes = counts["successes"]
+    if (counts["failures"] or probe.get("first_error") is not None
+            or not 1 <= counts["interval_ms"] <= 60_000
+            or not 0 < counts["nonempty_during_load"] <= counts["nonempty"] <= successes
+            or counts["reads_spanning_an_ack"] > min(batches, successes)
+            or (batches == 1 and counts["nonempty_during_load"] > counts["reads_spanning_an_ack"])):
+        raise ValueError("invalid concurrent read counters or read failures observed")
+    if "elapsed_histogram" in probe:
+        histogram = probe["elapsed_histogram"]
+        if not isinstance(histogram, dict) or natural(histogram.get("samples")) != successes:
+            raise ValueError("read timing samples differ from successful pages")
+    return counts
+
+
+def control_counts(arm, batches, payload, probe):
+    """Successful sender controls and the independent probe's native exchanges."""
+    if arm not in PROTOCOL:
+        return {}
+    controls = {"wire/flush/control/HTTP": 1}
+    if arm == "native":
+        retries = payload["retries"]
+        controls["wire/startup/authentication/NATIVE"] = 1
+        controls["wire/startup/describe/NATIVE"] = 1
+        controls["wire/ingest/negotiation/NATIVE"] = batches + retries
+        if retries:
+            controls["wire/ingest/authentication/NATIVE"] = retries
+    if probe is not None:
+        if arm == "legacy-otlp":
+            raise ValueError("legacy hook has no concurrent reader")
+        # reads.rs opens its own single-connection native client on both remote arms.
+        controls["wire/active_reads/authentication/NATIVE"] = 1
+        controls["wire/active_reads/payload/NATIVE"] = probe["successes"]
+    return controls
+
+
+def wire_controls(attempts, arm, controls):
+    expected = set(controls)
+    if arm in PROTOCOL:
+        expected.add(f"wire/ingest/payload/{PROTOCOL[arm]}")
+    phases = INGESTION_PHASES | {"active_reads"}
+    if {k for k in attempts if k.startswith("wire/") and k.split("/")[1] in phases} != expected:
+        raise ValueError("unexpected or missing sender controls or probe traffic")
+    for key, required in controls.items():
+        series = attempts[key]
+        if (natural(series.get("attempts")) != required or natural(series.get("wire_exchanges")) != required
+                or natural(series.get("retries")) or natural(series.get("failures"))):
+            raise ValueError("incomplete sender control or read probe")
+
+
+def sender_capture(costs, receipt, expected_records):
+    """Bind the optional ingestion fragment independently of reader traffic."""
     capture = receipt.get("wire_capture")
     if receipt.get("wire_capture_error") is not None:
         raise ValueError("failed sender observation")
@@ -261,27 +316,9 @@ def sender_capture(costs, receipt, payload):
     count = natural(capture.get("records"))
     digest = hex_digest(capture.get("sha256"))
     recorded = costs.get("wire_capture")
-    if (not isinstance(recorded, dict) or natural(recorded.get("records")) != count
+    if (count != expected_records or not isinstance(recorded, dict) or natural(recorded.get("records")) != count
             or recorded.get("sha256") != digest):
         raise ValueError("sender fragment differs from the loader receipt")
-    controls = {"wire/flush/control/HTTP": 1}
-    if arm == "native":
-        retries = payload["retries"]
-        controls["wire/startup/authentication/NATIVE"] = 1
-        controls["wire/startup/describe/NATIVE"] = 1
-        controls["wire/ingest/negotiation/NATIVE"] = receipt["submitted_batches"] + retries
-        if retries:
-            controls["wire/ingest/authentication/NATIVE"] = retries
-    attempts = costs["physical_attempts"]
-    expected = {f"wire/ingest/payload/{PROTOCOL[arm]}", *controls}
-    if (count != payload["attempts"] + sum(controls.values())
-            or {k for k in attempts if k.startswith("wire/") and k.split("/")[1] in INGESTION_PHASES} != expected):
-        raise ValueError("unexpected or missing sender controls")
-    for key, required in controls.items():
-        series = attempts[key]
-        if (natural(series.get("attempts")) != required or natural(series.get("wire_exchanges")) != required
-                or natural(series.get("retries")) or natural(series.get("failures"))):
-            raise ValueError("incomplete sender setup or flush")
     return {"client": clients[arm], "records": count, "sha256": digest}
 
 
@@ -362,12 +399,13 @@ def check(pin, receipt, cold, costs, witness):
         limits = request_limits(receipt, pin)
         if arm == "native" and natural(receipt["transfers"]["negotiated_columns"]) != receipt["submitted_batches"]:
             raise ValueError("unconfirmed native column transfer")
-        probe = receipt["reads"]
-        if probe is not None and (natural(probe["failures"]) or not natural(probe["nonempty_during_load"])
-                                  or not natural(probe["interval_ms"])):
-            raise ValueError("no successful concurrent read during ingestion or read failures observed")
+        if receipt["reads"] is not None:
+            probe = read_summary(receipt["reads"], receipt["submitted_batches"])
     wire = physical(costs, receipt, pin)
-    capture = sender_capture(costs, receipt, wire)
+    controls = control_counts(arm, receipt["submitted_batches"], wire, probe)
+    wire_controls(costs["physical_attempts"], arm, controls)
+    sender_records = sum(n for k, n in controls.items() if not k.startswith("wire/active_reads/"))
+    capture = sender_capture(costs, receipt, sender_records + (wire["attempts"] if wire else 0))
     if capture:
         policy["sender_client"] = capture["client"]
     ack_ns = natural(receipt["through_last_ack_ns"])
@@ -386,7 +424,8 @@ def check(pin, receipt, cold, costs, witness):
         "policy": policy, "read_interval_ms": None if probe is None else probe["interval_ms"],
         "delivery": {"through_last_ack_ns": ack_ns, "through_flush_ns": settled_ns,
                      "p50_upper_ns": p50, "p99_upper_ns": p99, "submitted_batches": receipt["submitted_batches"],
-                     **({"payload_wire": wire} if wire is not None else {}),
+                     **({"payload_wire": wire, "wire_controls": controls} if wire is not None else {}),
+                     **({"reads": probe} if probe is not None else {}),
                      **({"wire_capture": capture} if capture else {})},
         "typed_readback": True, "ready_for_query_checks": True,
         **({"template_input": templates} if templates is not None else {}),
@@ -399,35 +438,42 @@ def pairs(source, admission):
     lines = records(source)
     if next(lines, None) != {"kind": "pairs", **{k: admission[k] for k in PAIR_KEYS}}:
         raise ValueError("query ledger belongs to a different run, corpus, receipt or query set")
+    return pair_summary((row.get("id") if isinstance(row, dict) else None, row) for row in lines)
+
+
+def pair_summary(rows):
     outcomes = {}
     totals = Counter()
     comparable = []
-    for row in lines:
-        index = natural(row["id"])
+    for key, row in rows:
+        index = natural(key)
         if not 1 <= index <= 92 or str(index) in outcomes:
             raise ValueError("unexpected or duplicate query ID")
         pair = {}
         for phase in ("cold", "warm"):
-            result = row[phase]
-            status = result["status"]
+            result = row.get(phase) if isinstance(row, dict) else None
+            if not isinstance(result, dict):
+                raise ValueError("missing query outcome")
+            status = result.get("status")
             if status not in ("ok", "unsupported", "timeout", "failed", "different"):
                 raise ValueError("invalid query status")
             outcome = {"status": status}
             if status in ("ok", "different") or "elapsed_ns" in result:
-                outcome["elapsed_ns"] = natural(result["elapsed_ns"])
+                outcome["elapsed_ns"] = natural(result.get("elapsed_ns"))
                 if not outcome["elapsed_ns"]:
                     raise ValueError("missing query timing")
             if status in ("ok", "different"):
-                expected = hex_digest(row["reference_sha256"])
-                actual = hex_digest(result["answer_sha256"])
-                if (actual == expected) != (status == "ok") or (status == "ok" and result["answers_verified"] is not True):
+                expected = hex_digest(row.get("reference_sha256"))
+                actual = hex_digest(result.get("answer_sha256"))
+                if ((actual == expected) != (status == "ok")
+                        or (status == "ok" and result.get("answers_verified") is not True)):
                     raise ValueError("unchecked or inconsistent canonical answer")
                 pair["reference_sha256"] = expected
                 outcome["answer_sha256"] = actual
                 if status == "ok":
                     outcome["answers_verified"] = True
             if status != "ok":
-                reason = result["reason"]
+                reason = result.get("reason")
                 if not isinstance(reason, str) or not reason.strip() or len(reason) > 512:
                     raise ValueError("missing or oversize query diagnostic")
                 outcome["reason"] = reason
@@ -441,13 +487,36 @@ def pairs(source, admission):
     return {"counts": totals, "pairs": outcomes, "verified_pairs": sorted(comparable)}
 
 
+def checked_pairs(summary):
+    """Revalidate both phases of every saved pair before trusting any aggregate."""
+    outcomes = summary.get("pairs") if isinstance(summary, dict) else None
+    if not isinstance(outcomes, dict) or set(outcomes) != {str(i) for i in range(1, 93)}:
+        raise ValueError("missing or unexpected saved query pair")
+    checked = pair_summary((int(key), row) for key, row in outcomes.items())
+    verified, counts = summary.get("verified_pairs"), summary.get("counts")
+    if (not isinstance(verified, list) or [natural(i) for i in verified] != checked["verified_pairs"]
+            or not isinstance(counts, dict) or {k: natural(v) for k, v in counts.items()} != dict(checked["counts"])):
+        raise ValueError("saved query aggregates disagree with the pair results")
+    return checked
+
+
 def compare(run, baseline, protocol_only):
     """Keep differing deployment policies visible. Do not rank incompatible runs."""
     for item in (run, baseline):
+        delivery = item["delivery"]
+        batches = natural(delivery["submitted_batches"])
+        probe = None
+        if item["read_interval_ms"] is not None or "reads" in delivery:
+            probe = read_summary(delivery.get("reads"), batches)
+            if natural(item["read_interval_ms"]) != probe["interval_ms"]:
+                raise ValueError("saved probe interval differs")
         if item["arm"] in PROTOCOL:
-            delivery = item["delivery"]
-            check_payload_counts(item["arm"], delivery.get("payload_wire"),
-                                 natural(delivery["submitted_batches"]), natural(item["rows"]))
+            payload = delivery.get("payload_wire")
+            check_payload_counts(item["arm"], payload, batches, natural(item["rows"]))
+            controls = delivery.get("wire_controls")
+            if (not isinstance(controls, dict) or {k: natural(v) for k, v in controls.items()}
+                    != control_counts(item["arm"], batches, payload, probe)):
+                raise ValueError("repeat admission with reconciled sender controls and probe traffic")
     if (baseline["typed_readback"] is not True or baseline["ready_for_query_checks"] is not True
             or baseline["run"] == run["run"] or baseline["scope_sha256"] == run["scope_sha256"]
             or any(baseline[key] != run[key] for key in (
@@ -471,8 +540,8 @@ def compare(run, baseline, protocol_only):
     if "query_outcomes" in run or "query_outcomes" in baseline:
         if "query_outcomes" not in baseline or "query_outcomes" not in run:
             raise ValueError("both admissions must carry query outcomes")
-        previous = baseline["query_outcomes"]
-        current = run["query_outcomes"]
+        previous = checked_pairs(baseline["query_outcomes"])
+        current = checked_pairs(run["query_outcomes"])
         common = set(previous["verified_pairs"]) & set(current["verified_pairs"])
         for i in common:
             if previous["pairs"][str(i)]["reference_sha256"] != current["pairs"][str(i)]["reference_sha256"]:

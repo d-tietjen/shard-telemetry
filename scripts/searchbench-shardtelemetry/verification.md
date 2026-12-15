@@ -137,6 +137,23 @@ Record control messages separately. Preserve send order for the single
 ingestion sender. Separate probes, setup and flush traffic still contribute
 to their own phases. They cannot satisfy an ingestion payload receipt.
 
+Every remote sender, including the original OTLP hook, must show one
+successful empty POST as `wire/flush/control/HTTP`. Native senders also
+require one `wire/startup/authentication/NATIVE`, one
+`wire/startup/describe/NATIVE` and one `wire/ingest/negotiation/NATIVE`
+per submission. Each native retry adds one `wire/ingest/authentication/NATIVE`
+and one more negotiation. Supply these controls even without a sender
+fragment. Each control must have positive sent and received bytes, zero
+failures and zero retries.
+
+For `--read-interval-ms`, both remote Rust arms use a separate native
+client. Record one `wire/active_reads/authentication/NATIVE` and one
+`wire/active_reads/payload/NATIVE` per successful one-row page request,
+including pages with zero entries. These exchanges are outside the sender
+fragment. The gate checks read counters and requires a nonempty result
+during delivery without any read failures. Embedded reads use the local
+engine and have no wire exchanges. The legacy hook has no probe.
+
 Measure each successful OTLP data exchange at the HTTP boundary, including
 headers in both directions. Record the two protobuf lengths separately as
 `request_body_bytes` and `response_body_bytes`, including an explicit zero
@@ -419,6 +436,9 @@ pin, query file, revision, hardware, limits, tenant, topology and probe
 interval. Compare the smoke and 100M arms within their own scale. Keep
 the 1B qualification separate. When both reports include query results,
 the check returns only common verified IDs with matching reference digests.
+It rechecks all 92 cold and warm results on both sides and rejects stale
+status counts or verified ID lists. Rebuild older admissions from their
+evidence if they lack the reconciled remote control counts or read counters.
 
 The default comparison shows policy differences. Use `--protocol-only`
 only with matching recovery journal, acknowledgement boundary, memory
