@@ -25,6 +25,8 @@ mod materialized;
 mod measure;
 #[path = "projection.rs"]
 mod projection;
+#[path = "summing.rs"]
+mod summing;
 
 #[path = "repack.rs"]
 mod repack;

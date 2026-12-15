@@ -23,8 +23,13 @@ pub(super) struct Backend {
     local: LocalObjectStore,
     pub(super) fail_page: AtomicBool,
     pub(super) fail_pending_head: AtomicBool,
+    pub(super) fail_payload_delete: AtomicBool,
     pub(super) lose_ack: AtomicBool,
+    pub(super) fail_readback: AtomicBool,
     pub(super) pause: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    pub(super) pause_payload: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    pub(super) pause_page: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    pub(super) pause_delete: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     pub(super) payloads: Mutex<Vec<Range<u64>>>,
     pub(super) damage: AtomicBool,
     pub(super) schema_requests: AtomicUsize,
@@ -73,8 +78,13 @@ impl Fixture {
                 local,
                 fail_page: false.into(),
                 fail_pending_head: false.into(),
+                fail_payload_delete: false.into(),
                 lose_ack: false.into(),
+                fail_readback: false.into(),
                 pause: Mutex::default(),
+                pause_payload: Mutex::default(),
+                pause_page: Mutex::default(),
+                pause_delete: Mutex::default(),
                 payloads: Mutex::default(),
                 damage: false.into(),
                 schema_requests: 0.into(),
@@ -150,11 +160,35 @@ impl TelemetryObjectStore for Backend {
                 return Err(unavailable());
             }
         }
+        // Leave discovery intact until the conditional write loses its reply.
+        if key.ends_with("/CURRENT")
+            && !self.lose_ack.load(Ordering::Relaxed)
+            && self.fail_readback.swap(false, Ordering::Relaxed)
+        {
+            return Err(unavailable());
+        }
         self.local.get(key, max)
     }
     fn get_range(&self, key: &str, range: Range<u64>) -> TelemetryResult<Vec<u8>> {
         let mut bytes = self.local.get_range(key, range.clone())?;
+        if key.contains("/pages/") {
+            let pause = self.pause_page.lock().expect("pause discovery").take();
+            if let Some((signal, release)) = pause {
+                signal.send(()).expect("notify writer");
+                release
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("unblock discovery");
+            }
+        }
         if key.contains("/payload-columns-") {
+            if let Some((signal, release)) =
+                self.pause_payload.lock().expect("pause merge scan").take()
+            {
+                signal.send(()).expect("notify writer");
+                release
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("unblock merge");
+            }
             self.payloads.lock().expect("reads").push(range);
             if self.damage.swap(false, Ordering::Relaxed) {
                 bytes[0] ^= 1;
@@ -181,6 +215,20 @@ impl TelemetryObjectStore for Backend {
         }))
     }
     fn delete(&self, key: &str) -> TelemetryResult<()> {
+        if key.contains("/payload-columns-") {
+            let pause = self.pause_delete.lock().expect("pause cleanup").take();
+            if let Some((signal, release)) = pause {
+                signal.send(()).expect("signal cleanup");
+                release
+                    .recv_timeout(Duration::from_secs(20))
+                    .expect("unblock delete");
+            }
+        }
+        if key.contains("/payload-columns-")
+            && self.fail_payload_delete.swap(false, Ordering::Relaxed)
+        {
+            return Err(unavailable());
+        }
         self.local.delete(key)
     }
     fn compare_and_swap(
@@ -200,13 +248,15 @@ impl TelemetryObjectStore for Backend {
                 self.finish_directory().expect("original wins before fence");
             }
         }
-        if key.ends_with("/CURRENT")
-            && let Some((signal, release)) = self.pause.lock().expect("pause").take()
-        {
-            signal.send(()).expect("notify reader");
-            release
-                .recv_timeout(Duration::from_secs(10))
-                .expect("unblock writer");
+        if key.ends_with("/CURRENT") {
+            // A different writer must be able to fence the suspended request.
+            let pause = self.pause.lock().expect("pause").take();
+            if let Some((signal, release)) = pause {
+                signal.send(()).expect("notify reader");
+                release
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("unblock writer");
+            }
         }
         let result = self.local.compare_and_swap(key, expected, bytes)?;
         if key.ends_with("/CURRENT") && self.lose_ack.swap(false, Ordering::Relaxed) {

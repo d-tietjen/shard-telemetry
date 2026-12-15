@@ -333,7 +333,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             item,
             queue,
         };
-        match self.publish_transaction(source, None, false, Some(trial))? {
+        match self.publish_transaction(source, None, false, Some(trial), Vec::new())? {
             Some(selected) => Ok(Outcome::Published(old_bytes - selected.group_bytes())),
             None if queue.busy() => Ok(Outcome::Interrupted),
             None => Ok(Outcome::Skipped),

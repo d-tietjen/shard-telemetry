@@ -12,6 +12,8 @@ pub(crate) mod materialized;
 pub use materialized::{
     InsertSettings, MaterializedView, MaterializedViewStatus, ViewColumn, ViewStatement, ViewTarget,
 };
+mod aggregate;
+pub use aggregate::{ProjectionAggregate, ProjectionBucket};
 mod pack;
 pub(crate) mod read;
 pub(crate) mod sql;
@@ -117,7 +119,7 @@ pub struct ProjectionBatch {
 /// Committed position of one target. An empty target starts at generation zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ProjectionVersion {
-    /// One generation per successful nonempty batch.
+    /// Advances on each nonempty batch and each target consolidation.
     pub generation: u64,
     /// Total visible rows through that generation.
     pub rows: u64,
@@ -192,9 +194,9 @@ pub struct ProjectionResult {
 
 /// An immutable reader pinned to one published generation.
 ///
-/// Full pages and packs are append-only. The final page can be replaced on
-/// append, so pin its decoded contents alongside the selected root. Release
-/// the snapshot when done to return its bounded catalog slot.
+/// Pin the decoded tail page alongside the selected root. Consolidation
+/// also protects the selected pages and parts across same-process handles.
+/// Release the snapshot when done to return its bounded catalog slot.
 pub struct ProjectionSnapshot<'a> {
     storage: &'a Storage,
     schema: ProjectionSchema,
@@ -203,6 +205,7 @@ pub struct ProjectionSnapshot<'a> {
     version: ProjectionVersion,
     tier: TelemetryObjectTier<TargetStore<'a>>,
     tail: Option<Arc<CatalogPage>>,
+    _summing: Option<crate::tier::SummingLease>,
     _slot: SemaphorePermit<'a>,
 }
 

@@ -29,7 +29,7 @@ fn incremental(name: &str) -> MaterializedView {
     }
 }
 
-fn publish(
+pub(super) fn publish(
     storage: &Storage,
     first: u64,
     values: &[&str],

@@ -42,6 +42,16 @@ impl DurableTelemetryStore {
             })
     }
 
+    /// Atomically combine all selected SummingMergeTree parts by ordering key.
+    /// Retry if a concurrent append changes the target during the scan.
+    pub fn optimize_materialized_view(
+        &self,
+        tenant: &str,
+        name: &str,
+    ) -> Result<crate::ProjectionVersion, LokiApiError> {
+        self.projection_writer()?.optimize_view(tenant, name)
+    }
+
     /// Remove a trigger and its owned alias. External projections survive.
     pub fn drop_materialized_view(
         &self,

@@ -37,6 +37,8 @@ mod legacy_json;
 mod object_store;
 pub(crate) mod repack;
 mod signal_recovery;
+mod summing_lease;
+mod view_cleanup;
 pub(crate) use catalog_open::CatalogStartup;
 pub(crate) use catalog_query::{GroupFilter, QueryGroupLayout};
 pub(crate) use catalog_startup_budget::CatalogRecoveryBudget;
@@ -44,6 +46,8 @@ use io::*;
 pub(crate) use io::{catalog_namespace, hash_file, validate_object_key};
 pub use io::{mark_group_offloaded, write_staged_payload_pack};
 pub(crate) use signal_recovery::SignalRecovery;
+pub(crate) use summing_lease::SummingLease;
+pub(crate) use view_cleanup::ViewCleanup;
 #[cfg(test)]
 mod tests;
 pub use object_store::{
@@ -1126,6 +1130,9 @@ struct CatalogSelection {
     // Per-view, per-partition input offsets selected with the result root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     view_positions: Option<Arc<BTreeMap<String, Vec<u64>>>>,
+    // Predecessor of the first visible group after an owned view rewrite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    view_base_generation: Option<u64>,
 }
 
 impl CatalogSelection {
@@ -1140,6 +1147,27 @@ impl CatalogSelection {
     }
 
     fn validate_checkpoint(&self, root: &CatalogRoot) -> TelemetryResult<()> {
+        if let Some(base) = self.view_base_generation
+            && (base == 0
+                || base > root.generation
+                || self.checkpoint_override.is_some()
+                || self
+                    .view_positions
+                    .as_ref()
+                    .is_none_or(|map| map.is_empty())
+                || match root.pages.first() {
+                    Some(page) => {
+                        page.page_sequence != 0
+                            || page.first_group_sequence.checked_sub(1) != Some(base)
+                    }
+                    None => base != root.generation,
+                })
+        {
+            return Err(TelemetryError::CorruptTier(
+                "invalid view consolidation boundary".into(),
+            ));
+        }
+
         if self.checkpoint_override.is_some_and(|checkpoint| {
             root.latest_checkpoint.is_none_or(|anchor| {
                 checkpoint.next_placement_sequence <= anchor.next_placement_sequence
@@ -1440,6 +1468,8 @@ pub struct TelemetryObjectTier<S> {
     current_version: Option<String>,
     checkpoint_override: Option<TierCheckpoint>,
     pub(crate) view_positions: Option<Arc<BTreeMap<String, Vec<u64>>>>,
+    pub(crate) view_base_generation: Option<u64>,
+    pub(crate) view_cleanup: Option<ViewCleanup>,
     retired_leases: HashMap<String, Weak<CatalogRoot>>,
     deferred_selection: Option<Box<CatalogSelection>>,
     // Only the owner of this exact resident group may finish a deferred

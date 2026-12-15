@@ -179,10 +179,10 @@ pub use production::{
     SingleTenantConfig,
 };
 pub use projection::{
-    InsertSettings, MaterializedView, MaterializedViewStatus, ProjectionBatch, ProjectionColumn,
-    ProjectionFilter, ProjectionOp, ProjectionOrder, ProjectionQuery, ProjectionResult,
-    ProjectionSchema, ProjectionSnapshot, ProjectionType, ProjectionValue, ProjectionVersion,
-    ViewColumn, ViewStatement, ViewTarget,
+    InsertSettings, MaterializedView, MaterializedViewStatus, ProjectionAggregate, ProjectionBatch,
+    ProjectionBucket, ProjectionColumn, ProjectionFilter, ProjectionOp, ProjectionOrder,
+    ProjectionQuery, ProjectionResult, ProjectionSchema, ProjectionSnapshot, ProjectionType,
+    ProjectionValue, ProjectionVersion, ViewColumn, ViewStatement, ViewTarget,
 };
 pub use prometheus_api::{PrometheusApiConfig, PrometheusService, prometheus_router};
 pub use promql::{

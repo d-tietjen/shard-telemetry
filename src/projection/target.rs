@@ -15,6 +15,11 @@ use crate::{
 const FORMAT: u8 = 1;
 const SHARD: ShardId = ShardId::new(0);
 
+pub(super) struct LogicalView {
+    pub(super) schema: ProjectionSchema,
+    pub(super) summing: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Definition {
@@ -223,6 +228,9 @@ impl Storage {
         if !intent.advance(&mut tier.view_positions, previous)? {
             return Ok(previous);
         }
+        if let materialized::Intent::View { view, .. } = &intent {
+            tier.view_cleanup = view.cleanup();
+        }
         let Some(staged) = pack::stage(self, layout, rows, previous, tier.root().next_block_id)?
         else {
             if matches!(intent, materialized::Intent::View { .. }) {
@@ -255,11 +263,13 @@ impl Storage {
         tenant: &str,
         name: &str,
         owned: bool,
-        logical: Option<ProjectionSchema>,
+        logical: Option<LogicalView>,
     ) -> Result<ProjectionSnapshot<'_>, LokiApiError> {
         let _read = self.reader()?;
         let target = self.target(tenant, name, owned).map_err(api_error)?;
         let (schema, digest) = target.definition(tenant, name).map_err(api_error)?;
+        let summing = logical.as_ref().is_some_and(|view| view.summing);
+        let logical = logical.map(|view| view.schema);
         let pin = || -> TelemetryResult<_> {
             let (tier, retained) = TelemetryObjectTier::open_bounded(
                 target.clone(),
@@ -279,15 +289,21 @@ impl Storage {
                 .last()
                 .map(|page| tier.load_page_cached(page, &self.control))
                 .transpose()?;
-            Ok((tier, version, tail, retained))
+            let lease = if summing {
+                tier.pin_summing(tail.as_ref())?
+            } else {
+                None
+            };
+            Ok((tier, version, tail, retained, lease))
         };
         // A concurrent publish can replace CURRENT between HEAD and GET, or
         // retire the last page during discovery. Retry that bounded step once.
-        let (tier, version, tail, retained) = pin().or_else(|_| pin()).map_err(api_error)?;
+        let (tier, version, tail, retained, lease) = pin().or_else(|_| pin()).map_err(api_error)?;
         // Charge pinned roots, tail groups and schema storage together across
         // live snapshots. Count shared decoded cache entries conservatively.
         let mut bytes = retained
             .saturating_add(size_of::<ProjectionSnapshot>())
+            .saturating_add(lease.as_ref().map_or(0, crate::tier::SummingLease::charge))
             .saturating_add(target.prefix.capacity())
             .saturating_add(schema.name.capacity())
             .saturating_add(schema.columns.capacity() * size_of::<ProjectionColumn>());
@@ -326,6 +342,7 @@ impl Storage {
             version,
             tier,
             tail,
+            _summing: lease,
             _slot: slot,
         })
     }
@@ -334,11 +351,27 @@ impl Storage {
 fn version(tier: &TelemetryObjectTier<TargetStore<'_>>) -> TelemetryResult<ProjectionVersion> {
     let root = tier.root();
     match tier.durable_checkpoint() {
-        None if root.generation == 0 && root.pages.is_empty() => Ok(ProjectionVersion::default()),
+        None if root.pages.is_empty()
+            && root.generation == tier.view_base_generation.unwrap_or_default() =>
+        {
+            Ok(ProjectionVersion {
+                generation: root.generation,
+                rows: 0,
+            })
+        }
         Some(checkpoint)
             if checkpoint.next_placement_sequence == root.generation
                 && checkpoint.next_offset > 0
-                && !root.pages.is_empty() =>
+                && root.pages.first().is_some_and(|page| {
+                    page.page_sequence == 0
+                        && page.first_offset == 0
+                        && page.first_group_sequence.checked_sub(1)
+                            == Some(tier.view_base_generation.unwrap_or_default())
+                })
+                && root.pages.last().is_some_and(|page| {
+                    page.last_group_sequence == root.generation
+                        && page.last_offset.checked_add(1) == Some(checkpoint.next_offset)
+                }) =>
         {
             Ok(ProjectionVersion {
                 generation: root.generation,

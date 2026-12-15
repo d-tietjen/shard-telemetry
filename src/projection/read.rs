@@ -7,8 +7,10 @@ use super::*;
 use crate::production::ReadAdmission;
 use crate::{
     CatalogGroupEntry, NativeQueryWorkLimits, ObjectMetadata, TierArtifactKind, TierBlockEntry,
+    TierGroupManifest,
 };
 
+mod group;
 mod materialize;
 pub(super) use materialize::ViewPlan;
 mod value;
@@ -32,18 +34,36 @@ impl<'a> Plan<'a> {
         query: &'a ProjectionQuery,
         work: NativeQueryWorkLimits,
     ) -> TelemetryResult<Self> {
-        work.winners(query.limit)?;
-        if query.columns.len() > MAX_COLUMNS
-            || query.filters.len() > MAX_COLUMNS
-            || query.order_by.len() > MAX_COLUMNS
+        Self::terms(
+            schema,
+            &query.columns,
+            &query.filters,
+            &query.order_by,
+            query.limit,
+            work,
+        )
+    }
+
+    fn terms(
+        schema: &ProjectionSchema,
+        columns: &[String],
+        predicates: &'a [ProjectionFilter],
+        order_by: &'a [ProjectionOrder],
+        limit: usize,
+        work: NativeQueryWorkLimits,
+    ) -> TelemetryResult<Self> {
+        work.winners(limit)?;
+        if columns.len() > MAX_COLUMNS
+            || predicates.len() > MAX_COLUMNS
+            || order_by.len() > MAX_COLUMNS
         {
             return Err(invalid("too many projection query terms"));
         }
         let mut retained = Vec::new();
-        if query.columns.is_empty() {
+        if columns.is_empty() {
             retained.extend(0..schema.columns.len());
         }
-        for name in &query.columns {
+        for name in columns {
             let index = schema.index(name)?;
             if retained.contains(&index) {
                 return Err(invalid("duplicate projection result column"));
@@ -52,7 +72,7 @@ impl<'a> Plan<'a> {
         }
         let width = retained.len();
         let mut order = Vec::new();
-        for term in &query.order_by {
+        for term in order_by {
             let index = schema.index(&term.column)?;
             let slot = retained
                 .iter()
@@ -66,7 +86,7 @@ impl<'a> Plan<'a> {
         let mut filters = Vec::new();
         let mut needed = retained.clone();
         let mut literal_bytes = 0usize;
-        for filter in &query.filters {
+        for filter in predicates {
             let index = schema.index(&filter.column)?;
             let null_test = matches!(filter.op, ProjectionOp::IsNull | ProjectionOp::IsNotNull);
             if filter.value != ProjectionValue::Null
@@ -89,7 +109,7 @@ impl<'a> Plan<'a> {
             needed,
             filters,
             order,
-            limit: query.limit,
+            limit,
         })
     }
 
@@ -112,7 +132,7 @@ impl ProjectionSnapshot<'_> {
             .collect();
         let mut winners = Winners::new(&plan, work.max_winner_bytes);
         if query.limit != 0 && self.version.rows != 0 {
-            self.visit(&plan, &mut winners)?;
+            self.visit(&plan, |offset, cells| winners.offer(offset, cells))?;
         }
         Ok(ProjectionResult {
             version: self.version,
@@ -121,9 +141,25 @@ impl ProjectionSnapshot<'_> {
         })
     }
 
-    fn visit(&self, plan: &Plan<'_>, winners: &mut Winners<'_>) -> TelemetryResult<()> {
+    fn visit(
+        &self,
+        plan: &Plan<'_>,
+        offer: impl FnMut(u64, &[Cell<'_>]) -> TelemetryResult<bool>,
+    ) -> TelemetryResult<()> {
+        self.visit_groups(plan, |_, _| Ok(()), offer)
+    }
+
+    fn visit_groups(
+        &self,
+        plan: &Plan<'_>,
+        mut inspect: impl FnMut(&CatalogGroupEntry, &TierGroupManifest) -> TelemetryResult<()>,
+        mut offer: impl FnMut(u64, &[Cell<'_>]) -> TelemetryResult<bool>,
+    ) -> TelemetryResult<()> {
         let mut scratch = Scratch::new()?;
-        let mut next = ProjectionVersion::default();
+        let mut next = ProjectionVersion {
+            generation: self.tier.view_base_generation.unwrap_or_default(),
+            rows: 0,
+        };
         let pages = &self.tier.root().pages;
         for (i, reference) in pages.iter().enumerate() {
             scratch.check()?;
@@ -143,7 +179,7 @@ impl ProjectionSnapshot<'_> {
                 {
                     return Err(corrupt());
                 }
-                if self.group(entry, plan, winners, &mut scratch)? {
+                if self.group(entry, plan, &mut inspect, &mut offer, &mut scratch)? {
                     return Ok(());
                 }
                 next = ProjectionVersion {
@@ -162,7 +198,8 @@ impl ProjectionSnapshot<'_> {
         &self,
         entry: &CatalogGroupEntry,
         plan: &Plan<'_>,
-        winners: &mut Winners<'_>,
+        inspect: &mut impl FnMut(&CatalogGroupEntry, &TierGroupManifest) -> TelemetryResult<()>,
+        offer: &mut impl FnMut(u64, &[Cell<'_>]) -> TelemetryResult<bool>,
         scratch: &mut Scratch,
     ) -> TelemetryResult<bool> {
         let storage = self.storage;
@@ -185,6 +222,7 @@ impl ProjectionSnapshot<'_> {
             .ok_or_else(corrupt)?;
         store.check(&index.object_key)?;
         store.check(&pack.object_key)?;
+        inspect(entry, &manifest)?;
         let header = pack::MAGIC.len() + self.digest.len();
         let expected = header + count * 4;
         work.control(expected as u64)?;
@@ -276,7 +314,7 @@ impl ProjectionSnapshot<'_> {
                     for &i in &plan.needed {
                         cells[i] = Cell::decode(&mut lanes[i], &self.schema.columns[i])?;
                     }
-                    if winners.offer(position, &cells)? {
+                    if offer(position, &cells)? {
                         return Ok(true);
                     }
                 }
