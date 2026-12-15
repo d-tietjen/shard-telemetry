@@ -87,8 +87,8 @@ fn fixture(extra_appends: u64) -> (Vec<u8>, Vec<TierBlockEntry>) {
             frames: vec![frame(60 + ordinal, offset, offset, "other archived frame")],
         });
     }
-    let blocks =
-        write_tier_ingest_group(&appends, &packed, &index, None).expect("legacy index writer");
+    let blocks = write_tier_ingest_group(&appends, &packed, &index, None, None)
+        .expect("legacy index writer");
     (fs::read(index).expect("read actual legacy index"), blocks)
 }
 
@@ -322,8 +322,8 @@ fn shared_templates_mix_legacy_frames_and_bound_both_readers() {
         });
         next += n;
     }
-    let blocks =
-        write_tier_ingest_group(&appends, &payload, &ix, Some((work(), 4 << 20))).expect("write");
+    let blocks = write_tier_ingest_group(&appends, &payload, &ix, Some((work(), 4 << 20)), None)
+        .expect("write");
     let bytes = Bytes::from(fs::read(&payload).expect("payload"));
     let index = fs::read(&ix).expect("index");
     assert!(index.starts_with(PACK_INDEX_MAGIC));
@@ -383,8 +383,9 @@ fn shared_templates_mix_legacy_frames_and_bound_both_readers() {
             appends[1].tenant = "other".into();
             4 << 20
         };
-        let original = write_tier_ingest_group(&appends, &payload, &ix, Some((work(), scratch)))
-            .expect("pass through");
+        let original =
+            write_tier_ingest_group(&appends, &payload, &ix, Some((work(), scratch)), None)
+                .expect("pass through");
         let legacy = fs::read(&ix).expect("legacy index");
         assert!(legacy.starts_with(QUERY_INDEX_MAGIC));
         read_all(&legacy, &original).expect("legacy stream");
@@ -397,4 +398,206 @@ fn shared_templates_mix_legacy_frames_and_bound_both_readers() {
             assert!(after < before);
         }
     }
+}
+
+#[test]
+fn page_index_mixes_frame_versions_and_ignores_stale_sizing_hints() {
+    use crate::{
+        CatalogPageRef, CatalogRoot, MetadataField, ResourceContext, ScopeContext,
+        TelemetryAttribute, TelemetryValue, TierCheckpoint, decode_structural_block,
+    };
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let dir = FixtureDirectory(
+        std::env::temp_dir().join(format!("typed-log-index-{}-{seq}", std::process::id())),
+    );
+    fs::create_dir(&dir.0).expect("own fixture directory");
+    let payload = dir.0.join("payload");
+    let ix = dir.0.join("index");
+    let partition = TopicPartition::new(LOGS_TOPIC_ID, LogicalPartitionId::new(0));
+    let cohort = CompressionCohortId::new(8);
+    let mut appends = Vec::new();
+    let mut originals = Vec::new();
+    let mut first = 100;
+    for (id, n) in [(7, 1), (8, 256), (9, 256), (10, 256)] {
+        let rows: Vec<_> = (0..n)
+            .map(|i| {
+                let offset = first + i;
+                let mut row = DurableLog::new(
+                    ShardId::new(0),
+                    partition,
+                    LogicalOffset::new(i),
+                    offset,
+                    format!(
+                        "completed request [{}] with status [{}]",
+                        9_000_000_000 + offset,
+                        200 + i % 4
+                    ),
+                    cohort,
+                );
+                if id > 8 {
+                    let code: Arc<str> =
+                        format!("{:016x}", offset.wrapping_mul(0x3b9a_589c_5f33_c8b3)).into();
+                    row.fields = Arc::new(vec![MetadataField::new(
+                        "attr.transaction.id",
+                        Arc::clone(&code),
+                    )]);
+                    row.attributes = Arc::new(vec![TelemetryAttribute::new(
+                        "transaction.id",
+                        TelemetryValue::String(code),
+                    )]);
+                    row.resource = Arc::new(ResourceContext {
+                        attributes: Arc::new(vec![TelemetryAttribute::new(
+                            "service.name",
+                            TelemetryValue::String("payments".into()),
+                        )]),
+                        ..Default::default()
+                    });
+                    row.scope = Arc::new(ScopeContext {
+                        name: "queue".into(),
+                        attributes: Arc::new(vec![TelemetryAttribute::new(
+                            "ok",
+                            TelemetryValue::Boolean(true),
+                        )]),
+                        ..Default::default()
+                    });
+                }
+                row
+            })
+            .collect();
+        let source = encode_indexed_structural_records(&rows).expect("source");
+        let frame = IndexedIngestFrame {
+            frame_id: id,
+            cohort,
+            structural_bytes: source.structural.len(),
+            min_timestamp_unix_nanos: first,
+            max_timestamp_unix_nanos: first + n - 1,
+            compressed: crate::ingest_pack::compress_structural(&source.structural)
+                .expect("compress")
+                .into(),
+            templates: None,
+            index: Arc::new(source.index),
+        };
+        originals.push(decode_structural_block(&source.structural).expect("original"));
+        appends.push(IndexedFrameAppend {
+            tenant: "one".into(),
+            first_offset: LogicalOffset::new(first),
+            last_offset: LogicalOffset::new(first + n - 1),
+            record_count: n as u32,
+            frames: vec![frame],
+            next_checkpoint: None,
+        });
+        first += n;
+    }
+    let write = |grouping, hint| {
+        let blocks =
+            write_tier_ingest_group(&appends, &payload, &ix, grouping, hint).expect("pack");
+        let bytes = Bytes::from(fs::read(&payload).expect("payload"));
+        let index = fs::read(&ix).expect("index");
+        (blocks, bytes, index)
+    };
+    // A tied payload requires charging the original index. A failed
+    // comparison must decline the plan before allocating that index.
+    let mut cost = cost::Cost::default();
+    for append in &appends {
+        let frame = &append.frames[0];
+        cost.add(
+            append,
+            frame,
+            frame.structural_bytes,
+            frame.compressed.len() as u64,
+        );
+    }
+    let mut raw = Vec::new();
+    assert!(
+        !cost
+            .smaller_than_input(&appends, 0, &mut raw, 16)
+            .expect("too little scratch")
+    );
+    assert_eq!(raw.capacity(), 0);
+    assert!(
+        cost.smaller_than_input(&appends, 0, &mut raw, 8 << 20)
+            .expect("compressed index")
+    );
+    let (_, old, old_index) = write(None, None);
+    let grouping = Some((work(), 8 << 20));
+    let (blocks, bytes, index) = write(grouping, None);
+    assert!(index.starts_with(PAGE_INDEX_MAGIC));
+    assert!(bytes.len() + index.len() < old.len() + old_index.len());
+    let hint = LayoutHint::from_group(4, &appends, &blocks).expect("sizing");
+    let checkpoint = TierCheckpoint {
+        next_placement_sequence: 7,
+        next_offset: 100,
+    };
+    let mut root = CatalogRoot {
+        format_version: 1,
+        generation: 5,
+        shard_id: 0,
+        topic_id: "1".into(),
+        partition_id: 0,
+        latest_checkpoint: Some(checkpoint),
+        next_block_id: 7,
+        pages: vec![CatalogPageRef {
+            page_sequence: 1,
+            page_key: "previous".into(),
+            page_bytes: 1,
+            page_checksum: "00".into(),
+            first_group_sequence: 4,
+            last_group_sequence: 4,
+            last_checkpoint: checkpoint,
+            group_count: 1,
+            first_offset: 0,
+            last_offset: 99,
+            min_timestamp_unix_nanos: 0,
+            max_timestamp_unix_nanos: 99,
+            min_signal_identity: None,
+            max_signal_identity: None,
+            correlation_filter: None,
+        }],
+        retired_objects: Vec::new(),
+    };
+    assert!(hint.compatible(&root, &appends));
+    root.pages[0].last_group_sequence += 1;
+    assert!(!hint.compatible(&root, &appends));
+    root.pages[0].last_group_sequence -= 1;
+    root.next_block_id += 1;
+    assert!(!hint.compatible(&root, &appends));
+    let (retry, second, second_index) = write(grouping, Some(hint));
+    assert_eq!(retry, blocks);
+    assert_eq!(second, bytes);
+    assert_eq!(second_index, index);
+
+    let ordinary =
+        decode_tier_ingest_group_with_work_limits(&index, &blocks, Some(work())).expect("bulk");
+    let mut reader = stream(&index, work()).expect("stream");
+    let mut kinds = Vec::new();
+    for (i, block) in blocks.iter().enumerate() {
+        let item = reader.read_frame(block).expect("header");
+        let start = block.payload_offset as usize;
+        let compressed = bytes.slice(start..start + block.payload_bytes as usize);
+        let wire =
+            zstd::bulk::decompress(&compressed, block.structural_bytes as usize).expect("format");
+        kinds.push(wire[..4].to_vec());
+        for frame in [&item.frame, &ordinary[i].frames[0]] {
+            let frame = frame.with_payload(compressed.clone());
+            let raw = crate::ingest_pack::decompress_indexed_ingest_frame(&frame).expect("restore");
+            assert_eq!(
+                decode_structural_block(&raw).expect("typed records"),
+                originals[i]
+            );
+        }
+    }
+    reader.finish().expect("end");
+    for expected in [b"STLG", b"SLP2", b"SLP3"] {
+        assert!(kinds.iter().any(|kind| kind == expected), "{kinds:?}");
+    }
+    let mut body = zstd::bulk::decompress(
+        &index[QUERY_INDEX_HEADER_BYTES..],
+        work().max_control_object_bytes,
+    )
+    .expect("decompress");
+    body[4..14].fill(255);
+    let mut bad = index[..QUERY_INDEX_HEADER_BYTES].to_vec();
+    bad.extend(zstd::bulk::compress(&body, QUERY_INDEX_LEVEL).expect("corrupt prefix"));
+    assert!(stream(&bad, work()).is_err());
+    assert!(decode_tier_ingest_group(&bad, &blocks).is_err());
 }

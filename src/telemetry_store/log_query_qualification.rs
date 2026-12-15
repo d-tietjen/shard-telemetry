@@ -108,7 +108,7 @@ fn query_indexes(directory: &Path) -> Vec<(u8, (usize, usize))> {
         let mut file = fs::File::open(path).expect("owned file");
         let mut header = [0; 16];
         if file.read_exact(&mut header).is_ok()
-            && matches!(&header[..8], b"SLTQIX1\0" | b"SLTQIX2\0")
+            && matches!(&header[..8], b"SLTQIX1\0" | b"SLTQIX2\0" | b"SLTQIX3\0")
         {
             lengths.push((
                 header[6],
@@ -1369,4 +1369,330 @@ fn shared_templates_replay_at_the_original_single_frame_work_boundary() {
     assert_eq!(rows[0].record.message, row.message);
     drop(store);
     fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
+
+#[test]
+fn typed_pages_keep_offsets_and_cohorts_across_flushes_and_cold_selective_reads() {
+    use crate::{CompressionCohortId, MetadataField, ResourceContext, ScopeContext};
+
+    let mut config =
+        fixture("typed-pages").with_memory_profile(crate::EmbeddedMemoryProfile::Writer, 512 << 20);
+    config.object_tier.target_group_payload_bytes = 1 << 20;
+    config.object_tier.max_blocks_per_group = 32;
+    let store = open(&config);
+    let base = now() - 1_000_000;
+    let trace = TraceId::from_bytes([23; 16]).expect("trace");
+    let mut expected = Vec::new();
+    let mut partition = None;
+    for batch in 0u64..16 {
+        let mut rows = Vec::new();
+        for i in 0..16 {
+            let n = batch * 16 + i;
+            let cohort = n % 2;
+            let id: Arc<str> =
+                format!("job-{:032x}", n.wrapping_mul(0x8956_1234_9238_7737u64)).into();
+            let mut row = event(base + 255 - n, trace, TelemetryValue::Integer(n as i64));
+            row.compression_cohort = CompressionCohortId::new(cohort);
+            row.message = format!("accepted job [{n}]").into();
+            row.body = Some(TelemetryValue::String(Arc::clone(&row.message)));
+            row.observed_timestamp_unix_nanos = base + n;
+            row.flags = 1 << 21 | n as u32;
+            row.scope = Arc::new(ScopeContext {
+                name: "io.example.queue".into(),
+                version: (batch / 8).to_string().into(),
+                attributes: Arc::new(vec![TelemetryAttribute::new(
+                    "enabled",
+                    TelemetryValue::Boolean(true),
+                )]),
+                ..Default::default()
+            });
+            row.resource = Arc::new(ResourceContext {
+                attributes: Arc::new(vec![
+                    TelemetryAttribute::new("service.name", TelemetryValue::String("edge".into())),
+                    TelemetryAttribute::new("shard", TelemetryValue::Integer(cohort as i64)),
+                ]),
+                ..Default::default()
+            });
+            Arc::make_mut(&mut row.attributes).extend([
+                TelemetryAttribute::new("id", TelemetryValue::String(Arc::clone(&id))),
+                TelemetryAttribute::new("typed", TelemetryValue::String("002".into())),
+                TelemetryAttribute {
+                    key: "typed".into(),
+                    key_strindex: 12,
+                    value: (n % 3 == 0).then_some(TelemetryValue::Empty),
+                },
+            ]);
+            row.fields = Arc::new(vec![
+                MetadataField::new("attr.id", id),
+                MetadataField::new("attr.typed", "002"),
+                MetadataField::new("attr.typed", n.to_string()),
+                MetadataField::new("resource.service.name", "edge"),
+                MetadataField::new("scope.enabled", "true"),
+            ]);
+            expected.push(row.clone());
+            rows.push(row);
+        }
+        let ack = store
+            .append_log_events("mixed", rows, true)
+            .expect("append");
+        assert_eq!(ack.partitions[0].first_offset, batch * 16);
+        partition = Some(ack.partitions[0].topic_partition);
+        if batch % 8 == 7 {
+            store.flush(Duration::from_secs(10)).expect("flush");
+        }
+    }
+    drop(store);
+    let indexes = query_indexes(config.store.object_store_directory.as_ref().expect("tier"));
+    assert!(
+        indexes.iter().any(|(version, _)| *version == b'3'),
+        "{indexes:?}"
+    );
+    let partition = partition.expect("partition");
+    let store = open(&config);
+    let query = LogQuery::new(partition)
+        .with_field("resource.loki.tenant", "mixed")
+        .with_field("attr.typed", "002")
+        .with_limit(256);
+    let range = query
+        .clone()
+        .with_offset_range(LogicalOffset::new(119), LogicalOffset::new(133))
+        .newest_first()
+        .with_limit(7);
+    let filtered = store.service.query_all(&range).expect("range");
+    assert_eq!(
+        filtered
+            .iter()
+            .map(|m| m.record.record_ref.offset.get())
+            .collect::<Vec<_>>(),
+        (126..133).rev().collect::<Vec<_>>(),
+    );
+    let matches = store.service.query_all(&query).expect("mixed query");
+    assert_eq!(matches.len(), expected.len());
+    for (i, (found, original)) in matches.iter().zip(&expected).enumerate() {
+        let record = &found.record;
+        assert_eq!(record.record_ref.offset.get(), i as u64);
+        assert_eq!(record.timestamp_unix_nanos, original.timestamp_unix_nanos);
+        assert_eq!(
+            record.observed_timestamp_unix_nanos,
+            original.observed_timestamp_unix_nanos
+        );
+        assert_eq!(record.message, original.message);
+        assert_eq!(record.attributes, original.attributes);
+        assert_eq!(record.resource, original.resource);
+        assert_eq!(record.scope, original.scope);
+        assert_eq!(record.body, original.body);
+        assert_eq!(record.flags, original.flags);
+        assert_eq!(record.compression_cohort, original.compression_cohort);
+        assert!(
+            original
+                .fields
+                .iter()
+                .all(|field| record.fields.contains(field))
+        );
+    }
+    let mut request = AnalyticsScanRequest::new("mixed");
+    request.columns = vec![
+        crate::AnalyticsColumn::Offset,
+        crate::AnalyticsColumn::Message,
+    ];
+    let mut offset = 0;
+    crate::stripe::take_scan_counts();
+    store
+        .scan_analytics(&request, &mut |rows| {
+            for row in rows {
+                assert_eq!(row.offset, offset);
+                assert_eq!(
+                    row.message.as_deref(),
+                    Some(expected[offset as usize].message.as_ref())
+                );
+                offset += 1;
+            }
+            Ok(())
+        })
+        .expect("cold scan");
+    assert_eq!(offset, 256);
+    assert!(
+        crate::stripe::take_scan_counts().0 < 32,
+        "cohorts should span submissions"
+    );
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
+
+#[test]
+fn publication_between_scan_pulls_excludes_consumed_and_later_offsets() {
+    for ranked in [false, true] {
+        let mut config = fixture("pull-boundary")
+            .with_memory_profile(crate::EmbeddedMemoryProfile::Writer, 512 << 20);
+        config.object_tier.target_group_payload_bytes = 1 << 20;
+        config.object_tier.max_blocks_per_group = 512;
+        let store = open(&config);
+        let base = now() - 1_000_000;
+        let append = |n: u64| {
+            let row = OtlpLogEvent {
+                timestamp_unix_nanos: base + n,
+                message: format!("accepted request [{n}]").into(),
+                compression_cohort: crate::CompressionCohortId::new(n % 2),
+                ..Default::default()
+            };
+            store
+                .append_log_events("pull", vec![row], true)
+                .expect("append")
+                .partitions[0]
+                .topic_partition
+        };
+        let partition = append(0);
+        for i in 1..132 {
+            assert_eq!(append(i), partition);
+        }
+        let scan = store
+            .service
+            .log_scan(partition)
+            .expect("open before flush");
+        let query = LogQuery::new(partition).with_limit(200);
+        let mut seen = Vec::new();
+        let mut scored = Vec::new();
+        let mut emit = |hit: LogMatch| {
+            if seen.is_empty() {
+                // The first 128 appends are pinned. The next pull must use
+                // the published group, including its interleaved cohorts.
+                for n in 132..136 {
+                    append(n);
+                }
+                store.flush(Duration::from_secs(10)).expect("publish");
+            }
+            seen.push(hit.record.record_ref.offset.get());
+            Ok(())
+        };
+        if ranked {
+            scan.visit_unordered(
+                &query,
+                true,
+                true,
+                &mut |_, _, offset| {
+                    scored.push(offset);
+                    true
+                },
+                &mut emit,
+            )
+            .expect("ranked scan");
+            scored.sort_unstable();
+            seen.sort_unstable();
+            assert_eq!(scored, seen);
+        } else {
+            scan.visit(&query, true, true, &mut emit)
+                .expect("ordered scan");
+        }
+        drop(store);
+        fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+        assert_eq!(seen, (0..132).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn fields_only_reorder_counts_projected_severity_after_reopen() {
+    let mut config = fixture("projected-severity")
+        .with_memory_profile(crate::EmbeddedMemoryProfile::Writer, 512 << 20);
+    config
+        .local_limits
+        .native_query_work
+        .as_mut()
+        .expect("limits")
+        .max_winner_bytes = 32 << 10;
+    config.object_tier.target_group_payload_bytes = 1 << 20;
+    config.object_tier.max_blocks_per_group = 32;
+    let store = open(&config);
+    let base = now() - 1_000_000;
+    let text: Arc<str> = "x".repeat(6144).into();
+    let mut partition = None;
+    for n in 0..4 {
+        let row = OtlpLogEvent {
+            timestamp_unix_nanos: base + n,
+            message: "service ready".into(),
+            severity_text: "INFO".into(),
+            fields: Arc::new(vec![crate::MetadataField::new(
+                "attr.loki.metadata.severity_text",
+                Arc::clone(&text),
+            )]),
+            compression_cohort: crate::CompressionCohortId::new(n % 2),
+            ..Default::default()
+        };
+        let ack = store
+            .append_log_events("projected", vec![row], true)
+            .expect("append");
+        partition = Some(ack.partitions[0].topic_partition);
+    }
+    store.flush(Duration::from_secs(10)).expect("publish");
+    drop(store);
+    let store = open(&config);
+    let partition = partition.expect("partition");
+    for typed in [false, true] {
+        let mut offsets = Vec::new();
+        store
+            .service
+            .log_scan(partition)
+            .expect("scan")
+            .visit(&LogQuery::new(partition), typed, true, &mut |matched| {
+                let record = matched.record;
+                assert_eq!(
+                    record.severity_text.as_ref(),
+                    if typed { "INFO" } else { &text }
+                );
+                offsets.push(record.record_ref.offset.get());
+                Ok(())
+            })
+            .expect("each projected row fits its original window");
+        assert_eq!(offsets, [0, 1, 2, 3]);
+    }
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
+
+#[test]
+fn alternating_single_event_submissions_share_one_frame_per_cohort() {
+    let mut config = fixture("single-event-pages")
+        .with_memory_profile(crate::EmbeddedMemoryProfile::Writer, 128 << 20);
+    config.object_tier.target_group_payload_bytes = 1 << 20;
+    config.object_tier.max_blocks_per_group = 64;
+    let store = open(&config);
+    let base = now() - 1_000_000;
+    for n in 0..32u64 {
+        let row = OtlpLogEvent {
+            timestamp_unix_nanos: base + n,
+            message: format!("accepted request [{n}] for shard [{}]", n % 2).into(),
+            compression_cohort: crate::CompressionCohortId::new(n % 2),
+            ..Default::default()
+        };
+        let ack = store
+            .append_log_events("one", vec![row], true)
+            .expect("append");
+        assert_eq!(ack.partitions[0].first_offset, n);
+    }
+    store.flush(Duration::from_secs(10)).expect("publish tail");
+    drop(store);
+    let store = open(&config);
+    let mut request = AnalyticsScanRequest::new("one");
+    request.columns = vec![
+        crate::AnalyticsColumn::Offset,
+        crate::AnalyticsColumn::Message,
+    ];
+    let mut next = 0;
+    crate::stripe::take_scan_counts();
+    store
+        .scan_analytics(&request, &mut |rows| {
+            for row in rows {
+                assert_eq!(row.offset, next);
+                assert_eq!(
+                    row.message.as_deref(),
+                    Some(format!("accepted request [{next}] for shard [{}]", next % 2).as_str())
+                );
+                next += 1;
+            }
+            Ok(())
+        })
+        .expect("ordered scan");
+    let frames = crate::stripe::take_scan_counts().0;
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+    assert_eq!((next, frames), (32, 2));
 }

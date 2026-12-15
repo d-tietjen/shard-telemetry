@@ -3309,7 +3309,7 @@ dependencies = [
 
 [[package]]
 name = "shard-telemetry"
-version = "0.9.8"
+version = "0.10.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -3349,6 +3349,7 @@ dependencies = [
  "prost-types",
  "rayon",
  "regex",
+ "rmp",
  "rmp-serde",
  "rustix",
  "serde",

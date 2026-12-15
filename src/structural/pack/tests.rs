@@ -74,6 +74,28 @@ fn typed_slots_preserve_exact_bytes_across_seek_boundaries() {
 }
 
 #[test]
+fn template_only_members_of_a_page_pack_fit_the_same_reader_limit() {
+    let (frame, _) = sample();
+    let mut work = NativeQueryWorkLimits::for_ram_budget(64 << 20, 1);
+    let at_limit = 2 * frame.structural_bytes + FIXED_BYTES + page::FIXED;
+    work.max_decoded_sidecar_bytes = at_limit - 1;
+    assert!(Packer::new(4 << 20, work).slots_eligible(&frame));
+    assert!(!Packer::with_pages(8 << 20, work).eligible(&frame));
+    let dict = Templates {
+        contexts: Some(Box::default()),
+        ..Templates::default()
+    };
+    assert!(
+        dict.validate_frame(frame.structural_bytes, frame.record_count(), Some(work))
+            .is_err()
+    );
+    work.max_decoded_sidecar_bytes = at_limit + 128;
+    assert!(Packer::with_pages(8 << 20, work).slots_eligible(&frame));
+    dict.validate_frame(frame.structural_bytes, frame.record_count(), Some(work))
+        .expect("same limit");
+}
+
+#[test]
 fn reject_missing_slots_unknown_kinds_and_broken_references() {
     let (mut frame, original) = sample();
     let mut packer = Packer::new(1 << 20, NativeQueryWorkLimits::for_ram_budget(64 << 20, 1));
@@ -174,4 +196,156 @@ fn packed_scan_reuses_one_bounded_buffer_after_a_larger_legacy_frame() {
     assert_eq!(scan, bytes);
     work.max_decoded_sidecar_bytes = 2 * bytes.len() + FIXED_BYTES - 1;
     assert!(prepare_scan_buffer(&mut scan, &frame, work).is_err());
+}
+
+fn typed_sample() -> (IndexedIngestFrame, Vec<u8>) {
+    let cohort = CompressionCohortId::new(42);
+    let partition = TopicPartition::new(LOGS_TOPIC_ID, LogicalPartitionId::new(0));
+    let resource = Arc::new(ResourceContext {
+        schema_url: "https://example.org/resource/v1".into(),
+        attributes: Arc::new(vec![
+            TelemetryAttribute::new("service.name", TelemetryValue::String("edge".into())),
+            TelemetryAttribute::new("slot", TelemetryValue::Integer(7)),
+            TelemetryAttribute::new("slot", TelemetryValue::String("007".into())),
+        ]),
+        dropped_attributes_count: 3,
+        ..Default::default()
+    });
+    let scope = Arc::new(ScopeContext {
+        name: "custom-telemetry".into(),
+        version: "3".into(),
+        attributes: Arc::new(vec![
+            TelemetryAttribute::new("sequence", TelemetryValue::Integer(i64::MIN)),
+            TelemetryAttribute::new("ok", TelemetryValue::Boolean(true)),
+        ]),
+        ..Default::default()
+    });
+    let records: Vec<_> = (0..300u64)
+        .map(|n| {
+            let mut row = DurableLog::new(
+                ShardId::new(0),
+                partition,
+                LogicalOffset::new(n),
+                1_000 - n,
+                format!("purchase completed for customer [{n}]"),
+                cohort,
+            );
+            let id = format!("order-{:032x}", n.wrapping_mul(0x9721_b694_7328_4cd3));
+            let mixed = match n % 9 {
+                0 => None,
+                1 => Some(TelemetryValue::Empty),
+                2 => Some(TelemetryValue::Integer(-42)),
+                3 => Some(TelemetryValue::String("0042".into())),
+                4 => Some(TelemetryValue::DoubleBits(0x7ff8_0000_0000_0009)),
+                5 => Some(TelemetryValue::Bytes(vec![1, 255, 0].into())),
+                6 => Some(TelemetryValue::StringTableIndex(-42)),
+                7 => Some(TelemetryValue::Array(Arc::new(vec![
+                    TelemetryValue::from_f64(-0.0),
+                    TelemetryValue::Empty,
+                ]))),
+                _ => Some(TelemetryValue::Map(Arc::clone(&resource.attributes))),
+            };
+            row.fields = Arc::new(vec![
+                MetadataField::new("resource.service.name", "edge"),
+                MetadataField::new("scope.ok", "true"),
+                MetadataField::new("attr.id", id.clone()),
+                MetadataField::new("attr.value", "0042"),
+                MetadataField::new("attr.value", n.to_string()),
+                MetadataField::new("other", format!("{n:016x}")),
+            ]);
+            let mut attrs = vec![
+                TelemetryAttribute::new("id", TelemetryValue::String(id.into())),
+                TelemetryAttribute {
+                    key: "value".into(),
+                    key_strindex: 7,
+                    value: mixed,
+                },
+                TelemetryAttribute::new("value", TelemetryValue::Integer(n as i64)),
+            ];
+            if n % 7 == 0 {
+                attrs.push(TelemetryAttribute::new(
+                    "optional",
+                    TelemetryValue::Boolean(false),
+                ));
+            }
+            row.attributes = Arc::new(attrs);
+            row.scope = Arc::clone(&scope);
+            row.resource = Arc::clone(&resource);
+            row
+        })
+        .collect();
+    let indexed = encode_indexed_structural_records(&records).expect("encode");
+    let frame = IndexedIngestFrame {
+        frame_id: 1,
+        cohort,
+        structural_bytes: indexed.structural.len(),
+        min_timestamp_unix_nanos: 701,
+        max_timestamp_unix_nanos: 1000,
+        compressed: crate::ingest_pack::compress_structural(&indexed.structural)
+            .expect("zip")
+            .into(),
+        index: Arc::new(indexed.index),
+        templates: None,
+    };
+    (frame, indexed.structural)
+}
+
+#[test]
+fn compact_pages_restore_typed_values_search_projections_and_reused_contexts() {
+    let (mut frame, bytes) = typed_sample();
+    let original = decode_structural_block(&bytes).expect("baseline");
+    let mut work = NativeQueryWorkLimits::for_ram_budget(256 << 20, 1);
+    let mut packer = Packer::with_pages(8 << 20, work);
+    let old = frame.compressed.len();
+    let page = packer
+        .pack(&frame, &bytes)
+        .expect("page")
+        .expect("compressed")
+        .to_vec();
+    assert!(packer.has_pages(), "expected field columns");
+    let repeated = packer
+        .pack(&frame, &bytes)
+        .expect("repeat")
+        .expect("compressed again");
+    assert_eq!(repeated, page);
+    assert!(packer.finish().expect("table"));
+    let table = packer.dictionary();
+    for key in ["custom-telemetry", "https://example.org/resource/v1"] {
+        assert_eq!(
+            table
+                .windows(key.len())
+                .filter(|w| *w == key.as_bytes())
+                .count(),
+            1,
+            "resource and scope must be stored once per pack",
+        );
+    }
+    assert!(
+        page.len() + table.len() < old,
+        "old {old}, new {}, table {}",
+        page.len(),
+        table.len()
+    );
+    frame.structural_bytes = packer.expanded_bytes();
+    frame.compressed = page.into();
+    frame.templates = Some(Templates::read_dictionary(table.to_vec(), true).expect("contexts"));
+    let raw = crate::ingest_pack::decompress_indexed_ingest_frame(&frame).expect("expand");
+    assert_eq!(
+        decode_structural_block(&raw).expect("page records"),
+        original
+    );
+    let selected = decode_structural_records(&raw, &[0, 1, 256, 299]).expect("sparse read");
+    assert_eq!(selected, [0, 1, 256, 299].map(|i| original[i].clone()));
+    let mut scan = Vec::new();
+    work.max_decoded_sidecar_bytes = 2 * frame.structural_bytes + FIXED_BYTES + page::FIXED;
+    prepare_scan_buffer(&mut scan, &frame, work).expect("exact budget");
+    work.max_decoded_sidecar_bytes -= 1;
+    assert!(prepare_scan_buffer(&mut scan, &frame, work).is_err());
+    assert!(Templates::read_dictionary(table[1..].to_vec(), true).is_err());
+    let mut packed =
+        zstd::bulk::decompress(&frame.compressed, frame.structural_bytes).expect("packed");
+    let mut at = 4;
+    read_section(&packed, &mut at).expect("head");
+    packed[at..at + 10].fill(0xff);
+    assert!(restore(&frame, &mut packed).is_err());
 }

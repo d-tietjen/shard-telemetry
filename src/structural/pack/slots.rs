@@ -13,16 +13,16 @@ enum Kind {
     Bytes = 3,
 }
 
-fn zigzag(n: i64) -> u64 {
+pub(super) fn zigzag(n: i64) -> u64 {
     ((n << 1) ^ (n >> 63)) as u64
 }
 
-fn unzigzag(n: u64) -> i64 {
+pub(super) fn unzigzag(n: u64) -> i64 {
     ((n >> 1) as i64) ^ -((n & 1) as i64)
 }
 
 // A numeric lane may never change the original lexical representation.
-fn number(raw: &[u8]) -> Option<(u64, bool)> {
+pub(super) fn number(raw: &[u8]) -> Option<(u64, bool)> {
     let negative = raw.first() == Some(&b'-');
     let digits = &raw[usize::from(negative)..];
     if digits.is_empty()

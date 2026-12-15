@@ -4,6 +4,30 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.10.0] - Unreleased
+
+### Added
+
+- Bounded log writers can combine small submissions across interleaved
+  cohorts and store typed log, resource and scope attributes in compressed
+  columns. Search fields reuse reversible typed values. Each
+  [log page](docs/architecture/compression.md#typed-log-pages) can be read
+  from its pack without a separate dictionary object. See
+  [#103](https://github.com/d-tietjen/shard-telemetry/pull/103).
+
+### Fixed
+
+- Preserve the original offset window when a flush combines appends
+  between scan pulls. Check expanded row and index costs before choosing
+  a combined layout. [#103](https://github.com/d-tietjen/shard-telemetry/pull/103)
+
+### Upgrading
+
+Upgrade readers and recovery hosts before starting a 0.10.0 writer.
+Readers accept existing packs and new `SLTQIX3` packs together. Earlier
+versions cannot read the new format. The WAL and acknowledgement
+boundary are unchanged.
+
 ## [0.9.8] - Unreleased
 
 ### Fixed

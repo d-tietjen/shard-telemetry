@@ -81,9 +81,7 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         encoded
             .read_exact(&mut magic)
             .map_err(|error| stream_error("read header", error))?;
-        if &magic != QUERY_INDEX_MAGIC && &magic != PACK_INDEX_MAGIC {
-            return Err(corrupt("header is invalid"));
-        }
+        let layout = Layout::read(&magic)?;
         let mut length = [0; size_of::<u64>()];
         encoded
             .read_exact(&mut length)
@@ -137,7 +135,7 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             Source::Stream(decoder),
             decoder_bytes,
             decoded_bytes,
-            &magic == PACK_INDEX_MAGIC,
+            layout,
             work,
         )
     }
@@ -146,7 +144,7 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         decoder: Source<R>,
         decoder_bytes: usize,
         decoded_bytes: usize,
-        packed: bool,
+        layout: Layout,
         work: NativeQueryWorkLimits,
     ) -> TelemetryResult<Self> {
         let mut reader = Self {
@@ -161,11 +159,14 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             next_payload_offset: 0,
             failed: false,
         };
-        if packed {
+        if layout != Layout::Plain {
             let length = reader.read_u32()? as usize;
-            reader.decoder_bytes += Templates::charge(length)?;
+            reader.decoder_bytes += Templates::dictionary_charge(length, layout == Layout::Pages)?;
             work.control(reader.decoder_bytes as u64)?;
-            reader.dictionary = Some(Templates::parse(reader.read_field(length)?)?);
+            reader.dictionary = Some(Templates::read_dictionary(
+                reader.read_field(length)?,
+                layout == Layout::Pages,
+            )?);
         }
         let append_count = reader.read_u32()? as usize;
         if append_count == 0 || append_count > reader.decoded_remaining / MIN_APPEND_BYTES {

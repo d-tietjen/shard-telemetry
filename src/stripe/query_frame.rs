@@ -773,15 +773,8 @@ impl LogStripe {
             .ok_or(TelemetryError::OffsetExhausted(query.topic_partition))?;
         let severity_text = if decoded.severity_text.is_empty() {
             decoded
-                .fields
-                .iter()
-                .find(|field| {
-                    matches!(
-                        field.key.as_ref(),
-                        "otel.severity_text" | "attr.loki.metadata.severity_text"
-                    )
-                })
-                .map(|field| Arc::clone(&field.value))
+                .field_severity()
+                .cloned()
                 .unwrap_or(decoded.severity_text)
         } else {
             decoded.severity_text

@@ -5,6 +5,19 @@ pub(crate) fn validate_structural_query_work_limits(
     encoded: &[u8],
     work: crate::NativeQueryWorkLimits,
 ) -> TelemetryResult<()> {
+    checked_lanes(encoded, work).map(|_| ())
+}
+
+struct CheckedLanes<'a> {
+    attributes: &'a [u8],
+    fields: &'a [u8],
+    typed_bytes: usize,
+}
+
+fn checked_lanes(
+    encoded: &[u8],
+    work: crate::NativeQueryWorkLimits,
+) -> TelemetryResult<CheckedLanes<'_>> {
     if encoded.get(..STRUCTURAL_BLOCK_MAGIC.len()) != Some(STRUCTURAL_BLOCK_MAGIC) {
         return Err(TelemetryError::InvalidBlockEncoding(
             "missing structural block magic",
@@ -19,27 +32,55 @@ pub(crate) fn validate_structural_query_work_limits(
     }
     let mut cursor = STRUCTURAL_BLOCK_MAGIC.len();
     work.rows(read_usize(encoded, &mut cursor)?)?;
-    for _ in 0..6 {
+    for _ in 0..4 {
         let _ = read_section(encoded, &mut cursor)?;
     }
+    let attributes = read_section(encoded, &mut cursor)?;
+    let fields = read_section(encoded, &mut cursor)?;
     let typed = read_section(encoded, &mut cursor)?;
     let _ = read_section(encoded, &mut cursor)?;
     require_consumed(encoded, cursor)?;
-    if !typed.is_empty() {
+    let typed_bytes = if typed.is_empty() {
+        0
+    } else {
         let header = typed.get(..4).ok_or(TelemetryError::InvalidBlockEncoding(
             "truncated typed log metadata lane",
         ))?;
-        let raw = u32::from_le_bytes(header.try_into().map_err(|_| {
+        let raw = (u32::from_le_bytes(header.try_into().map_err(|_| {
             TelemetryError::InvalidBlockEncoding("invalid typed log metadata length")
-        })?) as usize;
+        })?) & !RAW_TYPED) as usize;
         if raw > work.max_decoded_sidecar_bytes {
             return Err(TelemetryError::InvalidQuery(format!(
                 "native query capacity exceeded for decoded typed log metadata bytes: {raw} > {}",
                 work.max_decoded_sidecar_bytes,
             )));
         }
-    }
-    Ok(())
+        raw
+    };
+    Ok(CheckedLanes {
+        attributes,
+        fields,
+        typed_bytes,
+    })
+}
+
+/// Extra scratch for decoding and rebuilding field tables. Admission uses
+/// borrowed wire slices, before allocating even the key directory.
+pub(crate) fn regroup_table_bytes(
+    encoded: &[u8],
+    work: crate::NativeQueryWorkLimits,
+) -> TelemetryResult<usize> {
+    let lanes = checked_lanes(encoded, work)?;
+    let keys = read_usize(lanes.attributes, &mut 0)?;
+    // Each occurrence uses at least a key ID, mode and length or value ID.
+    // Include the per-key counts, map and initial value slots, both decoded
+    // and resolved cells, locator lists and vector growth. Typed lists may
+    // expand from one-byte entries into owned values and interner entries.
+    let fields = lanes.fields.len() / 3;
+    Ok(keys
+        .saturating_mul(1024)
+        .saturating_add(fields.saturating_mul(320))
+        .saturating_add(lanes.typed_bytes.saturating_mul(128)))
 }
 
 pub(super) fn decode_structural_records_internal(
@@ -870,17 +911,24 @@ pub(super) fn decode_packed_typed_metadata_with_size(
             "truncated typed log metadata lane",
         ));
     }
-    let raw_len = u32::from_le_bytes(encoded[..4].try_into().expect("fixed range")) as usize;
+    let header = u32::from_le_bytes(encoded[..4].try_into().expect("fixed range"));
+    let raw_len = (header & !RAW_TYPED) as usize;
     if raw_len > 64 * 1024 * 1024 {
         return Err(TelemetryError::InvalidBlockEncoding(
             "typed log metadata lane exceeds safety limit",
         ));
     }
-    let raw = TYPED_METADATA_DECOMPRESSOR.with_borrow_mut(|decompressor| {
-        decompressor
-            .decompress(&encoded[4..], raw_len)
-            .map_err(|_| TelemetryError::InvalidBlockEncoding("invalid typed log metadata lane"))
-    })?;
+    let raw = if header & RAW_TYPED != 0 {
+        Cow::Borrowed(&encoded[4..])
+    } else {
+        Cow::Owned(TYPED_METADATA_DECOMPRESSOR.with_borrow_mut(|decompressor| {
+            decompressor
+                .decompress(&encoded[4..], raw_len)
+                .map_err(|_| {
+                    TelemetryError::InvalidBlockEncoding("invalid typed log metadata lane")
+                })
+        })?)
+    };
     if raw.len() != raw_len {
         return Err(TelemetryError::InvalidBlockEncoding(
             "typed log metadata length mismatch",
