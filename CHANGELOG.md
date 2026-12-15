@@ -11,7 +11,8 @@ and protocol interfaces when called out in release notes.
 - Compare embedded, native and OTLP ingestion with the
   [streaming SearchBench loader](scripts/searchbench-shardtelemetry/rust/README.md).
   Verify typed results from a fresh reader and reconcile transfer and storage
-  observations before comparing query pairs.
+  observations before comparing query pairs. Optionally start a fresh
+  read-only server per pair and record startup and shutdown separately.
 - Opt in to redacted native frame counts and S3 client attempt measurements
   with the `native-client-observations` and `s3-client-observations` features.
 

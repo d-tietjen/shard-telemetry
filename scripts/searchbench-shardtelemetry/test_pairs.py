@@ -1,5 +1,5 @@
 """Literal offline examples for the first/repeat collector, with no adapter or service."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -201,3 +201,87 @@ class PairTest(unittest.TestCase):
                 return 9, 0.01
             result = pairs.attempt({"id": 1}, "cold", 1, bad_count, self.output)
             self.assertEqual(result["status"], "failed")
+
+    def test_start_once_per_pair_and_keep_reader_policy_separate(self):
+        launches = []
+        binary = digest(self.args.manifest)
+
+        @contextmanager
+        def launch(q, output, timeout):
+            self.assertEqual((output, timeout), (self.output, 15))
+            self.assertEqual(len(self.calls), 2 * (q - 1))
+            launches.append(q)
+            receipt = {"ready_ns": 111}
+            yield receipt
+            self.assertEqual(self.calls[-2:], [q, q])
+            capture = output / f"Q{q:02d}.s3.jsonl"
+            capture.write_bytes(line(dict(kind="s3_client", index=1, operation="GET", retry=False,
+                                           submitted_body_bytes=0, polled_body_bytes=q, status=200,
+                                           body="complete", outcome="ok")) +
+                                line(dict(kind="s3_client_end", records=1)))
+            receipt.update(shutdown_ns=777, s3_sha256=digest(capture))
+
+        with patch.object(pairs, "fresh_reader", side_effect=launch), \
+             patch.dict(pairs.os.environ, ST_BINARY=str(self.args.manifest)):
+            summary = pairs.collect(self.report, self.adapter, self.refs, digest(self.refs),
+                                    {"cold": 15, "warm": 10}, self.output, binary)
+        self.assertEqual(launches, list(pairs.IDS))
+        self.assertEqual(summary["reader_binary_sha256"], binary)
+        ledger = (self.output / "pairs.jsonl").read_bytes().splitlines(keepends=True)
+        admitted = gate.pairs(BytesIO(b"".join(ledger)), self.report)
+        self.assertEqual(gate.pairs_file(self.output / "pairs.jsonl", self.report), admitted)
+        (self.output / "Q01.s3.jsonl").write_bytes((self.output / "Q02.s3.jsonl").read_bytes())
+        with self.assertRaisesRegex(ValueError, "client capture"):
+            gate.pairs_file(self.output / "pairs.jsonl", self.report)
+        self.assertEqual(admitted["pairs"]["1"]["reader"]["ready_ns"], 111)
+        self.assertEqual(admitted["pairs"]["92"]["reader"]["shutdown_ns"], 777)
+        self.assertEqual(admitted["pairs"]["5"]["cold"]["elapsed_ns"], 123000)
+        self.assertEqual(admitted["verified_pairs"], list(range(5, 93)))
+        for changes in (None, {"ready_ns": 0}, {"s3_sha256": ""}, {"shutdown_ns": False}):
+            tail = json.loads(ledger[-1])
+            if changes is None:
+                del tail["reader"]
+            else:
+                tail["reader"].update(changes)
+            with self.assertRaises(ValueError):
+                gate.pairs(BytesIO(b"".join(ledger[:-1]) + line(tail)), self.report)
+
+        baseline = dict(self.report, run="earlier", scope_sha256="b" * 64)
+        now = dict(self.report, query_outcomes=admitted)
+        external = {"pairs": {q: {k: v for k, v in p.items() if k != "reader"}
+                              for q, p in admitted["pairs"].items()},
+                    "verified_pairs": admitted["verified_pairs"], "counts": admitted["counts"]}
+        for prior in (external, dict(admitted, reader_binary_sha256="e" * 64)):
+            with self.assertRaisesRegex(ValueError, "reader"):
+                gate.compare(now, dict(baseline, query_outcomes=prior), False)
+        comparison = gate.compare(now, dict(baseline, query_outcomes=admitted), False)
+        self.assertEqual(comparison["comparable_pairs"], list(range(5, 93)))
+
+    def test_incomplete_reader_shutdown_keeps_only_partial_ledger(self):
+        @contextmanager
+        def interrupted(q, output, timeout):
+            yield {"ready_ns": 5}
+            raise RuntimeError("reader did not finish")
+
+        with patch.object(pairs, "fresh_reader", side_effect=interrupted), \
+             self.assertRaisesRegex(RuntimeError, "reader did not finish"):
+            pairs.collect(self.report, self.adapter, self.refs, digest(self.refs),
+                          {"cold": 15, "warm": 10}, self.output, "a" * 64)
+        self.assertEqual(self.calls, [1, 1])
+        self.assertTrue((self.output / "pairs.partial").exists())
+        self.assertFalse((self.output / "pairs.jsonl").exists())
+
+    def test_server_replacement_invalidates_the_run(self):
+        @contextmanager
+        def launch(q, output, timeout):
+            yield {"ready_ns": 1, "shutdown_ns": 1, "s3_sha256": "d" * 64}
+            if q == 92:
+                self.args.manifest.write_bytes(b"replacement")
+
+        with patch.object(pairs, "fresh_reader", side_effect=launch), \
+             patch.dict(pairs.os.environ, ST_BINARY=str(self.args.manifest)), \
+             self.assertRaisesRegex(ValueError, "reader binary changed"):
+            pairs.collect(self.report, self.adapter, self.refs, digest(self.refs),
+                          {"cold": 15, "warm": 10}, self.output, digest(self.args.manifest))
+        self.assertTrue((self.output / "pairs.partial").exists())
+        self.assertFalse((self.output / "pairs.jsonl").exists())

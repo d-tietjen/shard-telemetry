@@ -1,6 +1,6 @@
 """Collect the pinned adapter's first and repeat answers after full ingestion admission."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from http.client import HTTPException
 from io import BytesIO
@@ -13,6 +13,7 @@ import signal
 import time
 
 from accounting import MIB, natural, read_json, unique_fields
+from fresh_reader import fresh_reader
 from stream import digest, files_in, identify, line, source_identity
 import verify_loader as gate
 
@@ -213,30 +214,46 @@ def attempt(item, phase, seconds, perform, target):
     return result
 
 
-def collect(report, adapter, references, pinned, cutoffs, target):
+def collect(report, adapter, references, pinned, cutoffs, target, reader_binary_sha256=None):
     plan = list(inputs(report, adapter, references, pinned))
+    header = {"kind": "pairs", **{key: report[key] for key in gate.PAIR_KEYS}}
+    if reader_binary_sha256 is not None:
+        header["reader_binary_sha256"] = gate.hex_digest(reader_binary_sha256)
     target.mkdir(mode=0o700)
     with (target / "inputs.jsonl").open("xb") as out:
         for item in plan:
             out.write(line(item))
     partial = target / "pairs.partial"
     with partial.open("xb") as out:
-        out.write(line({"kind": "pairs", **{key: report[key] for key in gate.PAIR_KEYS}}))
+        out.write(line(header))
         for item in plan:
             row = {"id": item["id"]}
             if "reference_sha256" in item:
                 row["reference_sha256"] = item["reference_sha256"]
-            for phase in ("cold", "warm"):
-                row[phase] = attempt(item, phase, cutoffs[phase], adapter.perform, target)
+            reader = (fresh_reader(item["id"], target, cutoffs["cold"])
+                      if reader_binary_sha256 is not None else nullcontext())
+            with reader as observation:
+                for phase in ("cold", "warm"):
+                    row[phase] = attempt(item, phase, cutoffs[phase], adapter.perform, target)
+            if observation is not None:
+                row["reader"] = observation
             out.write(line(row))
             out.flush()
+    if reader_binary_sha256 is not None and digest(Path(os.environ["ST_BINARY"])) != reader_binary_sha256:
+        raise ValueError("reader binary changed during collection")
     with partial.open("rb") as source:
         summary = gate.pairs(source, report)
     path = target / "pairs.jsonl"
     partial.rename(path)
     return {"run": report["run"], "pairs_sha256": digest(path), "references_sha256": pinned,
             "inputs_sha256": digest(target / "inputs.jsonl"), "deadlines_seconds": cutoffs,
+            "reader_binary_sha256": reader_binary_sha256,
             "counts": summary["counts"], "verified_pairs": summary["verified_pairs"]}
+
+
+def terminate(signum, _frame):
+    # Unwind the active pair so an interrupted collector reaps its foreground child.
+    raise SystemExit(128 + signum)
 
 
 def main():
@@ -246,6 +263,8 @@ def main():
     parser.add_argument("--references", type=Path, required=True)
     parser.add_argument("--references-sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--fresh-readers", action="store_true",
+                        help="start a new observed read-only server for each pair")
     args = parser.parse_args()
     args.queries = Path(os.environ["ST_QUERY_FILE"])
     admission_sha256 = digest(args.admission)
@@ -254,7 +273,10 @@ def main():
     if signal.getitimer(signal.ITIMER_REAL) != (0.0, 0.0):
         parser.error("collector requires its own process timer")
     import adapter
-    summary = collect(report, adapter, args.references, args.references_sha256, cutoffs, args.output)
+    if args.fresh_readers:
+        signal.signal(signal.SIGTERM, terminate)
+    binary = digest(Path(os.environ["ST_BINARY"])) if args.fresh_readers else None
+    summary = collect(report, adapter, args.references, args.references_sha256, cutoffs, args.output, binary)
     summary["admission_sha256"] = admission_sha256
     print(json.dumps(summary, sort_keys=True))
 

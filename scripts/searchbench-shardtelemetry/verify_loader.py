@@ -8,6 +8,7 @@ import re
 
 from accounting import CAPTURE_PHASES, INGESTION_PHASES, MIB, NATIVE_ACK_BYTES, flag, natural, read_json, records
 from declared_readback import DECLARED_COLUMNS, checked_coverage
+from fresh_reader import verify_capture
 from stream import digest, files_in, identify, source_identity
 
 
@@ -499,12 +500,26 @@ def check(pin, receipt, cold, costs, witness):
 def pairs(source, admission):
     """Bind one first/repeat ledger to its exact run and retain canonical answer evidence."""
     lines = records(source)
-    if next(lines, None) != {"kind": "pairs", **{k: admission[k] for k in PAIR_KEYS}}:
+    header = next(lines, None)
+    reader = None
+    if isinstance(header, dict) and "reader_binary_sha256" in header:
+        reader = hex_digest(header.pop("reader_binary_sha256"))
+    if header != {"kind": "pairs", **{k: admission[k] for k in PAIR_KEYS}}:
         raise ValueError("query ledger belongs to a different run, corpus, receipt or query set")
-    return pair_summary((row.get("id") if isinstance(row, dict) else None, row) for row in lines)
+    return pair_summary(((row.get("id") if isinstance(row, dict) else None, row) for row in lines), reader)
 
 
-def pair_summary(rows):
+def pairs_file(path, admission):
+    """Recheck the saved process observations when admitting a fresh-reader run."""
+    with path.open("rb") as source:
+        summary = pairs(source, admission)
+    if "reader_binary_sha256" in summary:
+        for query, row in summary["pairs"].items():
+            verify_capture(path.parent / f"Q{int(query):02d}.s3.jsonl", row["reader"]["s3_sha256"])
+    return summary
+
+
+def pair_summary(rows, reader_binary_sha256=None):
     outcomes = {}
     totals = Counter()
     comparable = []
@@ -513,6 +528,15 @@ def pair_summary(rows):
         if not 1 <= index <= 92 or str(index) in outcomes:
             raise ValueError("unexpected or duplicate query ID")
         pair = {}
+        if not isinstance(row, dict) or ("reader" in row) != (reader_binary_sha256 is not None):
+            raise ValueError("inconsistent reader lifecycle across query pairs")
+        if reader_binary_sha256 is not None:
+            reader = row["reader"]
+            if (not isinstance(reader, dict) or not natural(reader.get("ready_ns"))
+                    or not natural(reader.get("shutdown_ns"))):
+                raise ValueError("missing fresh reader timing")
+            pair["reader"] = {"ready_ns": reader["ready_ns"], "shutdown_ns": reader["shutdown_ns"],
+                              "s3_sha256": hex_digest(reader.get("s3_sha256"))}
         for phase in ("cold", "warm"):
             result = row.get(phase) if isinstance(row, dict) else None
             if not isinstance(result, dict):
@@ -547,7 +571,10 @@ def pair_summary(rows):
         outcomes[str(index)] = pair
     if len(outcomes) != 92:
         raise ValueError("missing query pair")
-    return {"counts": totals, "pairs": outcomes, "verified_pairs": sorted(comparable)}
+    results = {"counts": totals, "pairs": outcomes, "verified_pairs": sorted(comparable)}
+    if reader_binary_sha256 is not None:
+        results["reader_binary_sha256"] = hex_digest(reader_binary_sha256)
+    return results
 
 
 def checked_pairs(summary):
@@ -555,7 +582,8 @@ def checked_pairs(summary):
     outcomes = summary.get("pairs") if isinstance(summary, dict) else None
     if not isinstance(outcomes, dict) or set(outcomes) != {str(i) for i in range(1, 93)}:
         raise ValueError("missing or unexpected saved query pair")
-    checked = pair_summary((int(key), row) for key, row in outcomes.items())
+    checked = pair_summary(((int(key), row) for key, row in outcomes.items()),
+                           summary.get("reader_binary_sha256"))
     verified, counts = summary.get("verified_pairs"), summary.get("counts")
     if (not isinstance(verified, list) or [natural(i) for i in verified] != checked["verified_pairs"]
             or not isinstance(counts, dict) or {k: natural(v) for k, v in counts.items()} != dict(checked["counts"])):
@@ -614,6 +642,8 @@ def compare(run, baseline, protocol_only):
             raise ValueError("both admissions must carry query outcomes")
         previous = checked_pairs(baseline["query_outcomes"])
         current = checked_pairs(run["query_outcomes"])
+        if previous.get("reader_binary_sha256") != current.get("reader_binary_sha256"):
+            raise ValueError("query reader lifecycle or binary differs")
         common = set(previous["verified_pairs"]) & set(current["verified_pairs"])
         for i in common:
             if previous["pairs"][str(i)]["reference_sha256"] != current["pairs"][str(i)]["reference_sha256"]:
@@ -651,8 +681,7 @@ def main():
         raise ValueError("use the original legacy load output")
     report = check(pin, receipt, read_json(args.readback), read_json(args.costs, 16 * MIB), witness)
     if args.pairs:
-        with args.pairs.open("rb") as source:
-            report["query_outcomes"] = pairs(source, report)
+        report["query_outcomes"] = pairs_file(args.pairs, report)
         report["pairs_sha256"] = witness["pairs_sha256"]
     if args.compare_to:
         report["comparison"] = compare(report, read_json(args.compare_to), args.protocol_only)

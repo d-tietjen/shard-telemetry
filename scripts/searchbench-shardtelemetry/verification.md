@@ -482,6 +482,11 @@ Record the ledger's SHA-256 as `pairs_sha256` in the witness. Repeat the
 verification command with `--pairs pairs.jsonl` and save the report
 separately. The output retains both measurements and diagnostics for
 each ID. Only pairs with two verified answers enter `verified_pairs`.
+For [isolated reader pairs](pairs.md#run-after-admission) retain all
+`QNN.s3.jsonl` captures next to the ledger. Admission rechecks the
+complete client records and their digests. Keep startup, query and
+shutdown timings distinct. A full-process capture cannot attribute a
+GET to a specific phase.
 
 ## Compare admitted runs
 
@@ -493,7 +498,8 @@ interval. Compare the smoke and 100M arms within their own scale. Keep
 the 1B qualification separate. When both reports include query results,
 the check returns only common verified IDs with matching reference digests.
 It rechecks all 92 cold and warm results on both sides and rejects stale
-status counts or verified ID lists. Rebuild older admissions from their
+status counts, verified ID lists or differing reader modes. Isolated
+pairs also require the same server binary. Rebuild older admissions from their
 evidence if they lack the reconciled remote control counts or read counters.
 
 Both reports must include the same `pinned_ordered_digest` and each arm's

@@ -45,8 +45,8 @@ Do not rank a different projection as equivalent.
 
 ## Run after admission
 
-Reopen the timed reader on another empty data directory. Record the
-reader launch, process identity and cache settings separately. Set
+Choose one reader lifecycle for every arm and record the process
+identities, command lines and cache settings. Set
 `ST_RUN_ID`, `ST_REVISION`, `ST_QUERY_FILE` and the same reader environment
 as the [Rust loader procedure](rust/README.md). Export the actual
 `ST_HTTP_PORT`, `ST_TENANT_PARTITIONS` and both deadlines. Use a separate
@@ -58,12 +58,39 @@ Keep the external host cap in force. Use the admitted `engine_bytes` as
 keeps the ingestion loader's reservation out of the reader cache. Historical
 admissions without an engine split use their original `ram` value.
 
+For isolated pairs, stop the existing server first. Leave the four
+loopback ports free. Use the observed `ST_BINARY` from the
+[build instructions](rust/README.md), a matching `ST_TOKEN_FILE`
+and the original reader settings. Keep the writer stopped. The
+collector launches one server at a time. Each pair gets an empty
+data directory, the original S3 prefix and its own client capture.
+
 ~~~bash
 ST_MAX_RAM_BYTES="$engine_bytes" "$ST_PYTHON" -B collect_pairs.py "$corpus" pin.json "$receipt" \
   readback.json costs.json witness.json admission.json \
   --references "$reference_manifest" --references-sha256 "$reference_sha256" \
-  --output answers > collection.json
+  --fresh-readers --output answers > collection.json
 ~~~
+
+With `--fresh-readers` the collector waits up to the cold timeout for
+read-only startup and a successful readiness response. It runs both
+phases on that process, then waits for graceful shutdown and a closed
+`QNN.s3.jsonl` capture before starting the next reader. A failed start,
+unexpected exit, missing capture or observed write prevents the ledger
+from completing. Keep all 92 captures alongside the ledger. The verifier
+checks each SHA-256 and requires a successful GET and only GET or HEAD
+attempts. Each capture spans the whole process. Its counts include
+startup, both queries and shutdown. Budget for 92 archive opens.
+
+The ledger header records `reader_binary_sha256`. Each pair's `reader`
+records `ready_ns` from launch to observed readiness, `shutdown_ns` for
+stopping the process and `s3_sha256` for the closed capture. Report
+startup and shutdown separately from the timed query phases.
+
+For a session with a shared cache, omit `--fresh-readers` and launch one
+reader yourself on a new empty directory before collection. Earlier
+queries can warm later ones in this mode. Comparisons require the same
+mode on both sides and identical binaries for isolated pairs.
 
 The [collector](collect_pairs.py) rechecks the source files and recomputes
 admission before reading the reference set. It validates all 92 inputs
@@ -71,7 +98,8 @@ before the first attempt. It invokes the unchanged adapter once per phase
 in order, with no warm-up or retry. A pair means **first and repeat**.
 The ledger uses the verifier's `cold` and `warm` keys. Only claim an S3
 cold result when the corresponding independent observations show the
-required objects were fetched. Prior IDs can affect cache state.
+required objects were fetched during that attempt. Starting a process
+with an empty directory alone does not establish a cold S3 request.
 
 Successful calls use the adapter's elapsed interval through output flush.
 Failures retain the attempt's wall time and a bounded diagnostic. A
@@ -91,4 +119,4 @@ Set `pairs_sha256` in the witness from `collection.json` and rerun the
 `--pairs answers/pairs.jsonl`. Keep comparison reports separate.
 
 Run the offline literal checks from this directory with
-`python3 -B -m unittest -v test_loader.py test_pairs.py`.
+`python3 -B -m unittest -v test_loader.py test_pairs.py test_server.py`.
