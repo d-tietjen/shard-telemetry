@@ -242,6 +242,43 @@ There is no dictionary lookup, peer coordination or new object to retire.
 The reader rebuilds the ordinary structural sections within its work limit,
 then uses the existing range, ordering and typed query paths.
 
+### Exact log aggregates
+
+A bounded publisher can add a small frequency table to the existing log
+query index. A cell counts records with the same template, normalized
+service, severity and scope. Templates refer to pack-local literal bytes
+when available. Otherwise the index carries the literals inline. Slot
+flags describe every observed value for the template. The index never
+uses a fingerprint alone to answer a query.
+
+For example, in `accepted request [42] at edge` the word `accepted` is
+fixed. If all request numbers consist of decimal digits, a search for
+`rejected` cannot match that slot. Searching for `42` or a phrase that
+can cross a slot requires a payload check. Negating an uncertain match
+leaves it uncertain. The reader adds counts only after resolving every
+cell in a frame. A mixed or partial frame uses the ordinary reader.
+
+Native grouped queries can use severity, scope and minute keys. With
+retention enabled, the analytics API uses this shortcut for message counts
+and minute groups after applying the cutoff. It still projects rows when
+typed attributes, metadata overrides or deletion rules need a second check.
+
+The writer considers frames of at least 64 rows and limits each table to
+32 templates, 48 cells and 2 KiB. The table and its length cost at most
+two additional uncompressed bytes per row. All tables together use at
+most 1/64 of publication scratch and 1/16 of the control limit. A raw
+row, repeated service key or insufficient space skips the optimization.
+Regrouped or typed pages must still pass the combined storage comparison.
+Unchanged frames can spend this bounded index space to avoid payload reads.
+
+`SLTQIX4` starts the compressed index contents with the dictionary kind
+(1 for plain, 2 for templates or 3 for typed pages). Bit 30 in a frame's
+length marks a summary at the end of the index field, followed by its
+two-byte little-endian length. Bit 31 still identifies a packed payload.
+The same checksummed object carries the index, so no extra object, lookup
+or retirement operation is needed. See the
+[upgrade sequence](../guides/embedded-runtime.md#upgrading-readers-and-writers).
+
 ### Single-pass attribute planning
 
 The structural encoder resolves attribute identity once per input field. Its

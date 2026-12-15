@@ -4,6 +4,22 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.11.0] - Unreleased
+
+### Added
+
+- Answer proven log counts and grouped searches from optional
+  [template summaries](docs/architecture/compression.md#exact-log-aggregates)
+  in the pack index. Pending and published rows contribute once.
+  [#112](https://github.com/d-tietjen/shard-telemetry/pull/112)
+
+### Upgrading
+
+Upgrade every reader and recovery host before enabling a 0.11.0 writer.
+This version reads existing packs alongside `SLTQIX4`. Earlier versions
+cannot read the new query indexes. Payload formats, the WAL and the
+acknowledgement boundary stay the same.
+
 ## [0.10.1] - Unreleased
 
 ### Changed

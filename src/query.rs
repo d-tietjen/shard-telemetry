@@ -570,7 +570,10 @@ pub(crate) fn predicate_fields_match(predicate: &LogPredicate, fields: &[Metadat
     }
 }
 
-fn message_only_predicate_matches(predicate: &LogPredicate, message: &str) -> Option<bool> {
+pub(crate) fn message_only_predicate_matches(
+    predicate: &LogPredicate,
+    message: &str,
+) -> Option<bool> {
     match predicate {
         LogPredicate::MatchAll => Some(true),
         LogPredicate::MatchNone => Some(false),
@@ -809,8 +812,28 @@ pub(crate) fn bounded_levenshtein(left: &str, right: &str, max_distance: usize) 
     if left.len().abs_diff(right.len()) > max_distance {
         return false;
     }
+    // Small fuzzy terms occur once per template token on the aggregate
+    // path. Keep both edit rows on the stack under its fixed allowance.
+    if right.len() <= 128 {
+        let mut previous = [0; 129];
+        let mut current = [0; 129];
+        for (i, n) in previous.iter_mut().enumerate().take(right.len() + 1) {
+            *n = i;
+        }
+        return edit_rows(left, right, max_distance, &mut previous, &mut current);
+    }
     let mut previous = (0..=right.len()).collect::<Vec<_>>();
     let mut current = vec![0; right.len() + 1];
+    edit_rows(left, right, max_distance, &mut previous, &mut current)
+}
+
+fn edit_rows<'a>(
+    left: &[u8],
+    right: &[u8],
+    max_distance: usize,
+    mut previous: &'a mut [usize],
+    mut current: &'a mut [usize],
+) -> bool {
     for (left_index, left_byte) in left.iter().copied().enumerate() {
         current[0] = left_index + 1;
         let mut row_min = current[0];

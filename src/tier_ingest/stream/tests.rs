@@ -116,6 +116,28 @@ fn read_all(encoded: &[u8], blocks: &[TierBlockEntry]) -> TelemetryResult<()> {
 }
 
 #[test]
+fn streaming_indexes_reuse_admitted_field_storage_between_appends() {
+    let (encoded, blocks) = fixture(3);
+    let mut reader = stream(&encoded, work()).expect("stream");
+    let mut previous = None;
+    for block in &blocks {
+        reader.read_frame(block).expect("read");
+        if block.block_id >= 60 {
+            let storage = (
+                reader.streamed_field.as_ptr(),
+                reader.streamed_field.capacity(),
+            );
+            assert!(storage.1 > 0);
+            if let Some(held) = previous {
+                assert_eq!(storage, held);
+            }
+            previous = Some(storage);
+        }
+    }
+    reader.finish().expect("exact end");
+}
+
+#[test]
 fn streams_legacy_frames_in_manifest_order_and_counts_each_append_once() {
     let (encoded, blocks) = fixture(0);
     let expected = decode_tier_ingest_group(&encoded, &blocks).expect("ordinary decoder");
@@ -322,16 +344,41 @@ fn shared_templates_mix_legacy_frames_and_bound_both_readers() {
         });
         next += n;
     }
+    let prior = write_group(
+        &appends,
+        &payload,
+        &ix,
+        Some((work(), 4 << 20)),
+        Layout::Pages,
+        None,
+        &mut false,
+    )
+    .expect("prior template layout")
+    .expect("shared templates");
+    let v2 = fs::read(&ix).expect("prior template index");
+    assert!(v2.starts_with(PACK_INDEX_MAGIC));
+    let prior_payload = fs::read(&payload).expect("prior payload");
+    read_all(&v2, &prior).expect("legacy shared template stream");
+    decode_tier_ingest_group_with_work_limits(&v2, &prior, Some(work()))
+        .expect("prior template reader");
     let blocks = write_tier_ingest_group(&appends, &payload, &ix, Some((work(), 4 << 20)), None)
         .expect("write");
     let bytes = Bytes::from(fs::read(&payload).expect("payload"));
     let index = fs::read(&ix).expect("index");
-    assert!(index.starts_with(PACK_INDEX_MAGIC));
+    assert!(index.starts_with(SUMMARY_INDEX_MAGIC));
+    assert_eq!(prior_payload, bytes.as_ref());
+    eprintln!(
+        "same {next} rows and {} payload bytes, {} template index bytes and {} summary index bytes",
+        bytes.len(),
+        v2.len(),
+        index.len()
+    );
     let raw = zstd::bulk::decompress(
         &index[QUERY_INDEX_HEADER_BYTES..],
         work().max_control_object_bytes,
     )
     .expect("raw");
+    assert_eq!(raw[0], 2, "template dictionary");
     let literal = b"shared immutable message";
     assert_eq!(
         raw.windows(literal.len()).filter(|w| *w == literal).count(),
@@ -342,6 +389,7 @@ fn shared_templates_mix_legacy_frames_and_bound_both_readers() {
     let mut reader = stream(&index, work()).expect("stream");
     for (i, block) in blocks.iter().enumerate() {
         let item = reader.read_frame(block).expect("streamed");
+        assert_eq!(item.summary.is_some(), i != 1);
         let cold = &ordinary[i].frames[0];
         assert_eq!(cold.templates.is_some(), i != 1);
         if let Some(dict) = &cold.templates {
@@ -520,8 +568,25 @@ fn page_index_mixes_frame_versions_and_ignores_stale_sizing_hints() {
     );
     let (_, old, old_index) = write(None, None);
     let grouping = Some((work(), 8 << 20));
+    let prior = write_group(
+        &appends,
+        &payload,
+        &ix,
+        grouping,
+        Layout::Pages,
+        None,
+        &mut false,
+    )
+    .expect("prior page layout")
+    .expect("typed pages");
+    let v3 = fs::read(&ix).expect("prior page index");
+    assert!(v3.starts_with(PAGE_INDEX_MAGIC));
+    read_all(&v3, &prior).expect("legacy page stream");
+    decode_tier_ingest_group_with_work_limits(&v3, &prior, Some(work()))
+        .expect("prior page reader");
     let (blocks, bytes, index) = write(grouping, None);
-    assert!(index.starts_with(PAGE_INDEX_MAGIC));
+    let (raw, layout) = decode_index_bytes(&index, None).expect("decode");
+    assert!(layout == Layout::Summaries && raw[0] == 3, "typed pages");
     assert!(bytes.len() + index.len() < old.len() + old_index.len());
     let hint = LayoutHint::from_group(4, &appends, &blocks).expect("sizing");
     let checkpoint = TierCheckpoint {

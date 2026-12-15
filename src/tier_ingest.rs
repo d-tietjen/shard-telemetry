@@ -7,7 +7,7 @@ use crate::stripe::IndexedFrameAppend;
 use shard_stream_core::LogicalOffset;
 
 use crate::structural::decode_embedded_frame_index_section;
-use crate::structural::pack::{Packer, Templates};
+use crate::structural::pack::{Packer, Templates, summary};
 use crate::{
     CompressionCohortId, EmbeddedFrameIndex, TelemetryError, TelemetryResult, TierBlockEntry,
 };
@@ -21,11 +21,15 @@ const QUERY_INDEX_MAGIC: &[u8; 8] = b"SLTQIX1\0";
 const PACK_INDEX_MAGIC: &[u8; 8] = b"SLTQIX2\0";
 const PAGE_INDEX_MAGIC: &[u8; 8] = b"SLTQIX3\0";
 
+const SUMMARY_INDEX_MAGIC: &[u8; 8] = b"SLTQIX4\0";
+const SUMMARY_FLAG: u32 = 1 << 30;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Layout {
     Plain,
     Templates,
     Pages,
+    Summaries,
 }
 
 impl Layout {
@@ -34,12 +38,49 @@ impl Layout {
             Some(bytes) if bytes == QUERY_INDEX_MAGIC => Ok(Self::Plain),
             Some(bytes) if bytes == PACK_INDEX_MAGIC => Ok(Self::Templates),
             Some(bytes) if bytes == PAGE_INDEX_MAGIC => Ok(Self::Pages),
+            Some(bytes) if bytes == SUMMARY_INDEX_MAGIC => Ok(Self::Summaries),
             _ => Err(TelemetryError::CorruptTier(
                 "ingest query-index header is invalid".into(),
             )),
         }
     }
 }
+
+fn inner_layout(tag: u8) -> TelemetryResult<Layout> {
+    match tag {
+        1 => Ok(Layout::Plain),
+        2 => Ok(Layout::Templates),
+        3 => Ok(Layout::Pages),
+        _ => Err(TelemetryError::CorruptTier(
+            "invalid summary dictionary kind".into(),
+        )),
+    }
+}
+
+fn index_length(length: u32, summaries: bool) -> (usize, bool) {
+    let tagged = summaries && length & SUMMARY_FLAG != 0;
+    let mask = if tagged {
+        PACK_FLAG | SUMMARY_FLAG
+    } else {
+        PACK_FLAG
+    };
+    ((length & !mask) as usize, tagged)
+}
+
+fn split_field(field: &[u8], tagged: bool) -> TelemetryResult<(&[u8], Option<&[u8]>)> {
+    if !tagged {
+        return Ok((field, None));
+    }
+    let invalid = || TelemetryError::CorruptTier("invalid log summary extent".into());
+    let (body, length) = field.split_last_chunk::<2>().ok_or_else(invalid)?;
+    let bytes = u16::from_le_bytes(*length) as usize;
+    if bytes == 0 || bytes > summary::MAX_SUMMARY || bytes >= body.len() {
+        return Err(invalid());
+    }
+    let (index, summary) = body.split_at(body.len() - bytes);
+    Ok((index, Some(summary)))
+}
+
 // The bounded raw index never has room for a 2 GiB field.
 const PACK_FLAG: u32 = 1 << 31;
 const QUERY_INDEX_HEADER_BYTES: usize = QUERY_INDEX_MAGIC.len() + 8;
@@ -178,7 +219,11 @@ pub(crate) fn write_tier_ingest_group(
     create_parent(payload_path)?;
     create_parent(query_index_path)?;
     if grouping.is_some() && appends.iter().all(|a| a.tenant == appends[0].tenant) {
-        for layout in [Layout::Pages, Layout::Templates] {
+        let mut retry_pages = false;
+        for layout in [Layout::Summaries, Layout::Pages, Layout::Templates] {
+            if layout == Layout::Pages && !retry_pages {
+                continue;
+            }
             if let Some(blocks) = write_group(
                 appends,
                 payload_path,
@@ -186,6 +231,7 @@ pub(crate) fn write_tier_ingest_group(
                 grouping,
                 layout,
                 hint,
+                &mut retry_pages,
             )? {
                 return Ok(blocks);
             }
@@ -200,6 +246,7 @@ pub(crate) fn write_tier_ingest_group(
         None,
         Layout::Plain,
         None,
+        &mut false,
     )?
     .ok_or(TelemetryError::RecordTooLarge)
 }
@@ -223,6 +270,7 @@ fn frame_header(
     payload_offset: u64,
     payload_bytes: u64,
     packed: bool,
+    summary: &[u8],
 ) -> TelemetryResult<()> {
     append_u64(raw_index, frame.frame_id);
     append_u64(raw_index, frame.cohort.get());
@@ -239,11 +287,18 @@ fn frame_header(
     append_u32(raw_index, 0);
     let start = raw_index.len();
     frame.index.encode_into(raw_index)?;
+    if !summary.is_empty() {
+        raw_index.extend_from_slice(summary);
+        raw_index.extend_from_slice(&(summary.len() as u16).to_le_bytes());
+    }
     let len = u32::try_from(raw_index.len() - start).map_err(|_| TelemetryError::RecordTooLarge)?;
-    if len >= PACK_FLAG {
+    if len >= PACK_FLAG || (!summary.is_empty() && len >= SUMMARY_FLAG) {
         return Err(TelemetryError::RecordTooLarge);
     }
-    let tagged = if packed { len | PACK_FLAG } else { len };
+    let mut tagged = if packed { len | PACK_FLAG } else { len };
+    if !summary.is_empty() {
+        tagged |= SUMMARY_FLAG;
+    }
     raw_index[length_offset..start].copy_from_slice(&tagged.to_le_bytes());
     Ok(())
 }
@@ -255,10 +310,31 @@ fn write_group(
     grouping: Option<(crate::NativeQueryWorkLimits, usize)>,
     layout: Layout,
     hint: Option<LayoutHint>,
+    retry_pages: &mut bool,
 ) -> TelemetryResult<Option<Vec<TierBlockEntry>>> {
+    // Reserve fixed planning space and the added index capacity before
+    // packing. Preserve the combined-size test on regrouped and typed pages.
+    // On unchanged frames, permit a small explicit index cost for search.
+    let mut remaining_summary =
+        grouping
+            .filter(|_| layout == Layout::Summaries)
+            .map_or(0, |(work, scratch)| {
+                (scratch / 64)
+                    .min(work.max_control_object_bytes / 16)
+                    .min((scratch / 4).saturating_sub(summary::BUILD_BYTES) / 4)
+            });
+    let mut summarized = false;
     let (budget, mut packer) = match (grouping, layout) {
-        (Some((work, scratch)), Layout::Pages) => {
-            (scratch / 2, Packer::with_pages(scratch / 2, work))
+        (Some((work, scratch)), Layout::Pages | Layout::Summaries) => {
+            let reserved = if remaining_summary == 0 {
+                0
+            } else {
+                summary::BUILD_BYTES + 4 * remaining_summary
+            };
+            (
+                scratch / 2,
+                Packer::with_pages(scratch / 2 - reserved, work),
+            )
         }
         (Some((work, scratch)), Layout::Templates) => (scratch / 4, Packer::new(scratch / 4, work)),
         _ => (0, Packer::default()),
@@ -303,14 +379,18 @@ fn write_group(
     let mut cost = cost::Cost::default();
     let mut regrouped = false;
     let mut groups = group::Groups::default();
+    let mut storage = [0; summary::MAX_SUMMARY];
     let mut remaining = appends;
     let mut payload_offset = 0u64;
     let mut previous_frame_id = None;
     while let Some(first) = remaining.first() {
         let grouped = match grouping {
-            Some((query, scratch)) => {
-                groups.next(remaining, query, scratch - budget, layout == Layout::Pages)?
-            }
+            Some((query, scratch)) => groups.next(
+                remaining,
+                query,
+                scratch - budget,
+                matches!(layout, Layout::Pages | Layout::Summaries),
+            )?,
             None => None,
         };
         let (consumed, append) = match &grouped {
@@ -342,7 +422,8 @@ fn write_group(
                 ));
             }
             previous_frame_id = Some(frame.frame_id);
-            let compact = if packer.eligible(frame) {
+            let eligible = packer.eligible(frame);
+            let compact = if eligible {
                 if grouped.is_none() || append.frames.len() > 1 {
                     crate::ingest_pack::decompress_scan_frame(frame, &mut groups.structural)?;
                 }
@@ -351,8 +432,9 @@ fn write_group(
                 None
             };
             let bytes = compact.unwrap_or(&frame.compressed);
+            let encoded_len = bytes.len();
             let payload_bytes =
-                u64::try_from(bytes.len()).map_err(|_| TelemetryError::RecordTooLarge)?;
+                u64::try_from(encoded_len).map_err(|_| TelemetryError::RecordTooLarge)?;
             let payload_checksum = checksum_bytes(bytes);
             payload
                 .write_all(bytes)
@@ -363,6 +445,27 @@ fn write_group(
             } else {
                 frame.structural_bytes
             };
+            // A complete summary goes into this frame's existing index field.
+            // One-off events keep their old representation.
+            let summary = if eligible && frame.record_count() >= 64 && remaining_summary > 2 {
+                let limit = storage
+                    .len()
+                    .min(frame.record_count() as usize * 2 - 2)
+                    .min((encoded_len / 16).max(128))
+                    .min(remaining_summary - 2);
+                if let Ok(n) =
+                    packer.write_summary(frame, &groups.structural, &mut storage[..limit])
+                {
+                    remaining_summary -= n + 2;
+                    summarized = true;
+                    *retry_pages = true;
+                    &storage[..n]
+                } else {
+                    &[]
+                }
+            } else {
+                &[]
+            };
             frame_header(
                 &mut raw_index,
                 frame,
@@ -370,6 +473,7 @@ fn write_group(
                 payload_offset,
                 payload_bytes,
                 packed,
+                summary,
             )?;
             cost.add(append, frame, structural_bytes, payload_bytes);
             blocks.push(TierBlockEntry {
@@ -410,10 +514,14 @@ fn write_group(
         return Ok(None);
     }
     let dictionary = packer.dictionary();
+    let prefix = usize::from(summarized);
     let magic = if dictionary.is_empty() {
+        if summarized {
+            raw_index.insert(0, 1);
+        }
         QUERY_INDEX_MAGIC
     } else {
-        let extra = 4 + dictionary.len();
+        let extra = prefix + 4 + dictionary.len();
         let original = raw_index.len();
         let charge = Templates::dictionary_charge(dictionary.len(), packer.has_pages())?;
         if !packer.profitable()
@@ -428,13 +536,21 @@ fn write_group(
             .map_err(|_| TelemetryError::RecordTooLarge)?;
         raw_index.resize(original + extra, 0);
         raw_index.copy_within(..original, extra);
-        raw_index[..4].copy_from_slice(&(dictionary.len() as u32).to_le_bytes());
-        raw_index[4..extra].copy_from_slice(dictionary);
+        if summarized {
+            raw_index[0] = if packer.has_pages() { 3 } else { 2 };
+        }
+        raw_index[prefix..prefix + 4].copy_from_slice(&(dictionary.len() as u32).to_le_bytes());
+        raw_index[prefix + 4..extra].copy_from_slice(dictionary);
         if packer.has_pages() {
             PAGE_INDEX_MAGIC
         } else {
             PACK_INDEX_MAGIC
         }
+    };
+    let magic = if summarized {
+        SUMMARY_INDEX_MAGIC
+    } else {
+        magic
     };
     // Combined frames can add term postings even without a dictionary.
     // Apply the same whole-index limits as a cold reader, including the
@@ -538,7 +654,13 @@ pub(crate) fn decode_tier_ingest_group_with_work_limits(
 ) -> TelemetryResult<Vec<DecodedTierIngestAppend>> {
     let (raw, layout) = decode_index_bytes(encoded, work)?;
     let uncompressed_bytes = raw.len();
-    let mut cursor = 0usize;
+    let summaries = layout == Layout::Summaries;
+    let mut cursor = usize::from(summaries);
+    let layout = if summaries {
+        inner_layout(raw[0])?
+    } else {
+        layout
+    };
     let dictionary = if layout != Layout::Plain {
         let bytes = read_bytes(&raw, &mut cursor)?;
         let charge = Templates::dictionary_charge(bytes.len(), layout == Layout::Pages)?;
@@ -592,11 +714,16 @@ pub(crate) fn decode_tier_ingest_group_with_work_limits(
                 frame_record_count,
                 work,
             )?;
-            let index_bytes = read_extent(&raw, &mut cursor, (length & !PACK_FLAG) as usize)?;
+            let (length, tagged) = index_length(length, summaries);
+            let (index_bytes, summary) =
+                split_field(read_extent(&raw, &mut cursor, length)?, tagged)?;
             let index = decode_embedded_frame_index_section(
                 index_bytes,
                 usize::try_from(frame_record_count).map_err(|_| TelemetryError::RecordTooLarge)?,
             )?;
+            if let Some(bytes) = summary {
+                summary::Summary::new(bytes, dictionary.as_deref()).validate(&index)?;
+            }
             let block = blocks.get(block_index).ok_or_else(|| {
                 TelemetryError::CorruptTier(
                     "ingest query index has more frames than manifest".into(),

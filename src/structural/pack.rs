@@ -7,6 +7,7 @@ use crate::ingest_pack::IndexedIngestFrame;
 
 mod page;
 mod slots;
+pub(crate) mod summary;
 use slots::Plan;
 #[cfg(test)]
 mod tests;

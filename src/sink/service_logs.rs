@@ -1,6 +1,10 @@
 use super::*;
 
 impl TelemetryService {
+    pub(crate) fn bounded_log_queries(&self) -> bool {
+        self.native_query_work.is_some() && self.tier_caches.is_some()
+    }
+
     fn log_query_result_capacity(&self, limit: Option<usize>, owners: usize) -> usize {
         let capacity = fanout_result_capacity(limit, owners);
         self.native_query_work.map_or(capacity, |work| {

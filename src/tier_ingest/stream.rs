@@ -34,6 +34,8 @@ enum Source<R: BufRead> {
 pub(crate) struct TierIngestIndexReader<R: BufRead> {
     decoder: Source<R>,
     dictionary: Option<Arc<Templates>>,
+    summaries: bool,
+    streamed_field: Vec<u8>,
     decoder_bytes: usize,
     work: NativeQueryWorkLimits,
     decoded_remaining: usize,
@@ -61,6 +63,7 @@ pub(crate) struct LegacyTierIngestFrame<'a> {
     pub(crate) last_offset: LogicalOffset,
     pub(crate) record_count: u32,
     pub(crate) frame: DecodedTierIngestFrame,
+    pub(crate) summary: Option<summary::Summary<'a>>,
     /// True exactly once after all of the append's declared rows were checked.
     pub(crate) last_in_append: bool,
 }
@@ -151,6 +154,8 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             decoder,
             decoder_bytes,
             dictionary: None,
+            summaries: layout == Layout::Summaries,
+            streamed_field: Vec::new(),
             work,
             decoded_remaining: decoded_bytes,
             appends_remaining: 0,
@@ -158,6 +163,13 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             previous_block_id: None,
             next_payload_offset: 0,
             failed: false,
+        };
+        let layout = if reader.summaries {
+            let mut tag = [0];
+            reader.read_exact(&mut tag)?;
+            inner_layout(tag[0])?
+        } else {
+            layout
         };
         if layout != Layout::Plain {
             let length = reader.read_u32()? as usize;
@@ -200,7 +212,7 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         let payload_offset = self.read_u64()?;
         let payload_bytes = self.read_u64()?;
         let length = self.read_u32()?;
-        let index_bytes = (length & !PACK_FLAG) as usize;
+        let (index_bytes, tagged) = index_length(length, self.summaries);
         let append = self
             .append
             .as_ref()
@@ -251,26 +263,48 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             record_count,
             Some(self.work),
         )?;
-        let index = if let Source::Decoded(cursor) = &mut self.decoder {
+        if matches!(self.decoder, Source::Stream(_)) {
+            self.check_frame_bytes(append.tenant.len(), index_bytes, rows)?;
+            // A summary borrows the index field only until the next pull.
+            // Keep that allocation when the entire capacity still fits.
+            let capacity = self.streamed_field.capacity();
+            if capacity < index_bytes
+                || (capacity > index_bytes
+                    && self
+                        .check_frame_bytes(append.tenant.len(), capacity, rows)
+                        .is_err())
+            {
+                self.streamed_field = Vec::new();
+                self.streamed_field = self.read_field(index_bytes)?;
+            } else {
+                let mut bytes = std::mem::take(&mut self.streamed_field);
+                bytes.resize(index_bytes, 0);
+                self.read_exact(&mut bytes)?;
+                self.streamed_field = bytes;
+            }
+        }
+        let field = if let Source::Decoded(cursor) = &mut self.decoder {
             // Reuse the already admitted image. No window or second field copy
             // is required to decode the embedded index from a borrowed slice.
             let at = cursor.position() as usize;
             let end = at
                 .checked_add(index_bytes)
                 .ok_or_else(|| corrupt("index length overflows"))?;
-            let bytes = cursor
+            cursor.set_position(end as u64);
+            self.decoded_remaining = self
+                .decoded_remaining
+                .checked_sub(index_bytes)
+                .ok_or_else(|| corrupt("index extends beyond decoded extent"))?;
+            cursor
                 .get_ref()
                 .get(at..end)
-                .ok_or_else(|| corrupt("index extends beyond decoded extent"))?;
-            let index = decode_embedded_frame_index_section(bytes, rows)?;
-            cursor.set_position(end as u64);
-            self.decoded_remaining -= index_bytes;
-            index
+                .ok_or_else(|| corrupt("index extends beyond decoded extent"))?
         } else {
-            self.check_frame_bytes(append.tenant.len(), index_bytes, rows)?;
-            let index = self.read_field(index_bytes)?;
-            decode_embedded_frame_index_section(&index, rows)?
+            &self.streamed_field[..]
         };
+        let (bytes, summary) = split_field(field, tagged)?;
+        let index = decode_embedded_frame_index_section(bytes, rows)?;
+        let summary = summary.map(|raw| summary::Summary::new(raw, self.dictionary.as_deref()));
 
         self.previous_block_id = Some(frame_id);
         self.next_payload_offset = next_payload_offset;
@@ -283,6 +317,7 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         append.rows_remaining = rows_remaining;
         Ok(LegacyTierIngestFrame {
             tenant: &append.tenant,
+            summary,
             first_offset: append.first_offset,
             last_offset: append.last_offset,
             record_count: append.record_count,
@@ -343,8 +378,13 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         }
         let tenant_bytes = self.read_u32()? as usize;
         if matches!(self.decoder, Source::Stream(_)) {
-            self.work
-                .control(self.decoder_bytes.saturating_add(tenant_bytes) as u64)?;
+            let control = self.decoder_bytes.saturating_add(tenant_bytes);
+            self.work.control(control as u64)?;
+            if control.saturating_add(self.streamed_field.capacity())
+                > self.work.max_control_object_bytes
+            {
+                self.streamed_field = Vec::new();
+            }
         }
         let tenant = String::from_utf8(self.read_field(tenant_bytes)?)
             .map_err(|_| corrupt("append tenant is not UTF-8"))?;

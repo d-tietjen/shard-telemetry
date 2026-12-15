@@ -7,7 +7,7 @@ use columns::{Columns, Kind};
 use rmp::Marker;
 use rmp::decode::{read_array_len, read_int, read_map_len, read_str_from_slice};
 
-fn array(input: &mut &[u8]) -> TelemetryResult<usize> {
+pub(in crate::structural::pack) fn array(input: &mut &[u8]) -> TelemetryResult<usize> {
     let n = read_array_len(input).map_err(|_| invalid())? as usize;
     if n > input.len() {
         return Err(invalid());
@@ -15,7 +15,7 @@ fn array(input: &mut &[u8]) -> TelemetryResult<usize> {
     Ok(n)
 }
 
-fn tuple(input: &mut &[u8], n: usize) -> TelemetryResult<()> {
+pub(in crate::structural::pack) fn tuple(input: &mut &[u8], n: usize) -> TelemetryResult<()> {
     if array(input)? == n {
         Ok(())
     } else {
@@ -23,7 +23,7 @@ fn tuple(input: &mut &[u8], n: usize) -> TelemetryResult<()> {
     }
 }
 
-fn text<'a>(input: &mut &'a [u8]) -> TelemetryResult<&'a [u8]> {
+pub(in crate::structural::pack) fn text<'a>(input: &mut &'a [u8]) -> TelemetryResult<&'a [u8]> {
     let (value, remaining) = read_str_from_slice(*input).map_err(|_| invalid())?;
     *input = remaining;
     Ok(value.as_bytes())
@@ -31,7 +31,7 @@ fn text<'a>(input: &mut &'a [u8]) -> TelemetryResult<&'a [u8]> {
 
 // Skip one borrowed MessagePack item. Count pending children rather than
 // recursing or allocating from an embedded container length.
-fn item<'a>(input: &mut &'a [u8]) -> TelemetryResult<&'a [u8]> {
+pub(in crate::structural::pack) fn item<'a>(input: &mut &'a [u8]) -> TelemetryResult<&'a [u8]> {
     let start = *input;
     let mut pending = 1;
     while pending > 0 {
