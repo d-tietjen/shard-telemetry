@@ -710,10 +710,7 @@ impl StructuralRecordView for DecodedStructuralRecord {
 }
 
 impl DecodedStructuralRecord {
-    pub(crate) fn severity_fallback(&self) -> Option<&Arc<str>> {
-        if !self.severity_text.is_empty() {
-            return None;
-        }
+    pub(crate) fn field_severity(&self) -> Option<&Arc<str>> {
         self.fields
             .iter()
             .find(|field| {

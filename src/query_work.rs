@@ -199,7 +199,12 @@ impl LogQueryWorkBudget {
         &mut self,
         row: &crate::DecodedStructuralRecord,
     ) -> TelemetryResult<()> {
-        let severity = row.severity_fallback().unwrap_or(&row.severity_text);
+        // A fields-only scan can synthesize a longer severity than the
+        // typed row contains. Budget the larger of the two projections.
+        let severity = row
+            .field_severity()
+            .filter(|value| value.len() > row.severity_text.len())
+            .unwrap_or(&row.severity_text);
         let charge = (
             [u64::MAX; 6],
             row.message.as_ref(),

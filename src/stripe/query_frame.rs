@@ -771,10 +771,14 @@ impl LogStripe {
             .checked_add(relative_offset)
             .map(LogicalOffset::new)
             .ok_or(TelemetryError::OffsetExhausted(query.topic_partition))?;
-        let severity_text = decoded
-            .severity_fallback()
-            .cloned()
-            .unwrap_or(decoded.severity_text);
+        let severity_text = if decoded.severity_text.is_empty() {
+            decoded
+                .field_severity()
+                .cloned()
+                .unwrap_or(decoded.severity_text)
+        } else {
+            decoded.severity_text
+        };
         Ok(DurableLog {
             stream_shard_id,
             record_ref: TelemetryRecordRef::new(query.topic_partition, absolute_offset),

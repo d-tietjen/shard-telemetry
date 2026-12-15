@@ -1590,6 +1590,65 @@ fn publication_between_scan_pulls_excludes_consumed_and_later_offsets() {
 }
 
 #[test]
+fn fields_only_reorder_counts_projected_severity_after_reopen() {
+    let mut config = fixture("projected-severity")
+        .with_memory_profile(crate::EmbeddedMemoryProfile::Writer, 512 << 20);
+    config
+        .local_limits
+        .native_query_work
+        .as_mut()
+        .expect("limits")
+        .max_winner_bytes = 32 << 10;
+    config.object_tier.target_group_payload_bytes = 1 << 20;
+    config.object_tier.max_blocks_per_group = 32;
+    let store = open(&config);
+    let base = now() - 1_000_000;
+    let text: Arc<str> = "x".repeat(6144).into();
+    let mut partition = None;
+    for n in 0..4 {
+        let row = OtlpLogEvent {
+            timestamp_unix_nanos: base + n,
+            message: "service ready".into(),
+            severity_text: "INFO".into(),
+            fields: Arc::new(vec![crate::MetadataField::new(
+                "attr.loki.metadata.severity_text",
+                Arc::clone(&text),
+            )]),
+            compression_cohort: crate::CompressionCohortId::new(n % 2),
+            ..Default::default()
+        };
+        let ack = store
+            .append_log_events("projected", vec![row], true)
+            .expect("append");
+        partition = Some(ack.partitions[0].topic_partition);
+    }
+    store.flush(Duration::from_secs(10)).expect("publish");
+    drop(store);
+    let store = open(&config);
+    let partition = partition.expect("partition");
+    for typed in [false, true] {
+        let mut offsets = Vec::new();
+        store
+            .service
+            .log_scan(partition)
+            .expect("scan")
+            .visit(&LogQuery::new(partition), typed, true, &mut |matched| {
+                let record = matched.record;
+                assert_eq!(
+                    record.severity_text.as_ref(),
+                    if typed { "INFO" } else { &text }
+                );
+                offsets.push(record.record_ref.offset.get());
+                Ok(())
+            })
+            .expect("each projected row fits its original window");
+        assert_eq!(offsets, [0, 1, 2, 3]);
+    }
+    drop(store);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
+
+#[test]
 fn alternating_single_event_submissions_share_one_frame_per_cohort() {
     let mut config = fixture("single-event-pages")
         .with_memory_profile(crate::EmbeddedMemoryProfile::Writer, 128 << 20);
