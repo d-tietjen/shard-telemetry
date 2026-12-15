@@ -25,6 +25,7 @@ fn typed_lane(data: &[u8]) -> TelemetryResult<(usize, &[u8], usize)> {
 
 /// Raw typed bytes and the full size the page builder would restore. Read
 /// the existing lane header before paying for a trial compression.
+#[cfg(feature = "eden-logger")]
 pub(crate) fn typed_expansion(data: &[u8]) -> TelemetryResult<(usize, usize)> {
     let (start, lane, end) = typed_lane(data)?;
     let raw = typed_bytes(lane)?;

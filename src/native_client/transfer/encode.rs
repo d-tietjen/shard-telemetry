@@ -1,8 +1,6 @@
 //! Select a representable slice before sending anything. Successful candidates
 //! keep their original compressed bytes through transmission and retries.
 
-use std::ops::Range;
-
 use super::*;
 use crate::ingest_pack::{
     IndexedIngestFrame, compress_structural, prepare_single_cohort_ingest_pack,
@@ -29,15 +27,42 @@ fn codec(error: TelemetryError) -> NativeClientError {
 impl Candidate<'_> {
     pub(super) fn frame(
         &self,
-        range: Range<usize>,
+        start: usize,
+        mut count: usize,
         id: u128,
-    ) -> Result<Option<(NativeFrame, bool)>, NativeClientError> {
+        deadline: Instant,
+    ) -> Result<Option<(NativeFrame, bool, usize)>, NativeClientError> {
         // The conversion allowance includes expanded static literals and typed
         // values. Reserve 16x that input for conversion, indexing, compression
         // and final framing. The other half belongs to the bounded page packer.
-        let Ok(rows) = self.routed.rows(range, self.budget / 32) else {
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+        let Ok(rows) = self.routed.rows(start..start + count, self.budget / 32) else {
             return Ok(None);
         };
+        count = rows.len();
+        // A smaller prefix has the same ordinals and definitions. Borrow
+        // the already paid rows instead of rendering their arguments again.
+        loop {
+            if Instant::now() >= deadline {
+                return Err(expired());
+            }
+            if let Some((frame, typed)) = self.encode(&rows[..count], id)? {
+                return Ok(Some((frame, typed, count)));
+            }
+            if count == 1 {
+                return Ok(None);
+            }
+            count = count.div_ceil(2);
+        }
+    }
+
+    fn encode(
+        &self,
+        rows: &[impl StructuralRecordView],
+        id: u128,
+    ) -> Result<Option<(NativeFrame, bool)>, NativeClientError> {
         let frame_limit = self
             .options
             .max_frame_bytes
@@ -45,12 +70,12 @@ impl Candidate<'_> {
             .min(self.budget / 8);
         let (payload, typed) = if let Some(mut allowance) = self.peer.columns {
             allowance.frame = allowance.frame.min(frame_limit);
-            let Some(result) = self.columns(&rows, allowance)? else {
+            let Some(result) = self.columns(rows, allowance)? else {
                 return Ok(None);
             };
             result
         } else {
-            let prepared = match prepare_single_cohort_ingest_pack(&rows, self.routed.cohort()) {
+            let prepared = match prepare_single_cohort_ingest_pack(rows, self.routed.cohort()) {
                 Err(TelemetryError::RecordTooLarge) => return Ok(None),
                 result => result.map_err(codec)?,
             };

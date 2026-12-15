@@ -79,6 +79,24 @@ pub(super) fn pool_limits(count: usize) -> Limits {
     }
 }
 
+pub(super) fn wide_record(bytes: &[u8]) -> Batch {
+    let mut limits = pool_limits(1);
+    limits.bytes += bytes.len();
+    let (sink, _reader) = Sink::new(limits).expect("pool");
+    let mut batch = sink.batch(Source::default()).expect("batch");
+    let context = Context {
+        timestamp_unix_nanos: CLOCK,
+        observed_timestamp_unix_nanos: CLOCK + 1,
+        attributes: &[("data", Value::Bytes(bytes))],
+        ..Context::default()
+    };
+    assert_eq!(
+        batch.push_raw(WRITE.level, WRITE.audience, context, "wide"),
+        Ok(Outcome::Staged)
+    );
+    batch
+}
+
 pub(super) fn records(count: usize, context: &str, mixed: bool) -> Batch {
     let (sink, _reader) = Sink::new(pool_limits(count)).expect("pool");
     let definition = sink.register(&WRITE).expect("register");

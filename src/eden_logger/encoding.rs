@@ -587,29 +587,45 @@ impl<'a> RoutedLogs<'a> {
         (*topic, *ordinal, len)
     }
 
+    /// Convert a bounded prefix once. Keep the same bisection boundaries
+    /// used for framing so a retry gets identical bytes and ordinals.
     pub(crate) fn rows(
         &self,
         range: Range<usize>,
         bytes: usize,
     ) -> Result<Vec<impl StructuralRecordView + '_>, LokiApiError> {
         let mut budget = Budget(bytes);
-        if range.len().saturating_mul(size_of::<Row<'_>>()) > bytes {
+        let mut count = range.len();
+        let limit = bytes / size_of::<Row<'_>>();
+        if limit == 0 || count == 0 {
             return Err(too_large());
         }
+        while count > limit {
+            count = count.div_ceil(2);
+        }
         let mut definitions = HashMap::new();
-        let mut rows = Vec::with_capacity(range.len());
-        for (_, ordinal, record) in &self.records[range] {
-            let mut row = Row::new(
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count).map_err(|_| too_large())?;
+        for (_, ordinal, record) in &self.records[range][..count] {
+            let mut row = match Row::new(
                 record,
                 &self.source,
                 self.tenant,
                 *ordinal,
                 &mut definitions,
                 &mut budget,
-            )?;
+            ) {
+                Ok(row) => row,
+                Err(error) if rows.is_empty() => return Err(error),
+                Err(_) => break,
+            };
             row.ordinal = LogicalOffset::new(rows.len() as u64);
             rows.push(row);
         }
+        while count > rows.len() {
+            count = count.div_ceil(2);
+        }
+        rows.truncate(count);
         Ok(rows)
     }
 }

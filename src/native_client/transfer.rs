@@ -253,17 +253,12 @@ impl ShardTelemetryClient {
             typed_pages: 0,
             retries: 0,
         };
-        let width = size_of::<NativePartitionAck>();
-        if count.saturating_mul(width) > budget {
-            return Err(setup("receipt directory exceeds sender allowance"));
-        }
-        report
-            .confirmed
-            .try_reserve_exact(count)
-            .map_err(|_| setup("cannot reserve partition receipts"))?;
+        // Prepay even the one-row-per-receipt case. Only allocate the
+        // expected number of receipts once the first slice size is known.
+        let receipts = count.saturating_mul(size_of::<NativePartitionAck>());
         budget = budget
-            .checked_sub(report.confirmed.capacity().saturating_mul(width))
-            .ok_or_else(|| setup("receipt allocation exceeds sender allowance"))?;
+            .checked_sub(receipts)
+            .ok_or_else(|| setup("receipt directory exceeds sender allowance"))?;
         let routed = RoutedLogs::new(
             TelemetryRouter::new(peer.partitions),
             &options.tenant,
@@ -294,27 +289,16 @@ impl ShardTelemetryClient {
             }
             // A failed trial already established a smaller useful ceiling.
             // Do not repeatedly encode that oversized prefix on this route.
-            let mut rows = remaining.min(hint);
-            let (frame, typed) = loop {
-                if Instant::now() >= deadline {
-                    return Err(Interrupted {
-                        ordinal,
-                        partition,
-                        attempted: None,
-                        confirmed: report.confirmed,
-                        error: expired(),
-                    });
-                }
-                let request = encode::Candidate {
-                    routed: &routed,
-                    options,
-                    peer,
-                    partition,
-                    budget: available,
-                };
-                match request.frame(start..start + rows, retry_id) {
-                    Ok(Some(frame)) => break frame,
-                    Ok(None) if rows > 1 => rows = rows.div_ceil(2),
+            let request = encode::Candidate {
+                routed: &routed,
+                options,
+                peer,
+                partition,
+                budget: available,
+            };
+            let (frame, typed, rows) =
+                match request.frame(start, remaining.min(hint), retry_id, deadline) {
+                    Ok(Some(slice)) => slice,
                     Ok(None) => {
                         return Err(RowTooLarge {
                             ordinal,
@@ -330,8 +314,7 @@ impl ShardTelemetryClient {
                             error,
                         });
                     }
-                }
-            };
+                };
             if Instant::now() >= deadline {
                 return Err(Interrupted {
                     ordinal,
@@ -340,6 +323,31 @@ impl ShardTelemetryClient {
                     confirmed: report.confirmed,
                     error: expired(),
                 });
+            }
+            // Grow before sending so even an allocation failure returns the
+            // complete confirmed prefix. The conversion and page buffers
+            // have been dropped. Their window covers the old allocation
+            // during a resize. If it cannot, allocate the full directory once.
+            let used = report.confirmed.len();
+            if used == report.confirmed.capacity() {
+                let extra = if receipts > available / 2 {
+                    count - used
+                } else if used == 0 {
+                    count.div_ceil(rows)
+                } else {
+                    used.min(count - start)
+                };
+                if report.confirmed.try_reserve_exact(extra).is_err()
+                    || report.confirmed.capacity() > count
+                {
+                    return Err(Interrupted {
+                        ordinal,
+                        partition,
+                        attempted: None,
+                        confirmed: report.confirmed,
+                        error: NativeClientError::new("cannot reserve partition receipts"),
+                    });
+                }
             }
             let result = self
                 .send_slice(&mut lease, &frame, peer, deadline, &mut report.retries)

@@ -230,9 +230,11 @@ async fn a_large_window_preserves_typed_pages_unless_the_sender_prefers_fewer_ex
     let (pages, compact) = deliver(&server, &options, &input, BATCH, false, true).await;
     assert!(pages.confirmed.len() > 1);
     assert_eq!(pages.typed_pages, pages.confirmed.len());
+    assert_eq!(pages.confirmed.capacity(), pages.confirmed.len());
     options.prefer_typed_pages = false;
     let (plain, large) = deliver(&server, &options, &input, BATCH + 1, false, true).await;
     assert_eq!(plain.confirmed.len(), 1);
+    assert_eq!(plain.confirmed.capacity(), 1);
     assert_eq!(plain.typed_pages, 0);
     assert!(compact.sent + compact.received < large.sent + large.received);
     server.close(&writer).await;
@@ -271,10 +273,63 @@ fn page_frame(input: &Batch) -> (NativeFrame, bool) {
         partition,
         budget: 32 << 20,
     };
-    candidate
-        .frame(0..count, request_id(TENANT, BATCH, partition, ordinal))
+    let (frame, typed, encoded) = candidate
+        .frame(
+            0,
+            count,
+            request_id(TENANT, BATCH, partition, ordinal),
+            Instant::now() + options.max_latency,
+        )
         .expect("encode")
-        .expect("fits")
+        .expect("fits");
+    assert_eq!(encoded, count);
+    (frame, typed)
+}
+
+#[test]
+fn one_wide_attribute_can_cross_the_page_limit_without_crossing_the_transfer_limit() {
+    let data = vec![0x43; crate::structural::pack::MAX_FRAME + 1];
+    let input = wide_record(&data);
+    let (frame, typed) = page_frame(&input);
+    assert!(!typed);
+    let page = compact::ColumnBatch::parse(&frame.payload).expect("ordinary frame");
+    assert!(page.typed > crate::structural::pack::MAX_FRAME);
+    assert!(page.dictionary.is_empty());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let (restored, _) = page.into_append(deadline).expect("restore");
+    let config = crate::EdenLoggerConfig {
+        tenant: TENANT.into(),
+        limits: ::eden_logger::declared::Limits {
+            bytes: data.len() + pool_limits(1).bytes,
+            ..pool_limits(1)
+        },
+        max_buffer_bytes: 32 << 20,
+        max_batch_bytes: 32 << 20,
+        wait_for_index: true,
+    };
+    let router = TelemetryRouter::new(NonZeroU16::new(1).expect("single partition"));
+    let direct = crate::eden_logger::prepare(router, &config, BATCH, &input).expect("direct");
+    assert!(restored.partitions == direct);
+}
+
+#[test]
+fn conversion_keeps_the_same_bounded_prefix_as_a_fresh_slice() {
+    let batch = records(257, "worker", false);
+    let router = TelemetryRouter::new(NonZeroU16::new(1).expect("single partition"));
+    let routed = RoutedLogs::new(router, TENANT, BATCH, &batch, 1 << 20).expect("route");
+    assert!(routed.rows(0..257, 1).is_err());
+    let prefix = routed.rows(0..257, 16 << 10).expect("partial conversion");
+    let mut boundary = 257usize;
+    while boundary > prefix.len() {
+        boundary = boundary.div_ceil(2);
+    }
+    assert!(prefix.len() > 1 && prefix.len() < 257);
+    assert_eq!(prefix.len(), boundary);
+    let fresh = routed.rows(0..boundary, 1 << 20).expect("fresh prefix");
+    let a = crate::encode_indexed_structural_records(&prefix).expect("bounded prefix");
+    let b = crate::encode_indexed_structural_records(&fresh).expect("fresh prefix");
+    assert_eq!(a.structural, b.structural);
+    assert_eq!(a.embedded_index, b.embedded_index);
 }
 
 #[test]
@@ -504,6 +559,7 @@ async fn measure_transfer_budget() {
         "prefer_typed_pages": options.prefer_typed_pages,
         "max_slice_rows": report.confirmed.iter().map(|a| a.last_offset - a.first_offset + 1).max(),
         "typed_pages": report.typed_pages,
+        "receipt_capacity": report.confirmed.capacity(),
         "setup": traffic.setup,
         "append_requests": traffic.appends.len(),
         "retries": report.retries,

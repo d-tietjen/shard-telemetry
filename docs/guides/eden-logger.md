@@ -203,7 +203,10 @@ values, codec buffers and one complete outstanding frame. These logical
 limits exclude allocator overhead, thread stacks, internal codec contexts
 and kernel buffers. A source batch must fit the routing and receipt directory
 even if its records need several frames. Choose smaller source batches when
-necessary. The latency deadline includes connection wait, negotiation,
+necessary. The receipt budget covers one acknowledgement per record, but
+the sender initially allocates for the observed slice size when it has room
+to grow. Retries reuse the outstanding frame without repeating conversion.
+The latency deadline includes connection wait, negotiation,
 conversion, sends and retry. It prevents additional sends after expiry.
 An individual synchronous conversion can finish after the deadline.
 
