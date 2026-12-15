@@ -258,6 +258,13 @@ fn expired_and_pending_rows_are_visible_only_inside_the_frozen_window() {
     config.object_tier.target_group_payload_bytes = 1 << 20;
     let time = now() - 60_000_000_000;
     let store = open(&config);
+    let expired = (0..128).map(|i| row(time - 5_000_000_000_000, i)).collect();
+    store
+        .append_log_events("local", expired, true)
+        .expect("expired pack");
+    store
+        .flush(Duration::from_secs(10))
+        .expect("freeze expired prefix");
     for batch in 0..2 {
         let rows = (0..128)
             .map(|i| {
@@ -280,6 +287,10 @@ fn expired_and_pending_rows_are_visible_only_inside_the_frozen_window() {
     }
     assert_eq!(public_totals(&store, "accepted"), (112, 112));
     store.flush(Duration::from_secs(10)).expect("flush");
+    assert_eq!(public_totals(&store, "accepted"), (112, 112));
+    let report = store.compact_retention().expect("compact");
+    assert_eq!(report.retired_object_groups, 1);
+    assert!(report.retired_object_payload_bytes > 0);
     assert_eq!(public_totals(&store, "accepted"), (112, 112));
     drop(store);
     let store = open(&config);

@@ -258,6 +258,11 @@ can cross a slot requires a payload check. Negating an uncertain match
 leaves it uncertain. The reader adds counts only after resolving every
 cell in a frame. A mixed or partial frame uses the ordinary reader.
 
+Native grouped queries can use severity, scope and minute keys. With
+retention enabled, the analytics API uses this shortcut for message counts
+and minute groups after applying the cutoff. It still projects rows when
+typed attributes, metadata overrides or deletion rules need a second check.
+
 The writer considers frames of at least 64 rows and limits each table to
 32 templates, 48 cells and 2 KiB. The table and its length cost at most
 two additional uncompressed bytes per row. All tables together use at

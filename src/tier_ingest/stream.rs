@@ -196,7 +196,6 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             return Err(corrupt("reader has already failed"));
         }
         self.failed = true;
-        self.streamed_field = Vec::new();
         if self
             .append
             .as_ref()
@@ -266,7 +265,23 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         )?;
         if matches!(self.decoder, Source::Stream(_)) {
             self.check_frame_bytes(append.tenant.len(), index_bytes, rows)?;
-            self.streamed_field = self.read_field(index_bytes)?;
+            // A summary borrows the index field only until the next pull.
+            // Keep that allocation when the entire capacity still fits.
+            let capacity = self.streamed_field.capacity();
+            if capacity < index_bytes
+                || (capacity > index_bytes
+                    && self
+                        .check_frame_bytes(append.tenant.len(), capacity, rows)
+                        .is_err())
+            {
+                self.streamed_field = Vec::new();
+                self.streamed_field = self.read_field(index_bytes)?;
+            } else {
+                let mut bytes = std::mem::take(&mut self.streamed_field);
+                bytes.resize(index_bytes, 0);
+                self.read_exact(&mut bytes)?;
+                self.streamed_field = bytes;
+            }
         }
         let field = if let Source::Decoded(cursor) = &mut self.decoder {
             // Reuse the already admitted image. No window or second field copy
@@ -363,8 +378,13 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         }
         let tenant_bytes = self.read_u32()? as usize;
         if matches!(self.decoder, Source::Stream(_)) {
-            self.work
-                .control(self.decoder_bytes.saturating_add(tenant_bytes) as u64)?;
+            let control = self.decoder_bytes.saturating_add(tenant_bytes);
+            self.work.control(control as u64)?;
+            if control.saturating_add(self.streamed_field.capacity())
+                > self.work.max_control_object_bytes
+            {
+                self.streamed_field = Vec::new();
+            }
         }
         let tenant = String::from_utf8(self.read_field(tenant_bytes)?)
             .map_err(|_| corrupt("append tenant is not UTF-8"))?;
