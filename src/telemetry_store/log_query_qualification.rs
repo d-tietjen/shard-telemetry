@@ -1588,11 +1588,17 @@ fn publication_between_scan_pulls_excludes_consumed_and_later_offsets() {
                 &query,
                 true,
                 true,
-                &mut |_, _, offset| {
-                    scored.push(offset);
-                    true
+                crate::stripe::RankedCandidates {
+                    window_limit: usize::MAX,
+                    score: &mut |_, _, offset| {
+                        scored.push(offset);
+                        Some(offset as f64)
+                    },
                 },
-                &mut emit,
+                &mut |hit, score| {
+                    assert_eq!(score, Some(hit.record.record_ref.offset.get() as f64));
+                    emit(hit)
+                },
             )
             .expect("ranked scan");
             scored.sort_unstable();

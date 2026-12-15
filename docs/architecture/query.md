@@ -52,6 +52,27 @@ sort by source offset. If a single row or the reorder buffer exceeds the
 configured allowance, the scan returns an error. Timestamp top-K and relevance
 lookups retain their separate ordering paths.
 
+### Ranked logs with projected fields
+
+Ranking uses one result heap for the entire request. A worker scores each
+matching message once. When positions and messages determine the exact
+match, it keeps at most K positions per decoder window of up to 128 rows.
+Any other row already has K better matches in its own window. The decoder
+reads the selected positions in source order and reuses their scores. This
+saves row expansion without a second pass over the object. A surviving
+window may still require the frame's shared attribute and metadata tables.
+
+A field predicate, residual condition or logical delete can invalidate a
+candidate. In that case only an already accepted result can establish a
+cutoff. Higher scores win, then later timestamps and larger absolute
+offsets. A complete tie favors the earlier partition in discovery order.
+
+Fully published partitions share the same read slots and cancellation
+scope as a parallel projection. The caller handles one share. A single
+slot, an existing cancellation scope or a resident tail uses a serial
+scan. Both paths apply the same global record and byte limits before
+emitting any results.
+
 ## Hot stripe
 
 Each stripe owns ordered postings per partition. A hot lookup:

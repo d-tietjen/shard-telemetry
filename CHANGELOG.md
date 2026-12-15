@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.11.2] - Unreleased
+
+### Changed
+
+- Score typed log matches once and select competitive row positions before
+  expanding output fields. Independent published partitions share one
+  bounded result heap and the existing read allowance.
+  [#114](https://github.com/d-tietjen/shard-telemetry/pull/114)
+
 ## [0.11.1] - Unreleased
 
 ### Changed

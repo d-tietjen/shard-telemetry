@@ -61,6 +61,185 @@ fn assert_typed_row(row: &crate::AnalyticsRow, expected: &OtlpLogEvent) {
 }
 
 #[test]
+fn ranked_scan_matches_exhaustive_skew_ties_and_cancellation_on_reopen() {
+    use crate::production::ReadAdmission;
+    let mut config = fixture("ranked-reopen");
+    config.store.shard_count = 4;
+    config.store.tenant_partitions = 4;
+    config.local_limits.object_store_threads = Some(4);
+    config = config.with_memory_profile(EmbeddedMemoryProfile::Reader, 256 << 20);
+    config.object_tier.target_group_payload_bytes = 1 << 20;
+    let store = open(&config);
+    let mut traces = BTreeMap::new();
+    for tag in 1..=255 {
+        let id = TraceId::from_bytes([tag; 16]).expect("trace");
+        let partition = store.telemetry_router.log("rank", Some(id), &[]);
+        traces.entry(partition.partition_id.get()).or_insert(id);
+    }
+    assert_eq!(traces.len(), 4);
+    let time = now() - 60_000_000_000;
+    for (&id, &trace) in &traces {
+        let entries = (0..if id == 0 { 512 } else { 4 })
+            .map(|offset| {
+                let mut row = typed_event(trace, time, offset);
+                row.message = if offset == 0 {
+                    Arc::from("charge charge charge")
+                } else if offset % 17 == 0 {
+                    Arc::from("charge charge")
+                } else if offset % 9 == 0 {
+                    Arc::from("uncharged")
+                } else {
+                    Arc::from("charge")
+                };
+                row
+            })
+            .collect();
+        store
+            .append_log_events("rank", entries, true)
+            .expect("append");
+    }
+    store.flush(Duration::from_secs(30)).expect("publish");
+    drop(store);
+    for threads in [4, 1] {
+        config.local_limits.object_store_threads = Some(threads);
+        let store = open(&config);
+        let slots = || {
+            store
+                .scan_readers
+                .as_ref()
+                .map_or(0, |readers| readers.available())
+        };
+        let idle = slots();
+        let mut req = AnalyticsScanRequest::new("rank");
+        req.end_timestamp_unix_nanos = Some(time + 512);
+        req.columns = vec![
+            AnalyticsColumn::Timestamp,
+            AnalyticsColumn::Message,
+            AnalyticsColumn::BodyJson,
+            AnalyticsColumn::AttributesJson,
+            AnalyticsColumn::TraceId,
+            AnalyticsColumn::Offset,
+            AnalyticsColumn::Score,
+        ];
+        req.case_insensitive_message_tokens
+            .push(Arc::from("charge"));
+        let scorer = crate::analytics::RelevanceScorer::from_request(&req);
+        let mut expected = Vec::new();
+        let mut all = req.clone();
+        all.case_insensitive_message_tokens.clear();
+        if threads == 1 {
+            assert_eq!(idle, 0);
+        } else if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            assert!(idle >= 2);
+        }
+        if threads == 4 {
+            // Force one independent fetch to fail while the other
+            // partitions are still readable. No partial result may escape.
+            let objects = config
+                .store
+                .object_store_directory
+                .as_ref()
+                .expect("objects");
+            let payload = payload_path(objects).expect("cold payload");
+            let unavailable = payload.with_extension("unavailable");
+            let mut failed = req.clone();
+            failed.order = Some(AnalyticsScanOrder::RelevanceDescending);
+            failed.limit = Some(3);
+            fs::rename(&payload, &unavailable).expect("withhold payload");
+            let started = Instant::now();
+            let result = store.scan_analytics(&failed, &mut |_| panic!("partial result"));
+            fs::rename(&unavailable, &payload).expect("restore payload");
+            assert!(result.is_err());
+            assert!(started.elapsed() < Duration::from_secs(10));
+            assert_eq!(slots(), idle);
+        }
+        store
+            .scan_analytics(&all, &mut |rows| {
+                for row in rows {
+                    let message = row.message.as_deref().expect("message");
+                    if message != "uncharged" {
+                        let mut row = row.clone();
+                        row.score = Some(scorer.score(message));
+                        expected.push(row);
+                    }
+                }
+                Ok(())
+            })
+            .expect("exhaustive");
+        expected.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .expect("score")
+                .then(b.timestamp_unix_nanos.cmp(&a.timestamp_unix_nanos))
+                .then(b.offset.cmp(&a.offset))
+                .then(a.partition.cmp(&b.partition))
+        });
+        assert_eq!(expected.len(), 471);
+        req.order = Some(AnalyticsScanOrder::RelevanceDescending);
+        req.limit = Some(3);
+        let (alive, stop) = tokio::sync::watch::channel(());
+        drop(alive);
+        ReadAdmission::with_scan_stop(stop, || {
+            assert!(
+                store
+                    .scan_analytics(&req, &mut |_| panic!("partial result"))
+                    .is_err()
+            );
+        });
+        assert_eq!(slots(), idle);
+        for k in [1, 3, 4, 7, 129] {
+            let mut rows = Vec::new();
+            req.limit = Some(k);
+            store
+                .scan_analytics(&req, &mut |batch| {
+                    rows.extend_from_slice(batch);
+                    Ok(())
+                })
+                .expect("ranked");
+            assert_eq!(rows.len(), k);
+            for (actual, want) in rows.iter().zip(&expected) {
+                assert_eq!(actual, want);
+            }
+            assert_eq!(slots(), idle);
+        }
+        eprintln!(
+            "ranking workers={threads} slots={idle} matches={} exact=1,3,4,7,129",
+            expected.len()
+        );
+        if threads == 4 {
+            // The response consumer can still publish before cancelling.
+            req.limit = Some(1);
+            let error = store
+                .scan_analytics(&req, &mut |_| {
+                    let mut row = typed_event(traces[&3], time, 1024);
+                    row.message = Arc::from("charge charge charge charge");
+                    store
+                        .append_log_events("rank", vec![row], true)
+                        .expect("live append");
+                    Err(LokiApiError::bad_request("consumer closed"))
+                })
+                .expect_err("cancelled");
+            assert_eq!(error.to_string(), "consumer closed");
+            assert_eq!(slots(), idle);
+            let mut seen = 0;
+            req.end_timestamp_unix_nanos = None;
+            store
+                .scan_analytics(&req, &mut |rows| {
+                    seen += rows.len();
+                    assert_eq!(
+                        rows[0].message.as_deref(),
+                        Some("charge charge charge charge")
+                    );
+                    Ok(())
+                })
+                .expect("query after cancellation");
+            assert_eq!(seen, 1);
+        }
+    }
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
+}
+
+#[test]
 fn dense_scan_releases_cancelled_readers_and_never_holds_ingestion() {
     const PARTS: u32 = 4;
     const BATCH: u64 = 8;

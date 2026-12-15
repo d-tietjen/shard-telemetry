@@ -378,10 +378,20 @@ fn cold_ranked_scans_keep_isolated_hits_small_and_read_interleaved_hits_together
             stripe.lock().expect("stripe").scan_window(request)
         })
         .expect("open")
-        .visit_unordered(&query, true, true, &mut |_, _, _| true, &mut |hit| {
-            offsets.push(hit.record.record_ref.offset.get());
-            Ok(())
-        })
+        .visit_unordered(
+            &query,
+            true,
+            true,
+            RankedCandidates {
+                window_limit: usize::MAX,
+                score: &mut |_, _, _| Some(1.0),
+            },
+            &mut |hit, score| {
+                assert_eq!(score, Some(1.0));
+                offsets.push(hit.record.record_ref.offset.get());
+                Ok(())
+            },
+        )
         .expect("ranked scan");
         offsets
     };
