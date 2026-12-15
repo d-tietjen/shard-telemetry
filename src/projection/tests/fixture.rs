@@ -27,6 +27,34 @@ pub(super) struct Backend {
     pub(super) pause: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     pub(super) payloads: Mutex<Vec<Range<u64>>>,
     pub(super) damage: AtomicBool,
+    pub(super) schema_requests: AtomicUsize,
+    pub(super) directory: DirectoryFaults,
+}
+
+pub(super) const DIRECTORY: &str = "catalog/materialized-v1/CURRENT";
+
+#[derive(Default)]
+pub(super) struct DirectoryFaults {
+    pub(super) fail_head: AtomicBool,
+    pub(super) fail_get: AtomicBool,
+    pub(super) defer: AtomicBool,
+    pub(super) win_race: AtomicBool,
+    pub(super) operations: AtomicUsize,
+    delayed: Mutex<Option<(Option<String>, Vec<u8>)>>,
+}
+
+impl Backend {
+    pub(super) fn finish_directory(&self) -> TelemetryResult<ObjectMetadata> {
+        let (expected, bytes) = self
+            .directory
+            .delayed
+            .lock()
+            .expect("delayed")
+            .take()
+            .expect("pending write");
+        self.local
+            .compare_and_swap(DIRECTORY, expected.as_deref(), &bytes)
+    }
 }
 
 impl Fixture {
@@ -49,6 +77,8 @@ impl Fixture {
                 pause: Mutex::default(),
                 payloads: Mutex::default(),
                 damage: false.into(),
+                schema_requests: 0.into(),
+                directory: DirectoryFaults::default(),
             }),
         }
     }
@@ -111,6 +141,15 @@ impl TelemetryObjectStore for Backend {
         self.local.put_file_if_absent(key, path)
     }
     fn get(&self, key: &str, max: u64) -> TelemetryResult<Vec<u8>> {
+        if key.ends_with("/SCHEMA") {
+            self.schema_requests.fetch_add(1, Ordering::Relaxed);
+        }
+        if key == DIRECTORY {
+            self.directory.operations.fetch_add(1, Ordering::Relaxed);
+            if self.directory.fail_get.load(Ordering::Relaxed) {
+                return Err(unavailable());
+            }
+        }
         self.local.get(key, max)
     }
     fn get_range(&self, key: &str, range: Range<u64>) -> TelemetryResult<Vec<u8>> {
@@ -124,8 +163,17 @@ impl TelemetryObjectStore for Backend {
         Ok(bytes)
     }
     fn head(&self, key: &str) -> TelemetryResult<Option<ObjectMetadata>> {
+        if key.ends_with("/SCHEMA") {
+            self.schema_requests.fetch_add(1, Ordering::Relaxed);
+        }
         if key.ends_with("/PENDING") && self.fail_pending_head.load(Ordering::Relaxed) {
             return Err(unavailable());
+        }
+        if key == DIRECTORY {
+            self.directory.operations.fetch_add(1, Ordering::Relaxed);
+            if self.directory.fail_head.load(Ordering::Relaxed) {
+                return Err(unavailable());
+            }
         }
         Ok(self.local.head(key)?.map(|mut meta| {
             meta.content_digest.clear();
@@ -141,6 +189,17 @@ impl TelemetryObjectStore for Backend {
         expected: Option<&str>,
         bytes: &[u8],
     ) -> TelemetryResult<ObjectMetadata> {
+        if key == DIRECTORY {
+            self.directory.operations.fetch_add(1, Ordering::Relaxed);
+            if self.directory.defer.swap(false, Ordering::Relaxed) {
+                *self.directory.delayed.lock().expect("delayed") =
+                    Some((expected.map(str::to_owned), bytes.to_vec()));
+                return Err(unavailable());
+            }
+            if self.directory.win_race.swap(false, Ordering::Relaxed) {
+                self.finish_directory().expect("original wins before fence");
+            }
+        }
         if key.ends_with("/CURRENT")
             && let Some((signal, release)) = self.pause.lock().expect("pause").take()
         {

@@ -9,10 +9,12 @@ use crate::{
     CatalogGroupEntry, NativeQueryWorkLimits, ObjectMetadata, TierArtifactKind, TierBlockEntry,
 };
 
+mod materialize;
+pub(super) use materialize::ViewPlan;
 mod value;
 mod winners;
 
-use value::Cell;
+pub(crate) use value::Cell;
 use winners::Winners;
 
 struct Plan<'a> {
@@ -242,11 +244,13 @@ impl ProjectionSnapshot<'_> {
                     decoded = decoded.checked_add(size).ok_or_else(corrupt)?;
                     ranges.push(block.payload_offset..block.payload_offset + block.payload_bytes);
                 }
-                if decoded > work.max_decoded_sidecar_bytes.min(pack::FRAME_BYTES) {
+                let limit = work.max_decoded_sidecar_bytes.min(pack::FRAME_BYTES);
+                if decoded > limit {
                     return Err(invalid(
                         "projection decoded column bytes exceed query capacity",
                     ));
                 }
+                pack::reserve_bounded(&mut scratch.decoded, decoded, limit)?;
                 scratch.decoded.resize(decoded, 0);
                 let mut output = scratch.decoded.as_mut_slice();
                 let mut lanes = [&[][..]; MAX_COLUMNS];

@@ -10,6 +10,12 @@ impl DurableTelemetryStore {
         log_start: LogicalOffset,
         proposed: LogicalOffset,
     ) -> Result<LogicalOffset, LokiApiError> {
+        let mut proposed = proposed;
+        if let Some(storage) = &self.service.projections
+            && let Some(next) = storage.views.next(partition)?
+        {
+            proposed = proposed.min(LogicalOffset::new(next));
+        }
         if partition.topic_id != crate::METRICS_TOPIC_ID {
             return Ok(proposed);
         }

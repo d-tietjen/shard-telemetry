@@ -91,6 +91,29 @@ sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$PROJECTION_CONTROL/control.s
 diff -u "$PROJECTION_CONTROL/expected.jsonl" "$RESULT_DIR/named-projections.jsonl"
 echo "PASS named-projections"
 
+# Drive actual insert blocks into stock tables. The bounded native fixture
+# executes the same DDL, VALUES and SELECT statements against its typed inputs.
+VIEW_CONTROL=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../tests/data/materialized" && pwd)
+sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$VIEW_CONTROL/control.sql" |
+    run_clickhouse local --multiquery | compact_json_rows >"$RESULT_DIR/materialized.jsonl"
+diff -u "$VIEW_CONTROL/expected.jsonl" "$RESULT_DIR/materialized.jsonl"
+
+# A constraint injects a destination failure on stock ClickHouse. Assert the
+# failure category separately, so a parser or startup failure cannot pass.
+if run_clickhouse local --multiquery <"$VIEW_CONTROL/failure.sql" >"$RESULT_DIR/view-strict.out" 2>"$RESULT_DIR/view-strict.err"; then
+    echo "expected a failed materialized view INSERT" >&2
+    exit 1
+fi
+grep -Eq 'VIOLATED_CONSTRAINT|Constraint .*refuse_block' "$RESULT_DIR/view-strict.err" || {
+    cat "$RESULT_DIR/view-strict.err" >&2
+    exit 1
+}
+sed -e 's/materialized_views_ignore_errors=0/materialized_views_ignore_errors=1/' \
+    -e '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$VIEW_CONTROL/failure.sql" |
+    run_clickhouse local --multiquery | compact_json_rows >"$RESULT_DIR/view-ignore.jsonl"
+diff -u "$VIEW_CONTROL/failure.jsonl" "$RESULT_DIR/view-ignore.jsonl"
+echo "PASS incremental-materialized-views"
+
 queries=(
     "row-count|SELECT count() AS rows FROM __TABLE__"
     "group-map|SELECT labels['app'] AS app, count() AS rows FROM __TABLE__ GROUP BY app ORDER BY app"

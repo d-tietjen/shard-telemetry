@@ -369,6 +369,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     current_root_key: None,
                     current_version: None,
                     checkpoint_override: None,
+                    view_positions: None,
                     retired_leases: HashMap::new(),
                     deferred_selection: None,
                     sealed_retry: None,
@@ -422,6 +423,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             current_root_key,
             current_version: Some(current_metadata.version_token),
             checkpoint_override: selection.checkpoint_override,
+            view_positions: selection.view_positions,
             retired_leases: HashMap::new(),
             deferred_selection: None,
             sealed_retry: None,
@@ -517,6 +519,54 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.checkpoint_override.or(self.root.latest_checkpoint)
     }
 
+    /// Select progress for an input block that produced no target rows. Keep
+    /// the generation and target checkpoint unchanged. A deterministic empty
+    /// root is the anchor until the first payload-bearing append.
+    pub(crate) fn publish_view_positions(&mut self) -> TelemetryResult<()> {
+        let _ = self.recover_pending_transaction()?;
+        let pointer = if let Some(metadata) = self.checked_current_metadata()? {
+            let key = format!("{}/CURRENT", self.namespace);
+            let current = self.store.get(&key, POINTER_READ_LIMIT)?;
+            verify_bytes_metadata(&current, &metadata, "catalog CURRENT")?;
+            let selected: CatalogSelection = decode_json(&current, "catalog CURRENT")?;
+            if Some(selected.pointer.root_key.as_str()) != self.current_root_key.as_deref()
+                || selected.pointer.generation != self.root.generation
+            {
+                return Err(TelemetryError::CorruptTier(
+                    "view position base changed".into(),
+                ));
+            }
+            selected.pointer
+        } else {
+            let root = encode_json(&self.root, "empty projection root")?;
+            let root_key = format!("{}/EMPTY", self.namespace);
+            let metadata = self.store.put_bytes_if_absent(&root_key, &root)?;
+            verify_bytes_metadata(&root, &metadata, "empty projection root")?;
+            CatalogPointer {
+                format_version: TIER_FORMAT_VERSION,
+                generation: 0,
+                root_key,
+                root_bytes: metadata.bytes,
+                root_checksum: checksum_bytes(&root),
+            }
+        };
+        let selection = CatalogSelection {
+            pointer,
+            checkpoint_override: self.checkpoint_override,
+            repacked: false,
+            fence: None,
+            view_positions: self.view_positions.clone(),
+        };
+        let candidate = selection.encode()?;
+        if let Some(reservation) = &mut self.recovery_reservation {
+            reservation.reserve_checkpoint(&candidate)?;
+        }
+        let current = self.select_current(&selection, &candidate)?;
+        self.current_version = Some(current.version_token);
+        self.current_root_key = Some(selection.pointer.root_key);
+        Ok(())
+    }
+
     /// Advances a fully applied boundary that needs no new immutable payload.
     ///
     /// The caller has verified that the selected catalog already represents
@@ -578,6 +628,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let current = self.select_current(&selection, &candidate)?;
         self.current_version = Some(current.version_token);
         self.checkpoint_override = selection.checkpoint_override;
+        self.view_positions = selection.view_positions.clone();
         Ok(())
     }
 
@@ -613,6 +664,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             current_root_key: None,
             current_version: None,
             checkpoint_override: None,
+            view_positions: self.view_positions.clone(),
             retired_leases: HashMap::new(),
             deferred_selection: None,
             sealed_retry: None,
@@ -885,6 +937,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             };
             self.current_version = Some(metadata.version_token);
             self.checkpoint_override = selection.checkpoint_override;
+            self.view_positions = selection.view_positions.clone();
             self.deferred_selection = None;
             return Ok(());
         }
@@ -915,6 +968,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.current_root_key = Some(pointer.root_key.clone());
         self.current_version = Some(observed.version_token);
         self.checkpoint_override = selection.checkpoint_override;
+        self.view_positions = selection.view_positions.clone();
         self.deferred_selection = None;
         Ok(())
     }

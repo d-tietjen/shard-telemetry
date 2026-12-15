@@ -55,6 +55,8 @@ const TIER_FORMAT_VERSION: u8 = 1;
 const CHECKSUM_ALGORITHM: &str = "blake3";
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const POINTER_READ_LIMIT: u64 = 64 * 1024;
+/// Leave space for the immutable root identity and optional override.
+pub(crate) const VIEW_POSITION_BYTES: usize = POINTER_READ_LIMIT as usize - 4096;
 const CACHE_HEADER_MAGIC: &[u8; 8] = b"SLCACHE2";
 const SIGNAL_INDEX_MAGIC: &[u8; 4] = b"STSI";
 const SIGNAL_INDEX_HEADER_BYTES: usize = 16;
@@ -1121,6 +1123,9 @@ struct CatalogSelection {
     // A body-derived ETag can repeat on a byte-identical CURRENT rewrite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fence: Option<String>,
+    // Per-view, per-partition input offsets selected with the result root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    view_positions: Option<Arc<BTreeMap<String, Vec<u64>>>>,
 }
 
 impl CatalogSelection {
@@ -1434,6 +1439,7 @@ pub struct TelemetryObjectTier<S> {
     current_root_key: Option<String>,
     current_version: Option<String>,
     checkpoint_override: Option<TierCheckpoint>,
+    pub(crate) view_positions: Option<Arc<BTreeMap<String, Vec<u64>>>>,
     retired_leases: HashMap<String, Weak<CatalogRoot>>,
     deferred_selection: Option<Box<CatalogSelection>>,
     // Only the owner of this exact resident group may finish a deferred

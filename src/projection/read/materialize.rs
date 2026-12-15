@@ -1,0 +1,277 @@
+//! Reuse the projection comparison and bounded winner heap on insert.
+//! DISTINCT keeps exact tuples only for the lifetime of the current block.
+
+use std::collections::BTreeSet;
+
+use super::*;
+use crate::projection::materialized::Block;
+use crate::{AnalyticsColumn, AnalyticsRelation};
+
+#[derive(Debug)]
+pub(in crate::projection) struct ViewPlan {
+    schema: ProjectionSchema,
+    query: ProjectionQuery,
+    inputs: Vec<AnalyticsColumn>,
+    keys: Vec<(usize, ProjectionOrder)>,
+}
+
+impl AnalyticsRelation {
+    pub(in crate::projection) fn scalar_schema(self) -> ProjectionSchema {
+        ProjectionSchema {
+            name: self.name().into(),
+            columns: self
+                .columns()
+                .iter()
+                .filter_map(|c| c.projected_field())
+                .collect(),
+        }
+    }
+}
+
+impl MaterializedView {
+    pub(in crate::projection) fn validate(
+        &self,
+        work: NativeQueryWorkLimits,
+    ) -> TelemetryResult<(ViewPlan, ProjectionSchema)> {
+        validate_name(&self.name)?;
+        if AnalyticsRelation::parse(&self.name).is_some() {
+            return Err(invalid("view name conflicts with an input relation"));
+        }
+        if self.columns.is_empty()
+            || self.columns.len() > MAX_COLUMNS
+            || self.filters.len() > MAX_COLUMNS
+            || self.order_by.len() > MAX_COLUMNS
+        {
+            return Err(invalid("invalid materialized view term count"));
+        }
+        let literal_bytes = self.filters.iter().fold(0usize, |size, filter| {
+            size.saturating_add(filter.value.cell().bytes())
+        });
+        if literal_bytes > work.max_control_object_bytes.min(MAX_SCHEMA) {
+            return Err(invalid("view literals exceed definition capacity"));
+        }
+        for filter in &self.filters {
+            validate_name(&filter.column)?;
+            if matches!(&filter.value, ProjectionValue::String(value) if value.contains('\\')) {
+                return Err(invalid("unsupported projection string escape"));
+            }
+        }
+        for term in &self.order_by {
+            validate_name(&term.column)?;
+        }
+        let schema = self.source.scalar_schema();
+        let mut output = ProjectionSchema {
+            name: self.name.clone(),
+            columns: Vec::new(),
+        };
+        for field in &self.columns {
+            let mut column = schema.columns[schema.index(&field.source)?].clone();
+            if field.source != field.name
+                && schema
+                    .columns
+                    .iter()
+                    .any(|column| column.name == field.name)
+            {
+                return Err(invalid("view alias shadows an input field"));
+            }
+            column.name.clone_from(&field.name);
+            output.columns.push(column);
+        }
+        output.validate()?;
+        let mut keys = Vec::new();
+        match &self.target {
+            ViewTarget::To(name) => {
+                validate_name(name)?;
+                if name == &self.name || AnalyticsRelation::parse(name).is_some() {
+                    return Err(invalid("TO requires an independent named projection"));
+                }
+            }
+            ViewTarget::MergeTree { order_by } => {
+                if order_by.len() > MAX_COLUMNS {
+                    return Err(invalid("too many MergeTree order keys"));
+                }
+                for (i, column) in order_by.iter().enumerate() {
+                    if order_by[..i].contains(column) {
+                        return Err(invalid("duplicate MergeTree order key"));
+                    }
+                    keys.push((
+                        output.index(column)?,
+                        ProjectionOrder {
+                            column: column.clone(),
+                            descending: false,
+                            nulls_first: false,
+                        },
+                    ));
+                }
+            }
+        }
+        let mut query = ProjectionQuery {
+            columns: self
+                .columns
+                .iter()
+                .map(|column| column.source.clone())
+                .collect(),
+            filters: self.filters.clone(),
+            order_by: self.order_by.clone(),
+            limit: self.limit.unwrap_or(work.max_winner_records),
+        };
+        for filter in &mut query.filters {
+            if let Some(column) = self
+                .columns
+                .iter()
+                .find(|column| column.name == filter.column)
+            {
+                filter.column.clone_from(&column.source);
+            }
+        }
+        for term in &mut query.order_by {
+            if let Some(column) = self
+                .columns
+                .iter()
+                .find(|column| column.name == term.column)
+            {
+                term.column.clone_from(&column.source);
+            }
+        }
+        let plan = Plan::bind(&schema, &query, work)?;
+        let inputs = plan
+            .needed
+            .iter()
+            .map(|&i| {
+                self.source
+                    .columns()
+                    .iter()
+                    .find(|c| c.name() == schema.columns[i].name)
+                    .copied()
+                    .ok_or_else(corrupt)
+            })
+            .collect::<TelemetryResult<_>>()?;
+        Ok((
+            ViewPlan {
+                schema,
+                query,
+                inputs,
+                keys,
+            },
+            output,
+        ))
+    }
+}
+
+impl ViewPlan {
+    pub(in crate::projection) fn execute(
+        &self,
+        view: &MaterializedView,
+        block: &Block,
+        work: NativeQueryWorkLimits,
+    ) -> Result<Vec<Vec<ProjectionValue>>, LokiApiError> {
+        if self.query.limit == 0 {
+            return Ok(Vec::new());
+        }
+        let plan = Plan::bind(&self.schema, &self.query, work).map_err(api_error)?;
+        let mut winners = Winners::new(&plan, work.max_winner_bytes);
+        let mut seen = BTreeSet::new();
+        let mut key = Vec::new();
+        let mut visited = 0usize;
+        let mut selected = 0usize;
+        block.visit(view.source, &self.inputs, |row| {
+            visited += 1;
+            work.rows(visited).map_err(api_error)?;
+            let mut cells = [Cell::Null; MAX_COLUMNS];
+            for (&i, &field) in plan.needed.iter().zip(&self.inputs) {
+                cells[i] = field.projected_cell(&row, self.schema.columns[i].kind);
+            }
+            if !plan
+                .filters
+                .iter()
+                .all(|&(i, filter)| cells[i].matches(filter))
+            {
+                return Ok(false);
+            }
+            if view.distinct {
+                key.clear();
+                let fields = &plan.retained[..plan.width];
+                let width = fields
+                    .iter()
+                    .fold(0usize, |n, &i| n.saturating_add(cells[i].key_bytes()));
+                if width > key.capacity() {
+                    winners
+                        .retain_key(width - key.capacity())
+                        .map_err(api_error)?;
+                    key.try_reserve_exact(width)
+                        .map_err(|_| api_error(invalid("unable to reserve DISTINCT key")))?;
+                }
+                for &i in fields {
+                    cells[i].append_key(&mut key);
+                }
+                debug_assert_eq!(key.len(), width);
+                if seen.contains(&key) {
+                    return Ok(false);
+                }
+                if seen.len() >= work.max_winner_records {
+                    return Err(api_error(invalid("DISTINCT exceeds view capacity")));
+                }
+                winners
+                    .retain_key(key.len().saturating_add(12 * size_of::<Vec<u8>>()))
+                    .map_err(api_error)?;
+                seen.insert(key.clone());
+            }
+            selected += 1;
+            if view.limit.is_none() {
+                work.winners(selected).map_err(api_error)?;
+            }
+            let complete = winners
+                .offer_matching(visited as u64, &cells)
+                .map_err(api_error)?;
+            Ok(complete && view.limit.is_some())
+        })?;
+        drop(seen);
+        drop(key);
+        let mut rows = winners.finish();
+        if !self.keys.is_empty() {
+            rows.sort_by(|left, right| {
+                for (i, order) in &self.keys {
+                    let cmp = left[*i].cell().compare(right[*i].cell(), order);
+                    if !cmp.is_eq() {
+                        return cmp;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+        }
+        Ok(rows)
+    }
+}
+
+impl Cell<'_> {
+    fn key_bytes(self) -> usize {
+        1 + match self {
+            Self::Null => 0,
+            Self::Bool(_) => 1,
+            Self::Int32(_) | Self::UInt32(_) => 4,
+            Self::Int64(_) | Self::UInt64(_) | Self::Float64(_) => 8,
+            Self::String(s) => size_of::<usize>() + s.len(),
+        }
+    }
+
+    // Per-position types are fixed. Frame strings and NULLs so no two
+    // unequal tuples can collide, even when strings contain zero bytes.
+    fn append_key(self, key: &mut Vec<u8>) {
+        key.push(u8::from(self != Self::Null));
+        match self {
+            Self::Null => {}
+            Self::Bool(value) => key.push(u8::from(value)),
+            Self::Int32(value) => key.extend(value.to_le_bytes()),
+            Self::UInt32(value) => key.extend(value.to_le_bytes()),
+            Self::Int64(value) => key.extend(value.to_le_bytes()),
+            Self::UInt64(value) => key.extend(value.to_le_bytes()),
+            Self::Float64(value) => {
+                key.extend(if value == 0.0 { 0.0 } else { value }.to_le_bytes())
+            }
+            Self::String(value) => {
+                key.extend(value.len().to_le_bytes());
+                key.extend(value.as_bytes());
+            }
+        }
+    }
+}

@@ -8,14 +8,19 @@ use crate::{
 };
 
 impl DurableTelemetryStore {
-    fn projections(&self) -> Result<&Storage, LokiApiError> {
-        self.service
-            .projections
-            .as_deref()
-            .ok_or_else(|| LokiApiError::configuration("named projections require an object tier"))
+    pub(super) fn projections(&self) -> Result<&Storage, LokiApiError> {
+        let storage = self.service.projections.as_deref().ok_or_else(|| {
+            LokiApiError::configuration("named projections require an object tier")
+        })?;
+        // Detached archives cannot dispatch source inserts. Defer optional
+        // directory discovery until a caller actually names or lists a target.
+        if self.is_read_only() {
+            storage.load_views(self.tenant_partitions as usize)?;
+        }
+        Ok(storage)
     }
 
-    fn projection_writer(&self) -> Result<&Storage, LokiApiError> {
+    pub(super) fn projection_writer(&self) -> Result<&Storage, LokiApiError> {
         self.require_writable_source()?;
         if self.append_gate.is_some() || self.physical_shard_count.is_none() {
             return Err(LokiApiError::configuration(

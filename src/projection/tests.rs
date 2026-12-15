@@ -35,6 +35,7 @@ fn validates_schema_identifiers_and_unambiguous_columns() {
 }
 
 mod fixture;
+mod materialized;
 
 use fixture::Fixture;
 use std::sync::atomic::Ordering;

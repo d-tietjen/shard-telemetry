@@ -393,6 +393,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             },
             repacked: replacement.is_some(),
             fence: None,
+            view_positions: self.view_positions.clone(),
         };
         let pointer = &selection.pointer;
         let pointer_bytes = selection.encode()?;

@@ -62,6 +62,28 @@ impl<'a> Winners<'a> {
         }
     }
 
+    /// The first row can borrow a couple of vacant heap slots from the
+    /// same allowance. Do not promise those bytes to another allocation.
+    fn remaining_bytes(&self) -> usize {
+        let extra_slots = self
+            .heap
+            .capacity()
+            .saturating_sub(self.heap.len().saturating_mul(2));
+        self.maximum
+            .saturating_sub(self.bytes)
+            .saturating_sub(extra_slots.saturating_mul(size_of::<Winner>()))
+    }
+
+    /// Keys retained alongside the winners reduce the space for subsequent
+    /// rows, including any replacements that need wider string buffers.
+    pub(super) fn retain_key(&mut self, bytes: usize) -> TelemetryResult<()> {
+        if bytes > self.remaining_bytes() {
+            return Err(invalid("DISTINCT exceeds view capacity"));
+        }
+        self.maximum -= bytes;
+        Ok(())
+    }
+
     /// Return true once an append-ordered page is complete.
     pub(super) fn offer(&mut self, offset: u64, cells: &[Cell<'_>]) -> TelemetryResult<bool> {
         let plan = self.plan;
@@ -72,6 +94,16 @@ impl<'a> Winners<'a> {
         {
             return Ok(false);
         }
+        self.offer_matching(offset, cells)
+    }
+
+    /// Materialization filters before DISTINCT. Reuse those checks.
+    pub(super) fn offer_matching(
+        &mut self,
+        offset: u64,
+        cells: &[Cell<'_>],
+    ) -> TelemetryResult<bool> {
+        let plan = self.plan;
         let fields = &plan.retained;
         let previous = if self.heap.len() == plan.limit {
             let worst = self.heap.peek().ok_or_else(corrupt)?;
@@ -164,6 +196,10 @@ mod tests {
         let one = winners.bytes;
         let capacity = winners.heap.capacity();
         assert_eq!(capacity, plan.limit);
+        let left = 1024 - one - size_of::<Winner>();
+        assert_eq!(winners.remaining_bytes(), left);
+        assert!(winners.retain_key(left + 1).is_err());
+        assert_eq!(winners.remaining_bytes(), left);
         assert!(!winners.offer(1, &row).expect("second"));
         assert!(winners.offer(2, &row).expect("third"));
         assert_eq!(winners.heap.capacity(), capacity);
@@ -174,6 +210,7 @@ mod tests {
         assert!(tight.offer(1, &row).is_err());
         assert_eq!(tight.bytes, one);
         assert_eq!(tight.heap.len(), 1);
+        assert!(tight.retain_key(1).is_err());
     }
 
     #[test]

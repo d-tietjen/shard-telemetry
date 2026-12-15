@@ -25,7 +25,8 @@ struct Definition {
 
 #[derive(Debug)]
 pub(crate) struct Storage {
-    objects: SharedTelemetryObjectStore,
+    pub(super) objects: SharedTelemetryObjectStore,
+    pub(crate) views: materialized::Registry,
     pub(super) control: Arc<SsdObjectCache>,
     pub(super) payload: Arc<SsdObjectCache>,
     pub(super) spool: PathBuf,
@@ -51,6 +52,7 @@ impl Storage {
         // Keep append-tail pages within even the minimum control budget.
         config.groups_per_page = config.groups_per_page.min(32);
         Self {
+            views: materialized::Registry::default(),
             // The inner counters continue to include all tier operations. This
             // second counter set measures just this component's share.
             objects: SharedTelemetryObjectStore::new(Arc::new(tier.store.clone())),
@@ -75,7 +77,7 @@ impl Storage {
             .map_err(|_| LokiApiError::too_many_requests("projection read capacity in use"))
     }
 
-    fn writer(&self) -> Result<SemaphorePermit<'_>, LokiApiError> {
+    pub(super) fn writer(&self) -> Result<SemaphorePermit<'_>, LokiApiError> {
         self.writers
             .try_acquire()
             .map_err(|_| LokiApiError::too_many_requests("projection publication in progress"))
@@ -86,9 +88,21 @@ impl Storage {
         tenant: &str,
         schema: &ProjectionSchema,
     ) -> Result<(), LokiApiError> {
+        let _catalog = self.views.check_target(tenant, &schema.name)?;
         let _slot = self.writer()?;
+        self.create_physical(tenant, schema, false)
+    }
+
+    pub(super) fn create_physical(
+        &self,
+        tenant: &str,
+        schema: &ProjectionSchema,
+        owned: bool,
+    ) -> Result<(), LokiApiError> {
         schema.validate().map_err(api_error)?;
-        let target = self.target(tenant, &schema.name).map_err(api_error)?;
+        let target = self
+            .target(tenant, &schema.name, owned)
+            .map_err(api_error)?;
         let definition = Definition {
             format: FORMAT,
             tenant: tenant.into(),
@@ -118,7 +132,15 @@ impl Storage {
         Ok(())
     }
 
-    fn target(&self, tenant: &str, name: &str) -> TelemetryResult<TargetStore<'_>> {
+    pub(super) fn exists(&self, tenant: &str, name: &str) -> Result<bool, LokiApiError> {
+        let target = self.target(tenant, name, false).map_err(api_error)?;
+        Ok(target
+            .head(&target.schema_key())
+            .map_err(api_error)?
+            .is_some())
+    }
+
+    fn target(&self, tenant: &str, name: &str, owned: bool) -> TelemetryResult<TargetStore<'_>> {
         self.config.validate()?;
         validate_name(name)?;
         if tenant.is_empty() || tenant.len() > 1024 {
@@ -126,7 +148,11 @@ impl Storage {
         }
         // Keep raw names out of object paths, including tenant separators.
         // Reserve a domain distinct from the numeric signal topics.
-        let mut hasher = blake3::Hasher::new_derive_key("shard-telemetry projection namespace v1");
+        let mut hasher = blake3::Hasher::new_derive_key(if owned {
+            "shard-telemetry owned projection namespace v1"
+        } else {
+            "shard-telemetry projection namespace v1"
+        });
         hasher.update(&(tenant.len() as u64).to_le_bytes());
         hasher.update(tenant.as_bytes());
         hasher.update(name.as_bytes());
@@ -155,20 +181,36 @@ impl Storage {
         expected_generation: u64,
         batch: &ProjectionBatch,
     ) -> Result<ProjectionVersion, LokiApiError> {
+        let _catalog = self.views.check_target(tenant, name)?;
         let _slot = self.writer()?;
-        self.publish(tenant, name, expected_generation, batch)
-            .map_err(api_error)
+        self.publish(
+            tenant,
+            name,
+            materialized::Intent::Manual(expected_generation, &batch.columns),
+            &batch.rows,
+        )
+        .map_err(api_error)
     }
 
-    fn publish(
+    pub(super) fn publish(
         &self,
         tenant: &str,
         name: &str,
-        expected_generation: u64,
-        batch: &ProjectionBatch,
+        intent: materialized::Intent<'_>,
+        rows: &[Vec<ProjectionValue>],
     ) -> TelemetryResult<ProjectionVersion> {
-        let target = self.target(tenant, name)?;
-        let (schema, digest) = target.definition(tenant, name)?;
+        let target = self.target(tenant, name, intent.owned())?;
+        // A trigger holds the directory guard from source commit through
+        // publication. Its validated schema cannot change in this interval.
+        let manual;
+        let layout = match &intent {
+            materialized::Intent::View { view, .. } => &view.layout,
+            materialized::Intent::Manual(_, columns) => {
+                let (schema, digest) = target.definition(tenant, name)?;
+                manual = pack::bind(schema, digest, columns)?;
+                &manual
+            }
+        };
         let partition = target.partition;
         let (mut tier, _) = TelemetryObjectTier::open_bounded(
             target,
@@ -178,21 +220,14 @@ impl Storage {
             self.work.max_control_object_bytes,
         )?;
         let previous = version(&tier)?;
-        if expected_generation != previous.generation {
-            return Err(invalid(format!(
-                "projection generation changed to {}",
-                previous.generation
-            )));
+        if !intent.advance(&mut tier.view_positions, previous)? {
+            return Ok(previous);
         }
-        let Some(staged) = pack::stage(
-            self,
-            &schema,
-            digest,
-            batch,
-            previous,
-            tier.root().next_block_id,
-        )?
+        let Some(staged) = pack::stage(self, layout, rows, previous, tier.root().next_block_id)?
         else {
+            if matches!(intent, materialized::Intent::View { .. }) {
+                tier.publish_view_positions()?;
+            }
             return Ok(previous);
         };
         let (source, _files) = staged;
@@ -207,8 +242,23 @@ impl Storage {
         tenant: &str,
         name: &str,
     ) -> Result<ProjectionSnapshot<'_>, LokiApiError> {
+        match self.views.resolve(tenant, name)? {
+            Some((physical, owned, logical)) => {
+                self.open_physical(tenant, &physical, owned, Some(logical))
+            }
+            None => self.open_physical(tenant, name, false, None),
+        }
+    }
+
+    pub(super) fn open_physical(
+        &self,
+        tenant: &str,
+        name: &str,
+        owned: bool,
+        logical: Option<ProjectionSchema>,
+    ) -> Result<ProjectionSnapshot<'_>, LokiApiError> {
         let _read = self.reader()?;
-        let target = self.target(tenant, name).map_err(api_error)?;
+        let target = self.target(tenant, name, owned).map_err(api_error)?;
         let (schema, digest) = target.definition(tenant, name).map_err(api_error)?;
         let pin = || -> TelemetryResult<_> {
             let (tier, retained) = TelemetryObjectTier::open_bounded(
@@ -244,6 +294,14 @@ impl Storage {
         for column in &schema.columns {
             bytes = bytes.saturating_add(column.name.capacity());
         }
+        if let Some(logical) = &logical {
+            bytes = bytes
+                .saturating_add(logical.name.capacity())
+                .saturating_add(logical.columns.capacity() * size_of::<ProjectionColumn>());
+            for column in &logical.columns {
+                bytes = bytes.saturating_add(column.name.capacity());
+            }
+        }
         if let Some(page) = &tail {
             bytes = bytes
                 .saturating_add(size_of::<CatalogPage>())
@@ -262,6 +320,7 @@ impl Storage {
             .map_err(|_| exhausted())?;
         Ok(ProjectionSnapshot {
             storage: self,
+            logical,
             schema,
             digest,
             version,
