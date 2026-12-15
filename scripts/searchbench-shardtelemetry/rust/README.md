@@ -60,14 +60,17 @@ For each scale, set `corpus` to a staged directory of `part_*.parquet`
 and `rows` to its independently verified row count. Use 100,000 first
 and then 100,000,000. Keep the 1B qualification separate. A pin contains
 part names, order, byte sizes, SHA-256, an order-sensitive BLAKE3 digest
-over framed input and an independent typed multiset reference. Reuse that
-file for all arms. Keep the reference pass outside delivery timing.
+over framed input and an independent typed multiset reference. It also
+binds the query file and client request limit. Regenerate older pins once
+and reuse the exact file for all arms. Keep the reference pass outside
+delivery timing.
 For the original OTLP sender, set `SEARCHBENCH_DATASET` to
 `otel_logs_100k` or `otel_logs_100m` and `SEARCHBENCH_DATA_DIR` to the
 same corpus directory.
 
 ~~~bash
 "$ST_PYTHON" stream.py pin "$corpus" --expected-rows "$rows" \
+  --queries "$ST_QUERY_FILE" --max-request-bytes "$ST_LOAD_MAX_REQUEST_BYTES" \
   --batch-rows "$ST_LOAD_BATCH_ROWS" --arrow-mib "$ST_LOAD_ARROW_MIB" > pin.json
 ~~~
 
@@ -85,10 +88,14 @@ use a fresh destination for a new comparison.
 
 Limits are 4,096 parts, 1 MiB per line or manifest, 65,536 rows,
 262,144 attribute pairs and 64 MiB of neutral input per batch.
-Use smaller batches if any allowance is exceeded. A null or non-string
-map value, unsupported timestamp, mismatched service or noncanonical ID
-fails the run. The loader never guesses a typed value. Empty trace and
-span strings encode absence. A present ID must be nonzero lowercase hex.
+Use smaller batches if any allowance is exceeded. The producer rejects
+missing, duplicate or extra columns and requires the original UTC timestamps.
+It checks the number of map pairs before converting Arrow maps to Python.
+A null or non-string map value, unsupported timestamp, mismatched service
+or noncanonical ID fails the run. Empty trace and span strings encode
+absence. Source null IDs have the same OTLP meaning. The pin reports
+their counts separately in `null_ids_as_absent`. A present ID must be
+nonzero lowercase hex.
 
 ## Run one isolated arm
 
@@ -118,7 +125,7 @@ without assuming a global storage order.
 
 ~~~bash
 # Run this pipeline once for the chosen Rust arm in its own run directory.
-"$ST_PYTHON" stream.py emit "$corpus" pin.json |
+taskset -c "$ST_CPU_SET" "$ST_PYTHON" stream.py emit "$corpus" pin.json |
   taskset -c "$ST_CPU_SET" "$loader" --cores "$PHYSICAL_CORES" --profile writer \
   load --arm "$arm" --manifest pin.json > receipt.json
 ~~~
@@ -168,6 +175,16 @@ finished after at least one ACK. Any read failure disqualifies the run.
 On remote paths the server chooses its memory policy. A loader profile
 argument cannot change it. Account for the server configuration separately.
 The probe is independent of the 92 query pairs.
+
+The standalone launch hook enables its recovery journal by default and
+uses the balanced server memory policy. The embedded paths disable the
+journal and use their selected memory profile. Count journal storage,
+write traffic and recovery in the applicable arm. The original hook starts
+its load clock after file metadata checks and includes protobuf construction
+in each acceptance sample. Rust starts the delivery clock while waiting
+for neutral input and samples acknowledgements after conversion. Use the
+[comparison check](../verification.md#compare-admitted-runs) to disclose
+these policy and timing differences.
 
 ## Fast Telemetry control
 

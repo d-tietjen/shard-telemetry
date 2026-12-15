@@ -12,25 +12,35 @@ PHASES = {
     "startup", "schema", "ingest", "index", "flush", "recovery", "maintenance",
     "cold_verify", "active_reads", "query_cold", "query_warm", "inventory",
 }
+# Startup belongs to the writer. Reader startup is recovery, even before
+# its first scan. Concurrent probes retain their own physical observations.
+INGESTION_PHASES = {"startup", "schema", "ingest", "index", "flush"}
 S3_OPERATIONS = {
     "GET", "HEAD", "PUT", "POST", "COPY", "LIST", "DELETE",
     "MULTIPART_START", "MULTIPART_PART", "MULTIPART_COMPLETE", "MULTIPART_ABORT",
 }
 
 
-def read_json(path):
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return result
+
+
+def read_json(path, limit=MIB):
     with Path(path).open("rb") as f:
-        data = f.read(MIB + 1)
-    if len(data) > MIB:
+        data = f.read(limit + 1)
+    if len(data) > limit:
         raise ValueError("oversize input document")
-    return json.loads(data)
+    return json.loads(data, object_pairs_hook=unique_fields)
 
 
 def records(source):
     while raw := source.readline(65537):
         if len(raw) > 65536 or not raw.endswith(b"\n"):
             raise ValueError("oversize or incomplete observation")
-        yield json.loads(raw)
+        yield json.loads(raw, object_pairs_hook=unique_fields)
 
 
 def natural(value):
@@ -97,9 +107,8 @@ def fold(source, rates, rows):
     components = defaultdict(Counter)
     attempts = defaultdict(Counter)
     histograms = defaultdict(Counter)
-    request_cost = Decimal(0)
-    transfer_bytes = 0
-    cold_gets = 0
+    phases = defaultdict(Counter)
+    requests = defaultdict(Decimal)
     end = None
     count = 0
     for row in records(source):
@@ -136,34 +145,57 @@ def fold(source, rates, rows):
         if kind == "s3":
             if op not in per_request:
                 raise ValueError(f"no explicit price for {op}")
-            request_cost += per_request[op] * charged
-            if phase == "cold_verify" and op == "GET" and not failed and received > 0:
-                cold_gets += 1
+            requests[phase] += per_request[op] * charged
         elif charged:
             raise ValueError("wire messages cannot be charged as S3 requests")
-        transfer_bytes += billed
-        attempts[bucket].update(
+        # Keep successful payload traffic distinct from error bodies and
+        # empty successes. Aggregated byte totals cannot establish this.
+        counts = dict(
             attempts=1, failures=int(failed), retries=int(retry), billable_requests=int(charged),
             sent=sent, received=received, useful=useful, overfetch=received - useful if op == "GET" else 0,
-            billable_transfer_bytes=billed)
+            wire_successful_sent=sent if kind == "wire" and not failed and received else 0,
+            billable_transfer_bytes=billed,
+            successful_uploads=int(not failed and op in {"PUT", "MULTIPART_PART"} and sent > 0),
+            useful_gets=int(not failed and op == "GET" and useful > 0),
+            wire_exchanges=int(kind == "wire" and not failed and sent > 0 and received > 0))
+        attempts[bucket].update(counts)
+        phases[phase].update(counts)
         for direction, size in (("sent", sent), ("received", received)):
             bound = 0 if size == 0 else 1 << (size - 1).bit_length()
             histograms[f"{bucket}/{direction}"][bound] += 1
     if (not end or not flag(end["complete"]) or natural(end["records"]) != count
             or not attempts or not components):
         raise ValueError("incomplete attempt log or settled object inventory")
-    transfer_cost = Decimal(transfer_bytes) * transfer_price / unit
     billed = sum(item["billed_bytes"] for item in components.values())
     storage_cost = Decimal(billed) * monthly / unit
     per_million = Decimal(1_000_000) / rows
+
+    def totals(selected):
+        if not selected:
+            return None
+        counts = Counter()
+        cost = Decimal(0)
+        for phase in selected:
+            counts.update(phases[phase])
+            cost += requests[phase]
+        transfer = Decimal(counts["billable_transfer_bytes"]) * transfer_price / unit
+        return {"counts": dict(counts), "usd_per_million_rows": {
+            "requests": str(cost * per_million), "transfer": str(transfer * per_million),
+        }}
+
+    all_phases = totals(sorted(phases))
+    cold = attempts.get("s3/cold_verify/payload/GET", Counter())
     return {
         "run": end["run"], "source_id": end["source_id"], "rows": rows,
-        "cold_verification_gets": cold_gets, "rates": rates,
+        "scope_sha256": end["scope_sha256"], "arm": end["arm"], "receipt_sha256": end["receipt_sha256"],
+        "cold_verification_gets": cold["useful_gets"], "rates": rates,
         "inventory": dict(components), "physical_attempts": dict(attempts),
         "transfer_counts_by_byte_upper_bound": dict(histograms),
+        "by_phase": {phase: totals([phase]) for phase in sorted(phases)},
+        "ingestion": totals(sorted(INGESTION_PHASES.intersection(phases))),
+        "all_phases": all_phases,
         "usd_per_million_rows": {
-            "requests": str(request_cost * per_million),
-            "transfer": str(transfer_cost * per_million),
+            **all_phases["usd_per_million_rows"],
             "settled_storage_per_month": str(storage_cost * per_million),
         },
     }

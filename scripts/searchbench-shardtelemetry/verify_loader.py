@@ -1,21 +1,33 @@
-"""Refuse comparisons until an independent, fresh reader matches the original input."""
+"""Admit a run only after exact typed readback from an independent cold reader."""
 import argparse
 from collections import Counter
-from hashlib import sha256
+from decimal import Decimal
 import json
 from pathlib import Path
 import re
 
-from accounting import read_json, records, natural
-from stream import files_in, identify
+from accounting import INGESTION_PHASES, MIB, flag, natural, read_json, records
+from stream import digest, files_in, identify, source_identity
 
 
-def digest(path):
-    result = sha256()
-    with path.open("rb") as source:
-        while body := source.read(1 << 20):
-            result.update(body)
-    return result.hexdigest()
+PROTOCOL = {"legacy-otlp": "OTLP", "logger-otlp": "OTLP", "native": "NATIVE"}
+ARMS = {*PROTOCOL, "embedded", "declared"}
+SETTINGS = ("run", "revision", "tenant", "region", "shards", "partitions", "ram", "cpu_set", "cores",
+            "linger_micros", "max_request_bytes")
+PAIR_KEYS = ("run", "arm", "source_id", "rows", "manifest_sha256", "receipt_sha256",
+             "scope_sha256", "readback_sha256", "query_sha256")
+
+
+def hex_digest(value, length=64):
+    if not isinstance(value, str) or len(value) != length or not re.fullmatch("[0-9a-f]+", value):
+        raise ValueError("invalid canonical digest")
+    return value
+
+
+def seconds_to_ns(value):
+    if not re.fullmatch(r"[0-9]{1,10}\.[0-9]{6}", value):
+        raise ValueError("invalid legacy elapsed seconds")
+    return int(Decimal(value) * 1_000_000_000)
 
 
 def legacy(log, pin):
@@ -26,114 +38,270 @@ def legacy(log, pin):
             if len(raw) > 65536:
                 raise ValueError("oversize legacy output")
             name, _, value = raw.decode().strip().partition(": ")
-            if name in {"loaded rows", "S3 settlement elapsed seconds", "batch limits"}:
+            if name in {"loaded rows", "S3 settlement elapsed seconds", "batch limits", "accepted batches",
+                        "batch acceptance p50 upper ns", "batch acceptance p99 upper ns", "load elapsed seconds"}:
                 if name in text:
                     raise ValueError("multiple legacy loads in receipt")
                 text[name] = value
     limits = re.fullmatch(r"(\d+) rows, (\d+) Arrow bytes, (\d+) OTLP bytes", text["batch limits"])
-    if not limits or list(map(int, limits.groups()[:2])) != [pin["batch_rows"], pin["arrow_bytes"]]:
+    if not limits or list(map(int, limits.groups())) != [
+            pin["batch_rows"], pin["arrow_bytes"], pin["max_request_bytes"]]:
         raise ValueError("legacy input allowance differs")
-    if (int(text["loaded rows"]) != pin["reference"]["rows"]
-            or not re.fullmatch(r"\d+\.\d+", text["S3 settlement elapsed seconds"])):
+    if int(text["loaded rows"]) != pin["reference"]["rows"]:
         raise ValueError("legacy load incomplete")
-    return {"arm": "legacy-otlp", "legacy_limits": text["batch limits"]}
+    return {
+        "arm": "legacy-otlp", "legacy_limits": text["batch limits"],
+        "submitted_batches": int(text["accepted batches"]),
+        "through_last_ack_ns": seconds_to_ns(text["load elapsed seconds"]),
+        "through_flush_ns": seconds_to_ns(text["S3 settlement elapsed seconds"]),
+        "ack_boundary": "otlp_acceptance",
+        "ack": {f"p{p}_upper_ns": int(text[f"batch acceptance p{p} upper ns"]) for p in (50, 99)},
+    }
+
+
+def deployment(witness, receipt, pin):
+    """Bind the actual launch evidence, including settings absent from legacy stdout."""
+    arm = receipt["arm"]
+    if arm not in ARMS or arm != witness["arm"]:
+        raise ValueError("unexpected ingestion path")
+    for key in ("run", "tenant", "region", "cpu_set", "hardware"):
+        if not isinstance(witness[key], str) or not 0 < len(witness[key].strip()) <= 256:
+            raise ValueError("missing launch identity")
+    for key in ("cores", "shards", "partitions", "ram", "max_request_bytes"):
+        if not natural(witness[key]):
+            raise ValueError("invalid resource or topology setting")
+    natural(witness["linger_micros"])
+    hex_digest(witness["revision"], 40)
+    hex_digest(witness["scope_sha256"])
+    if witness["max_request_bytes"] != pin["max_request_bytes"] or natural(witness["load_workers"]) != 1:
+        raise ValueError("input allowance or sender concurrency differs")
+    journal = flag(witness["recovery_journal"])
+    if arm in PROTOCOL:
+        profile = "standalone-balanced"
+    else:
+        profile = receipt["settings"]["profile"]
+        if profile not in {"reader", "writer"} or journal:
+            raise ValueError("embedded launch policy differs from loader")
+    if arm == "legacy-otlp":
+        if not receipt.get("legacy_limits"):
+            raise ValueError("missing original OTLP output")
+    else:
+        settings = receipt["settings"]
+        if settings["s3"] is not True or any(settings[k] != witness[k] for k in SETTINGS):
+            raise ValueError("cold reader or resource identity differs from the writer")
+    boundary = "otlp_acceptance" if PROTOCOL.get(arm) == "OTLP" else "durable_indexed"
+    if receipt["ack_boundary"] != boundary:
+        raise ValueError("incorrect acknowledgement boundary")
+    # The original control starts its timer after metadata and includes
+    # protobuf construction in latency. Rust times each submission after
+    # conversion, and its throughput clock includes neutral stream input.
+    legacy_timer = arm == "legacy-otlp"
+    return {"memory_policy": profile, "recovery_journal": journal, "ack_boundary": boundary,
+            "throughput_start": "parquet_iteration" if legacy_timer else "neutral_stream_wait",
+            "latency_start": "protobuf_preparation" if legacy_timer else "submission"}
+
+
+def physical(costs, receipt, pin):
+    """An error body, catalog refresh or unrelated query is not a payload transfer."""
+    attempts = costs["physical_attempts"]
+
+    def successes(op, field):
+        return sum(natural(attempts.get(f"s3/{phase}/payload/{op}", {}).get(field, 0))
+                   for phase in INGESTION_PHASES)
+
+    uploaded = successes("PUT", "successful_uploads") or (
+        successes("MULTIPART_PART", "successful_uploads")
+        and successes("MULTIPART_COMPLETE", "attempts") > successes("MULTIPART_COMPLETE", "failures"))
+    gets = attempts.get("s3/cold_verify/payload/GET", {}).get("useful_gets", 0)
+    if (not uploaded or not natural(gets) or gets != natural(costs["cold_verification_gets"])
+            or not natural(costs["inventory"]["payload"]["physical_bytes"]) or not costs.get("settled_local")):
+        raise ValueError("missing writer publication, settled storage or cold payload evidence")
+    batches = natural(receipt["submitted_batches"])
+    if not batches <= costs["rows"] <= batches * pin["batch_rows"]:
+        raise ValueError("submitted batches cannot cover the pinned source")
+    protocol = PROTOCOL.get(receipt["arm"])
+    if protocol:
+        # Each native partition slice has its own receipt and exchange.
+        expected = natural(receipt["transfers"]["confirmed_ranges"]) if protocol == "NATIVE" else batches
+        wire = attempts.get(f"wire/ingest/payload/{protocol}", {})
+        if (expected < batches or natural(wire.get("wire_exchanges", 0)) < expected
+                or wire["wire_successful_sent"] < receipt.get("transfers", {}).get("otlp_body_bytes", 0)):
+            raise ValueError("incomplete physical transport observations")
 
 
 def check(pin, receipt, cold, costs, witness):
     ref = pin["reference"]
-    if (not natural(ref["rows"]) or not re.fullmatch("[a-f0-9]{128}", ref["multiset_digest"])
+    hex_digest(ref["multiset_digest"], 128)
+    hex_digest(pin["source_id"])
+    hex_digest(pin["ordered_digest"])
+    hex_digest(pin["query_sha256"])
+    if (pin["version"] != 1 or not natural(ref["rows"])
+            or not 1 <= natural(pin["batch_rows"]) <= 65536
+            or not 1 <= natural(pin["max_request_bytes"]) <= 16 * MIB
+            or pin["arrow_bytes"] not in (16 * MIB, 32 * MIB, 64 * MIB)
+            or any(natural(pin["null_ids_as_absent"][k]) > ref["rows"] for k in ("trace_id", "span_id"))
             or natural(ref["max_timestamp_ns"]) < natural(ref["min_timestamp_ns"])):
         raise ValueError("invalid typed reference")
     if (cold["match"] is not True or cold["reference"] != ref or cold["observed"] != ref
             or not natural(cold["arrow_streams"])):
         raise ValueError("independent typed readback differs")
-    if (witness["fresh_reader"] is not True or witness["writer_stopped"] is not True
-            or not natural(costs["cold_verification_gets"]) or costs["source_id"] != pin["source_id"]
-            or costs["rows"] != ref["rows"] or costs["run"] != witness["run"]):
-        raise ValueError("independent cold reader evidence is incomplete")
     arm = receipt["arm"]
-    operations = costs["physical_attempts"]
-    if not any(k.startswith("s3/") and k.endswith(("/PUT", "/MULTIPART_PART"))
-               and v["sent"] > 0 and v["attempts"] > v["failures"] for k, v in operations.items()):
-        raise ValueError("missing physical publication observations")
-    protocol = {"legacy-otlp": "/OTLP", "logger-otlp": "/OTLP", "native": "/NATIVE"}.get(arm)
-    if protocol and not any(k.startswith("wire/ingest/") and k.endswith(protocol)
-                            and v["sent"] > 0 and v["received"] > 0 for k, v in operations.items()):
-        raise ValueError("missing physical network observations")
-    if arm == "legacy-otlp":
-        if not receipt.get("legacy_limits"):
-            raise ValueError("missing original OTLP output")
-    else:
-        if arm not in {"logger-otlp", "embedded", "declared", "native"}:
-            raise ValueError("unknown arm")
+    policy = deployment(witness, receipt, pin)
+    if (witness["fresh_reader"] is not True or witness["writer_stopped"] is not True
+            or costs["source_id"] != pin["source_id"] or costs["arm"] != arm
+            or costs["scope_sha256"] != witness["scope_sha256"]
+            or costs["receipt_sha256"] != witness["receipt_sha256"]
+            or natural(costs["rows"]) != ref["rows"] or costs["run"] != witness["run"]):
+        raise ValueError("independent cold reader evidence is incomplete")
+    probe = None
+    if arm != "legacy-otlp":
         if (receipt["completed"] is not True or receipt["eligible_for_cold_verification"] is not True
                 or receipt["source_id"] != pin["source_id"] or receipt["reference"] != ref
                 or receipt["ordered_digest"] != pin["ordered_digest"]
-                or receipt["input_rows"] != ref["rows"] or receipt["acknowledged_rows"] != ref["rows"]
-                or receipt["mapping"]["changed_rows"] or receipt["transfers"]["negotiated_envelopes"]):
+                or natural(receipt["input_rows"]) != ref["rows"]
+                or natural(receipt["acknowledged_rows"]) != ref["rows"]
+                or natural(receipt["mapping"]["changed_rows"]) or receipt["mapping"]["transformed_fields"]
+                or natural(receipt["transfers"]["negotiated_envelopes"])
+                or natural(receipt["transfers"]["partial_confirmed_rows"])):
             raise ValueError("partial, transformed or fallback load")
-        if arm == "native" and not natural(receipt["transfers"]["negotiated_columns"]):
-            raise ValueError("no negotiated column transfers")
-        if receipt["settings"]["s3"] is not True or any(receipt["settings"][k] != witness[k] for k in (
-                "run", "revision", "tenant", "region", "shards", "partitions")):
-            raise ValueError("cold reader identity differs from the writer")
+        if arm == "native" and natural(receipt["transfers"]["negotiated_columns"]) != receipt["submitted_batches"]:
+            raise ValueError("unconfirmed native column transfer")
         probe = receipt["reads"]
-        if probe is not None and (natural(probe["failures"]) or not natural(probe["nonempty_during_load"])):
+        if probe is not None and (natural(probe["failures"]) or not natural(probe["nonempty_during_load"])
+                                  or not natural(probe["interval_ms"])):
             raise ValueError("no successful concurrent read during ingestion or read failures observed")
-    return {"arm": arm, "source_id": pin["source_id"], "rows": ref["rows"], "run": costs["run"],
-            "typed_readback": True, "ready_for_query_checks": True}
+    physical(costs, receipt, pin)
+    ack_ns = natural(receipt["through_last_ack_ns"])
+    settled_ns = natural(receipt["through_flush_ns"])
+    p50, p99 = (natural(receipt["ack"][f"p{p}_upper_ns"]) for p in (50, 99))
+    if not 0 < ack_ns <= settled_ns or not 0 < p50 <= p99:
+        raise ValueError("missing or inconsistent delivery timings")
+    return {
+        "arm": arm, "source_id": pin["source_id"], "rows": ref["rows"], "run": costs["run"],
+        "manifest_sha256": hex_digest(witness["manifest_sha256"]),
+        "readback_sha256": hex_digest(witness["readback_sha256"]),
+        "costs_sha256": hex_digest(witness["costs_sha256"]),
+        "receipt_sha256": hex_digest(witness["receipt_sha256"]), "query_sha256": pin["query_sha256"],
+        "scope_sha256": witness["scope_sha256"], "null_ids_as_absent": pin["null_ids_as_absent"],
+        "resources": {k: witness[k] for k in (*SETTINGS[1:], "hardware", "load_workers")},
+        "policy": policy, "read_interval_ms": None if probe is None else probe["interval_ms"],
+        "delivery": {"through_last_ack_ns": ack_ns, "through_flush_ns": settled_ns,
+                     "p50_upper_ns": p50, "p99_upper_ns": p99, "submitted_batches": receipt["submitted_batches"]},
+        "typed_readback": True, "ready_for_query_checks": True,
+    }
 
 
-def pairs(source):
-    """Preserve cutoffs and semantic differences in a complete first/repeat ledger."""
-    seen = set()
-    issues = []
+def pairs(source, admission):
+    """Bind one first/repeat ledger to its exact run and retain canonical answer evidence."""
+    lines = records(source)
+    if next(lines, None) != {"kind": "pairs", **{k: admission[k] for k in PAIR_KEYS}}:
+        raise ValueError("query ledger belongs to a different run, corpus, receipt or query set")
+    outcomes = {}
     totals = Counter()
-    for row in records(source):
+    comparable = []
+    for row in lines:
         index = natural(row["id"])
-        if not 1 <= index <= 92 or index in seen:
+        if not 1 <= index <= 92 or str(index) in outcomes:
             raise ValueError("unexpected or duplicate query ID")
-        seen.add(index)
+        pair = {}
         for phase in ("cold", "warm"):
             result = row[phase]
             status = result["status"]
             if status not in ("ok", "unsupported", "timeout", "failed", "different"):
                 raise ValueError("invalid query status")
-            if status == "ok":
-                if result["answers_verified"] is not True or not natural(result["elapsed_ns"]):
-                    raise ValueError("unchecked answer or timing")
-            else:
+            outcome = {"status": status}
+            if status in ("ok", "different") or "elapsed_ns" in result:
+                outcome["elapsed_ns"] = natural(result["elapsed_ns"])
+                if not outcome["elapsed_ns"]:
+                    raise ValueError("missing query timing")
+            if status in ("ok", "different"):
+                expected = hex_digest(row["reference_sha256"])
+                actual = hex_digest(result["answer_sha256"])
+                if (actual == expected) != (status == "ok") or (status == "ok" and result["answers_verified"] is not True):
+                    raise ValueError("unchecked or inconsistent canonical answer")
+                pair["reference_sha256"] = expected
+                outcome["answer_sha256"] = actual
+                if status == "ok":
+                    outcome["answers_verified"] = True
+            if status != "ok":
                 reason = result["reason"]
-                if not isinstance(reason, str) or not 0 < len(reason) <= 512:
+                if not isinstance(reason, str) or not reason.strip() or len(reason) > 512:
                     raise ValueError("missing or oversize query diagnostic")
-                issues.append({"id": index, "phase": phase, "status": status, "reason": reason})
+                outcome["reason"] = reason
+            pair[phase] = outcome
             totals[f"{phase}_{status}"] += 1
-    if len(seen) != 92:
+        if pair["cold"]["status"] == pair["warm"]["status"] == "ok":
+            comparable.append(index)
+        outcomes[str(index)] = pair
+    if len(outcomes) != 92:
         raise ValueError("missing query pair")
-    return {"counts": totals, "exceptions": issues}
+    return {"counts": totals, "pairs": outcomes, "verified_pairs": sorted(comparable)}
+
+
+def compare(run, baseline, protocol_only):
+    """Keep differing deployment policies visible. Do not rank incompatible runs."""
+    if (baseline["typed_readback"] is not True or baseline["ready_for_query_checks"] is not True
+            or baseline["run"] == run["run"] or baseline["scope_sha256"] == run["scope_sha256"]
+            or any(baseline[key] != run[key] for key in (
+                "manifest_sha256", "source_id", "rows", "query_sha256", "resources", "read_interval_ms"))):
+        raise ValueError("comparison requires isolated runs with identical inputs and resources")
+    differences = {k: [baseline["policy"][k], v] for k, v in run["policy"].items() if baseline["policy"][k] != v}
+    submissions = [item["delivery"]["submitted_batches"] for item in (baseline, run)]
+    if submissions[0] != submissions[1]:
+        differences["submitted_batches"] = submissions
+    if protocol_only and differences:
+        raise ValueError("protocol-only comparison requires matched durability, memory policy, batching and timing")
+    result = {"baseline": baseline["run"], "baseline_arm": baseline["arm"],
+              "policy_differences": differences, "protocol_only": protocol_only}
+    if "query_outcomes" in run or "query_outcomes" in baseline:
+        if "query_outcomes" not in baseline or "query_outcomes" not in run:
+            raise ValueError("both admissions must carry query outcomes")
+        previous = baseline["query_outcomes"]
+        current = run["query_outcomes"]
+        common = set(previous["verified_pairs"]) & set(current["verified_pairs"])
+        for i in common:
+            if previous["pairs"][str(i)]["reference_sha256"] != current["pairs"][str(i)]["reference_sha256"]:
+                raise ValueError("query reference answers differ")
+        result["comparable_pairs"] = sorted(common)
+    return result
+
+
+def check_files(witness, **paths):
+    for key, path in paths.items():
+        if path and digest(path) != witness[key + "_sha256"]:
+            raise ValueError("evidence digest mismatch for " + key)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for item in ("corpus", "manifest", "receipt", "readback", "costs", "witness"):
         parser.add_argument(item, type=Path)
+    parser.add_argument("--queries", type=Path, required=True)
     parser.add_argument("--legacy", action="store_true")
     parser.add_argument("--pairs", type=Path)
+    parser.add_argument("--compare-to", type=Path)
+    parser.add_argument("--protocol-only", action="store_true")
     args = parser.parse_args()
+    if args.protocol_only and not args.compare_to:
+        parser.error("--protocol-only needs a baseline admission with --compare-to")
     pin, witness = read_json(args.manifest), read_json(args.witness)
-    if identify(files_in(args.corpus)) != pin["files"]:
-        raise ValueError("source SHA-256 or part order differs from pin")
-    for key in ("manifest", "receipt", "readback", "costs"):
-        if digest(getattr(args, key)) != witness[key + "_sha256"]:
-            raise ValueError("evidence digest mismatch for " + key)
+    files = identify(files_in(args.corpus))
+    if files != pin["files"] or source_identity(files) != pin["source_id"] or digest(args.queries) != pin["query_sha256"]:
+        raise ValueError("corpus, part order, source identity or queries differ from pin")
+    check_files(witness, manifest=args.manifest, receipt=args.receipt, readback=args.readback,
+                costs=args.costs, pairs=args.pairs, compare_to=args.compare_to)
     receipt = legacy(args.receipt, pin) if args.legacy else read_json(args.receipt)
     if not args.legacy and receipt["arm"] == "legacy-otlp":
         raise ValueError("use the original legacy load output")
-    report = check(pin, receipt, read_json(args.readback), read_json(args.costs), witness)
+    report = check(pin, receipt, read_json(args.readback), read_json(args.costs, 16 * MIB), witness)
     if args.pairs:
         with args.pairs.open("rb") as source:
-            report["query_outcomes"] = pairs(source)
-    print(json.dumps(report, sort_keys=True))
+            report["query_outcomes"] = pairs(source, report)
+        report["pairs_sha256"] = witness["pairs_sha256"]
+    if args.compare_to:
+        report["comparison"] = compare(report, read_json(args.compare_to), args.protocol_only)
+        report["comparison"]["baseline_sha256"] = witness["compare_to_sha256"]
+    print(json.dumps(report, sort_keys=True, ensure_ascii=False))
 
 
 if __name__ == "__main__":

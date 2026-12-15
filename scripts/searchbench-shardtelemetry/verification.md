@@ -52,12 +52,18 @@ Record the full request and response for native and OTLP traffic using
 `kind=wire`, `operation=NATIVE` or `OTLP` and `billable_request=false`.
 Include negotiation, authentication, schema setup and retries, with sizes only.
 Never record authorization headers, tokens, payloads, bucket names or keys.
+Use `component=payload` for data objects, their GETs, PUTs and multipart
+operations, and each actual `wire/ingest` data exchange. The latter includes
+the complete request and response even for an empty OTLP response body.
+Record control messages separately. The gate requires successful payload
+exchanges for all submitted requests or confirmed native slices.
 
 Use `GET`, `HEAD`, `PUT`, `POST`, `COPY`, `LIST`, `DELETE`,
 `MULTIPART_START`, `MULTIPART_PART`, `MULTIPART_COMPLETE` and
 `MULTIPART_ABORT` for physical S3 operations. The allowed phases are
 `startup`, `schema`, `ingest`, `index`, `flush`, `recovery`, `maintenance`,
 `cold_verify`, `active_reads`, `query_cold`, `query_warm` and `inventory`.
+Use `startup` for writer startup and `recovery` for reader startup.
 Keep verification traffic outside ingestion totals. Select stable component
 names for catalogs, schema, dictionaries, payloads, indexes, journals and
 other retained artifacts. Include superseded or overlapping versions that
@@ -65,9 +71,13 @@ are still billed. Use one inventory entry per retained object at settlement.
 
 ~~~json
 {"kind":"object","component":"dictionary","bytes":160}
-{"kind":"end","run":"run-id","source_id":"value from pin.json","complete":true,"records":2}
+{"kind":"end","run":"run-id","arm":"declared","source_id":"value from pin.json","scope_sha256":"destination digest","receipt_sha256":"receipt digest","complete":true,"records":2}
 ~~~
 
+Use the same destination digest in the witness and the observation trailer.
+Compute `scope_sha256` privately over the exact UTF-8 bucket name, a zero
+byte and the exact UTF-8 prefix. Check it against the independent reader
+launch before signing off. Use lowercase hexadecimal for all digests.
 The trailer count excludes the trailer itself. Mark it complete only after
 reconciling the physical requests with the inventory. Add the actual region,
 storage class, rate date and source to the pricing evidence. Provide decimal
@@ -88,40 +98,98 @@ appropriate. Split observations by class when prices or object floors differ.
 The output keeps physical and billable storage separate, summarizes local
 file blocks by top-level component, and reports attempt, retry, failure and
 power-of-two transfer histograms. The per-million denominator is the pinned
-row count. Request and transfer costs are one-time costs across the supplied
-observations. Storage is a monthly charge for the captured inventory.
+row count. Each `by_phase` entry includes physical counts and one-time
+request and transfer costs per million rows. `ingestion` sums writer
+`startup`, `schema`, `ingest`, `index` and `flush`. It is null if the log
+contains none of those phases. `all_phases` also includes recovery, probes,
+maintenance, verification, queries and inventory. The top-level
+`usd_per_million_rows` repeats the all-phase charges for existing consumers
+and adds the monthly charge for the captured inventory.
 Document retention overlap and prorate separately for other durations.
 Do not combine different pricing units or count a shared transfer twice.
 
 ## Admit query results
 
-Bind the cold-reader evidence to the delivery artifacts. In a private
-`witness.json`, record `run`, `revision`, `tenant`, `region`, `shards`,
-`partitions`, and the booleans `fresh_reader` and `writer_stopped` from
-the independent launch evidence. Add `manifest_sha256`, `receipt_sha256`,
-`readback_sha256` and `costs_sha256` from the exact files below. Preserve
-the supporting commands and process evidence alongside this witness.
+Bind each receipt to the independent launch evidence in a private
+`witness.json`. Use the following fields for every arm, including
+`legacy-otlp`, whose unchanged stdout omits topology and affinity.
+
+| Fields | Source |
+| --- | --- |
+| `run`, `arm`, `revision`, `tenant`, `region`, `scope_sha256` | Run ID, arm name, full commit, tenant, region and destination checked across launches |
+| `hardware`, `cpu_set`, `cores`, `ram` | Stable anonymized host identifier, affinity string, physical core count and byte cap |
+| `shards`, `partitions`, `linger_micros`, `max_request_bytes`, `load_workers` | Actual launch settings as integers. Use one sender |
+| `fresh_reader`, `writer_stopped`, `recovery_journal` | Verified booleans for the independent reader and writer. The last records the writer policy |
+| `manifest_sha256`, `receipt_sha256`, `readback_sha256`, `costs_sha256` | SHA-256 of each exact file below |
+
+Keep the underlying commands, process evidence, resource limits and observer
+records alongside this witness. The check verifies agreement with those
+attestations. It cannot observe the remote processes or bucket itself.
 
 ~~~bash
 sha256sum pin.json receipt.json readback.json costs.json
 "$ST_PYTHON" verify_loader.py "$corpus" pin.json receipt.json \
-  readback.json costs.json witness.json > admission.json
+  readback.json costs.json witness.json --queries "$ST_QUERY_FILE" > admission.json
 ~~~
 
-For the original adapter pass `receipt.txt` and `--legacy`. A failed gate
-or a missing cold S3 GET means the comparison remains unverified.
+For the original adapter pass `receipt.txt` and `--legacy`. A failed gate,
+missing local inventory or missing useful cold payload GET leaves the
+comparison unverified. Catalog GETs and error bodies cannot qualify a run.
 After admission, reopen on another fresh directory for the first timed cold
 query. Keep cache state, server starts, timeouts and result semantics with
 the [unchanged query definitions](README.md#compare-results).
 Only run the ShardTelemetry arms.
 
-To check completeness after query evaluation, repeat the verification
-command with `--pairs pairs.jsonl`. Supply one line per query ID 1 through
-92. Each `cold` and `warm` outcome is either `ok` with a positive
-`elapsed_ns` and independently verified answers or `unsupported`, `timeout`,
-`failed` or `different` with a reason. Keep all outcomes, including ties or
-ranking differences. The check records exceptions without scoring them.
+## Preserve each query result
+
+Create a new ledger for the admitted run. Its header binds the query
+file, writer, reader, source and scale. Generate the header once, before
+collecting any pairs, in the adapter directory.
+
+~~~bash
+"$ST_PYTHON" -B - <<'PY' > pairs.jsonl
+import json
+from verify_loader import PAIR_KEYS
+with open("admission.json") as source:
+    admission = json.load(source)
+print(json.dumps({"kind": "pairs", **{key: admission[key] for key in PAIR_KEYS}}))
+PY
+~~~
+
+Append one JSON record per ID 1 through 92. Preserve the independent
+reference answer and actual answers in the run directory. Canonicalize
+them with identical projection, types, sort keys and tie semantics before
+hashing. A successful result requires a matching SHA-256, independent
+answer verification and positive elapsed time. A `different` result
+requires the differing digest and elapsed time. Give a reason for every
+`unsupported`, `timeout`, `failed` or `different` outcome. Include elapsed
+time whenever available. The placeholders below stand for full SHA-256
+digests.
 
 ~~~json
-{"id":1,"cold":{"status":"ok","answers_verified":true,"elapsed_ns":1},"warm":{"status":"different","reason":"membership differed"}}
+{"id":1,"reference_sha256":"reference","cold":{"status":"ok","answers_verified":true,"answer_sha256":"reference","elapsed_ns":1},"warm":{"status":"different","answer_sha256":"other","elapsed_ns":2,"reason":"membership differed"}}
 ~~~
+
+Record the ledger's SHA-256 as `pairs_sha256` in the witness. Repeat the
+verification command with `--pairs pairs.jsonl` and save the report
+separately. The output retains both measurements and diagnostics for
+each ID. Only pairs with two verified answers enter `verified_pairs`.
+
+## Compare admitted runs
+
+Repeat the check for each arm with `--compare-to baseline.json` and the
+baseline report's SHA-256 in `compare_to_sha256` in the witness. Use
+distinct run IDs and destinations. Both reports must use the exact same
+pin, query file, revision, hardware, limits, tenant, topology and probe
+interval. Compare the smoke and 100M arms within their own scale. Keep
+the 1B qualification separate. When both reports include query results,
+the check returns only common verified IDs with matching reference digests.
+
+The default comparison shows policy differences. Use `--protocol-only`
+only with matching recovery journal, acknowledgement boundary, memory
+policy, submission count and timing boundaries. The check refuses mismatches. A separate
+standalone launch can disable its default journal with
+`--no-recovery-journal`. Retain its exact launch command. Matching the
+journal alone does not align the remaining policies. Keep the unchanged
+control and its defaults in the deployment comparison. These reports do
+not calculate speedups.
