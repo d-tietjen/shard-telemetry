@@ -371,6 +371,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     checkpoint_override: None,
                     view_positions: None,
                     view_base_generation: None,
+                    projection_schema_revision: None,
                     retired_leases: HashMap::new(),
                     view_cleanup: None,
                     deferred_selection: None,
@@ -427,6 +428,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             checkpoint_override: selection.checkpoint_override,
             view_positions: selection.view_positions,
             view_base_generation: selection.view_base_generation,
+            projection_schema_revision: selection.projection_schema_revision,
             retired_leases: HashMap::new(),
             view_cleanup: None,
             deferred_selection: None,
@@ -456,8 +458,8 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     ) -> TelemetryResult<CatalogRoot> {
         let pointer = &selection.pointer;
         if let Some(fence) = &selection.fence {
-            let view = selection.selected_view(partition);
-            if (!view && partition.topic_id != TelemetrySignal::Logs.topic_id())
+            let projection = selection.selected_projection(partition);
+            if (!projection && partition.topic_id != TelemetrySignal::Logs.topic_id())
                 || fence.len() != 32
                 || !fence.bytes().all(|byte| byte.is_ascii_hexdigit())
             {
@@ -466,7 +468,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             if pointer.generation == 0 {
                 let (mut expected, _) =
                     CatalogSelection::empty_fence(shard_id, partition, fence.clone())?;
-                if view {
+                if projection {
                     expected
                         .view_positions
                         .clone_from(&selection.view_positions);
@@ -540,7 +542,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             let current = self.store.get(&key, POINTER_READ_LIMIT)?;
             verify_bytes_metadata(&current, &metadata, "catalog CURRENT")?;
             let selected: CatalogSelection = decode_json(&current, "catalog CURRENT")?;
-            if Some(selected.pointer.root_key.as_str()) != self.current_root_key.as_deref()
+            if selected.selected_root_key() != self.current_root_key.as_deref()
                 || selected.pointer.generation != self.root.generation
             {
                 return Err(TelemetryError::CorruptTier(
@@ -561,6 +563,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 root_checksum: checksum_bytes(&root),
             }
         };
+        self.check_projection_snapshot(&self.root, &pointer)?;
         let selection = CatalogSelection {
             pointer,
             checkpoint_override: self.checkpoint_override,
@@ -568,6 +571,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             fence: None,
             view_positions: self.view_positions.clone(),
             view_base_generation: self.view_base_generation,
+            projection_schema_revision: self.projection_schema_revision,
         };
         let candidate = selection.encode()?;
         if let Some(reservation) = &mut self.recovery_reservation {
@@ -642,6 +646,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.checkpoint_override = selection.checkpoint_override;
         self.view_positions = selection.view_positions.clone();
         self.view_base_generation = selection.view_base_generation;
+        self.projection_schema_revision = selection.projection_schema_revision;
         Ok(())
     }
 
@@ -679,6 +684,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             checkpoint_override: None,
             view_positions: self.view_positions.clone(),
             view_base_generation: self.view_base_generation,
+            projection_schema_revision: self.projection_schema_revision,
             retired_leases: HashMap::new(),
             view_cleanup: None,
             deferred_selection: None,
@@ -984,6 +990,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             self.checkpoint_override = selection.checkpoint_override;
             self.view_positions = selection.view_positions.clone();
             self.view_base_generation = selection.view_base_generation;
+            self.projection_schema_revision = selection.projection_schema_revision;
             self.deferred_selection = None;
             return Ok(());
         }
@@ -1016,6 +1023,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.checkpoint_override = selection.checkpoint_override;
         self.view_positions = selection.view_positions.clone();
         self.view_base_generation = selection.view_base_generation;
+        self.projection_schema_revision = selection.projection_schema_revision;
         self.deferred_selection = None;
         Ok(())
     }
@@ -1233,15 +1241,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     ));
                 }
                 self.fence_expired_log()?;
-            } else if let Some(current) = base
-                && self.view_positions.is_some()
-            {
+            } else if CatalogSelection::projection_partition(self.partition) {
                 if self.store.head(pending_key)?.as_ref() != Some(&metadata) {
                     return Err(TelemetryError::ObjectStoreUnavailable(
-                        "view transaction changed during recovery".into(),
+                        "projection transaction changed during recovery".into(),
                     ));
                 }
-                self.fence_expired_view(&current)?;
+                self.fence_expired_projection(base.as_ref())?;
             }
             for key in &transaction.owned_objects {
                 self.store.delete(key)?;

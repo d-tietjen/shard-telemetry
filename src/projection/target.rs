@@ -12,6 +12,8 @@ use crate::{
     SharedTelemetryObjectStore, SinkObjectTierConfig, SsdObjectCache, TelemetryObjectStore,
 };
 
+mod alter;
+
 const FORMAT: u8 = 1;
 const SHARD: ShardId = ShardId::new(0);
 
@@ -26,6 +28,60 @@ struct Definition {
     format: u8,
     tenant: String,
     schema: ProjectionSchema,
+    #[serde(default, skip_serializing_if = "ColumnDefaults::is_empty")]
+    defaults: ColumnDefaults,
+}
+
+impl ProjectionSchema {
+    // Pinned roots also retain their decoded schema and literal defaults.
+    // Use the same charge when publishing a replacement and opening it.
+    fn prepare_snapshot(
+        &self,
+        defaults: &ColumnDefaults,
+        tier: &mut TelemetryObjectTier<TargetStore<'_>>,
+    ) -> usize {
+        let mut bytes = size_of::<ProjectionSnapshot>()
+            .saturating_add(tier.object_store().prefix.capacity())
+            .saturating_add(self.name.capacity())
+            .saturating_add(self.columns.capacity() * size_of::<ProjectionColumn>());
+        for column in &self.columns {
+            bytes = bytes.saturating_add(column.name.capacity());
+        }
+        for (name, default) in defaults {
+            bytes = bytes
+                .saturating_add(name.capacity())
+                .saturating_add(size_of::<(String, ProjectionValue)>() * 12);
+            if let ProjectionValue::String(text) = default {
+                bytes = bytes.saturating_add(text.capacity());
+            }
+        }
+        if tier.projection_schema_revision.is_some() {
+            // A TO alias can expose every stored field. Its name and fields
+            // are independent of the physical definition in the reader.
+            let alias = self.columns.iter().fold(MAX_NAME, |size, column| {
+                size.saturating_add(size_of::<ProjectionColumn>())
+                    .saturating_add(column.name.len())
+            });
+            tier.reserve_projection_snapshot(bytes.saturating_add(alias));
+        }
+        bytes
+    }
+}
+
+impl Definition {
+    // S3 HEAD exposes a version token. Bind the content digest to each
+    // immutable definition and packed index.
+    fn encode(&self, limit: usize) -> Result<([u8; 32], Vec<u8>), LokiApiError> {
+        let body = serde_json::to_vec(self).map_err(|_| api_error(corrupt()))?;
+        if body.len().saturating_add(32) > MAX_SCHEMA.min(limit) {
+            return Err(api_error(invalid("projection schema is too large")));
+        }
+        let digest = *blake3::hash(&body).as_bytes();
+        let mut bytes = Vec::with_capacity(32 + body.len());
+        bytes.extend_from_slice(&digest);
+        bytes.extend_from_slice(&body);
+        Ok((digest, bytes))
+    }
 }
 
 #[derive(Debug)]
@@ -112,19 +168,13 @@ impl Storage {
             format: FORMAT,
             tenant: tenant.into(),
             schema: schema.clone(),
+            defaults: ColumnDefaults::default(),
         };
-        // S3 HEAD exposes a version token, not a portable content digest.
-        // Carry the schema's digest in the immutable object and every index.
-        let body = serde_json::to_vec(&definition).map_err(|_| api_error(corrupt()))?;
-        let mut bytes = Vec::from(*blake3::hash(&body).as_bytes());
-        bytes.extend_from_slice(&body);
-        if bytes.len() > MAX_SCHEMA {
-            return Err(api_error(invalid("projection schema is too large")));
-        }
+        let (_, bytes) = definition.encode(self.work.max_control_object_bytes)?;
         let key = target.schema_key();
         if target.head(&key).map_err(api_error)?.is_some() {
-            let (existing, _) = target.definition(tenant, &schema.name).map_err(api_error)?;
-            if existing != *schema {
+            let existing = self.open_physical(tenant, &schema.name, owned, None)?;
+            if existing.schema() != schema {
                 return Err(api_error(invalid(
                     "projection already exists with a different schema",
                 )));
@@ -205,17 +255,6 @@ impl Storage {
         rows: &[Vec<ProjectionValue>],
     ) -> TelemetryResult<ProjectionVersion> {
         let target = self.target(tenant, name, intent.owned())?;
-        // A trigger holds the directory guard from source commit through
-        // publication. Its validated schema cannot change in this interval.
-        let manual;
-        let layout = match &intent {
-            materialized::Intent::View { view, .. } => &view.layout,
-            materialized::Intent::Manual(_, columns) => {
-                let (schema, digest) = target.definition(tenant, name)?;
-                manual = pack::bind(schema, digest, columns)?;
-                &manual
-            }
-        };
         let partition = target.partition;
         let (mut tier, _) = TelemetryObjectTier::open_bounded(
             target,
@@ -224,16 +263,48 @@ impl Storage {
             self.config,
             self.work.max_control_object_bytes,
         )?;
-        let previous = version(&tier)?;
+        let previous = version(&tier, intent.owned())?;
+        // An attached trigger holds the catalog guard while publishing.
+        // Its layout stays valid until a detach and subsequent attachment.
+        let supplied;
+        let supplied_defaults;
+        let (layout, defaults) = match &intent {
+            materialized::Intent::View { view, .. } | materialized::Intent::Populate(view) => {
+                if tier
+                    .projection_schema_revision
+                    .is_some_and(|digest| digest != view.layout.digest)
+                {
+                    return Err(corrupt());
+                }
+                (&view.layout, &view.defaults)
+            }
+            materialized::Intent::Manual(_, columns)
+            | materialized::Intent::Backfill(_, columns) => {
+                let (definition, digest) = tier.object_store().definition(
+                    tenant,
+                    name,
+                    tier.projection_schema_revision,
+                )?;
+                supplied = pack::bind(definition.schema, digest, columns)?;
+                supplied_defaults = definition.defaults;
+                (&supplied, &supplied_defaults)
+            }
+        };
         if !intent.advance(&mut tier.view_positions, previous)? {
             return Ok(previous);
         }
         if let materialized::Intent::View { view, .. } = &intent {
             tier.view_cleanup = view.cleanup();
         }
+        if tier.projection_schema_revision.is_some() {
+            layout.schema.prepare_snapshot(defaults, &mut tier);
+        }
         let Some(staged) = pack::stage(self, layout, rows, previous, tier.root().next_block_id)?
         else {
-            if matches!(intent, materialized::Intent::View { .. }) {
+            if matches!(
+                intent,
+                materialized::Intent::View { .. } | materialized::Intent::Populate(_)
+            ) {
                 tier.publish_view_positions()?;
             }
             return Ok(previous);
@@ -242,7 +313,7 @@ impl Storage {
         // CURRENT is the commit point. Retirement can be retried by the next
         // writer. Never report a cleanup failure as a failed append.
         tier.publish_sealed_group(source, None)?;
-        version(&tier)
+        version(&tier, intent.owned())
     }
 
     pub(crate) fn open(
@@ -267,7 +338,6 @@ impl Storage {
     ) -> Result<ProjectionSnapshot<'_>, LokiApiError> {
         let _read = self.reader()?;
         let target = self.target(tenant, name, owned).map_err(api_error)?;
-        let (schema, digest) = target.definition(tenant, name).map_err(api_error)?;
         let summing = logical.as_ref().is_some_and(|view| view.summing);
         let logical = logical.map(|view| view.schema);
         let pin = || -> TelemetryResult<_> {
@@ -278,7 +348,7 @@ impl Storage {
                 self.config,
                 self.work.max_control_object_bytes,
             )?;
-            let version = version(&tier)?;
+            let version = version(&tier, owned)?;
             for page in &tier.root().pages {
                 target.check(&page.page_key)?;
                 self.work.control(page.page_bytes)?;
@@ -294,22 +364,26 @@ impl Storage {
             } else {
                 None
             };
-            Ok((tier, version, tail, retained, lease))
+            let (definition, digest) =
+                target.definition(tenant, name, tier.projection_schema_revision)?;
+            Ok((tier, version, tail, retained, lease, definition, digest))
         };
         // A concurrent publish can replace CURRENT between HEAD and GET, or
         // retire the last page during discovery. Retry that bounded step once.
-        let (tier, version, tail, retained, lease) = pin().or_else(|_| pin()).map_err(api_error)?;
+        let (mut tier, version, tail, retained, lease, definition, digest) =
+            pin().or_else(|_| pin()).map_err(api_error)?;
         // Charge pinned roots, tail groups and schema storage together across
         // live snapshots. Count shared decoded cache entries conservatively.
         let mut bytes = retained
-            .saturating_add(size_of::<ProjectionSnapshot>())
-            .saturating_add(lease.as_ref().map_or(0, crate::tier::SummingLease::charge))
-            .saturating_add(target.prefix.capacity())
-            .saturating_add(schema.name.capacity())
-            .saturating_add(schema.columns.capacity() * size_of::<ProjectionColumn>());
-        for column in &schema.columns {
-            bytes = bytes.saturating_add(column.name.capacity());
-        }
+            .saturating_add(
+                definition
+                    .schema
+                    .prepare_snapshot(&definition.defaults, &mut tier),
+            )
+            .saturating_add(lease.as_ref().map_or(0, crate::tier::SummingLease::charge));
+        let Definition {
+            schema, defaults, ..
+        } = definition;
         if let Some(logical) = &logical {
             bytes = bytes
                 .saturating_add(logical.name.capacity())
@@ -338,6 +412,7 @@ impl Storage {
             storage: self,
             logical,
             schema,
+            defaults,
             digest,
             version,
             tier,
@@ -348,7 +423,16 @@ impl Storage {
     }
 }
 
-fn version(tier: &TelemetryObjectTier<TargetStore<'_>>) -> TelemetryResult<ProjectionVersion> {
+fn version(
+    tier: &TelemetryObjectTier<TargetStore<'_>>,
+    owned: bool,
+) -> TelemetryResult<ProjectionVersion> {
+    // Only external schema changes and owned consolidations reset row offsets.
+    // A missing schema pointer must never silently select the original layout.
+    if tier.projection_schema_revision.is_some() != (!owned && tier.view_base_generation.is_some())
+    {
+        return Err(corrupt());
+    }
     let root = tier.root();
     match tier.durable_checkpoint() {
         None if root.pages.is_empty()
@@ -404,19 +488,31 @@ impl TargetStore<'_> {
         format!("{}SCHEMA", self.prefix)
     }
 
+    fn revision_key(&self, digest: [u8; 32]) -> String {
+        format!(
+            "{}-{}",
+            self.schema_key(),
+            blake3::Hash::from_bytes(digest).to_hex()
+        )
+    }
+
     fn definition(
         &self,
         tenant: &str,
         name: &str,
-    ) -> TelemetryResult<(ProjectionSchema, [u8; 32])> {
-        let key = self.schema_key();
+        revision: Option<[u8; 32]>,
+    ) -> TelemetryResult<(Definition, [u8; 32])> {
+        let key = revision.map_or_else(|| self.schema_key(), |hash| self.revision_key(hash));
         let metadata = self
             .head(&key)?
             .ok_or_else(|| invalid("unknown named projection"))?;
         let bytes = self.get(&key, MAX_SCHEMA as u64)?;
         let (expected, body) = bytes.split_first_chunk::<32>().ok_or_else(corrupt)?;
         let digest = blake3::hash(body);
-        if bytes.len() as u64 != metadata.bytes || digest.as_bytes() != expected {
+        if bytes.len() as u64 != metadata.bytes
+            || digest.as_bytes() != expected
+            || revision.is_some_and(|hash| &hash != expected)
+        {
             return Err(corrupt());
         }
         let definition: Definition = serde_json::from_slice(body).map_err(|_| corrupt())?;
@@ -427,7 +523,13 @@ impl TargetStore<'_> {
             return Err(corrupt());
         }
         definition.schema.validate().map_err(|_| corrupt())?;
-        Ok((definition.schema, *digest.as_bytes()))
+        for (name, value) in &definition.defaults {
+            let i = definition.schema.index(name).map_err(|_| corrupt())?;
+            if !value.valid_for(&definition.schema.columns[i]) {
+                return Err(corrupt());
+            }
+        }
+        Ok((definition, *digest.as_bytes()))
     }
 }
 
@@ -459,7 +561,7 @@ impl TelemetryObjectStore for TargetStore<'_> {
 
     fn delete(&self, key: &str) -> TelemetryResult<()> {
         self.check(key)?;
-        if key.ends_with("/SCHEMA") || key.ends_with("/CURRENT") {
+        if key.ends_with("/SCHEMA") || key.contains("/SCHEMA-") || key.ends_with("/CURRENT") {
             return Err(corrupt());
         }
         self.inner.delete(key)

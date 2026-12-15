@@ -181,9 +181,9 @@ pub use production::{
 pub use projection::{
     InsertSettings, MaterializedView, MaterializedViewStatus, ProjectionAggregate, ProjectionBatch,
     ProjectionBucket, ProjectionColumn, ProjectionFilter, ProjectionFunction, ProjectionOp,
-    ProjectionOrder, ProjectionQuery, ProjectionResult, ProjectionSchema, ProjectionSnapshot,
-    ProjectionState, ProjectionStateType, ProjectionType, ProjectionValue, ProjectionVersion,
-    ViewColumn, ViewStatement, ViewTarget,
+    ProjectionOrder, ProjectionQuery, ProjectionResult, ProjectionSchema, ProjectionSelect,
+    ProjectionSnapshot, ProjectionState, ProjectionStateType, ProjectionType, ProjectionValue,
+    ProjectionVersion, ViewColumn, ViewStatement, ViewTarget,
 };
 pub use prometheus_api::{PrometheusApiConfig, PrometheusService, prometheus_router};
 pub use promql::{

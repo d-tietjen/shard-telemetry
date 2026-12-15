@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::projection::materialized::Block;
-use crate::{AnalyticsColumn, AnalyticsRelation};
+use crate::{AnalyticsColumn, AnalyticsRelation, AnalyticsRow};
 
 #[derive(Debug)]
 pub(in crate::projection) struct ViewPlan {
@@ -210,6 +210,25 @@ impl ViewPlan {
         block: &Block,
         work: NativeQueryWorkLimits,
     ) -> Result<Vec<Vec<ProjectionValue>>, LokiApiError> {
+        self.evaluate(view, work, |columns, offer| {
+            let mut count = 0;
+            block.visit(view.source, columns, |row| {
+                count += 1;
+                work.rows(count).map_err(api_error)?;
+                offer(&row)
+            })
+        })
+    }
+
+    pub(in crate::projection) fn evaluate(
+        &self,
+        view: &MaterializedView,
+        work: NativeQueryWorkLimits,
+        visit: impl FnOnce(
+            &[AnalyticsColumn],
+            &mut dyn FnMut(&AnalyticsRow) -> Result<bool, LokiApiError>,
+        ) -> Result<(), LokiApiError>,
+    ) -> Result<Vec<Vec<ProjectionValue>>, LokiApiError> {
         if self.query.limit == 0 {
             return Ok(Vec::new());
         }
@@ -218,14 +237,13 @@ impl ViewPlan {
         let mut winners = Winners::new(&plan, work.max_winner_bytes);
         let mut seen = BTreeSet::new();
         let mut key = Vec::new();
-        let mut visited = 0usize;
+        let mut visited = 0u64;
         let mut selected = 0usize;
-        block.visit(view.source, &self.inputs, |row| {
-            visited += 1;
-            work.rows(visited).map_err(api_error)?;
+        visit(&self.inputs, &mut |row| {
+            visited = visited.checked_add(1).ok_or_else(|| api_error(corrupt()))?;
             let mut cells = [Cell::Null; MAX_COLUMNS];
             for (&i, &field) in plan.needed.iter().zip(&self.inputs) {
-                cells[i] = field.projected_cell(&row, self.schema.columns[i].kind);
+                cells[i] = field.projected_cell(row, self.schema.columns[i].kind);
             }
             if !plan
                 .filters
@@ -271,9 +289,7 @@ impl ViewPlan {
             if view.limit.is_none() {
                 work.winners(selected).map_err(api_error)?;
             }
-            let complete = winners
-                .offer_matching(visited as u64, &cells)
-                .map_err(api_error)?;
+            let complete = winners.offer_matching(visited, &cells).map_err(api_error)?;
             Ok(complete && view.limit.is_some())
         })?;
         drop(seen);
@@ -323,5 +339,27 @@ impl Cell<'_> {
                 key.extend(value);
             }
         }
+    }
+}
+
+impl ViewPlan {
+    pub(in crate::projection) fn sort_target(
+        &self,
+        batch: &mut ProjectionBatch,
+    ) -> TelemetryResult<()> {
+        let keys = self
+            .keys
+            .iter()
+            .map(|(_, term)| {
+                let i = batch
+                    .columns
+                    .iter()
+                    .position(|c| c == &term.column)
+                    .ok_or_else(corrupt)?;
+                Ok((i, term.clone()))
+            })
+            .collect::<TelemetryResult<Vec<_>>>()?;
+        group::sort_rows(&mut batch.rows, &keys);
+        Ok(())
     }
 }

@@ -13,11 +13,14 @@ use crate::{
 };
 
 mod catalog;
+mod history;
+mod lifecycle;
 mod merge;
 mod publish;
 mod rows;
 pub(in crate::projection) use publish::Intent;
 pub(in crate::projection) use rows::Block;
+pub(in crate::projection) use rows::complete_rows;
 
 /// Name one source field and the field it populates in the target.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,11 +76,59 @@ pub struct MaterializedView {
     pub limit: Option<usize>,
 }
 
+/// Historical SELECT and replacement trigger expression. Grouping, DISTINCT,
+/// ordering and LIMIT apply once across the historical selection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectionSelect {
+    /// Retained telemetry relation.
+    pub source: AnalyticsRelation,
+    /// Source expressions and output names.
+    pub columns: Vec<ViewColumn>,
+    /// Predicates on the source.
+    pub filters: Vec<ProjectionFilter>,
+    /// Keep each selected tuple once.
+    pub distinct: bool,
+    /// Ordering after grouping and DISTINCT.
+    pub order_by: Vec<ProjectionOrder>,
+    /// Optional output cap. The runtime bounds apply even without LIMIT.
+    pub limit: Option<usize>,
+}
+
+impl From<&MaterializedView> for ProjectionSelect {
+    fn from(view: &MaterializedView) -> Self {
+        Self {
+            source: view.source,
+            columns: view.columns.clone(),
+            filters: view.filters.clone(),
+            distinct: view.distinct,
+            order_by: view.order_by.clone(),
+            limit: view.limit,
+        }
+    }
+}
+
+impl ProjectionSelect {
+    pub(crate) fn bind(self, name: String, target: ViewTarget) -> MaterializedView {
+        MaterializedView {
+            name,
+            target,
+            source: self.source,
+            columns: self.columns,
+            filters: self.filters,
+            distinct: self.distinct,
+            order_by: self.order_by,
+            limit: self.limit,
+        }
+    }
+}
+
 /// Last complete publication and any outstanding failure for one view.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaterializedViewStatus {
     /// Persisted, validated SELECT and target.
     pub definition: MaterializedView,
+    /// First input offset at CREATE or the latest ATTACH, fixed while the trigger runs.
+    pub activation_offsets: Vec<u64>,
     /// Exclusive source position indexed by logical partition.
     pub next_offsets: Vec<u64>,
     /// Generation and total rows at the last observed target publication.
@@ -100,6 +151,14 @@ pub enum ViewStatement {
     Created(bool),
     /// DROP changed the catalog.
     Dropped(bool),
+    /// DETACH changed visibility.
+    Detached(bool),
+    /// ATTACH reactivated a stored definition.
+    Attached(bool),
+    /// ALTER changed the trigger or target schema.
+    Altered,
+    /// Target generation after an explicit INSERT SELECT.
+    Backfilled(ProjectionVersion),
     /// Canonical CREATE statement from SHOW CREATE.
     Definition(String),
     /// Visible materialized view names for this tenant, sorted by name.
@@ -119,6 +178,14 @@ struct Definition {
     tenant: String,
     view: MaterializedView,
     start: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detached: Option<DetachMode>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum DetachMode {
+    Temporary,
+    Permanent,
 }
 
 #[derive(Debug)]
@@ -127,6 +194,7 @@ pub(in crate::projection) struct Bound {
     pub(in crate::projection) layout: pack::Layout,
     // Only the writer initializes delete progress. Detached readers never do.
     cleanup: std::sync::OnceLock<crate::tier::ViewCleanup>,
+    pub(in crate::projection) defaults: ColumnDefaults,
     output: ProjectionSchema,
     source: read::ViewPlan,
     progress: Mutex<Progress>,
@@ -140,11 +208,12 @@ struct Progress {
 }
 
 #[derive(Debug, Default)]
-struct Catalog {
+pub(in crate::projection) struct Catalog {
     loaded: bool,
     revision: u64,
     version: Option<String>,
     views: Vec<Bound>,
+    detached: Vec<Definition>,
     pending: Option<Box<catalog::Pending>>,
 }
 
@@ -193,6 +262,12 @@ impl MaterializedView {
 }
 
 impl Registry {
+    // Dispatch holds the shared catalog guard until its source commit is
+    // visible. Even a read-only cutoff needs the exclusive side of this fence.
+    fn fence(&self) -> Result<RwLockWriteGuard<'_, Catalog>, LokiApiError> {
+        self.write()
+    }
+
     fn read(&self) -> Result<RwLockReadGuard<'_, Catalog>, LokiApiError> {
         loop {
             let catalog = self.catalog.read().map_err(poisoned)?;
@@ -227,6 +302,7 @@ impl Registry {
                 let state = view.progress()?;
                 Ok(MaterializedViewStatus {
                     definition: view.definition.view.clone(),
+                    activation_offsets: view.definition.start.clone(),
                     next_offsets: state.next.clone(),
                     target: state.target,
                     last_error: state.errors.values().next().cloned(),

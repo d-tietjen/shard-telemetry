@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.19.0] - Unreleased
+
+### Added
+
+- Support POPULATE, explicit backfill, detach and attach, and compatible
+  schema changes for persistent materialized views.
+  [#124](https://github.com/d-tietjen/shard-telemetry/pull/124)
+
 ## [0.18.0] - Unreleased
 
 ### Added

@@ -7,6 +7,7 @@ use crate::{
 };
 
 mod aggregating;
+mod history;
 mod summing;
 
 struct Temp(PathBuf);
@@ -398,7 +399,7 @@ fn refuses_unsupported_statements_before_catalog_or_source_mutation() {
     for sql in [
         "CREATE MATERIALIZED VIEW v ENGINE=ReplacingMergeTree ORDER BY tuple() AS SELECT message FROM logs",
         "CREATE MATERIALIZED VIEW v TO missing AS SELECT message FROM logs",
-        "CREATE MATERIALIZED VIEW v ENGINE=MergeTree ORDER BY tuple() POPULATE AS SELECT message FROM logs",
+        "CREATE MATERIALIZED VIEW v TO dest POPULATE AS SELECT message FROM logs",
         "CREATE MATERIALIZED VIEW v ENGINE=MergeTree ORDER BY tuple() AS SELECT * FROM logs",
         "CREATE MATERIALIZED VIEW v ENGINE=MergeTree ORDER BY tuple() AS SELECT count() FROM logs",
         "CREATE MATERIALIZED VIEW v ENGINE=MergeTree ORDER BY tuple() AS SELECT attributes FROM logs",

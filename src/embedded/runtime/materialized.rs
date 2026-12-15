@@ -1,6 +1,7 @@
 //! Embedded entry points use the same durable store and ingestion lease.
 
 use super::*;
+mod history;
 use crate::{InsertSettings, MaterializedView, MaterializedViewStatus, ViewStatement};
 
 impl EmbeddedTelemetryRuntime {

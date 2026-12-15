@@ -131,6 +131,7 @@ pub(super) struct CatalogRecoveryReservation {
     selected: RecoveryCharge,
     metric: RecoveryCharge,
     candidate: Option<(RecoveryCharge, RecoveryCharge)>,
+    projection_bytes: Option<usize>,
 }
 
 impl CatalogRecoveryReservation {
@@ -153,6 +154,7 @@ impl CatalogRecoveryReservation {
             selected,
             metric: RecoveryCharge::default(),
             candidate: None,
+            projection_bytes: None,
         })
     }
 
@@ -220,6 +222,74 @@ impl CatalogRecoveryReservation {
     }
 }
 
+impl<S> TelemetryObjectTier<S> {
+    /// Register the decoded definition held by a fresh projection snapshot.
+    /// This tier has one independent budget per physical target.
+    pub(crate) fn reserve_projection_snapshot(&mut self, bytes: usize) {
+        if let Some(reservation) = &mut self.recovery_reservation {
+            reservation.projection_bytes = Some(bytes);
+        }
+    }
+
+    // Check one new reader in isolation. Earlier pinned readers keep their
+    // own permits and can finish after the new generation becomes visible.
+    pub(super) fn check_projection_snapshot(
+        &self,
+        root: &CatalogRoot,
+        pointer: &CatalogPointer,
+    ) -> TelemetryResult<()> {
+        let Some(reservation) = &self.recovery_reservation else {
+            return Ok(());
+        };
+        let Some(bytes) = reservation.projection_bytes else {
+            return Ok(());
+        };
+        let mut bytes = bytes
+            .saturating_add(catalog_startup_budget::NAMESPACE_BYTES)
+            .saturating_add(root_retained(
+                self.namespace.capacity(),
+                root,
+                pointer,
+                usize::try_from(pointer.root_bytes).unwrap_or(usize::MAX),
+            ))
+            .saturating_add(self.view_position_bytes(true));
+        if let Some(tail) = root.pages.last() {
+            // The serialized extent covers the strings in the decoded page.
+            bytes = bytes
+                .saturating_add(size_of::<CatalogPage>())
+                .saturating_add(usize::try_from(tail.page_bytes).unwrap_or(usize::MAX))
+                .saturating_add(array_allocation::<CatalogGroupEntry>(
+                    tail.group_count as usize,
+                ));
+        }
+        if bytes > reservation.budget.max_bytes {
+            return Err(TelemetryError::InvalidQuery(
+                "projection revision exceeds fresh snapshot capacity".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn root_retained(
+    namespace_bytes: usize,
+    root: &CatalogRoot,
+    pointer: &CatalogPointer,
+    encoded_bytes: usize,
+) -> usize {
+    // Standard S3 supplies an ETag and version ID. Reserve the version token
+    // before the replacement version is known, including its JSON encoding.
+    const VERSION_TOKEN_BYTES: usize = 8 * 1024;
+    namespace_bytes
+        .saturating_add(pointer.root_key.len())
+        .saturating_add(VERSION_TOKEN_BYTES)
+        .saturating_add(encoded_bytes)
+        .saturating_add(array_allocation::<CatalogPageRef>(root.pages.len()))
+        .saturating_add(array_allocation::<RetiredObject>(
+            root.retired_objects.len(),
+        ))
+}
+
 pub(super) fn published_root_charge(
     namespace_bytes: usize,
     root: &CatalogRoot,
@@ -227,18 +297,9 @@ pub(super) fn published_root_charge(
     pointer_bytes: &[u8],
     root_bytes: &[u8],
 ) -> TelemetryResult<RecoveryCharge> {
-    // Standard S3 supplies an ETag and version ID. Reserve the version token
-    // before the replacement version is known, including its JSON encoding.
-    const VERSION_TOKEN_BYTES: usize = 8 * 1024;
-    let pages = array_allocation::<CatalogPageRef>(root.pages.len());
     let retired = array_allocation::<RetiredObject>(root.retired_objects.len());
     Ok(RecoveryCharge {
-        retained: namespace_bytes
-            .saturating_add(pointer.root_key.len())
-            .saturating_add(VERSION_TOKEN_BYTES)
-            .saturating_add(root_bytes.len())
-            .saturating_add(pages)
-            .saturating_add(retired),
+        retained: root_retained(namespace_bytes, root, pointer, root_bytes.len()),
         scratch: encoded_json_scratch(pointer_bytes)?
             .max(encoded_json_scratch(root_bytes)?)
             .max(retired),

@@ -409,8 +409,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             fence: None,
             view_positions: self.view_positions.clone(),
             view_base_generation: self.view_base_generation,
+            projection_schema_revision: self.projection_schema_revision,
         };
         let pointer = &selection.pointer;
+        self.check_projection_snapshot(&next_root, pointer)?;
         let pointer_bytes = selection.encode()?;
         let mut owned_objects = artifact_objects
             .iter()

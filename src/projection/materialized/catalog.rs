@@ -14,8 +14,18 @@ pub(super) struct Pending {
     budget: usize,
     revision: u64,
     bytes: Vec<u8>,
-    insert: Option<Bound>,
-    remove: Option<String>,
+    edit: Edit,
+}
+
+/// Transfer the already validated trigger across the conditional write.
+/// Siblings retain their live cursors and error state in either outcome.
+#[derive(Debug)]
+pub(super) enum Edit {
+    Create(Bound),
+    Drop(String),
+    Detach(Definition),
+    Attach(Bound),
+    Modify(Bound),
 }
 
 const KEY: &str = "catalog/materialized-v1/CURRENT";
@@ -24,15 +34,39 @@ const MAX_CATALOG: usize = 256 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Directory {
-    revision: u64,
+pub(super) struct Directory {
+    pub(super) revision: u64,
     definitions: Vec<Definition>,
 }
 
 impl Directory {
+    // A writer must be able to publish every temporary ATTACH on restart.
+    // Reserve decimal growth on every directory edit, including unrelated
+    // changes while the trigger is detached. No new source probes are needed.
+    fn restart_growth(&self) -> Option<usize> {
+        let mut revision = self.revision;
+        let mut growth = 0usize;
+        for definition in &self.definitions {
+            if definition.detached != Some(DetachMode::Temporary) {
+                continue;
+            }
+            revision = revision.checked_add(1)?;
+            for offset in &definition.start {
+                growth =
+                    growth.saturating_add((u64::MAX.ilog10() - (*offset).max(1).ilog10()) as usize);
+            }
+        }
+        Some(growth.saturating_add((revision.ilog10() - self.revision.ilog10()) as usize))
+    }
+
     fn encode(&self, budget: usize) -> Result<Option<Vec<u8>>, LokiApiError> {
+        // A recovery fence also advances the revision. Reserve the same
+        // bytes and revision numbers as a user-initiated edit.
+        let Some(growth) = self.restart_growth() else {
+            return Ok(None);
+        };
         let body = serde_json::to_vec(self).map_err(|_| api_error(corrupt()))?;
-        if body.len().saturating_add(32) > budget {
+        if body.len().saturating_add(32).saturating_add(growth) > budget {
             return Ok(None);
         }
         let mut bytes = Vec::from(*blake3::hash(&body).as_bytes());
@@ -42,20 +76,32 @@ impl Directory {
 }
 
 impl Catalog {
+    // A detached trigger still owns the last selected offset. Only DROP
+    // releases its identity for removal from a shared target.
+    pub(super) fn owns_cursor(&self, id: &str) -> bool {
+        self.views.iter().any(|v| v.definition.id == id) || self.detached.iter().any(|v| v.id == id)
+    }
+
     pub(super) fn find(&self, tenant: &str, name: &str) -> Option<&Bound> {
         self.views
             .iter()
             .find(|v| v.definition.tenant == tenant && v.definition.view.name == name)
     }
 
-    fn sort(&mut self) {
+    pub(super) fn detached(&self, tenant: &str, name: &str) -> Option<&Definition> {
+        self.detached
+            .iter()
+            .find(|d| d.tenant == tenant && d.view.name == name)
+    }
+
+    pub(super) fn sort(&mut self) {
         self.views.sort_by(|a, b| {
             (&a.definition.tenant, &a.definition.view.name)
                 .cmp(&(&b.definition.tenant, &b.definition.view.name))
         });
     }
 
-    fn changed(
+    pub(super) fn changed(
         &self,
         insert: Option<Definition>,
         remove: Option<&str>,
@@ -69,6 +115,12 @@ impl Catalog {
             .iter()
             .filter(|bound| Some(bound.definition.id.as_str()) != remove)
             .map(|bound| bound.definition.clone())
+            .chain(
+                self.detached
+                    .iter()
+                    .filter(|d| Some(d.id.as_str()) != remove)
+                    .cloned(),
+            )
             .chain(insert)
             .collect();
         Ok(Directory {
@@ -84,7 +136,11 @@ impl Registry {
         tenant: &str,
         name: &str,
     ) -> Result<Option<(String, bool, target::LogicalView)>, LokiApiError> {
-        Ok(self.read()?.find(tenant, name).map(|view| {
+        let catalog = self.read()?;
+        if catalog.detached(tenant, name).is_some() {
+            return Err(api_error(invalid("unknown materialized view")));
+        }
+        Ok(catalog.find(tenant, name).map(|view| {
             (
                 view.layout.schema.name.clone(),
                 view.definition.view.owned(),
@@ -102,7 +158,7 @@ impl Registry {
         name: &str,
     ) -> Result<impl Drop + '_, LokiApiError> {
         let catalog = self.read()?;
-        if catalog.find(tenant, name).is_some() {
+        if catalog.find(tenant, name).is_some() || catalog.detached(tenant, name).is_some() {
             return Err(api_error(invalid(
                 "cannot write directly to a materialized view",
             )));
@@ -165,11 +221,20 @@ impl Storage {
                 || !record.id.bytes().all(|b| b.is_ascii_hexdigit())
                 || catalog.find(&record.tenant, &record.view.name).is_some()
                 || catalog
+                    .detached(&record.tenant, &record.view.name)
+                    .is_some()
+                || catalog.detached.iter().any(|old| old.id == record.id)
+                || catalog
                     .views
                     .iter()
                     .any(|old| old.definition.id == record.id)
             {
                 return Err(api_error(corrupt()));
+            }
+            if record.detached.is_some() {
+                record.view.validate(self.work).map_err(api_error)?;
+                catalog.detached.push(record);
+                continue;
             }
             let bound = self.bind_view(record, false)?;
             catalog.views.push(bound);
@@ -182,7 +247,7 @@ impl Storage {
         Ok(())
     }
 
-    fn directory_bytes(&self, directory: &Directory) -> Result<Vec<u8>, LokiApiError> {
+    pub(super) fn directory_bytes(&self, directory: &Directory) -> Result<Vec<u8>, LokiApiError> {
         if directory.definitions.len() > VIEWS {
             return Err(api_error(invalid("materialized view catalog is full")));
         }
@@ -193,7 +258,21 @@ impl Storage {
         })
     }
 
-    fn bind_view(&self, definition: Definition, create: bool) -> Result<Bound, LokiApiError> {
+    pub(super) fn bind_view(
+        &self,
+        definition: Definition,
+        create: bool,
+    ) -> Result<Bound, LokiApiError> {
+        self.bind_target(definition, create).map(|(view, _)| view)
+    }
+
+    // ATTACH advances the same selection that passed schema and cursor
+    // validation. Reopening it would double the metadata reads.
+    pub(super) fn bind_target(
+        &self,
+        definition: Definition,
+        create: bool,
+    ) -> Result<(Bound, TelemetryObjectTier<TargetStore<'_>>), LokiApiError> {
         let view = &definition.view;
         let (source, mut output) = view.validate(self.work).map_err(api_error)?;
         let owned = view.owned();
@@ -214,7 +293,7 @@ impl Storage {
         let schema = target.schema();
         for column in &mut output.columns {
             let found = &schema.columns[schema.index(&column.name).map_err(api_error)?];
-            if found.kind != column.kind {
+            if found.kind != column.kind || owned && found.nullable != column.nullable {
                 return Err(api_error(invalid(
                     "incompatible materialized view target type",
                 )));
@@ -245,6 +324,16 @@ impl Storage {
                 target.tier.view_positions.as_deref(),
             )
             .map_err(api_error)?;
+        if owned && schema.columns.len() != view.columns.len() {
+            return Err(api_error(invalid(
+                "MODIFY QUERY must preserve owned view columns",
+            )));
+        }
+        // MODIFY QUERY rebuilds a TO view's logical columns from its SELECT.
+        // An owned view always exposes the order of its existing storage.
+        if owned {
+            output.columns.clone_from(&schema.columns);
+        }
         let next = target
             .tier
             .view_positions
@@ -265,7 +354,7 @@ impl Storage {
             target: target.version(),
             errors,
         });
-        Ok(Bound {
+        let bound = Bound {
             definition,
             cleanup: Default::default(),
             layout: pack::Layout {
@@ -273,10 +362,12 @@ impl Storage {
                 digest: target.digest,
                 order,
             },
+            defaults: target.defaults,
             output,
             source,
             progress,
-        })
+        };
+        Ok((bound, target.tier))
     }
 
     pub(crate) fn create_view(
@@ -285,6 +376,17 @@ impl Storage {
         view: &MaterializedView,
         if_not_exists: bool,
         position: impl FnOnce() -> Result<Vec<u64>, LokiApiError>,
+    ) -> Result<bool, LokiApiError> {
+        self.create_with_rows(tenant, view, if_not_exists, position, None)
+    }
+
+    pub(crate) fn create_with_rows(
+        &self,
+        tenant: &str,
+        view: &MaterializedView,
+        if_not_exists: bool,
+        position: impl FnOnce() -> Result<Vec<u64>, LokiApiError>,
+        seed: Option<ProjectionBatch>,
     ) -> Result<bool, LokiApiError> {
         view.validate(self.work).map_err(api_error)?;
         let mut catalog = self.views.write()?;
@@ -296,7 +398,7 @@ impl Storage {
                 Err(api_error(invalid("materialized view already exists")))
             };
         }
-        if self.exists(tenant, &view.name)? {
+        if catalog.detached(tenant, &view.name).is_some() || self.exists(tenant, &view.name)? {
             return Err(api_error(invalid(
                 "materialized view name conflicts with a projection",
             )));
@@ -308,8 +410,16 @@ impl Storage {
         // initial vector consists entirely of zeros. A shared target stores
         // each trigger's cursor in the same 64 KiB selection.
         let cursors = if let ViewTarget::To(name) = &view.target {
-            1 + catalog.views.iter().filter(|old|old.definition.tenant == tenant
-                && matches!(&old.definition.view.target,ViewTarget::To(target) if target == name)).count()
+            1 + catalog
+                .views
+                .iter()
+                .map(|v| &v.definition)
+                .chain(&catalog.detached)
+                .filter(|old| {
+                    old.tenant == tenant
+                        && matches!(&old.view.target,ViewTarget::To(target) if target == name)
+                })
+                .count()
         } else {
             1
         };
@@ -321,17 +431,43 @@ impl Storage {
         }
         let identity = serde_json::to_vec(&(tenant, view, catalog.revision, &start))
             .map_err(|_| api_error(corrupt()))?;
-        let id = blake3::hash(&identity).to_hex().to_string();
+        let mut hash = blake3::Hasher::new();
+        hash.update(&identity);
+        if seed.is_some() {
+            // A failed directory selection may leave a complete hidden
+            // result. A later SELECT may see different retained source rows.
+            static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let attempt = ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            hash.update(&std::process::id().to_le_bytes());
+            hash.update(&now.as_nanos().to_le_bytes());
+            hash.update(&attempt.to_le_bytes());
+        }
+        let id = hash.finalize().to_hex().to_string();
         let record = Definition {
             id,
             tenant: tenant.into(),
             view: view.clone(),
             start,
+            detached: None,
         };
         let directory = catalog.changed(Some(record.clone()), None)?;
         let bytes = self.directory_bytes(&directory)?;
         let bound = self.bind_view(record, true)?;
-        self.select_directory(&mut catalog, directory.revision, bytes, Some(bound), None)?;
+        if let Some(batch) = seed {
+            let selected = self
+                .publish(
+                    tenant,
+                    &bound.layout.schema.name,
+                    Intent::Populate(&bound),
+                    &batch.rows,
+                )
+                .map_err(api_error)?;
+            bound.progress()?.target = selected;
+        }
+        self.select_directory(&mut catalog, directory.revision, bytes, Edit::Create(bound))?;
         Ok(true)
     }
 
@@ -354,7 +490,7 @@ impl Storage {
         let id = bound.definition.id.clone();
         let directory = catalog.changed(None, Some(&id))?;
         let bytes = self.directory_bytes(&directory)?;
-        self.select_directory(&mut catalog, directory.revision, bytes, None, Some(id))?;
+        self.select_directory(&mut catalog, directory.revision, bytes, Edit::Drop(id))?;
         Ok(true)
     }
 }

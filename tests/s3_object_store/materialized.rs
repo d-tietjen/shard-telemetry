@@ -314,7 +314,7 @@ fn materialized_uses_physical_signal_rows_including_new_span_versions() {
     use shard_telemetry::MetricExemplar;
     let fixture = Local(directory());
     let writer = fixture.open("source", EmbeddedMemoryProfile::Writer);
-    for (name, projection, relation) in [
+    let relations = [
         ("versions", "offset, name", "spans"),
         ("events", "offset, ordinal, name", "span_events"),
         ("links", "offset, ordinal, linked_span_id", "span_links"),
@@ -324,7 +324,8 @@ fn materialized_uses_physical_signal_rows_including_new_span_versions() {
             "offset, ordinal, scalar_integer, scalar_double_bits",
             "metric_exemplars",
         ),
-    ] {
+    ];
+    for (name, projection, relation) in relations {
         execute(
             &writer,
             &format!(
@@ -399,6 +400,16 @@ fn materialized_uses_physical_signal_rows_including_new_span_versions() {
         }]),
     };
     writer.append_metric_point(point, true).expect("point");
+    // A new historical SELECT sees only winning span versions and their
+    // children. It must never rewrite either of the physical insert results.
+    for (name, projection, relation) in relations {
+        execute(
+            &writer,
+            &format!(
+                "CREATE MATERIALIZED VIEW visible_{name} ENGINE = MergeTree ORDER BY tuple() POPULATE AS SELECT {projection} FROM {relation}"
+            ),
+        );
+    }
     writer.drain().expect("flush");
     drop(writer);
 
@@ -447,6 +458,20 @@ fn materialized_uses_physical_signal_rows_including_new_span_versions() {
             V::UInt64(2.5f64.to_bits())
         ]]
     );
+    for (name, retained) in [
+        ("versions", 1),
+        ("events", 2),
+        ("links", 1),
+        ("points", 1),
+        ("samples", 1),
+    ] {
+        let inserted = rows(name);
+        assert_eq!(
+            rows(&format!("visible_{name}")),
+            inserted[inserted.len() - retained..],
+            "{name}"
+        );
+    }
     record(
         "all signal children and versions",
         before,
