@@ -1,9 +1,11 @@
 use super::*;
 
 mod ordered_rows;
+mod pages;
 mod ranked;
 mod scan_readers;
 use ordered_rows::OrderedLogRows;
+use pages::Page;
 pub(super) use scan_readers::ScanReaders;
 
 impl DurableTelemetryStore {
@@ -440,18 +442,19 @@ impl LokiStore for DurableTelemetryStore {
             && request.series_id.is_none()
             && request.name.is_none()
             && (request.order.is_some() || request.trace_id.is_some() || request.limit.is_some());
-        if index_complete_log_scan {
-            let partitions = if let Some(trace_id) = request.trace_id {
-                let router = crate::TelemetryRouter::new(
-                    NonZeroU16::new(u16::try_from(self.tenant_partitions).map_err(|_| {
-                        LokiApiError::internal("tenant partition count exceeds the routing space")
-                    })?)
-                    .ok_or_else(|| LokiApiError::internal("tenant partition count is zero"))?,
-                );
-                vec![router.log(&request.tenant, Some(trace_id), &[])]
-            } else {
-                self.tenant_partitions(&request.tenant)?
-            };
+        let page = Page::for_request(request);
+        let partitions = if let Some(trace_id) = request.trace_id {
+            let router = crate::TelemetryRouter::new(
+                NonZeroU16::new(u16::try_from(self.tenant_partitions).map_err(|_| {
+                    LokiApiError::internal("tenant partition count exceeds the routing space")
+                })?)
+                .ok_or_else(|| LokiApiError::internal("tenant partition count is zero"))?,
+            );
+            vec![router.log(&request.tenant, Some(trace_id), &[])]
+        } else {
+            self.tenant_partitions(&request.tenant)?
+        };
+        if index_complete_log_scan && page.is_none() {
             let queries = partitions
                 .into_iter()
                 .map(|partition| {
@@ -460,27 +463,16 @@ impl LokiStore for DurableTelemetryStore {
                     if request.order.is_some() {
                         query = query.sort_by_timestamp();
                     }
-                    // SQL leaves the row order unspecified when ORDER BY is
-                    // absent. For a bounded unordered page, newest-first
-                    // selection lets tiered frames stop at the first useful
-                    // time groups instead of decoding the entire window.
-                    if request.order.is_none() && request.trace_id.is_none() {
-                        query = query.sort_by_timestamp().newest_first();
-                    }
                     if let Some(limit) = request.limit {
                         query = query.with_limit(limit);
                     }
                     query.start_timestamp_unix_nanos =
                         self.retained_query_start(request.start_timestamp_unix_nanos);
                     query.end_timestamp_unix_nanos = request.end_timestamp_unix_nanos;
-                    query = apply_analytics_log_filters(query, request);
-                    if request.order == Some(AnalyticsScanOrder::TimestampDescending) {
-                        query = query.newest_first();
-                    }
-                    query
+                    apply_analytics_log_filters(query, request)
                 })
                 .collect::<Vec<_>>();
-            let mut matches = if request.trace_id.is_some() {
+            let matches = if request.trace_id.is_some() {
                 let partition = queries
                     .first()
                     .expect("trace-routed log scan always builds one query")
@@ -506,46 +498,6 @@ impl LokiStore for DurableTelemetryStore {
                         .flatten()
                         .collect()
                 }
-            } else if request.order.is_none() {
-                // An unordered bounded scan only needs enough rows to fill the
-                // global page. Asking every partition for the full limit can
-                // decode tens of thousands of rows that are immediately
-                // discarded below. Start with an even per-partition budget and
-                // grow it only when a partition was saturated before the page
-                // filled, preserving the same arbitrary-order semantics.
-                let mut per_partition_limit = request
-                    .limit
-                    .unwrap_or(limit)
-                    .div_ceil(queries.len().max(1))
-                    .max(1);
-                loop {
-                    let bounded_queries = queries
-                        .iter()
-                        .cloned()
-                        .map(|query| query.with_limit(per_partition_limit))
-                        .collect::<Vec<_>>();
-                    let matches = self
-                        .service
-                        .query_partitions_projected_unordered_with_fields(
-                            &bounded_queries,
-                            include_typed_metadata,
-                            include_fields,
-                        )
-                        .map_err(|error| LokiApiError::internal(error.to_string()))?;
-                    if matches.len() >= limit || per_partition_limit >= limit {
-                        break matches;
-                    }
-                    let mut counts = BTreeMap::<TopicPartition, usize>::new();
-                    for matched in &matches {
-                        *counts
-                            .entry(matched.record.record_ref.topic_partition)
-                            .or_default() += 1;
-                    }
-                    if !counts.values().any(|count| *count >= per_partition_limit) {
-                        break matches;
-                    }
-                    per_partition_limit = per_partition_limit.saturating_mul(2).min(limit);
-                }
             } else {
                 self.service
                     .query_partitions_projected_with_fields(
@@ -555,15 +507,6 @@ impl LokiStore for DurableTelemetryStore {
                     )
                     .map_err(|error| LokiApiError::internal(error.to_string()))?
             };
-            if request.order.is_none() && request.trace_id.is_none() {
-                matches.sort_unstable_by_key(|matched| {
-                    (
-                        matched.record.record_ref.topic_partition,
-                        matched.record.record_ref.offset,
-                    )
-                });
-                matches.truncate(limit);
-            }
             let rows = matches
                 .into_iter()
                 .map(|matched| {
@@ -580,95 +523,8 @@ impl LokiStore for DurableTelemetryStore {
             return Ok(());
         }
 
-        // An unordered, bounded scan with no logical deletes can batch all
-        // partition queries into one owner-worker command. This keeps the
-        // post-filter semantics below while avoiding one channel round trip
-        // per logical partition on the common analytical path.
-        if delete_filter.is_empty()
-            && request.order.is_none()
-            && request.trace_id.is_none()
-            && let Some(request_limit) = request.limit
-        {
-            let mut active_partitions = self.tenant_partitions(&request.tenant)?;
-            let mut per_partition_limit = request_limit
-                .div_ceil(active_partitions.len().max(1))
-                .max(1);
-            let mut rows =
-                Vec::with_capacity(request_limit.min(crate::analytics::DEFAULT_SCAN_BATCH_ROWS));
-            let mut seen = HashSet::new();
-            loop {
-                let queries = active_partitions
-                    .iter()
-                    .copied()
-                    .map(|partition| {
-                        let mut query = LogQuery::new(partition)
-                            .with_field(TENANT_FIELD, request.tenant.as_ref());
-                        query.start_timestamp_unix_nanos =
-                            self.retained_query_start(request.start_timestamp_unix_nanos);
-                        query.end_timestamp_unix_nanos = request.end_timestamp_unix_nanos;
-                        apply_analytics_log_filters(query, request).with_limit(per_partition_limit)
-                    })
-                    .collect::<Vec<_>>();
-                let partition_matches = self
-                    .service
-                    .query_partitions_projected_each_with_fields(
-                        &queries,
-                        include_typed_metadata,
-                        include_fields,
-                    )
-                    .map_err(|error| LokiApiError::internal(error.to_string()))?;
-                let mut saturated_partitions = Vec::new();
-                for (partition, matches) in active_partitions.iter().zip(partition_matches) {
-                    if matches.len() >= per_partition_limit {
-                        saturated_partitions.push(*partition);
-                    }
-                    for matched in matches {
-                        let record_key = (
-                            matched.record.record_ref.topic_partition,
-                            matched.record.record_ref.offset.get(),
-                        );
-                        if !seen.insert(record_key) {
-                            continue;
-                        }
-                        if request.attributes.is_empty() {
-                            rows.push(crate::analytics::projected_log_row(
-                                &request.tenant,
-                                &matched.record,
-                                &request.columns,
-                            )?);
-                        } else {
-                            let row = analytics_row_from_match(&request.tenant, matched)?;
-                            if !crate::analytics::row_matches(&row, request) {
-                                continue;
-                            }
-                            rows.push(row);
-                        }
-                        if rows.len() == request_limit {
-                            break;
-                        }
-                    }
-                    if rows.len() == request_limit {
-                        break;
-                    }
-                }
-                if rows.len() == request_limit
-                    || saturated_partitions.is_empty()
-                    || per_partition_limit >= request_limit
-                {
-                    for batch in rows.chunks(crate::analytics::DEFAULT_SCAN_BATCH_ROWS) {
-                        emit(batch)?;
-                    }
-                    return Ok(());
-                }
-                active_partitions = saturated_partitions;
-                per_partition_limit = per_partition_limit.saturating_mul(2).min(request_limit);
-            }
-        }
-
-        // The fallback pages materialize full rows and apply row_matches, so
-        // retain every lane that residual filtering can inspect. The bounded
-        // fast path above can omit these lanes because LogQuery already
-        // verified its exact pushdown filters before projection.
+        // Retain all lanes used by residual filters before accepting a row
+        // into the page. Index-complete scans can project directly.
         let post_filter_include_typed_metadata = include_typed_metadata
             || request.trace_id.is_some()
             || request.span_id.is_some()
@@ -680,40 +536,27 @@ impl LokiStore for DurableTelemetryStore {
             || analytics_predicate_needs_structural_fields(&request.predicate);
         let post_filter_include_fields =
             include_fields || !request.labels.is_empty() || !request.metadata.is_empty();
-        let mut ordered_rows = request.order.map(|order| {
-            OrderedLogRows::new(order == AnalyticsScanOrder::TimestampDescending, limit)
-        });
-        let partitions = if let Some(trace_id) = request.trace_id {
-            let router = crate::TelemetryRouter::new(
-                NonZeroU16::new(u16::try_from(self.tenant_partitions).map_err(|_| {
-                    LokiApiError::internal("tenant partition count exceeds the routing space")
-                })?)
-                .ok_or_else(|| LokiApiError::internal("tenant partition count is zero"))?,
-            );
-            vec![router.log(&request.tenant, Some(trace_id), &[])]
-        } else {
-            self.tenant_partitions(&request.tenant)?
-        };
         // Freeze all partition frontiers before emitting a row. No stripe
         // worker waits for Arrow serialization or downstream backpressure.
-        let project_only = delete_filter.is_empty()
-            && request.trace_id.is_none()
-            && request.span_id.is_none()
-            && request.series_id.is_none()
-            && request.name.is_none()
-            && request.labels.is_empty()
-            && request.metadata.is_empty()
-            && request.attributes.is_empty()
-            && request.resource_attributes.is_empty()
-            && request.scope_attributes.is_empty()
-            && request.terms.is_empty()
-            && request.message_tokens.is_empty()
-            && request.case_insensitive_message_tokens.is_empty()
-            && request.predicate == LogPredicate::MatchAll;
+        let project_only = index_complete_log_scan
+            || (delete_filter.is_empty()
+                && request.trace_id.is_none()
+                && request.span_id.is_none()
+                && request.series_id.is_none()
+                && request.name.is_none()
+                && request.labels.is_empty()
+                && request.metadata.is_empty()
+                && request.attributes.is_empty()
+                && request.resource_attributes.is_empty()
+                && request.scope_attributes.is_empty()
+                && request.terms.is_empty()
+                && request.message_tokens.is_empty()
+                && request.case_insensitive_message_tokens.is_empty()
+                && request.predicate == LogPredicate::MatchAll);
         self.service
             .admit_log_snapshots(partitions.len())
             .map_err(|error| LokiApiError::too_many_requests(error.to_string()))?;
-        let scans = partitions
+        let mut scans = partitions
             .into_iter()
             .map(|partition| {
                 self.service
@@ -739,6 +582,21 @@ impl LokiStore for DurableTelemetryStore {
                 emit,
             );
         }
+        let mut ordered_rows = request.order.map(|order| {
+            let rows = OrderedLogRows::new(order == AnalyticsScanOrder::TimestampDescending, limit);
+            if matches!(page, Some(Page::Newest(_)))
+                && let Some((_, scan)) = scans.first()
+            {
+                rows.with_limits(scan.batch_limits())
+            } else {
+                rows
+            }
+        });
+        if matches!(page, Some(Page::Newest(_))) {
+            scans.sort_by_cached_key(|(partition, scan)| {
+                std::cmp::Reverse((scan.newest_bound(), *partition))
+            });
+        }
         let mut output = scan_readers::Output::new(
             limit,
             post_filter_include_typed_metadata,
@@ -754,6 +612,17 @@ impl LokiStore for DurableTelemetryStore {
             // Pass its presence through so a short scan avoids dense lookahead.
             query.limit = request.limit;
             let project = |matched: LogMatch| {
+                // A matching frame can contain many older rows. Avoid
+                // allocating projected maps and JSON for proven losers.
+                if let Some(page) = &page
+                    && !page.competitive(
+                        matched.record.timestamp_unix_nanos,
+                        matched.record.record_ref.offset.get(),
+                        partition.partition_id.get(),
+                    )
+                {
+                    return Ok(None);
+                }
                 let row = if project_only {
                     crate::analytics::projected_log_row(
                         &request.tenant,
@@ -774,11 +643,14 @@ impl LokiStore for DurableTelemetryStore {
                 }
                 if let Some(ordered_rows) = &mut ordered_rows {
                     ordered_rows.offer(row)?;
+                    if let Some(Page::Newest(cutoff)) = &page {
+                        cutoff.set(ordered_rows.newest_cutoff());
+                    }
                     return Ok(None);
                 }
                 Ok(Some(row))
             };
-            if !output.visit(scan, &query, project, |rows| {
+            if !output.visit(scan, &query, page.as_ref(), project, |rows| {
                 emit(rows)?;
                 rows.clear();
                 Ok(())

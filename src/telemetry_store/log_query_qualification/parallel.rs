@@ -2,23 +2,6 @@
 use super::*;
 use crate::{AnalyticsColumn, EmbeddedMemoryProfile};
 
-fn payload_path(directory: &Path) -> Option<std::path::PathBuf> {
-    fs::read_dir(directory)
-        .expect("owned objects")
-        .find_map(|entry| {
-            let entry = entry.expect("owned object");
-            if entry.file_type().expect("object type").is_dir() {
-                payload_path(&entry.path())
-            } else {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("payload-")
-                    .then(|| entry.path())
-            }
-        })
-}
-
 fn typed_event(trace: TraceId, time: u64, offset: u64) -> OtlpLogEvent {
     // Consecutive duplicates are distinct durable records. Alternate cohorts
     // between pairs so the physical page order differs from offset order.

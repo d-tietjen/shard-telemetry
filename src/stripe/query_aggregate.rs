@@ -1136,6 +1136,7 @@ impl LogStripe {
                     signal_identity: None,
                 },
                 work,
+                None,
                 |group, _, _| {
                     group.frames(|append, _, last, _| {
                         if last && append.tenant.as_ref() == tenant {

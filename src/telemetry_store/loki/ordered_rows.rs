@@ -30,21 +30,37 @@ impl OrderedLogRows {
         }
     }
 
-    pub(super) fn ranked(limit: usize, (records, bytes): (usize, usize)) -> Self {
-        let mut result = Self::new(false, limit);
-        result.max_records = records;
+    pub(super) fn ranked(limit: usize, bounds: (usize, usize)) -> Self {
+        Self::new(false, limit).with_limits(bounds)
+    }
+
+    pub(super) fn with_limits(mut self, (records, bytes): (usize, usize)) -> Self {
+        self.max_records = records;
         if bytes != usize::MAX {
-            result.max_bytes = Some(result.max_bytes.unwrap_or(usize::MAX).min(bytes));
+            self.max_bytes = Some(self.max_bytes.unwrap_or(usize::MAX).min(bytes));
         }
-        result
+        self
+    }
+
+    pub(super) fn newest_cutoff(&self) -> Option<NewestPosition> {
+        if self.rows.len() == self.limit
+            && let SortPosition::NewestFirst(Reverse(key)) = self.rows.peek()?.position
+        {
+            Some(key)
+        } else {
+            None
+        }
     }
 
     pub(super) fn offer(&mut self, row: AnalyticsRow) -> Result<(), LokiApiError> {
-        let position = (row.timestamp_unix_nanos, row.partition, row.offset);
         let position = if self.newest_first {
-            SortPosition::NewestFirst(Reverse(position))
+            SortPosition::NewestFirst(Reverse((
+                row.timestamp_unix_nanos,
+                row.offset,
+                row.partition,
+            )))
         } else {
-            SortPosition::OldestFirst(position)
+            SortPosition::OldestFirst((row.timestamp_unix_nanos, row.partition, row.offset))
         };
         self.offer_with(position, || Ok(Some(row)))
     }
@@ -151,12 +167,12 @@ impl OrderedLogRows {
     }
 }
 
-type LogPosition = (i64, u32, u64);
+pub(super) type NewestPosition = (i64, u64, u32);
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum SortPosition {
-    OldestFirst(LogPosition),
-    NewestFirst(Reverse<LogPosition>),
+    OldestFirst((i64, u32, u64)),
+    NewestFirst(Reverse<NewestPosition>),
     Ranked(Reverse<RelevanceKey>),
 }
 

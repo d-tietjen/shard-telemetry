@@ -4,6 +4,16 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.11.3] - Unreleased
+
+### Changed
+
+- Stop limited log scans once the requested page is complete. Unordered
+  reads stop at the limit. Newest-first reads skip only ranges whose
+  timestamp and offset bounds rule out a better result. Reuse each
+  partition snapshot across partial batches.
+  [#115](https://github.com/d-tietjen/shard-telemetry/pull/115)
+
 ## [0.11.2] - Unreleased
 
 ### Changed

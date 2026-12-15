@@ -10,6 +10,7 @@ use std::io::Read;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod pages;
 mod parallel;
 mod pruning;
 mod summaries;
@@ -140,6 +141,23 @@ fn query_indexes(directory: &Path) -> Vec<(u8, (usize, usize))> {
         }
     }
     lengths
+}
+
+fn payload_path(directory: &Path) -> Option<std::path::PathBuf> {
+    fs::read_dir(directory)
+        .expect("owned objects")
+        .find_map(|entry| {
+            let entry = entry.expect("owned object");
+            if entry.file_type().expect("object type").is_dir() {
+                payload_path(&entry.path())
+            } else {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("payload-")
+                    .then(|| entry.path())
+            }
+        })
 }
 
 fn maximum_control_file_bytes(directory: &Path) -> usize {

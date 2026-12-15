@@ -153,23 +153,6 @@ impl TelemetryService {
         Ok(matches)
     }
 
-    pub(crate) fn query_partitions_projected_unordered_with_fields(
-        &self,
-        queries: &[LogQuery],
-        include_typed_metadata: bool,
-        include_fields: bool,
-    ) -> TelemetryResult<Vec<LogMatch>> {
-        Ok(self
-            .query_partitions_projected_each_with_fields(
-                queries,
-                include_typed_metadata,
-                include_fields,
-            )?
-            .into_iter()
-            .flatten()
-            .collect())
-    }
-
     pub(crate) fn query_partitions_projected_each_with_fields(
         &self,
         queries: &[LogQuery],
