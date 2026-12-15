@@ -13,6 +13,7 @@ use crate::{
 };
 
 mod catalog;
+mod merge;
 mod publish;
 mod rows;
 pub(in crate::projection) use publish::Intent;
@@ -22,7 +23,7 @@ pub(in crate::projection) use rows::Block;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewColumn {
-    /// Scalar field on the source relation.
+    /// Source identifier or a canonical bucket, count or sum expression.
     pub source: String,
     /// SELECT alias or the source name when no alias was supplied.
     pub name: String,
@@ -36,6 +37,11 @@ pub enum ViewTarget {
     /// An owned append-only target. Empty keys represent ORDER BY tuple().
     MergeTree {
         /// Keys used for stable sorting within each output part.
+        order_by: Vec<String>,
+    },
+    /// An owned part per insert. Consolidation sums all integer measures.
+    SummingMergeTree {
+        /// Every grouping key in physical sort order. Keys must be non-nullable.
         order_by: Vec<String>,
     },
 }
@@ -95,6 +101,8 @@ pub enum ViewStatement {
     Tables(Vec<String>),
     /// Committed source ranges for an explicit INSERT.
     Inserted(NativeTelemetryAppendAck),
+    /// Target position selected by OPTIMIZE TABLE ... FINAL.
+    Optimized(ProjectionVersion),
     /// SELECT or DESCRIBE on an immutable snapshot.
     Rows(ProjectionResult),
 }
@@ -112,6 +120,8 @@ struct Definition {
 pub(in crate::projection) struct Bound {
     definition: Definition,
     pub(in crate::projection) layout: pack::Layout,
+    // Only the writer initializes delete progress. Detached readers never do.
+    cleanup: std::sync::OnceLock<crate::tier::ViewCleanup>,
     output: ProjectionSchema,
     source: read::ViewPlan,
     progress: Mutex<Progress>,
@@ -142,6 +152,8 @@ pub(crate) struct Registry {
     // Scheduling hint only. The selected target positions remain the
     // authority for every block, including after a restart.
     pub(crate) replay_start: AtomicUsize,
+    // A grouped batch outlives its read permit until CURRENT is selected.
+    merging: Mutex<()>,
 }
 
 fn poisoned<T>(_: std::sync::PoisonError<T>) -> LokiApiError {
@@ -149,6 +161,13 @@ fn poisoned<T>(_: std::sync::PoisonError<T>) -> LokiApiError {
 }
 
 impl Bound {
+    pub(in crate::projection) fn cleanup(&self) -> Option<crate::tier::ViewCleanup> {
+        self.definition
+            .view
+            .consolidates()
+            .then(|| self.cleanup.get_or_init(Default::default).clone())
+    }
+
     fn progress(&self) -> Result<MutexGuard<'_, Progress>, LokiApiError> {
         self.progress.lock().map_err(poisoned)
     }

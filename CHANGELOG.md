@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.17.0] - Unreleased
+
+### Added
+
+- Add time buckets, count and sum to materialized views. Consolidate
+  SummingMergeTree targets without changing totals or older snapshots.
+  [#122](https://github.com/d-tietjen/shard-telemetry/pull/122)
+
 ## [0.16.0] - Unreleased
 
 ### Added

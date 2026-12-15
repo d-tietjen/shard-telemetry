@@ -114,6 +114,14 @@ sed -e 's/materialized_views_ignore_errors=0/materialized_views_ignore_errors=1/
 diff -u "$VIEW_CONTROL/failure.jsonl" "$RESULT_DIR/view-ignore.jsonl"
 echo "PASS incremental-materialized-views"
 
+# Consolidate the real owned tables between late and duplicate input blocks.
+SUMMING_CONTROL=$(cd -- "$VIEW_CONTROL/../summing" && pwd)
+sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$SUMMING_CONTROL/control.sql" |
+    run_clickhouse local --multiquery --output_format_json_quote_64bit_integers=1 |
+    compact_json_rows >"$RESULT_DIR/summing.jsonl"
+diff -u "$SUMMING_CONTROL/expected.jsonl" "$RESULT_DIR/summing.jsonl"
+echo "PASS summing-materialized-views"
+
 queries=(
     "row-count|SELECT count() AS rows FROM __TABLE__"
     "group-map|SELECT labels['app'] AS app, count() AS rows FROM __TABLE__ GROUP BY app ORDER BY app"

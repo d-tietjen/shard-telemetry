@@ -16,6 +16,17 @@ impl EmbeddedTelemetryRuntime {
             .create_materialized_view(tenant, view, if_not_exists)
     }
 
+    /// Atomically combine all selected SummingMergeTree parts by ordering key.
+    /// Retry if a concurrent append changes the target during the scan.
+    pub fn optimize_materialized_view(
+        &self,
+        tenant: &str,
+        name: &str,
+    ) -> Result<crate::ProjectionVersion, LokiApiError> {
+        let _lease = self.begin_ingest()?;
+        self.store.optimize_materialized_view(tenant, name)
+    }
+
     /// Remove one trigger and its owned target from discovery.
     pub fn drop_materialized_view(
         &self,

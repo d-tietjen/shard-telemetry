@@ -1,6 +1,25 @@
 use super::catalog_recovery_publication::published_root_charge;
 use super::*;
 
+impl ObjectTierConfig {
+    /// A remote reader can still pin the previous generation while the
+    /// replacement uploads. Keep a full grace window after the latest
+    /// permitted start of selection. Zero grace keeps local cleanup immediate.
+    pub(super) fn view_retirement_window(&self) -> (u64, u64) {
+        let now = unix_time_millis();
+        let lease = u64::try_from(self.transaction_lease.as_millis()).unwrap_or(u64::MAX);
+        let deadline = now.saturating_add(lease);
+        let grace =
+            u64::try_from(self.retirement_grace.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX);
+        let delete_after = if grace == 0 {
+            now
+        } else {
+            deadline.saturating_add(grace)
+        };
+        (deadline, delete_after)
+    }
+}
+
 impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// Removes complete groups older than `cutoff_timestamp_unix_nanos`.
     ///
@@ -140,15 +159,114 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             return Ok(report);
         }
 
+        report.retired_objects = self.install_pages(
+            next_generation,
+            transaction_id,
+            next_pages,
+            replacement_objects,
+            retired_keys,
+            log_marker,
+        )?;
+        self.reclaim_retired_objects()?;
+        Ok(report)
+    }
+
+    pub(crate) fn pending_view_cleanup(&self) -> bool {
+        let count = self.pending_retired_objects();
+        count != 0
+            && !matches!((&self.view_cleanup, &self.current_root_key),
+            (Some(cleanup), Some(key)) if cleanup.settled(key, count))
+    }
+
+    pub(crate) fn confirm_empty_view(&mut self) -> TelemetryResult<()> {
+        let _ = self.recover_pending_transaction()?;
+        self.verify_current_pointer()
+    }
+
+    /// Select an owned view rewrite under the original CURRENT precondition.
+    /// A consumed staging handle cannot expose the transient empty root.
+    /// Existing snapshot owners can still follow their immutable pages.
+    pub(crate) fn replace_view_rows(
+        mut self,
+        source: Option<TierGroupSource>,
+        retired: Vec<String>,
+    ) -> TelemetryResult<Self> {
+        if self
+            .view_positions
+            .as_ref()
+            .is_none_or(|map| map.is_empty())
+            || self.root.pages.is_empty()
+            || self.checkpoint_override.is_some()
+        {
+            return Err(TelemetryError::CorruptTier(
+                "missing view consolidation anchor".into(),
+            ));
+        }
+        let generation = self.root.generation;
+        let next = generation
+            .checked_add(1)
+            .ok_or_else(|| TelemetryError::ObjectStore("view generation exhausted".into()))?;
+        if let Some(source) = source {
+            if source.group_sequence != next
+                || source.checkpoint.next_placement_sequence != next
+                || source
+                    .blocks
+                    .first()
+                    .is_none_or(|block| block.first_offset != 0)
+            {
+                return Err(TelemetryError::CorruptTier(
+                    "invalid view consolidation position".into(),
+                ));
+            }
+            let root = Arc::make_mut(&mut self.root);
+            root.pages.clear();
+            root.latest_checkpoint = None;
+            self.view_base_generation = Some(generation);
+            self.publish_transaction(source, None, true, None, retired)?
+                .expect("view consolidation is mandatory");
+        } else {
+            // Every measure cancelled out. Publish an empty generation with
+            // the same source cursors using the page transaction path.
+            self.reclaim_retired_objects()?;
+            let _ = self.recover_pending_transaction()?;
+            self.verify_current_pointer()?;
+            self.view_base_generation = Some(next);
+            self.install_pages(
+                next,
+                self.transaction_id(next),
+                Vec::new(),
+                Vec::new(),
+                retired,
+                None,
+            )?;
+        }
+        // The caller can now release the publication permit before deleting
+        // old parts. CURRENT owns every remaining key, even after a crash.
+        Ok(self)
+    }
+
+    fn install_pages(
+        &mut self,
+        next_generation: u64,
+        transaction_id: String,
+        next_pages: Vec<CatalogPageRef>,
+        replacement_objects: Vec<(String, Vec<u8>, ObjectMetadata)>,
+        mut retired_keys: Vec<String>,
+        log_marker: Option<String>,
+    ) -> TelemetryResult<u64> {
         let current_root_key = self.current_root_key.clone().ok_or_else(|| {
             TelemetryError::CorruptTier("nonempty catalog has no selected root key".into())
         })?;
         retired_keys.push(current_root_key);
         retired_keys.sort_unstable();
         retired_keys.dedup();
-        let delete_after_unix_millis = unix_time_millis().saturating_add(
-            u64::try_from(self.config.retirement_grace.as_millis()).unwrap_or(u64::MAX),
-        );
+        let window = (self.view_base_generation == Some(next_generation))
+            .then(|| self.config.view_retirement_window());
+        let delete_after_unix_millis = window.map(|(_, after)| after).unwrap_or_else(|| {
+            unix_time_millis().saturating_add(
+                u64::try_from(self.config.retirement_grace.as_millis()).unwrap_or(u64::MAX),
+            )
+        });
         let newly_retired = retired_keys
             .into_iter()
             .map(|object_key| RetiredObject {
@@ -156,10 +274,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 delete_after_unix_millis,
             })
             .collect::<Vec<_>>();
-        report.retired_objects = u64::try_from(newly_retired.len()).unwrap_or(u64::MAX);
+        let retired_count = u64::try_from(newly_retired.len()).unwrap_or(u64::MAX);
 
         let mut next_root = (*self.root).clone();
         next_root.generation = next_generation;
+        next_root.latest_checkpoint = next_pages.last().map(|page| page.last_checkpoint);
         next_root.pages = next_pages;
         next_root
             .retired_objects
@@ -204,6 +323,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             },
             checkpoint_override: self.checkpoint_override,
             view_positions: self.view_positions.clone(),
+            view_base_generation: self.view_base_generation,
         };
         let pointer = &selection.pointer;
         let pointer_bytes = selection.encode()?;
@@ -217,9 +337,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             transaction_id,
             target_generation: next_generation,
             target_root_key: pointer.root_key.clone(),
-            reclaim_after_unix_millis: unix_time_millis().saturating_add(
-                u64::try_from(self.config.transaction_lease.as_millis()).unwrap_or(u64::MAX),
-            ),
+            reclaim_after_unix_millis: window.map(|(lease, _)| lease).unwrap_or_else(|| {
+                unix_time_millis().saturating_add(
+                    u64::try_from(self.config.transaction_lease.as_millis()).unwrap_or(u64::MAX),
+                )
+            }),
             owned_objects,
             released: false,
         };
@@ -252,9 +374,16 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if let Err(error) = staged {
             return Err(self.abort_transaction(&transaction, &marker, error));
         }
-        if self.log_partition() && unix_time_millis() >= transaction.reclaim_after_unix_millis {
+        if (self.log_partition() || window.is_some())
+            && unix_time_millis() >= transaction.reclaim_after_unix_millis
+        {
             let error = TelemetryError::ObjectStoreUnavailable(
-                "log retention lease expired before catalog selection".into(),
+                if window.is_some() {
+                    "view rewrite lease expired before catalog selection"
+                } else {
+                    "log retention lease expired before catalog selection"
+                }
+                .into(),
             );
             return Err(self.abort_transaction(&transaction, &marker, error));
         }
@@ -271,8 +400,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         }
         drop(retired_root);
         self.complete_transaction(&marker);
-        self.reclaim_retired_objects()?;
-        Ok(report)
+        Ok(retired_count)
     }
 
     /// Removes the oldest complete groups until selected compressed payloads

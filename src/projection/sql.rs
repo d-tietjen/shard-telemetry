@@ -70,8 +70,7 @@ impl ProjectionSnapshot<'_> {
 struct Statement<'a> {
     name: String,
     describe: bool,
-    columns: Vec<String>,
-    output: Vec<String>,
+    columns: Vec<ViewColumn>,
     tail: Parser<'a>,
 }
 
@@ -83,7 +82,6 @@ impl<'a> Statement<'a> {
         let mut parser = Parser(sql);
         let describe = parser.keyword("DESCRIBE");
         let mut columns = Vec::new();
-        let mut output = Vec::new();
         if describe {
             parser.keyword("TABLE");
         } else {
@@ -93,17 +91,14 @@ impl<'a> Statement<'a> {
                     if columns.len() >= MAX_COLUMNS {
                         return Err(invalid("too many projection columns"));
                     }
-                    let name = parser.name()?;
-                    let alias = if parser.keyword("AS") {
-                        parser.name()?
-                    } else {
-                        name.clone()
-                    };
-                    if output.contains(&alias) {
+                    let column = parser.select_column()?;
+                    if columns
+                        .iter()
+                        .any(|old: &ViewColumn| old.name == column.name)
+                    {
                         return Err(invalid("duplicate projection output name"));
                     }
-                    columns.push(name);
-                    output.push(alias);
+                    columns.push(column);
                     if !parser.symbol(",") {
                         break;
                     }
@@ -116,7 +111,6 @@ impl<'a> Statement<'a> {
             name,
             describe,
             columns,
-            output,
             tail: parser,
         })
     }
@@ -132,25 +126,39 @@ impl<'a> Statement<'a> {
             self.tail.end().map_err(api_error)?;
             return snapshot.describe().map_err(api_error);
         }
-        for (source, output) in self.columns.iter().zip(&self.output) {
-            if source != output
+        if self.columns.iter().any(ViewColumn::computed) {
+            let (filters, order_by, limit) = self
+                .tail
+                .clauses(snapshot.schema(), &self.columns)
+                .map_err(api_error)?;
+            return snapshot.aggregate(&ProjectionAggregate {
+                columns: self.columns,
+                filters,
+                order_by,
+                limit,
+            });
+        }
+        for column in &self.columns {
+            if column.source != column.name
                 && snapshot
                     .schema()
                     .columns
                     .iter()
-                    .any(|field| field.name == *output)
+                    .any(|field| field.name == column.name)
             {
                 return Err(api_error(invalid(
                     "projection alias shadows a stored column",
                 )));
             }
         }
+        let (columns, output): (Vec<_>, Vec<_>) =
+            self.columns.into_iter().map(|c| (c.source, c.name)).unzip();
         let query = self
             .tail
-            .query(snapshot.schema(), self.columns)
+            .query(snapshot.schema(), columns)
             .map_err(api_error)?;
         let mut result = snapshot.select(&query)?;
-        for (field, name) in result.columns.iter_mut().zip(self.output) {
+        for (field, name) in result.columns.iter_mut().zip(output) {
             field.name = name;
         }
         Ok(result)
@@ -160,12 +168,70 @@ impl<'a> Statement<'a> {
 struct Parser<'a>(&'a str);
 
 impl Parser<'_> {
+    fn select_column(&mut self) -> TelemetryResult<ViewColumn> {
+        let source = self.name()?;
+        if !self.symbol("(") {
+            let name = if self.keyword("AS") {
+                self.name()?
+            } else {
+                source.clone()
+            };
+            return Ok(ViewColumn { source, name });
+        }
+        let function = source.to_ascii_lowercase();
+        let field =
+            if function == "count" && (self.symbol("*") || self.0.trim_start().starts_with(')')) {
+                None
+            } else {
+                Some(self.name()?)
+            };
+        self.require_symbol(")")?;
+        self.expect("AS")?;
+        let name = self.name()?;
+        Ok(match (function.as_str(), field.as_deref()) {
+            ("count", None) => ViewColumn::count(&name),
+            ("count", Some(field)) => ViewColumn::count_non_null(field, &name),
+            ("sum", Some(field)) => ViewColumn::sum(field, &name),
+            ("tostartofminute", Some(field)) => {
+                ViewColumn::bucket(ProjectionBucket::Minute, field, &name)
+            }
+            ("tostartofhour", Some(field)) => {
+                ViewColumn::bucket(ProjectionBucket::Hour, field, &name)
+            }
+            ("tostartofday", Some(field)) => {
+                ViewColumn::bucket(ProjectionBucket::Day, field, &name)
+            }
+            _ => return Err(invalid("unsupported grouped expression")),
+        })
+    }
+
+    fn group_by(&mut self, columns: &[ViewColumn]) -> TelemetryResult<()> {
+        let mut keys: Vec<_> = columns.iter().filter(|c| c.is_key()).collect();
+        self.expect("GROUP")?;
+        self.expect("BY")?;
+        loop {
+            let name = self.name()?;
+            let i = keys
+                .iter()
+                .position(|key| key.name == name || key.source == name)
+                .ok_or_else(|| invalid("duplicate or unselected GROUP BY key"))?;
+            keys.swap_remove(i);
+            if !self.symbol(",") {
+                break;
+            }
+        }
+        if !keys.is_empty() {
+            return Err(invalid("every non-aggregate output must be a GROUP BY key"));
+        }
+        Ok(())
+    }
+
     fn query(
         &mut self,
         schema: &ProjectionSchema,
         columns: Vec<String>,
     ) -> TelemetryResult<ProjectionQuery> {
-        let (filters, order_by, limit) = self.clauses(schema)?;
+        let (filters, order_by, limit) = self.clauses(schema, &[])?;
         let limit = limit.ok_or_else(|| invalid("expected LIMIT in projection query"))?;
         Ok(ProjectionQuery {
             columns,
@@ -178,6 +244,7 @@ impl Parser<'_> {
     fn clauses(
         &mut self,
         schema: &ProjectionSchema,
+        columns: &[ViewColumn],
     ) -> TelemetryResult<(Vec<ProjectionFilter>, Vec<ProjectionOrder>, Option<usize>)> {
         let mut filters = Vec::new();
         if self.keyword("WHERE") {
@@ -219,6 +286,9 @@ impl Parser<'_> {
                     break;
                 }
             }
+        }
+        if columns.iter().any(ViewColumn::computed) {
+            self.group_by(columns)?;
         }
         let mut order_by = Vec::new();
         if self.keyword("ORDER") {

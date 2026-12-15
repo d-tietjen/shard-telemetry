@@ -5,6 +5,25 @@ use super::rows::Block;
 use super::*;
 use std::collections::BTreeMap;
 
+impl Definition {
+    /// An owned summing target has a single input cursor, even if its
+    /// measures cancelled to zero. Only a brand new target can start at
+    /// activation. Independent TO triggers can share a physical target.
+    pub(super) fn check_cursor(
+        &self,
+        generation: u64,
+        positions: Option<&BTreeMap<String, Vec<u64>>>,
+    ) -> TelemetryResult<()> {
+        if self.view.consolidates()
+            && (generation != 0 || positions.is_some())
+            && positions.is_none_or(|map| map.len() != 1 || !map.contains_key(&self.id))
+        {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+}
+
 pub(in crate::projection) enum Intent<'a> {
     Manual(u64, &'a [String]),
     View {
@@ -34,11 +53,20 @@ impl Intent<'_> {
             }
             Self::View { view, active, ack } => (view, active, ack),
         };
+        view.definition
+            .check_cursor(previous.generation, positions.as_deref())?;
         let positions = Arc::make_mut(positions.get_or_insert_with(Default::default));
-        positions.retain(|id, _| active.iter().any(|v| v.definition.id == *id));
-        let next = positions
-            .entry(view.definition.id.clone())
-            .or_insert_with(|| view.definition.start.clone());
+        if !view.definition.view.consolidates() {
+            positions.retain(|id, _| active.iter().any(|v| v.definition.id == *id));
+        }
+        // Existing cursors borrow their key. Allocate it only once.
+        let next = if let Some(next) = positions.get_mut(&view.definition.id) {
+            next
+        } else {
+            positions
+                .entry(view.definition.id.clone())
+                .or_insert_with(|| view.definition.start.clone())
+        };
         let offset = next
             .get_mut(ack.topic_partition.partition_id.get() as usize)
             .ok_or_else(corrupt)?;

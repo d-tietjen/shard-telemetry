@@ -9,6 +9,7 @@ mod display;
 enum Command {
     Create(MaterializedView, bool),
     Drop(String, bool),
+    Optimize(String),
     Show(String),
     List,
     Query,
@@ -16,7 +17,7 @@ enum Command {
 }
 
 pub(crate) fn mutating(sql: &str) -> bool {
-    ["CREATE", "DROP", "INSERT"]
+    ["CREATE", "DROP", "INSERT", "OPTIMIZE"]
         .iter()
         .any(|verb| Parser(sql).keyword(verb))
 }
@@ -51,6 +52,9 @@ pub(crate) fn execute(
                 .ok_or_else(|| api_error(invalid("unknown materialized view")))?;
             ViewStatement::Definition(status.definition.to_string())
         }
+        Command::Optimize(name) => {
+            ViewStatement::Optimized(store.optimize_materialized_view(tenant, &name)?)
+        }
         Command::Query => ViewStatement::Rows(store.query_projection_sql(tenant, sql)?),
         Command::Insert(events, settings) => ViewStatement::Inserted(
             store.append_log_events_with_settings(tenant, events, true, settings)?,
@@ -62,6 +66,13 @@ impl Parser<'_> {
     fn command(&mut self) -> TelemetryResult<Command> {
         if self.keyword("CREATE") {
             return self.create();
+        }
+        if self.keyword("OPTIMIZE") {
+            self.expect("TABLE")?;
+            let name = self.name()?;
+            self.expect("FINAL")?;
+            self.end()?;
+            return Ok(Command::Optimize(name));
         }
         if self.keyword("DROP") {
             self.view_kind()?;
@@ -115,7 +126,10 @@ impl Parser<'_> {
         } else {
             self.expect("ENGINE")?;
             self.symbol("=");
-            self.expect("MergeTree")?;
+            let summing = self.keyword("SummingMergeTree");
+            if !summing {
+                self.expect("MergeTree")?;
+            }
             if self.symbol("(") {
                 self.require_symbol(")")?;
             }
@@ -130,7 +144,11 @@ impl Parser<'_> {
             } else {
                 vec![self.name()?]
             };
-            ViewTarget::MergeTree { order_by }
+            if summing {
+                ViewTarget::SummingMergeTree { order_by }
+            } else {
+                ViewTarget::MergeTree { order_by }
+            }
         };
         self.expect("AS")?;
         self.expect("SELECT")?;
@@ -140,13 +158,7 @@ impl Parser<'_> {
             if columns.len() >= MAX_COLUMNS {
                 return Err(invalid("too many view fields"));
             }
-            let source = self.name()?;
-            let name = if self.keyword("AS") {
-                self.name()?
-            } else {
-                source.clone()
-            };
-            columns.push(ViewColumn { source, name });
+            columns.push(self.select_column()?);
             if !self.symbol(",") {
                 break;
             }
@@ -156,13 +168,13 @@ impl Parser<'_> {
             .ok_or_else(|| invalid("view requires a telemetry input relation"))?;
         let mut schema = source.scalar_schema();
         for field in &columns {
-            if field.source != field.name {
+            if !field.computed() && field.source != field.name {
                 let mut alias = schema.columns[schema.index(&field.source)?].clone();
                 alias.name.clone_from(&field.name);
                 schema.columns.push(alias);
             }
         }
-        let (filters, order_by, limit) = self.clauses(&schema)?;
+        let (filters, order_by, limit) = self.clauses(&schema, &columns)?;
         Ok(Command::Create(
             MaterializedView {
                 name,
@@ -178,7 +190,7 @@ impl Parser<'_> {
         ))
     }
 
-    fn require_symbol(&mut self, symbol: &str) -> TelemetryResult<()> {
+    pub(super) fn require_symbol(&mut self, symbol: &str) -> TelemetryResult<()> {
         if self.symbol(symbol) {
             Ok(())
         } else {

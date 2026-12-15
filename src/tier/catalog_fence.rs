@@ -1,6 +1,7 @@
 //! A detached log repacker and the edge owner can publish concurrently. Only
-//! CURRENT can fence an already dispatched selection. PENDING always changes
+//! CURRENT can fence an already dispatched selection. Log PENDING always changes
 //! by versioned replacement, including reclamation of an abandoned attempt.
+//! A view writer can also leave a CURRENT compare in flight after a timeout.
 use super::catalog_recovery_publication::{CatalogRecoveryReservation, published_root_charge};
 use super::*;
 
@@ -31,13 +32,25 @@ impl CatalogSelection {
             repacked: false,
             fence: Some(nonce),
             view_positions: None,
+            view_base_generation: None,
         };
         Ok((selection, bytes))
     }
 
-    /// Only published data roots belong to a transaction's retirement set.
+    pub(super) fn selected_view(&self, partition: TopicPartition) -> bool {
+        partition.topic_id.get().to_be_bytes().starts_with(b"PROJ")
+            && !self.repacked
+            && self.checkpoint_override.is_none()
+            && self
+                .view_positions
+                .as_ref()
+                .is_some_and(|map| !map.is_empty())
+    }
+
+    /// A log fence can create a synthetic EMPTY anchor. A view's existing
+    /// generation-zero root instead owns its selected input positions.
     pub(super) fn selected_root_key(&self) -> Option<&str> {
-        (self.fence.is_none() || self.pointer.generation != 0)
+        (self.fence.is_none() || self.pointer.generation != 0 || self.view_positions.is_some())
             .then_some(self.pointer.root_key.as_str())
     }
 }
@@ -150,10 +163,54 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 .put_bytes_if_absent(&selection.pointer.root_key, &empty)?;
             verify_bytes_metadata(&empty, &metadata, "empty catalog root")?;
         }
-        let metadata =
-            self.store
-                .compare_and_swap(&key, self.current_version.as_deref(), &bytes)?;
-        verify_bytes_metadata(&bytes, &metadata, "catalog CURRENT fence")?;
+        self.install_fence(&key, &bytes)?;
+        if let Some(reservation) = &mut self.recovery_reservation {
+            reservation.settle(false)?;
+        }
+        Ok(())
+    }
+
+    /// The retry may have advanced its in-memory cursor or prepared a
+    /// replacement root. Fence the durable selection exactly as we found it.
+    pub(super) fn fence_expired_view(&mut self, metadata: &ObjectMetadata) -> TelemetryResult<()> {
+        let key = format!("{}/CURRENT", self.namespace);
+        let budget = self
+            .recovery_reservation
+            .as_ref()
+            .map(CatalogRecoveryReservation::read_budget)
+            .transpose()?;
+        let (mut current, _) = self.read_selection(&key, metadata, budget.as_ref())?;
+        if !current.selected_view(self.partition) {
+            // A newly attached TO view may be preparing its first cursor
+            // against a pre-existing, manually written projection.
+            return Ok(());
+        }
+        let nonce = self.transaction_id(self.root.generation);
+        if current.pointer.generation != self.root.generation
+            || current.selected_root_key() != self.current_root_key.as_deref()
+            || current.fence.as_ref() == Some(&nonce)
+        {
+            return Err(TelemetryError::CorruptTier(
+                "view fence base changed".into(),
+            ));
+        }
+        current.fence = Some(nonce);
+        let bytes = current.encode()?;
+        if let Some(reservation) = &mut self.recovery_reservation {
+            reservation.reserve_checkpoint(&bytes)?;
+        }
+        self.install_fence(&key, &bytes)?;
+        if let Some(reservation) = &mut self.recovery_reservation {
+            reservation.settle(true)?;
+        }
+        Ok(())
+    }
+
+    fn install_fence(&mut self, key: &str, bytes: &[u8]) -> TelemetryResult<()> {
+        let metadata = self
+            .store
+            .compare_and_swap(key, self.current_version.as_deref(), bytes)?;
+        verify_bytes_metadata(bytes, &metadata, "catalog CURRENT fence")?;
         if metadata.version_token.is_empty()
             || self.current_version.as_ref() == Some(&metadata.version_token)
         {
@@ -163,9 +220,6 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         }
         self.current_version = Some(metadata.version_token);
         self.deferred_selection = None;
-        if let Some(reservation) = &mut self.recovery_reservation {
-            reservation.settle(false)?;
-        }
         Ok(())
     }
 

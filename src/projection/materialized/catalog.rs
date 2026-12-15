@@ -42,7 +42,7 @@ impl Directory {
 }
 
 impl Catalog {
-    fn find(&self, tenant: &str, name: &str) -> Option<&Bound> {
+    pub(super) fn find(&self, tenant: &str, name: &str) -> Option<&Bound> {
         self.views
             .iter()
             .find(|v| v.definition.tenant == tenant && v.definition.view.name == name)
@@ -83,12 +83,15 @@ impl Registry {
         &self,
         tenant: &str,
         name: &str,
-    ) -> Result<Option<(String, bool, ProjectionSchema)>, LokiApiError> {
+    ) -> Result<Option<(String, bool, target::LogicalView)>, LokiApiError> {
         Ok(self.read()?.find(tenant, name).map(|view| {
             (
                 view.layout.schema.name.clone(),
                 view.definition.view.owned(),
-                view.output.clone(),
+                target::LogicalView {
+                    schema: view.output.clone(),
+                    summing: view.definition.view.consolidates(),
+                },
             )
         }))
     }
@@ -109,8 +112,12 @@ impl Registry {
 }
 
 impl MaterializedView {
+    pub(super) fn consolidates(&self) -> bool {
+        matches!(&self.target, ViewTarget::SummingMergeTree { .. })
+    }
+
     pub(super) fn owned(&self) -> bool {
-        matches!(&self.target, ViewTarget::MergeTree { .. })
+        !matches!(&self.target, ViewTarget::To(_))
     }
 }
 
@@ -189,7 +196,9 @@ impl Storage {
         let owned = view.owned();
         let physical = match &view.target {
             ViewTarget::To(name) => name.clone(),
-            ViewTarget::MergeTree { .. } => format!("part_{}", definition.id),
+            ViewTarget::MergeTree { .. } | ViewTarget::SummingMergeTree { .. } => {
+                format!("part_{}", definition.id)
+            }
         };
         if create && owned {
             let mut schema = output.clone();
@@ -225,6 +234,12 @@ impl Storage {
                     })
             })
             .collect();
+        definition
+            .check_cursor(
+                target.version().generation,
+                target.tier.view_positions.as_deref(),
+            )
+            .map_err(api_error)?;
         let next = target
             .tier
             .view_positions
@@ -247,6 +262,7 @@ impl Storage {
         });
         Ok(Bound {
             definition,
+            cleanup: Default::default(),
             layout: pack::Layout {
                 schema: target.schema,
                 digest: target.digest,

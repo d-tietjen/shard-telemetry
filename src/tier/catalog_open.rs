@@ -370,7 +370,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     current_version: None,
                     checkpoint_override: None,
                     view_positions: None,
+                    view_base_generation: None,
                     retired_leases: HashMap::new(),
+                    view_cleanup: None,
                     deferred_selection: None,
                     sealed_retry: None,
                     recovery_reservation: None,
@@ -424,7 +426,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             current_version: Some(current_metadata.version_token),
             checkpoint_override: selection.checkpoint_override,
             view_positions: selection.view_positions,
+            view_base_generation: selection.view_base_generation,
             retired_leases: HashMap::new(),
+            view_cleanup: None,
             deferred_selection: None,
             sealed_retry: None,
             recovery_reservation: None,
@@ -452,19 +456,26 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     ) -> TelemetryResult<CatalogRoot> {
         let pointer = &selection.pointer;
         if let Some(fence) = &selection.fence {
-            if partition.topic_id != TelemetrySignal::Logs.topic_id()
+            let view = selection.selected_view(partition);
+            if (!view && partition.topic_id != TelemetrySignal::Logs.topic_id())
                 || fence.len() != 32
                 || !fence.bytes().all(|byte| byte.is_ascii_hexdigit())
             {
                 return Err(TelemetryError::CorruptTier("invalid catalog fence".into()));
             }
-            if pointer.generation == 0
-                && selection
-                    != &CatalogSelection::empty_fence(shard_id, partition, fence.clone())?.0
-            {
-                return Err(TelemetryError::CorruptTier(
-                    "invalid empty catalog fence".into(),
-                ));
+            if pointer.generation == 0 {
+                let (mut expected, _) =
+                    CatalogSelection::empty_fence(shard_id, partition, fence.clone())?;
+                if view {
+                    expected
+                        .view_positions
+                        .clone_from(&selection.view_positions);
+                }
+                if selection != &expected {
+                    return Err(TelemetryError::CorruptTier(
+                        "invalid empty catalog fence".into(),
+                    ));
+                }
             }
         }
         pointer.validate()?;
@@ -556,6 +567,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             repacked: false,
             fence: None,
             view_positions: self.view_positions.clone(),
+            view_base_generation: self.view_base_generation,
         };
         let candidate = selection.encode()?;
         if let Some(reservation) = &mut self.recovery_reservation {
@@ -629,6 +641,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.current_version = Some(current.version_token);
         self.checkpoint_override = selection.checkpoint_override;
         self.view_positions = selection.view_positions.clone();
+        self.view_base_generation = selection.view_base_generation;
         Ok(())
     }
 
@@ -665,7 +678,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             current_version: None,
             checkpoint_override: None,
             view_positions: self.view_positions.clone(),
+            view_base_generation: self.view_base_generation,
             retired_leases: HashMap::new(),
+            view_cleanup: None,
             deferred_selection: None,
             sealed_retry: None,
             recovery_reservation: None,
@@ -725,18 +740,43 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     pub(super) fn reclaim_keys(&mut self, retired: &mut Vec<RetiredObject>) -> TelemetryResult<()> {
         let mut first_error = None;
         let now = unix_time_millis();
+        let mut completed = match (&self.view_cleanup, &self.current_root_key) {
+            (Some(cleanup), Some(key)) => match cleanup.begin(key, retired.len()) {
+                Some(progress) => Some(progress),
+                None => return Ok(()),
+            },
+            _ => None,
+        };
+        let summing = self.summing_pins(retired)?;
+        let mut next = 0;
         retired.retain(|retired_object| {
+            let index = next;
+            next += 1;
+            if completed
+                .as_ref()
+                .is_some_and(|progress| progress.deleted(index))
+            {
+                return false;
+            }
             let key = &retired_object.object_key;
             let leased = self
                 .retired_leases
                 .get(key)
                 .and_then(Weak::upgrade)
                 .is_some();
-            if leased || now < retired_object.delete_after_unix_millis {
+            if leased
+                || now < retired_object.delete_after_unix_millis
+                || summing
+                    .as_ref()
+                    .is_some_and(|pins| pins.protects(&self.namespace, key))
+            {
                 return true;
             }
             match self.store.delete(key) {
                 Ok(()) => {
+                    if let Some(progress) = &mut completed {
+                        progress.record(index);
+                    }
                     self.retired_leases.remove(key);
                     false
                 }
@@ -748,6 +788,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 }
             }
         });
+        if retired.is_empty()
+            && let Some(mut progress) = completed
+        {
+            progress.complete();
+        }
         if let Some(error) = first_error {
             return Err(error);
         }
@@ -938,6 +983,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             self.current_version = Some(metadata.version_token);
             self.checkpoint_override = selection.checkpoint_override;
             self.view_positions = selection.view_positions.clone();
+            self.view_base_generation = selection.view_base_generation;
             self.deferred_selection = None;
             return Ok(());
         }
@@ -969,6 +1015,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.current_version = Some(observed.version_token);
         self.checkpoint_override = selection.checkpoint_override;
         self.view_positions = selection.view_positions.clone();
+        self.view_base_generation = selection.view_base_generation;
         self.deferred_selection = None;
         Ok(())
     }
@@ -1162,7 +1209,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             }
             return Ok(Some(metadata.version_token));
         }
-        if !committed {
+        let base = if !committed {
             if unix_time_millis() < transaction.reclaim_after_unix_millis {
                 return Err(TelemetryError::ObjectStoreUnavailable(format!(
                     "catalog transaction {} is still owned by an active writer lease",
@@ -1171,8 +1218,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             }
             // A prefetched CURRENT can predate the commit of this transaction.
             // Recheck the selected generation before deleting its objects.
-            self.verify_current_pointer()?;
-        }
+            self.checked_current_metadata()?
+        } else {
+            None
+        };
         if action == PendingAction::Inspect {
             return Ok(None);
         }
@@ -1184,6 +1233,15 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     ));
                 }
                 self.fence_expired_log()?;
+            } else if let Some(current) = base
+                && self.view_positions.is_some()
+            {
+                if self.store.head(pending_key)?.as_ref() != Some(&metadata) {
+                    return Err(TelemetryError::ObjectStoreUnavailable(
+                        "view transaction changed during recovery".into(),
+                    ));
+                }
+                self.fence_expired_view(&current)?;
             }
             for key in &transaction.owned_objects {
                 self.store.delete(key)?;

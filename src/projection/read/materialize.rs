@@ -13,6 +13,7 @@ pub(in crate::projection) struct ViewPlan {
     query: ProjectionQuery,
     inputs: Vec<AnalyticsColumn>,
     keys: Vec<(usize, ProjectionOrder)>,
+    grouped: Option<group::GroupPlan>,
 }
 
 impl AnalyticsRelation {
@@ -64,19 +65,26 @@ impl MaterializedView {
             name: self.name.clone(),
             columns: Vec::new(),
         };
-        for field in &self.columns {
-            let mut column = schema.columns[schema.index(&field.source)?].clone();
-            if field.source != field.name
-                && schema
-                    .columns
-                    .iter()
-                    .any(|column| column.name == field.name)
-            {
-                return Err(invalid("view alias shadows an input field"));
+        let grouped = if self.columns.iter().any(ViewColumn::computed) {
+            let grouped = group::GroupPlan::bind(&schema, &self.columns, &self.order_by)?;
+            output.columns.clone_from(&grouped.output);
+            Some(grouped)
+        } else {
+            for field in &self.columns {
+                let mut column = schema.columns[schema.index(&field.source)?].clone();
+                if field.source != field.name
+                    && schema
+                        .columns
+                        .iter()
+                        .any(|column| column.name == field.name)
+                {
+                    return Err(invalid("view alias shadows an input field"));
+                }
+                column.name.clone_from(&field.name);
+                output.columns.push(column);
             }
-            column.name.clone_from(&field.name);
-            output.columns.push(column);
-        }
+            None
+        };
         output.validate()?;
         let mut keys = Vec::new();
         match &self.target {
@@ -86,7 +94,7 @@ impl MaterializedView {
                     return Err(invalid("TO requires an independent named projection"));
                 }
             }
-            ViewTarget::MergeTree { order_by } => {
+            ViewTarget::MergeTree { order_by } | ViewTarget::SummingMergeTree { order_by } => {
                 if order_by.len() > MAX_COLUMNS {
                     return Err(invalid("too many MergeTree order keys"));
                 }
@@ -105,21 +113,39 @@ impl MaterializedView {
                 }
             }
         }
+        if matches!(self.target, ViewTarget::SummingMergeTree { .. })
+            && (grouped.is_none()
+                || keys.len() != self.columns.iter().filter(|c| c.is_key()).count()
+                || keys
+                    .iter()
+                    .any(|(i, _)| !self.columns[*i].is_key() || output.columns[*i].nullable))
+        {
+            return Err(invalid(
+                "SummingMergeTree ORDER BY must include exactly the non-nullable GROUP BY keys",
+            ));
+        }
         let mut query = ProjectionQuery {
-            columns: self
-                .columns
-                .iter()
-                .map(|column| column.source.clone())
-                .collect(),
+            columns: match &grouped {
+                Some(plan) => plan.inputs.clone(),
+                None => self
+                    .columns
+                    .iter()
+                    .map(|column| column.source.clone())
+                    .collect(),
+            },
             filters: self.filters.clone(),
-            order_by: self.order_by.clone(),
+            order_by: if grouped.is_some() {
+                Vec::new()
+            } else {
+                self.order_by.clone()
+            },
             limit: self.limit.unwrap_or(work.max_winner_records),
         };
         for filter in &mut query.filters {
             if let Some(column) = self
                 .columns
                 .iter()
-                .find(|column| column.name == filter.column)
+                .find(|column| !column.computed() && column.name == filter.column)
             {
                 filter.column.clone_from(&column.source);
             }
@@ -152,6 +178,7 @@ impl MaterializedView {
                 query,
                 inputs,
                 keys,
+                grouped,
             },
             output,
         ))
@@ -169,6 +196,7 @@ impl ViewPlan {
             return Ok(Vec::new());
         }
         let plan = Plan::bind(&self.schema, &self.query, work).map_err(api_error)?;
+        let mut groups = self.grouped.as_ref().map(|plan| plan.rows(work));
         let mut winners = Winners::new(&plan, work.max_winner_bytes);
         let mut seen = BTreeSet::new();
         let mut key = Vec::new();
@@ -186,6 +214,11 @@ impl ViewPlan {
                 .iter()
                 .all(|&(i, filter)| cells[i].matches(filter))
             {
+                return Ok(false);
+            }
+            if let Some(groups) = &mut groups {
+                // GROUP BY already makes the complete key tuple unique.
+                groups.add(&cells).map_err(api_error)?;
                 return Ok(false);
             }
             if view.distinct {
@@ -227,24 +260,18 @@ impl ViewPlan {
         })?;
         drop(seen);
         drop(key);
-        let mut rows = winners.finish();
-        if !self.keys.is_empty() {
-            rows.sort_by(|left, right| {
-                for (i, order) in &self.keys {
-                    let cmp = left[*i].cell().compare(right[*i].cell(), order);
-                    if !cmp.is_eq() {
-                        return cmp;
-                    }
-                }
-                std::cmp::Ordering::Equal
-            });
-        }
+        let mut rows = if let Some(groups) = groups {
+            groups.finish(plan.limit, false).map_err(api_error)?
+        } else {
+            winners.finish()
+        };
+        group::sort_rows(&mut rows, &self.keys);
         Ok(rows)
     }
 }
 
 impl Cell<'_> {
-    fn key_bytes(self) -> usize {
+    pub(super) fn key_bytes(self) -> usize {
         1 + match self {
             Self::Null => 0,
             Self::Bool(_) => 1,
@@ -256,7 +283,7 @@ impl Cell<'_> {
 
     // Per-position types are fixed. Frame strings and NULLs so no two
     // unequal tuples can collide, even when strings contain zero bytes.
-    fn append_key(self, key: &mut Vec<u8>) {
+    pub(super) fn append_key(self, key: &mut Vec<u8>) {
         key.push(u8::from(self != Self::Null));
         match self {
             Self::Null => {}

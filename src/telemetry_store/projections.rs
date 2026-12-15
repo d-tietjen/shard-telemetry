@@ -61,7 +61,7 @@ impl DurableTelemetryStore {
         self.projections()?.open(tenant, name)
     }
 
-    /// Execute one named-target DESCRIBE or SELECT with an explicit LIMIT.
+    /// Run DESCRIBE or SELECT. Ungrouped row queries require an explicit LIMIT.
     pub fn query_projection_sql(
         &self,
         tenant: &str,

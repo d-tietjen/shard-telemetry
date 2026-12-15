@@ -8,8 +8,13 @@ impl Display for MaterializedView {
         write!(f, "CREATE MATERIALIZED VIEW {} ", self.name)?;
         match &self.target {
             ViewTarget::To(name) => write!(f, "TO {name}")?,
-            ViewTarget::MergeTree { order_by } => {
-                write!(f, "ENGINE = MergeTree ORDER BY ")?;
+            ViewTarget::MergeTree { order_by } | ViewTarget::SummingMergeTree { order_by } => {
+                let engine = if matches!(self.target, ViewTarget::SummingMergeTree { .. }) {
+                    "SummingMergeTree"
+                } else {
+                    "MergeTree"
+                };
+                write!(f, "ENGINE = {engine} ORDER BY ")?;
                 if order_by.is_empty() {
                     write!(f, "tuple()")?;
                 } else {
@@ -54,6 +59,15 @@ impl Display for MaterializedView {
                 ProjectionValue::Float64(v) => write!(f, "{v}")?,
                 ProjectionValue::String(v) => write!(f, "'{}'", v.replace('\'', "''"))?,
             }
+        }
+        if self.columns.iter().any(ViewColumn::computed) {
+            let keys = self
+                .columns
+                .iter()
+                .filter(|c| c.is_key())
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>();
+            write!(f, " GROUP BY {}", keys.join(", "))?;
         }
         for (i, term) in self.order_by.iter().enumerate() {
             let prefix = if i == 0 { " ORDER BY " } else { ", " };

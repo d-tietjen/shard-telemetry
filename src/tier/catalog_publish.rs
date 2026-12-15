@@ -77,7 +77,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// every exact transaction key without object listing or tracing GC.
     pub fn publish_group(&mut self, source: TierGroupSource) -> TelemetryResult<TierGroupManifest> {
         let manifest = self
-            .publish_transaction(source, None, false, None)?
+            .publish_transaction(source, None, false, None, Vec::new())?
             .expect("append is mandatory")
             .manifest;
         self.reclaim_retired_objects()?;
@@ -100,12 +100,16 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             return Ok(None);
         }
         let manifest = self
-            .publish_transaction(source, metric_state, true, None)?
+            .publish_transaction(source, metric_state, true, None, Vec::new())?
             .expect("append is mandatory");
+        self.reclaim_after_selection();
+        Ok(Some(manifest))
+    }
+
+    pub(crate) fn reclaim_after_selection(&mut self) {
         if let Err(error) = self.reclaim_retired_objects() {
             eprintln!("selected group has deferred retirement work: {error}");
         }
-        Ok(Some(manifest))
     }
 
     /// A replacement may decline its trial after sizing the exact transaction.
@@ -116,6 +120,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         metric_state: Option<&SignalRecovery>,
         sealed: bool,
         mut replacement: Option<Replacement<'_>>,
+        retired: Vec<String>,
     ) -> TelemetryResult<Option<SelectedGroup>> {
         let append_marker = if replacement.is_none() {
             self.reclaim_retired_objects()?;
@@ -317,18 +322,27 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         } else {
             next_root.pages.push(page_ref.clone());
         }
-        let mut newly_retired = Vec::with_capacity(2);
+        let mut newly_retired = Vec::with_capacity(2 + retired.len());
         // Other processes can still acquire the original snapshot during
         // staging. Protect its full grace even if uploads use the lease.
         let lease = u64::try_from(self.config.transaction_lease.as_millis()).unwrap_or(u64::MAX);
-        let repack_deadline = replacement
-            .as_ref()
-            .map(|_| unix_time_millis().saturating_add(lease));
-        let delete_after_unix_millis = repack_deadline
-            .unwrap_or_else(unix_time_millis)
-            .saturating_add(
+        let view_rewrite = !retired.is_empty();
+        let (deadline, delete_after_unix_millis) = if view_rewrite {
+            let (until, after) = self.config.view_retirement_window();
+            (Some(until), after)
+        } else {
+            let until = replacement
+                .as_ref()
+                .map(|_| unix_time_millis().saturating_add(lease));
+            let after = until.unwrap_or_else(unix_time_millis).saturating_add(
                 u64::try_from(self.config.retirement_grace.as_millis()).unwrap_or(u64::MAX),
             );
+            (until, after)
+        };
+        newly_retired.extend(retired.into_iter().map(|object_key| RetiredObject {
+            object_key,
+            delete_after_unix_millis,
+        }));
         if let Some(root_key) = &self.current_root_key {
             newly_retired.push(RetiredObject {
                 object_key: root_key.clone(),
@@ -394,6 +408,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             repacked: replacement.is_some(),
             fence: None,
             view_positions: self.view_positions.clone(),
+            view_base_generation: self.view_base_generation,
         };
         let pointer = &selection.pointer;
         let pointer_bytes = selection.encode()?;
@@ -411,7 +426,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             transaction_id,
             target_generation: next_generation,
             target_root_key: pointer.root_key.clone(),
-            reclaim_after_unix_millis: repack_deadline
+            reclaim_after_unix_millis: deadline
                 .unwrap_or_else(|| unix_time_millis().saturating_add(lease)),
             owned_objects,
             released: false,
@@ -526,11 +541,18 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if let Err(error) = staged {
             return Err(self.abort_transaction(&transaction, &marker, error));
         }
-        if self.log_partition() && unix_time_millis() >= transaction.reclaim_after_unix_millis {
+        if (self.log_partition() || view_rewrite)
+            && unix_time_millis() >= transaction.reclaim_after_unix_millis
+        {
             // No selection has been attempted. Delete even late uploads and
             // release only our version, never another publisher's marker.
             let error = TelemetryError::ObjectStoreUnavailable(
-                "log publication lease expired before catalog selection".into(),
+                if view_rewrite {
+                    "view rewrite lease expired before catalog selection"
+                } else {
+                    "log publication lease expired before catalog selection"
+                }
+                .into(),
             );
             return Err(self.abort_transaction(&transaction, &marker, error));
         }
