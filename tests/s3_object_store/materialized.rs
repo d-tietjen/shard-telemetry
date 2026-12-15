@@ -333,24 +333,29 @@ fn materialized_uses_physical_signal_rows_including_new_span_versions() {
             ),
         );
     }
-    writer
-        .create_projection(
-            "demo",
-            &ProjectionSchema {
-                name: "dictionary_rows".into(),
-                columns: [
-                    ("n", ProjectionType::UInt64),
-                    ("tag", ProjectionType::String),
-                ]
-                .map(|(name, kind)| ProjectionColumn {
-                    name: name.into(),
-                    kind,
-                    nullable: false,
-                })
-                .to_vec(),
-            },
-        )
-        .expect("offset labels");
+    // Feed each child from the same named insert destination as the SQL control.
+    for name in std::iter::once("dictionary_rows".to_owned())
+        .chain(relations.map(|(name, _, _)| format!("joined_{name}")))
+    {
+        writer
+            .create_projection(
+                "demo",
+                &ProjectionSchema {
+                    name,
+                    columns: [
+                        ("n", ProjectionType::UInt64),
+                        ("tag", ProjectionType::String),
+                    ]
+                    .map(|(name, kind)| ProjectionColumn {
+                        name: name.into(),
+                        kind,
+                        nullable: false,
+                    })
+                    .to_vec(),
+                },
+            )
+            .expect("named offset and tag table");
+    }
     let nested = include_str!("../data/joins/nested.sql");
     for statement in nested.lines().filter(|sql| {
         sql.starts_with("CREATE MATERIALIZED VIEW")

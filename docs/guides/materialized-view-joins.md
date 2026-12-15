@@ -12,7 +12,10 @@ Use an owned standalone writer with an object tier. Create the independent
 tables with `create_projection`, then send one statement at a time to
 `execute_materialized_view_sql("demo", sql)`. The
 [shared control](../../tests/data/joins/control.sql) uses the same field
-names, types and input order in ClickHouse.
+names, types and input order in ClickHouse. For a portable chain, direct
+the first view to a named table with `TO` and read that table in the second
+view. The [nested signal example](../../tests/data/joins/nested.sql) uses
+this pattern for span versions, events, links, metric points and exemplars.
 
 ~~~rust
 use shard_telemetry::{
