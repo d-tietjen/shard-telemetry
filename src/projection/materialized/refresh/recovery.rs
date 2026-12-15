@@ -28,9 +28,9 @@ impl Position {
             }
             next => next,
         };
-        let position = match fields {
+        let position = match *fields {
             // Original replacement format and CREATE before the first run.
-            &[generation, start] => Self {
+            [generation, start] => Self {
                 generation,
                 start,
                 serial: generation,
@@ -39,7 +39,7 @@ impl Position {
                     .ok_or_else(|| api_error(corrupt()))?,
                 partial: false,
             },
-            &[generation, start, serial, anchor, partial]
+            [generation, start, serial, anchor, partial]
                 if serial != 0 && partial <= 1 && anchor / 1000 >= start =>
             {
                 Self {
