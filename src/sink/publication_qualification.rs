@@ -3,8 +3,11 @@
 
 use super::tests::{TempDir, durable_append, payload};
 use super::*;
+use crate::storage_format::DataDirectoryLease;
 use crate::{LocalObjectStore, TelemetryObjectStore};
 use shard_stream_core::LogicalPartitionId;
+use shard_stream_engine::{DurableSinkConfig, DurableSinkOptions, StreamEngine, TopicConfig};
+use shard_stream_protocol::{AppendRequest, Durability};
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -190,6 +193,108 @@ fn exact(service: &TelemetryService, id: u32) {
     assert_eq!(rows[0].record.record_ref.topic_partition, partition(id));
 }
 
+// Enqueue synchronously so the following commands are observably behind this
+// offset before the test releases any publication.
+fn enqueue_offset(
+    service: &TelemetryService,
+    offset: u64,
+) -> Receiver<EngineResult<DurableSinkApply>> {
+    let (mut append, mut expected, mut next) =
+        durable_append(partition(0), payload(), u128::from(offset) + 1);
+    expected.next_offset = LogicalOffset::new(offset);
+    expected.next_placement_sequence = shard_stream_core::PlacementSequence::new(offset + 1);
+    append.reservation.first_offset = expected.next_offset;
+    append.reservation.last_offset = expected.next_offset;
+    append.reservation.placement.sequence = expected.next_placement_sequence;
+    next.next_offset = LogicalOffset::new(offset + 1);
+    next.next_placement_sequence = shard_stream_core::PlacementSequence::new(offset + 2);
+    let (response, done) = sync_channel(1);
+    service
+        .worker_sender(ShardId::new(0))
+        .expect("owner")
+        .send(SinkCommand::Apply(SinkApplyCommand {
+            expected,
+            next,
+            appends: vec![append],
+            response,
+        }))
+        .expect("queue offset");
+    done
+}
+
+#[test]
+fn busy_partition_waits_in_order_while_other_writes_and_reads_progress() {
+    let directory = TempDir::new("publisher-queue-order");
+    let (mut config, files) = fixture(&directory, 1);
+    config.queue_slots = 3;
+    {
+        let factory = factory(config.clone(), 2);
+        let sink = factory.open_shard(ShardId::new(0)).expect("owner");
+        let service = factory.service();
+        let first = submit(&sink, 0, 0);
+        let held = files.recv_timeout(LIMIT).expect("held first upload");
+        let second = enqueue_offset(&service, 1);
+        let third = enqueue_offset(&service, 2);
+        let other = submit(&sink, 0, 1);
+        let fast = files.recv_timeout(LIMIT).expect("independent upload");
+        fast.release.send(true).expect("select other root");
+        applied(other);
+        exact(&service, 0);
+        exact(&service, 1);
+        for reply in [&first, &second, &third] {
+            assert!(matches!(
+                reply.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ));
+        }
+        assert!(
+            factory
+                .load_checkpoint(partition(0))
+                .expect("held")
+                .is_none()
+        );
+        held.release.send(true).expect("resume");
+        applied(first);
+        for (offset, reply) in [(1, second), (2, third)] {
+            let file = files.recv_timeout(LIMIT).expect("next offset");
+            assert!(file.key.contains(&format!("/groups/{offset:020}/")));
+            file.release.send(true).expect("publish");
+            applied(reply);
+        }
+        service.flush_object_tier().expect("drain");
+        let stats = service.publication_stats().expect("usage");
+        assert_eq!(
+            (stats.published_groups, stats.backpressure, stats.failures),
+            (4, 0, 0)
+        );
+        assert_eq!(
+            (stats.jobs, stats.payload_bytes, stats.handoff_bytes),
+            (0, 0, 0)
+        );
+    }
+    let reader = factory(config, 1);
+    let _sink = reader.open_shard(ShardId::new(0)).expect("resume");
+    let mut offsets = reader
+        .service()
+        .query_all(&LogQuery::new(partition(0)))
+        .expect("read all")
+        .into_iter()
+        .map(|row| row.record.record_ref.offset.get())
+        .collect::<Vec<_>>();
+    offsets.sort_unstable();
+    assert_eq!(offsets, [0, 1, 2]);
+    assert_eq!(
+        reader
+            .load_checkpoint(partition(0))
+            .expect("load")
+            .expect("published")
+            .next_offset
+            .get(),
+        3
+    );
+    exact(&reader.service(), 1);
+}
+
 #[test]
 fn background_publication_keeps_reads_live_and_commits_independent_partitions_out_of_order() {
     let directory = TempDir::new("publisher-order");
@@ -208,10 +313,6 @@ fn background_publication_keeps_reads_live_and_commits_independent_partitions_ou
                 .is_none()
         );
         exact(&service, 0);
-        assert!(matches!(
-            submit(&sink, 0, 0).recv_timeout(LIMIT),
-            Ok(Err(EngineError::DurableSinkUnavailable(_)))
-        ));
         let second = submit(&sink, 0, 1);
         let fast = files
             .recv_timeout(LIMIT)
@@ -243,8 +344,11 @@ fn background_publication_keeps_reads_live_and_commits_independent_partitions_ou
         let retry = submit(&sink, 0, 0);
         let repeated = files.recv_timeout(LIMIT).expect("retry");
         assert_eq!(repeated.bytes, slow.bytes);
+        let duplicate = enqueue_offset(&service, 0);
         repeated.release.send(true).expect("retry release");
         applied(retry);
+        assert!(matches!(duplicate.recv_timeout(LIMIT),
+            Ok(Ok(DurableSinkApply::CheckpointConflict(actual))) if actual.next_offset.get() == 1));
         assert_eq!(service.retained_payload_bytes().expect("released"), 0);
         let stats = service.publication_stats().expect("usage");
         assert_eq!(
@@ -579,19 +683,14 @@ fn background_publication_splits_a_crossing_append_before_admission() {
     assert_eq!(offsets, [0, 1]);
 }
 
-#[test]
-fn background_publication_dispatches_independently_and_holds_directory_until_teardown() {
-    use crate::storage_format::DataDirectoryLease;
-    use shard_stream_engine::{DurableSinkConfig, DurableSinkOptions, StreamEngine, TopicConfig};
-    use shard_stream_protocol::{AppendRequest, Durability};
-    let dir = TempDir::new("publisher-dispatch");
-    let (config, files) = fixture(&dir, 1);
+fn wal_writer(dir: &TempDir, config: OtlpSinkConfig) -> (StreamEngine, TelemetryService) {
     let lock = Arc::new(DataDirectoryLease::acquire(&dir.0).expect("lease"));
     let engine_config = super::tests::engine_config(&dir.0.join("stream"));
-    let factory = TelemetrySinkFactory::new(engine_config.shard_ids(), config.clone())
+    let factory = TelemetrySinkFactory::new(engine_config.shard_ids(), config)
         .expect("factory")
         .with_background_publication(2, 8 << 20, 8 << 20, Some(lock))
         .expect("publisher");
+    let service = factory.service();
     let options = DurableSinkOptions {
         worker_count: 3,
         ..Default::default()
@@ -608,10 +707,12 @@ fn background_publication_dispatches_independently_and_holds_directory_until_tea
             shards: None,
         })
         .expect("topic");
-    // With three dispatchers partitions 0 and 2 have different delivery
-    // workers but both enter the same owner on this one-shard engine.
-    let append = |id: u32| AppendRequest {
-        request_id: u128::from(id) + 1,
+    (engine, service)
+}
+
+fn request(id: u32, request_id: u128) -> AppendRequest {
+    AppendRequest {
+        request_id,
         topic_id: crate::LOGS_TOPIC_ID,
         partition_id: LogicalPartitionId::new(id),
         record_count: 1,
@@ -621,10 +722,89 @@ fn background_publication_dispatches_independently_and_holds_directory_until_tea
         atomic_group: None,
         leader_epoch: None,
         extension_context: None,
-    };
-    engine.append(append(0)).expect("local WAL");
+    }
+}
+
+#[test]
+fn quiet_upload_holds_the_next_wal_append_without_delivery_retries() {
+    let dir = TempDir::new("publisher-quiet-wal");
+    let (mut config, files) = fixture(&dir, 1 << 20);
+    config.queue_slots = 1;
+    config
+        .object_tier
+        .as_mut()
+        .expect("tier")
+        .tier
+        .log_seal_interval = Duration::from_millis(30);
+    let (engine, service) = wal_writer(&dir, config);
+    engine.append(request(0, 1)).expect("first WAL");
+    let held = files.recv_timeout(LIMIT).expect("deadline publication");
+    let accepted = engine.append(request(0, 2)).expect("second WAL");
+    assert_eq!(accepted.last_offset.get(), 1);
+    let sender = service.worker_sender(ShardId::new(0)).expect("owner");
+    let start = Instant::now();
+    while sender.queued_writes() == 0 {
+        assert!(start.elapsed() < LIMIT);
+        thread::yield_now();
+    }
+    exact(&service, 0);
+    assert_eq!(sender.queued_writes(), 1);
+    assert_eq!(
+        engine
+            .durable_sink_checkpoint(partition(0))
+            .expect("load")
+            .expect("first")
+            .next_offset
+            .get(),
+        1
+    );
+    held.release.send(true).expect("select first");
+    engine
+        .wait_for_durable_sink_checkpoint(DurableSinkCheckpoint {
+            topic_partition: partition(0),
+            next_placement_sequence: shard_stream_core::PlacementSequence::new(
+                accepted.placement.sequence.get() + 1,
+            ),
+            next_offset: LogicalOffset::new(2),
+        })
+        .expect("next indexed ACK");
+    files
+        .recv_timeout(LIMIT)
+        .expect("second publication")
+        .release
+        .send(true)
+        .expect("select second");
+    service.flush_object_tier().expect("drain");
+    let stats = engine.durable_sink_stats();
+    assert_eq!(
+        (
+            stats.failed_attempts,
+            stats.retry_attempts,
+            stats.checkpoint_conflicts
+        ),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        (
+            stats.pending_items,
+            stats.pending_bytes,
+            stats.applied_appends
+        ),
+        (0, 0, 2)
+    );
+    eprintln!("quiet publication drained {stats:?}");
+}
+
+#[test]
+fn background_publication_dispatches_independently_and_holds_directory_until_teardown() {
+    let dir = TempDir::new("publisher-dispatch");
+    let (config, files) = fixture(&dir, 1);
+    let (engine, _) = wal_writer(&dir, config.clone());
+    // With three dispatchers partitions 0 and 2 have different delivery
+    // workers but both enter the same owner on this one-shard engine.
+    engine.append(request(0, 1)).expect("local WAL");
     let slow = files.recv_timeout(LIMIT).expect("slow upload");
-    let accepted = engine.append(append(2)).expect("independent WAL");
+    let accepted = engine.append(request(2, 3)).expect("independent WAL");
     let fast = files.recv_timeout(LIMIT).expect("independent upload");
     fast.release.send(true).expect("release");
     let next = DurableSinkCheckpoint {

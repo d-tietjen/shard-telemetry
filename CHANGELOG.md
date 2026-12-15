@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.9.8] - Unreleased
+
+### Fixed
+
+- Keep pending writes ordered in the bounded shard queue during background
+  publication. Independent partitions can progress without turning normal
+  upload latency into delivery retries. [#111](https://github.com/d-tietjen/shard-telemetry/pull/111)
+
 ## [0.9.7] - Unreleased
 
 ### Fixed

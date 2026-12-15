@@ -200,6 +200,13 @@ schedules a retry after one second. Explicit flush and runtime drain also
 seal partial packs. Indexed acknowledgement retains its original meaning.
 Use a successful drain to confirm publication of the tail before shutdown.
 
+During a background upload, later writes to that partition wait in their
+existing queue slots. The owner can serve reads and apply writes to other
+partitions until the next flush, retention pass or offset snapshot. Completed
+uploads wake the owner even when the write queue is full. A healthy upload
+does not count as a failed delivery. Full queues still apply backpressure,
+and an actual publication failure remains visible in the publication stats.
+
 ### Small log appends
 
 An owner with bounded append and query work can combine consecutive small
