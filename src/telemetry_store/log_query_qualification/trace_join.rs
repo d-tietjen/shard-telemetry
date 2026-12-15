@@ -73,13 +73,15 @@ fn trace_join_counts_distinct_ids_across_owners_after_restart() {
     let resource = |id| log(id, 19, "paid", false, true);
     let mut field_only = resource(5);
     field_only.resource = Arc::default();
+    let mut outer_field_only = log(1, 10, "checkout", false, true);
+    outer_field_only.resource = Arc::default();
     append(
         &store,
         "shop",
         0,
         &[
             outer(1),
-            outer(1),
+            outer_field_only,
             outer(2),
             outer(3),
             outer(0),
@@ -143,6 +145,22 @@ fn trace_join_counts_distinct_ids_across_owners_after_restart() {
     eprintln!(
         "trace join: result={counts:?} reference={reference:?} payload reads={payload_reads} decoded frames={frames}"
     );
+    let mut structural = request.clone();
+    structural.predicate = LogPredicate::field_equals("resource.service.name", "payments");
+    let mut typed = Vec::new();
+    store
+        .scan_analytics_cardinality(&structural, &mut |count| {
+            typed.push(count);
+            Ok(())
+        })
+        .expect("outer resource predicate");
+    let mut exhaustive = Vec::new();
+    crate::loki_api::scan_distinct_trace_cardinality_by_rows(&store, &structural, &mut |count| {
+        exhaustive.push(count);
+        Ok(())
+    })
+    .expect("outer resource reference");
+    eprintln!("typed trace join: result={typed:?} reference={exhaustive:?}");
     store
         .create_delete(
             "shop",
@@ -180,6 +198,8 @@ fn trace_join_counts_distinct_ids_across_owners_after_restart() {
     assert_eq!(visible, [2]);
     assert_eq!(remaining, visible);
     assert_eq!(delete_reads, 4);
+    assert_eq!(exhaustive, [0]);
+    assert_eq!(typed, exhaustive);
 }
 
 #[test]

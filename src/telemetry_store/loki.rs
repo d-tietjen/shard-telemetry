@@ -8,6 +8,48 @@ use ordered_rows::OrderedLogRows;
 use pages::Page;
 pub(super) use scan_readers::ScanReaders;
 
+/// Build a residual projection once per join. The scan already checked the
+/// normalized fields. A typed predicate can still disagree with them, and
+/// evaluating it needs neither a JSON body nor attribute fingerprints.
+fn trace_filter_columns(request: &AnalyticsScanRequest) -> Vec<crate::AnalyticsColumn> {
+    use crate::AnalyticsColumn as Column;
+
+    let fields = analytics_predicate_needs_structural_fields(&request.predicate);
+    if !fields
+        && request.attributes.is_empty()
+        && request.resource_attributes.is_empty()
+        && request.scope_attributes.is_empty()
+        && request.series_id.is_none()
+        && request.name.is_none()
+    {
+        return Vec::new();
+    }
+    let mut columns = Vec::with_capacity(10);
+    columns.push(Column::Message);
+    for (column, needed) in [
+        (Column::TraceId, request.trace_id.is_some()),
+        (Column::SpanId, request.span_id.is_some()),
+        (Column::SeverityNumber, fields),
+        (Column::SeverityText, fields),
+        (Column::Labels, fields || !request.labels.is_empty()),
+        (Column::Metadata, fields || !request.metadata.is_empty()),
+        (Column::Attributes, fields || !request.attributes.is_empty()),
+        (
+            Column::ResourceAttributes,
+            fields || !request.resource_attributes.is_empty(),
+        ),
+        (
+            Column::ScopeAttributes,
+            fields || !request.scope_attributes.is_empty(),
+        ),
+    ] {
+        if needed {
+            columns.push(column);
+        }
+    }
+    columns
+}
+
 impl DurableTelemetryStore {
     fn query_loki_range(
         &self,
@@ -865,33 +907,34 @@ impl LokiStore for DurableTelemetryStore {
             let invalid_row = |error: LokiApiError| {
                 crate::TelemetryError::InvalidNativePayload(error.to_string())
             };
+            let visible = |matched| {
+                Ok(delete_filter.is_empty()
+                    || !delete_filter.matches(&log_match_to_entry(matched).map_err(invalid_row)?))
+            };
+            let columns = trace_filter_columns(request);
             let count = crate::stripe::LogScan::count_trace_id_intersection(
                 scans,
                 outer,
                 inner,
                 |matched| {
-                    if can_use_projected_ids {
-                        return Ok(true);
-                    }
-                    let row = if delete_filter.is_empty() {
-                        analytics_row_from_match(&request.tenant, matched).map_err(invalid_row)?
-                    } else {
-                        let (row, entry) = analytics_row_and_entry(&request.tenant, matched)
-                            .map_err(invalid_row)?;
-                        if delete_filter.matches(&entry) {
+                    if !columns.is_empty() {
+                        let row = crate::analytics::projected_log_row(
+                            &request.tenant,
+                            &matched.record,
+                            &columns,
+                        )
+                        .map_err(invalid_row)?;
+                        if !crate::analytics::row_matches(&row, request) {
                             return Ok(false);
                         }
-                        row
-                    };
-                    Ok(crate::analytics::row_matches(&row, request))
+                    }
+                    visible(matched)
                 },
                 |matched| {
                     if !crate::analytics::matches_trace_service(&matched.record, service) {
                         return Ok(false);
                     }
-                    Ok(delete_filter.is_empty()
-                        || !delete_filter
-                            .matches(&log_match_to_entry(matched).map_err(invalid_row)?))
+                    visible(matched)
                 },
             )
             .map_err(|e| match e {
