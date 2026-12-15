@@ -24,6 +24,13 @@ impl Definition {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::projection) struct Cursor {
+    pub(super) partition: usize,
+    pub(super) first: u64,
+    pub(super) next: u64,
+}
+
 pub(in crate::projection) enum Intent<'a> {
     Manual(u64, &'a [String]),
     Backfill(Option<&'a Bound>, &'a [String]),
@@ -31,7 +38,7 @@ pub(in crate::projection) enum Intent<'a> {
     View {
         view: &'a Bound,
         catalog: &'a Catalog,
-        ack: NativePartitionAck,
+        cursor: Cursor,
     },
 }
 
@@ -49,7 +56,7 @@ impl Intent<'_> {
         positions: &mut Option<Arc<BTreeMap<String, Vec<u64>>>>,
         previous: ProjectionVersion,
     ) -> TelemetryResult<bool> {
-        let (view, catalog, ack) = match self {
+        let (view, catalog, cursor) = match self {
             Self::Backfill(view, _) => {
                 if let Some(view) = view
                     && view.definition.view.owned()
@@ -80,7 +87,11 @@ impl Intent<'_> {
                     previous.generation
                 )));
             }
-            Self::View { view, catalog, ack } => (view, catalog, ack),
+            Self::View {
+                view,
+                catalog,
+                cursor,
+            } => (view, catalog, cursor),
         };
         view.definition
             .check_cursor(previous.generation, positions.as_deref())?;
@@ -96,18 +107,16 @@ impl Intent<'_> {
                 .entry(view.definition.id.clone())
                 .or_insert_with(|| view.definition.start.clone())
         };
-        let offset = next
-            .get_mut(ack.topic_partition.partition_id.get() as usize)
-            .ok_or_else(corrupt)?;
-        if *offset > ack.last_offset {
+        let offset = next.get_mut(cursor.partition).ok_or_else(corrupt)?;
+        if *offset >= cursor.next {
             return Ok(false);
         }
-        if *offset != ack.first_offset {
+        if *offset != cursor.first {
             return Err(invalid(
                 "source block disagrees with materialized view position",
             ));
         }
-        *offset = ack.last_offset.checked_add(1).ok_or_else(corrupt)?;
+        *offset = cursor.next;
         Ok(true)
     }
 }
@@ -116,6 +125,7 @@ impl Intent<'_> {
 /// payload or inspect any rows if the signal has no active consumers.
 pub(crate) struct Dispatch<'a> {
     storage: &'a Storage,
+    store: Option<&'a crate::DurableTelemetryStore>,
     partition: TopicPartition,
     catalog: RwLockReadGuard<'a, Catalog>,
     serial: Option<MutexGuard<'a, ()>>,
@@ -127,7 +137,7 @@ impl Storage {
         let active = catalog
             .views
             .iter()
-            .any(|v| v.definition.view.topic() == partition.topic_id);
+            .any(|v| v.definition.view.source.topic() == Some(partition.topic_id));
         let serial = if active {
             Some(self.views.applying.lock().map_err(poisoned)?)
         } else {
@@ -135,6 +145,7 @@ impl Storage {
         };
         Ok(Dispatch {
             storage: self,
+            store: None,
             partition,
             catalog,
             serial,
@@ -167,7 +178,7 @@ impl Storage {
         Ok(errors)
     }
 
-    fn mark_failed(
+    pub(super) fn mark_failed(
         &self,
         view: &Bound,
         partition: usize,
@@ -203,7 +214,12 @@ impl Storage {
     }
 }
 
-impl Dispatch<'_> {
+impl<'a> Dispatch<'a> {
+    pub(crate) fn with_store(mut self, store: &'a crate::DurableTelemetryStore) -> Self {
+        self.store = Some(store);
+        self
+    }
+
     pub(crate) fn active(&self) -> bool {
         self.serial.is_some()
     }
@@ -212,7 +228,7 @@ impl Dispatch<'_> {
         self.catalog
             .views
             .iter()
-            .filter(|v| v.definition.view.topic() == self.partition.topic_id)
+            .filter(|v| v.definition.view.source.topic() == Some(self.partition.topic_id))
     }
 
     fn index(&self) -> usize {
@@ -248,6 +264,48 @@ impl Dispatch<'_> {
         LokiApiError::backend_unavailable(format!(
             "materialized view behind at source offset {next}: {reason}"
         ))
+    }
+
+    // A matching retry receipt can arrive after the parent CURRENT was
+    // selected and before any child could publish. Keep both guards and
+    // resume only the graph reachable from this tenant's left signal.
+    pub(crate) fn receipt(
+        &self,
+        ack: NativePartitionAck,
+        bytes: &[u8],
+    ) -> Result<(), LokiApiError> {
+        let envelope = TelemetryEnvelope::decode_view(bytes)
+            .map_err(|_| self.unavailable(ack.first_offset, "invalid source envelope"))?;
+        self.apply(ack, envelope.tenant, envelope.item_count, envelope.payload)?;
+        if !self
+            .catalog
+            .views
+            .iter()
+            .any(|v| v.definition.view.source.topic().is_none())
+        {
+            return Ok(());
+        }
+        let mut pending = self
+            .views()
+            .filter(|view| view.definition.tenant == envelope.tenant)
+            .collect::<Vec<_>>();
+        let mut selected = std::collections::BTreeSet::new();
+        while let Some(parent) = pending.pop() {
+            for child in self.catalog.children(
+                envelope.tenant,
+                &parent.layout.schema.name,
+                parent.definition.view.owned(),
+            ) {
+                if selected.insert(child.definition.id.as_str()) {
+                    pending.push(child);
+                }
+            }
+        }
+        self.storage
+            .retry_selected(&self.catalog, self.store, 128, |child| {
+                selected.contains(child.definition.id.as_str())
+            })?;
+        Ok(())
     }
 
     pub(crate) fn encoded(
@@ -297,6 +355,12 @@ impl Dispatch<'_> {
         {
             return Err(self.unavailable(ack.first_offset, "invalid source block range"));
         }
+        let flow = chain::Flow::new(self.storage, &self.catalog, self.store);
+        let cursor = Cursor {
+            partition: self.index(),
+            first: ack.first_offset,
+            next: ack.last_offset + 1,
+        };
         let mut decoded = None;
         let mut failure = None;
         for view in self.views() {
@@ -309,7 +373,7 @@ impl Dispatch<'_> {
                 continue;
             }
             let matching = view.definition.tenant == tenant;
-            let mut publish = || -> Result<ProjectionVersion, LokiApiError> {
+            let mut publish = || -> Result<_, LokiApiError> {
                 if position != ack.first_offset {
                     return Err(LokiApiError::backend_unavailable(
                         "waiting for an earlier source block",
@@ -322,34 +386,28 @@ impl Dispatch<'_> {
                     let block = block
                         .as_ref()
                         .map_err(|error| LokiApiError::internal(error.to_string()))?;
-                    view.evaluate(block, self.storage.work)?
+                    view.evaluate(flow.evaluation(tenant), read::InputBlock::Signal(block))?
                 } else {
                     // A physical partition can interleave tenants. Advance only
                     // the cursor, without exposing the other tenant's payload.
                     Vec::new()
                 };
-                let _slot = self.storage.writer()?;
-                let intent = Intent::View {
-                    view,
-                    catalog: &self.catalog,
-                    ack,
-                };
-                self.storage
-                    .publish(
-                        &view.definition.tenant,
-                        &view.layout.schema.name,
-                        intent,
-                        &rows,
-                    )
-                    .map_err(api_error)
+                let generation = flow.advance(view, cursor, &rows)?;
+                Ok((rows, generation))
             };
             match publish() {
-                Ok(version) => {
-                    let mut progress = view.progress()?;
-                    progress.next[self.index()] = ack.last_offset + 1;
-                    progress.target = version;
-                    progress.errors.remove(&self.index());
+                Ok((rows, Some(generation))) => {
+                    if let Err(error) = flow.forward(
+                        tenant,
+                        &view.layout.schema.name,
+                        view.definition.view.owned(),
+                        generation,
+                        read::Published::View(&view.layout, &rows),
+                    ) {
+                        failure.get_or_insert(error);
+                    }
                 }
+                Ok((_, None)) => {}
                 Err(error) => {
                     self.storage
                         .mark_failed(view, self.index(), &error.to_string())?;

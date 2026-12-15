@@ -371,6 +371,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     checkpoint_override: None,
                     view_positions: None,
                     view_base_generation: None,
+                    view_rewrite_generation: None,
                     projection_schema_revision: None,
                     retired_leases: HashMap::new(),
                     view_cleanup: None,
@@ -428,6 +429,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             checkpoint_override: selection.checkpoint_override,
             view_positions: selection.view_positions,
             view_base_generation: selection.view_base_generation,
+            view_rewrite_generation: selection.view_rewrite_generation,
             projection_schema_revision: selection.projection_schema_revision,
             retired_leases: HashMap::new(),
             view_cleanup: None,
@@ -571,6 +573,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             fence: None,
             view_positions: self.view_positions.clone(),
             view_base_generation: self.view_base_generation,
+            view_rewrite_generation: self.view_rewrite_generation,
             projection_schema_revision: self.projection_schema_revision,
         };
         let candidate = selection.encode()?;
@@ -646,6 +649,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.checkpoint_override = selection.checkpoint_override;
         self.view_positions = selection.view_positions.clone();
         self.view_base_generation = selection.view_base_generation;
+        self.view_rewrite_generation = selection.view_rewrite_generation;
         self.projection_schema_revision = selection.projection_schema_revision;
         Ok(())
     }
@@ -684,6 +688,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             checkpoint_override: None,
             view_positions: self.view_positions.clone(),
             view_base_generation: self.view_base_generation,
+            view_rewrite_generation: self.view_rewrite_generation,
             projection_schema_revision: self.projection_schema_revision,
             retired_leases: HashMap::new(),
             view_cleanup: None,
@@ -990,6 +995,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             self.checkpoint_override = selection.checkpoint_override;
             self.view_positions = selection.view_positions.clone();
             self.view_base_generation = selection.view_base_generation;
+            self.view_rewrite_generation = selection.view_rewrite_generation;
             self.projection_schema_revision = selection.projection_schema_revision;
             self.deferred_selection = None;
             return Ok(());
@@ -1023,6 +1029,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.checkpoint_override = selection.checkpoint_override;
         self.view_positions = selection.view_positions.clone();
         self.view_base_generation = selection.view_base_generation;
+        self.view_rewrite_generation = selection.view_rewrite_generation;
         self.projection_schema_revision = selection.projection_schema_revision;
         self.deferred_selection = None;
         Ok(())

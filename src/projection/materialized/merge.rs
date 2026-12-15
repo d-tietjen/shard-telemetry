@@ -63,7 +63,13 @@ impl Storage {
                 {
                     return Err(changed());
                 }
+                // The prior attempt stopped before forwarding the cursor.
+                // Hold the same dispatch fence as a normal rewrite, without
+                // keeping a parent progress lock during child publication.
+                let _serial = admit(&self.views.applying)?;
                 progress.target = old;
+                drop(progress);
+                self.skip_rewrite(&catalog, view, old.generation)?;
                 return Ok(old);
             }
         }
@@ -143,6 +149,13 @@ impl Storage {
                 return Err(changed());
             }
         }
+        for child in catalog.children(tenant, &view.layout.schema.name, true) {
+            if child.progress()?.next[0] != old.generation {
+                return Err(LokiApiError::backend_unavailable(
+                    "catch up dependent views before rewriting their input",
+                ));
+            }
+        }
         let staged = pack::stage(
             self,
             layout,
@@ -163,9 +176,12 @@ impl Storage {
         // The staging filenames belong to the writer permit.
         drop(_files);
         view.progress()?.target = next;
+        // Children acquire their own writer permits under the dispatch fence.
         drop(_slot);
+        let forwarded = self.skip_rewrite(&catalog, view, next.generation);
         drop(_serial);
         selected.reclaim_after_selection();
+        forwarded?;
         Ok(next)
     }
 }

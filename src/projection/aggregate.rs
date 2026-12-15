@@ -129,7 +129,7 @@ impl ViewColumn {
     pub(super) fn expression(&self) -> TelemetryResult<Expression<'_>> {
         use Expression::*;
         let Some((function, argument)) = self.source.split_once('(') else {
-            validate_name(&self.source)?;
+            validate_field(&self.source)?;
             return Ok(Key(&self.source));
         };
         let argument = argument
@@ -141,7 +141,7 @@ impl ViewColumn {
         if function == "countState" && argument.is_empty() {
             return Ok(State(ProjectionFunction::Count, None));
         }
-        validate_name(argument)?;
+        validate_field(argument)?;
         if let Some(name) = function.strip_suffix("State") {
             return Ok(State(ProjectionFunction::parse(name)?, Some(argument)));
         }

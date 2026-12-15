@@ -143,13 +143,18 @@ impl Bound {
 
     pub(super) fn evaluate(
         &self,
-        block: &Block,
-        work: NativeQueryWorkLimits,
+        ctx: read::Evaluation<'_>,
+        block: read::InputBlock<'_>,
     ) -> Result<Vec<Vec<ProjectionValue>>, LokiApiError> {
         let view = &self.definition.view;
-        // The column mapping already lives on this view. Keep the result
-        // in place without copying column names into each block.
-        let mut rows = self.source.execute(view, block, work)?;
+        let work = ctx.work;
+        let mut rows = if let Some(relations) = &self.relations {
+            relations.execute(ctx, view, &self.source, block)?
+        } else if let read::InputBlock::Signal(block) = block {
+            self.source.execute(view, block, work)?
+        } else {
+            return Err(api_error(corrupt()));
+        };
         if view.owned() {
             return Ok(rows);
         }

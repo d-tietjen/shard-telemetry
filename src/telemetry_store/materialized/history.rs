@@ -36,10 +36,10 @@ impl DurableTelemetryStore {
 
     /// Create an owned view with historical rows. Inserts between the initial
     /// scan boundary and activation are outside both selections.
-    pub fn populate_materialized_view(
+    pub fn populate_materialized_view<S: Clone + Into<crate::ViewSource>>(
         &self,
         tenant: &str,
-        view: &MaterializedView,
+        view: &MaterializedView<S>,
         if_not_exists: bool,
     ) -> Result<bool, LokiApiError> {
         let storage = self.projection_writer()?;
@@ -50,18 +50,26 @@ impl DurableTelemetryStore {
             tenant,
             view,
             if_not_exists,
-            || self.materialized_positions(view.topic(), false),
+            || {
+                let topic = view
+                    .source
+                    .clone()
+                    .into()
+                    .topic()
+                    .ok_or_else(|| LokiApiError::internal("expected a physical input"))?;
+                self.materialized_positions(topic, false)
+            },
             Some(rows),
         )
     }
 
     /// Append one retained SELECT by destination position. Omit the column list with an empty slice.
-    pub fn insert_projection_select(
+    pub fn insert_projection_select<S: Clone + Into<crate::ViewSource>>(
         &self,
         tenant: &str,
         name: &str,
         columns: &[String],
-        query: ProjectionSelect,
+        query: ProjectionSelect<S>,
     ) -> Result<ProjectionVersion, LokiApiError> {
         self.projection_writer()?
             .backfill(self, tenant, name, columns, query)
@@ -95,11 +103,11 @@ impl DurableTelemetryStore {
     }
 
     /// Replace the SELECT for subsequent blocks. Preserve all stored rows.
-    pub fn modify_materialized_view_query(
+    pub fn modify_materialized_view_query<S: Clone + Into<crate::ViewSource>>(
         &self,
         tenant: &str,
         name: &str,
-        query: ProjectionSelect,
+        query: ProjectionSelect<S>,
     ) -> Result<(), LokiApiError> {
         self.projection_writer()?
             .modify_view(tenant, name, query, |topic| {

@@ -37,7 +37,11 @@ impl Parser<'_> {
         if self.keyword("MODIFY") {
             self.expect("QUERY")?;
             self.expect("SELECT")?;
-            return Ok(Command::Modify(target, self.selection()?));
+            return Ok(if let Ok(query) = Parser(self.0).selection() {
+                Command::Modify(target, query)
+            } else {
+                Command::Derived(target, None, self.0.to_owned())
+            });
         }
         self.expect("ADD")?;
         self.expect("COLUMN")?;

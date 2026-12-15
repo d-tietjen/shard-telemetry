@@ -12,7 +12,9 @@ use crate::{
 
 mod group;
 mod materialize;
+mod relations;
 pub(super) use materialize::ViewPlan;
+pub(super) use relations::{Evaluation, InputBlock, Published, Relation, Relations};
 mod value;
 mod winners;
 

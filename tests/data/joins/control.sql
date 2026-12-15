@@ -1,0 +1,17 @@
+CREATE TABLE logs (timestamp Int64, flags UInt32, message String) ENGINE = Memory;
+CREATE TABLE dimensions (id UInt32, label String) ENGINE = Memory;
+CREATE TABLE enriched (id UInt32, tag String) ENGINE = Memory;
+INSERT INTO dimensions VALUES (1, 'A');
+CREATE MATERIALIZED VIEW enrich TO enriched AS SELECT e.id AS id, d.label AS tag FROM (SELECT flags AS id FROM logs WHERE message != 'skip') AS e INNER JOIN (SELECT id, label FROM dimensions WHERE label != 'hide') AS d ON d.id = e.id;
+CREATE MATERIALIZED VIEW copies ENGINE = MergeTree ORDER BY tuple() AS SELECT tag FROM enriched;
+INSERT INTO logs (timestamp, flags, message) VALUES (2000000000000000000, 1, 'first'), (2000000000000000000, 1, 'first'), (2000000000000000000, 2, 'first');
+SELECT tag FROM copies ORDER BY tag LIMIT 20;
+INSERT INTO dimensions VALUES (1, 'B'), (2, 'C'), (1, 'hide');
+SELECT tag FROM copies ORDER BY tag LIMIT 20;
+INSERT INTO logs (timestamp, flags, message) VALUES (2000000000000000001, 1, 'second'), (2000000000000000001, 1, 'second'), (2000000000000000001, 2, 'second');
+SELECT tag FROM copies ORDER BY tag LIMIT 20;
+SELECT tag FROM enriched ORDER BY tag LIMIT 20;
+INSERT INTO logs (timestamp, flags, message) VALUES (2000000000000000002, 2, 'live');
+SELECT tag FROM copies ORDER BY tag LIMIT 20;
+INSERT INTO logs (timestamp, flags, message) VALUES (2000000000000000003, 1, 'live');
+SELECT tag FROM copies ORDER BY tag LIMIT 20;

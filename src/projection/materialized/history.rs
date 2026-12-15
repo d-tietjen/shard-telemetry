@@ -12,60 +12,86 @@ impl Storage {
         &self,
         store: &DurableTelemetryStore,
         tenant: &str,
-        view: &MaterializedView,
+        view: &MaterializedView<ViewSource>,
         plan: &read::ViewPlan,
+        relations: Option<&read::Relations>,
         cutoff: &[u64],
     ) -> Result<Vec<Vec<ProjectionValue>>, LokiApiError> {
-        let _slot = self.reader()?;
-        plan.evaluate(view, self.work, |columns, offer| {
-            let mut request = AnalyticsScanRequest::for_relation(tenant, view.source);
-            request.columns = columns.to_vec();
-            if request.relation != AnalyticsRelation::Logs {
-                let limit = self
-                    .work
-                    .max_winner_records
-                    .min(crate::analytics::DEFAULT_SCAN_BATCH_ROWS);
-                visit_versions(store, &request, view.topic(), cutoff, limit, offer)?;
-                // A concurrent replacement can hide an earlier winner below
-                // the fence. Never publish a mixture of two version sets.
-                if store.materialized_positions(view.topic(), false)? != cutoff {
-                    return Err(LokiApiError::backend_unavailable(
-                        "source changed during versioned SELECT, retry at a stable cutoff",
-                    ));
-                }
-                return Ok(());
-            }
-            let mut complete = false;
-            let result = store.scan_analytics(&request, &mut |rows| {
-                for row in rows {
-                    let end = cutoff
-                        .get(row.partition as usize)
-                        .ok_or_else(|| api_error(corrupt()))?;
-                    if row.offset < *end && offer(row)? {
-                        // Stop the streaming callback as soon as an unordered
-                        // LIMIT is full. Only our own completion is swallowed.
-                        complete = true;
-                        return Err(LokiApiError::internal("historical SELECT complete"));
-                    }
-                }
-                Ok(())
-            });
-            if complete { Ok(()) } else { result }
-        })
+        if let Some(relations) = relations {
+            let ctx = read::Evaluation {
+                storage: self,
+                store: Some(store),
+                tenant,
+                work: self.work,
+            };
+            relations.execute(ctx, view, plan, read::InputBlock::History)
+        } else {
+            let ViewSource::Signal(signal) = view.source else {
+                return Err(api_error(corrupt()));
+            };
+            let _slot = self.reader()?;
+            plan.evaluate(view, self.work, |columns, offer| {
+                self.visit_history(store, tenant, signal, columns, cutoff, offer)
+            })
+        }
     }
 
-    pub(crate) fn prepare_population(
+    pub(in crate::projection) fn visit_history(
         &self,
         store: &DurableTelemetryStore,
         tenant: &str,
-        view: &MaterializedView,
+        signal: AnalyticsRelation,
+        columns: &[crate::AnalyticsColumn],
+        cutoff: &[u64],
+        offer: &mut dyn FnMut(&AnalyticsRow) -> Result<bool, LokiApiError>,
+    ) -> Result<(), LokiApiError> {
+        let mut request = AnalyticsScanRequest::for_relation(tenant, signal);
+        request.columns = columns.to_vec();
+        if request.relation != AnalyticsRelation::Logs {
+            let limit = self
+                .work
+                .max_winner_records
+                .min(crate::analytics::DEFAULT_SCAN_BATCH_ROWS);
+            visit_versions(store, &request, signal.topic(), cutoff, limit, offer)?;
+            // A concurrent replacement can hide an earlier winner below
+            // the fence. Never publish a mixture of two version sets.
+            if store.materialized_positions(signal.topic(), false)? != cutoff {
+                return Err(LokiApiError::backend_unavailable(
+                    "source changed during versioned SELECT, retry at a stable cutoff",
+                ));
+            }
+            return Ok(());
+        }
+        let mut complete = false;
+        let result = store.scan_analytics(&request, &mut |rows| {
+            for row in rows {
+                let end = cutoff
+                    .get(row.partition as usize)
+                    .ok_or_else(|| api_error(corrupt()))?;
+                if row.offset < *end && offer(row)? {
+                    // Stop the streaming callback as soon as an unordered
+                    // LIMIT is full. Only our own completion is swallowed.
+                    complete = true;
+                    return Err(LokiApiError::internal("historical SELECT complete"));
+                }
+            }
+            Ok(())
+        });
+        if complete { Ok(()) } else { result }
+    }
+
+    pub(crate) fn prepare_population<S: Clone + Into<ViewSource>>(
+        &self,
+        store: &DurableTelemetryStore,
+        tenant: &str,
+        view: &MaterializedView<S>,
         if_not_exists: bool,
     ) -> Result<Option<ProjectionBatch>, LokiApiError> {
         if !view.owned() {
             return Err(api_error(invalid("TO and POPULATE are incompatible")));
         }
-        let (plan, output) = view.validate(self.work).map_err(api_error)?;
-        let cutoff = {
+        let view = view.registered();
+        let (plan, output, relations, cutoff) = {
             let catalog = self.views.fence()?;
             if catalog.find(tenant, &view.name).is_some() {
                 return if if_not_exists {
@@ -79,37 +105,48 @@ impl Storage {
                     "materialized view name already reserved",
                 )));
             }
-            store.materialized_positions(view.topic(), true)?
+            let (plan, output, relations) = self.bind_inputs(&catalog, tenant, &view)?;
+            let cutoff = if let ViewSource::Signal(signal) = view.source {
+                store.materialized_positions(signal.topic(), true)?
+            } else {
+                Vec::new()
+            };
+            (plan, output, relations, cutoff)
         };
-        let rows = self.historical_rows(store, tenant, view, &plan, &cutoff)?;
+        let rows =
+            self.historical_rows(store, tenant, &view, &plan, relations.as_ref(), &cutoff)?;
         Ok(Some(ProjectionBatch {
             columns: output.columns.into_iter().map(|c| c.name).collect(),
             rows,
         }))
     }
 
-    pub(crate) fn backfill(
+    pub(crate) fn backfill<S: Clone + Into<ViewSource>>(
         &self,
         store: &DurableTelemetryStore,
         tenant: &str,
         name: &str,
         columns: &[String],
-        query: ProjectionSelect,
+        query: ProjectionSelect<S>,
     ) -> Result<ProjectionVersion, LokiApiError> {
         validate_name(name).map_err(api_error)?;
-        let select = query.bind(
-            "backfill".into(),
-            ViewTarget::MergeTree {
-                order_by: Vec::new(),
-            },
-        );
-        let (plan, output) = select.validate(self.work).map_err(api_error)?;
-        let (cutoff, revision) = {
-            let fence = self.views.fence()?;
-            (
-                store.materialized_positions(select.topic(), true)?,
-                fence.revision,
+        let select = query
+            .bind(
+                "backfill".into(),
+                ViewTarget::MergeTree {
+                    order_by: Vec::new(),
+                },
             )
+            .registered();
+        let (plan, output, relations, cutoff, revision) = {
+            let fence = self.views.fence()?;
+            let (plan, output, relations) = self.bind_inputs(&fence, tenant, &select)?;
+            let cutoff = if let ViewSource::Signal(signal) = select.source {
+                store.materialized_positions(signal.topic(), true)?
+            } else {
+                Vec::new()
+            };
+            (plan, output, relations, cutoff, fence.revision)
         };
         // Freeze target identity and schema, but allow new source blocks to
         // commit. The target publication will append after any such blocks.
@@ -159,7 +196,8 @@ impl Storage {
         // allowance before scanning or waiting on the publication lock.
         let defaults = std::mem::take(&mut target.defaults);
         drop(target);
-        let mut rows = self.historical_rows(store, tenant, &select, &plan, &cutoff)?;
+        let mut rows =
+            self.historical_rows(store, tenant, &select, &plan, relations.as_ref(), &cutoff)?;
         rows::complete_rows(
             &mut rows,
             fields.iter(),
@@ -177,7 +215,7 @@ impl Storage {
         }
         let _serial = self.views.applying.lock().map_err(poisoned)?;
         let _slot = self.writer()?;
-        let selected = self
+        let (selected, inserted) = self
             .publish(
                 tenant,
                 physical,
@@ -185,13 +223,16 @@ impl Storage {
                 &batch.rows,
             )
             .map_err(api_error)?;
-        for bound in &catalog.views {
-            if bound.definition.tenant == tenant
-                && bound.layout.schema.name == physical
-                && bound.definition.view.owned() == owned
-            {
-                bound.progress()?.target = selected;
-            }
+        catalog.observed(tenant, physical, owned, selected)?;
+        drop(_slot);
+        if inserted {
+            chain::Flow::new(self, &catalog, Some(store)).forward(
+                tenant,
+                physical,
+                owned,
+                selected.generation,
+                read::Published::Batch(&batch),
+            )?;
         }
         Ok(selected)
     }

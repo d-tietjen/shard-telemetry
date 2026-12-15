@@ -9,8 +9,8 @@ use crate::{AnalyticsColumn, AnalyticsRelation, AnalyticsRow};
 
 #[derive(Debug)]
 pub(in crate::projection) struct ViewPlan {
-    schema: ProjectionSchema,
-    query: ProjectionQuery,
+    pub(super) schema: ProjectionSchema,
+    pub(super) query: ProjectionQuery,
     inputs: Vec<AnalyticsColumn>,
     keys: Vec<(usize, ProjectionOrder)>,
     grouped: Option<group::GroupPlan>,
@@ -29,10 +29,12 @@ impl AnalyticsRelation {
     }
 }
 
-impl MaterializedView {
-    pub(in crate::projection) fn validate(
+impl<S> MaterializedView<S> {
+    pub(in crate::projection) fn validate_source(
         &self,
         work: NativeQueryWorkLimits,
+        schema: ProjectionSchema,
+        signal: Option<AnalyticsRelation>,
     ) -> TelemetryResult<(ViewPlan, ProjectionSchema)> {
         validate_name(&self.name)?;
         if AnalyticsRelation::parse(&self.name).is_some() {
@@ -52,15 +54,15 @@ impl MaterializedView {
             return Err(invalid("view literals exceed definition capacity"));
         }
         for filter in &self.filters {
-            validate_name(&filter.column)?;
+            validate_field(&filter.column)?;
             if matches!(&filter.value, ProjectionValue::String(value) if value.contains('\\')) {
                 return Err(invalid("unsupported projection string escape"));
             }
         }
         for term in &self.order_by {
-            validate_name(&term.column)?;
+            validate_field(&term.column)?;
         }
-        let schema = self.source.scalar_schema();
+
         let mut output = ProjectionSchema {
             name: self.name.clone(),
             columns: Vec::new(),
@@ -178,18 +180,19 @@ impl MaterializedView {
             }
         }
         let plan = Plan::bind(&schema, &query, work)?;
-        let inputs = plan
-            .needed
-            .iter()
-            .map(|&i| {
-                self.source
-                    .columns()
-                    .iter()
-                    .find(|c| c.name() == schema.columns[i].name)
-                    .copied()
-                    .ok_or_else(corrupt)
-            })
-            .collect::<TelemetryResult<_>>()?;
+        let mut inputs = Vec::new();
+        if let Some(signal) = signal {
+            for &i in &plan.needed {
+                inputs.push(
+                    signal
+                        .columns()
+                        .iter()
+                        .find(|c| c.name() == schema.columns[i].name)
+                        .copied()
+                        .ok_or_else(corrupt)?,
+                );
+            }
+        }
         Ok((
             ViewPlan {
                 schema,
@@ -206,13 +209,16 @@ impl MaterializedView {
 impl ViewPlan {
     pub(in crate::projection) fn execute(
         &self,
-        view: &MaterializedView,
+        view: &MaterializedView<ViewSource>,
         block: &Block,
         work: NativeQueryWorkLimits,
     ) -> Result<Vec<Vec<ProjectionValue>>, LokiApiError> {
         self.evaluate(view, work, |columns, offer| {
             let mut count = 0;
-            block.visit(view.source, columns, |row| {
+            let ViewSource::Signal(signal) = view.source else {
+                return Err(api_error(corrupt()));
+            };
+            block.visit(signal, columns, |row| {
                 count += 1;
                 work.rows(count).map_err(api_error)?;
                 offer(&row)
@@ -220,13 +226,33 @@ impl ViewPlan {
         })
     }
 
-    pub(in crate::projection) fn evaluate(
+    pub(in crate::projection) fn evaluate<S>(
         &self,
-        view: &MaterializedView,
+        view: &MaterializedView<S>,
         work: NativeQueryWorkLimits,
         visit: impl FnOnce(
             &[AnalyticsColumn],
             &mut dyn FnMut(&AnalyticsRow) -> Result<bool, LokiApiError>,
+        ) -> Result<(), LokiApiError>,
+    ) -> Result<Vec<Vec<ProjectionValue>>, LokiApiError> {
+        self.evaluate_cells(view, work, |needed, offer| {
+            visit(&self.inputs, &mut |row| {
+                let mut cells = [Cell::Null; MAX_COLUMNS];
+                for (&i, &field) in needed.iter().zip(&self.inputs) {
+                    cells[i] = field.projected_cell(row, self.schema.columns[i].kind);
+                }
+                offer(&cells)
+            })
+        })
+    }
+
+    pub(super) fn evaluate_cells<S>(
+        &self,
+        view: &MaterializedView<S>,
+        work: NativeQueryWorkLimits,
+        visit: impl FnOnce(
+            &[usize],
+            &mut dyn FnMut(&[Cell<'_>]) -> Result<bool, LokiApiError>,
         ) -> Result<(), LokiApiError>,
     ) -> Result<Vec<Vec<ProjectionValue>>, LokiApiError> {
         if self.query.limit == 0 {
@@ -239,12 +265,8 @@ impl ViewPlan {
         let mut key = Vec::new();
         let mut visited = 0u64;
         let mut selected = 0usize;
-        visit(&self.inputs, &mut |row| {
+        visit(&plan.needed, &mut |cells| {
             visited = visited.checked_add(1).ok_or_else(|| api_error(corrupt()))?;
-            let mut cells = [Cell::Null; MAX_COLUMNS];
-            for (&i, &field) in plan.needed.iter().zip(&self.inputs) {
-                cells[i] = field.projected_cell(row, self.schema.columns[i].kind);
-            }
             if !plan
                 .filters
                 .iter()
@@ -254,7 +276,7 @@ impl ViewPlan {
             }
             if let Some(groups) = &mut groups {
                 // GROUP BY already makes the complete key tuple unique.
-                groups.add(&cells).map_err(api_error)?;
+                groups.add(cells).map_err(api_error)?;
                 return Ok(false);
             }
             if view.distinct {
@@ -289,7 +311,7 @@ impl ViewPlan {
             if view.limit.is_none() {
                 work.winners(selected).map_err(api_error)?;
             }
-            let complete = winners.offer_matching(visited, &cells).map_err(api_error)?;
+            let complete = winners.offer_matching(visited, cells).map_err(api_error)?;
             Ok(complete && view.limit.is_some())
         })?;
         drop(seen);

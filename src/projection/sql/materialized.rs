@@ -6,14 +6,18 @@ use crate::{AnalyticsRelation, DurableTelemetryStore, OtlpLogEvent};
 
 mod display;
 mod lifecycle;
+mod tables;
 
 enum Command {
     Create(MaterializedView, bool, bool),
+    Tables(String, ViewTarget, bool, bool, String),
+    Values(String, Vec<String>, String),
     Detach(String, bool, bool),
     Attach(String, bool),
     Modify(String, ProjectionSelect),
     Add(String, ProjectionColumn, Option<ProjectionValue>),
     Backfill(String, Vec<String>, ProjectionSelect),
+    Derived(String, Option<Vec<String>>, String),
     Drop(String, bool),
     Optimize(String),
     Show(String),
@@ -44,6 +48,19 @@ pub(crate) fn execute(
         } else {
             store.create_materialized_view(tenant, &view, if_not_exists)?
         }),
+        Command::Tables(name, target, if_not_exists, populate, sql) => {
+            let view = Parser(&sql)
+                .table_view(store, tenant, name, target)
+                .map_err(api_error)?;
+            ViewStatement::Created(if populate {
+                store.populate_materialized_view(tenant, &view, if_not_exists)?
+            } else {
+                store.create_materialized_view(tenant, &view, if_not_exists)?
+            })
+        }
+        Command::Values(name, columns, values) => {
+            ViewStatement::Appended(Parser(&values).values(store, tenant, &name, columns)?)
+        }
         Command::Detach(name, permanent, if_exists) => ViewStatement::Detached(
             store.detach_materialized_view(tenant, &name, permanent, if_exists)?,
         ),
@@ -61,6 +78,27 @@ pub(crate) fn execute(
         Command::Backfill(name, columns, select) => ViewStatement::Backfilled(
             store.insert_projection_select(tenant, &name, &columns, select)?,
         ),
+        Command::Derived(name, columns, source) => {
+            let view = Parser(&source)
+                .table_view(
+                    store,
+                    tenant,
+                    name.clone(),
+                    ViewTarget::MergeTree {
+                        order_by: Vec::new(),
+                    },
+                )
+                .map_err(api_error)?;
+            let query = ProjectionSelect::from(&view);
+            if let Some(columns) = columns {
+                ViewStatement::Backfilled(
+                    store.insert_projection_select(tenant, &name, &columns, query)?,
+                )
+            } else {
+                store.modify_materialized_view_query(tenant, &name, query)?;
+                ViewStatement::Altered
+            }
+        }
         Command::Drop(name, if_exists) => {
             ViewStatement::Dropped(store.drop_materialized_view(tenant, &name, if_exists)?)
         }
@@ -195,10 +233,19 @@ impl Parser<'_> {
         }
         self.expect("AS")?;
         self.expect("SELECT")?;
-        Ok(Command::Create(
-            self.selection()?.bind(name, target),
+        if let Ok(query) = Parser(self.0).selection() {
+            return Ok(Command::Create(
+                query.bind(name, target),
+                if_not_exists,
+                populate,
+            ));
+        }
+        Ok(Command::Tables(
+            name,
+            target,
             if_not_exists,
             populate,
+            self.0.to_owned(),
         ))
     }
 
@@ -271,7 +318,15 @@ impl Parser<'_> {
             Vec::new()
         };
         if self.keyword("SELECT") {
-            return Ok(Command::Backfill(target, names, self.selection()?));
+            return Ok(if let Ok(query) = Parser(self.0).selection() {
+                Command::Backfill(target, names, query)
+            } else {
+                Command::Derived(target, Some(names), self.0.to_owned())
+            });
+        }
+        if AnalyticsRelation::parse(&target).is_none() {
+            self.expect("VALUES")?;
+            return Ok(Command::Values(target, names, self.0.to_owned()));
         }
         if target != "logs" || names.is_empty() {
             return Err(invalid(

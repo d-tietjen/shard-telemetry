@@ -333,6 +333,31 @@ fn materialized_uses_physical_signal_rows_including_new_span_versions() {
             ),
         );
     }
+    writer
+        .create_projection(
+            "demo",
+            &ProjectionSchema {
+                name: "dictionary_rows".into(),
+                columns: [
+                    ("n", ProjectionType::UInt64),
+                    ("tag", ProjectionType::String),
+                ]
+                .map(|(name, kind)| ProjectionColumn {
+                    name: name.into(),
+                    kind,
+                    nullable: false,
+                })
+                .to_vec(),
+            },
+        )
+        .expect("offset labels");
+    let nested = include_str!("../data/joins/nested.sql");
+    for statement in nested.lines().filter(|sql| {
+        sql.starts_with("CREATE MATERIALIZED VIEW")
+            || sql.starts_with("INSERT INTO dictionary_rows")
+    }) {
+        execute(&writer, statement);
+    }
     let now = 2_000_000_000_000_000_000;
     for name in ["first", "replacement"] {
         let trace = ExportTraceServiceRequest {
@@ -472,6 +497,18 @@ fn materialized_uses_physical_signal_rows_including_new_span_versions() {
             "{name}"
         );
     }
+    let mut actual = String::new();
+    for sql in nested.lines().filter(|sql| sql.starts_with("SELECT ")) {
+        let result = reader.query_projection_sql("demo", sql).expect("forwarded");
+        for row in result.rows {
+            let [V::UInt64(n), V::String(tag)] = row.as_slice() else {
+                panic!("{row:?}")
+            };
+            actual.push_str(&serde_json::to_string(&[n.to_string(), tag.clone()]).expect("row"));
+            actual.push('\n');
+        }
+    }
+    assert_eq!(actual, include_str!("../data/joins/nested.jsonl"));
     record(
         "all signal children and versions",
         before,

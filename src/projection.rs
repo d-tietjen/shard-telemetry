@@ -11,7 +11,7 @@ use crate::{CatalogPage, LokiApiError, TelemetryError, TelemetryObjectTier, Tele
 pub(crate) mod materialized;
 pub use materialized::{
     InsertSettings, MaterializedView, MaterializedViewStatus, ProjectionSelect, ViewColumn,
-    ViewStatement, ViewTarget,
+    ViewJoin, ViewJoinKind, ViewSource, ViewStatement, ViewTable, ViewTarget,
 };
 mod aggregate;
 pub use aggregate::{ProjectionAggregate, ProjectionBucket};
@@ -310,6 +310,15 @@ fn validate_name(name: &str) -> TelemetryResult<()> {
     Ok(())
 }
 
+fn validate_field(name: &str) -> TelemetryResult<()> {
+    if let Some((qualifier, field)) = name.split_once('.') {
+        validate_name(qualifier)?;
+        validate_name(field)
+    } else {
+        validate_name(name)
+    }
+}
+
 impl ProjectionSchema {
     fn validate(&self) -> TelemetryResult<()> {
         validate_name(&self.name)?;
@@ -332,10 +341,21 @@ impl ProjectionSchema {
     }
 
     fn index(&self, name: &str) -> TelemetryResult<usize> {
-        validate_name(name)?;
-        self.columns
-            .iter()
-            .position(|col| col.name == name)
-            .ok_or_else(|| invalid(format!("unknown projection column {name}")))
+        validate_field(name)?;
+        if let Some(position) = self.columns.iter().position(|col| col.name == name) {
+            return Ok(position);
+        }
+        let mut fields = self.columns.iter().enumerate().filter(|(_, col)| {
+            col.name
+                .split_once('.')
+                .is_some_and(|(_, field)| field == name)
+        });
+        let (index, _) = fields
+            .next()
+            .ok_or_else(|| invalid(format!("unknown projection column {name}")))?;
+        if fields.next().is_some() {
+            return Err(invalid(format!("ambiguous projection column {name}")));
+        }
+        Ok(index)
     }
 }

@@ -4,6 +4,7 @@
 use super::*;
 use crate::SharedTelemetryObjectStore;
 
+mod encoding;
 mod selection;
 
 /// The only unconfirmed edit. Keep all live cursors in place until the
@@ -36,7 +37,7 @@ const MAX_CATALOG: usize = 256 * 1024;
 #[serde(deny_unknown_fields)]
 pub(super) struct Directory {
     pub(super) revision: u64,
-    definitions: Vec<Definition>,
+    pub(super) definitions: Vec<Definition>,
 }
 
 impl Directory {
@@ -57,21 +58,6 @@ impl Directory {
             }
         }
         Some(growth.saturating_add((revision.ilog10() - self.revision.ilog10()) as usize))
-    }
-
-    fn encode(&self, budget: usize) -> Result<Option<Vec<u8>>, LokiApiError> {
-        // A recovery fence also advances the revision. Reserve the same
-        // bytes and revision numbers as a user-initiated edit.
-        let Some(growth) = self.restart_growth() else {
-            return Ok(None);
-        };
-        let body = serde_json::to_vec(self).map_err(|_| api_error(corrupt()))?;
-        if body.len().saturating_add(32).saturating_add(growth) > budget {
-            return Ok(None);
-        }
-        let mut bytes = Vec::from(*blake3::hash(&body).as_bytes());
-        bytes.extend(body);
-        Ok(Some(bytes))
     }
 }
 
@@ -156,7 +142,7 @@ impl Registry {
         &self,
         tenant: &str,
         name: &str,
-    ) -> Result<impl Drop + '_, LokiApiError> {
+    ) -> Result<RwLockReadGuard<'_, Catalog>, LokiApiError> {
         let catalog = self.read()?;
         if catalog.find(tenant, name).is_some() || catalog.detached(tenant, name).is_some() {
             return Err(api_error(invalid(
@@ -167,7 +153,7 @@ impl Registry {
     }
 }
 
-impl MaterializedView {
+impl<S> MaterializedView<S> {
     pub(super) fn consolidates(&self) -> bool {
         matches!(
             &self.target,
@@ -215,8 +201,14 @@ impl Storage {
         if directory.definitions.len() > VIEWS || directory.revision == 0 {
             return Err(api_error(corrupt()));
         }
-        for record in directory.definitions {
-            if record.start.len() != partitions
+        for i in directory.ordered()? {
+            let record = directory.definitions[i].clone();
+            if record.start.len()
+                != if record.view.source.topic().is_some() {
+                    partitions
+                } else {
+                    1
+                }
                 || record.id.len() != 64
                 || !record.id.bytes().all(|b| b.is_ascii_hexdigit())
                 || catalog.find(&record.tenant, &record.view.name).is_some()
@@ -232,11 +224,13 @@ impl Storage {
                 return Err(api_error(corrupt()));
             }
             if record.detached.is_some() {
-                record.view.validate(self.work).map_err(api_error)?;
+                if matches!(record.view.source, ViewSource::Signal(_)) {
+                    self.bind_inputs(&catalog, &record.tenant, &record.view)?;
+                }
                 catalog.detached.push(record);
                 continue;
             }
-            let bound = self.bind_view(record, false)?;
+            let bound = self.bind_view(&catalog, record, false)?;
             catalog.views.push(bound);
         }
         catalog.revision = directory.revision;
@@ -251,6 +245,7 @@ impl Storage {
         if directory.definitions.len() > VIEWS {
             return Err(api_error(invalid("materialized view catalog is full")));
         }
+        directory.ordered()?;
         directory.encode(self.directory_budget())?.ok_or_else(|| {
             api_error(invalid(
                 "materialized view catalog exceeds control capacity",
@@ -260,21 +255,25 @@ impl Storage {
 
     pub(super) fn bind_view(
         &self,
+        catalog: &Catalog,
         definition: Definition,
         create: bool,
     ) -> Result<Bound, LokiApiError> {
-        self.bind_target(definition, create).map(|(view, _)| view)
+        self.bind_target(catalog, definition, create)
+            .map(|(view, _)| view)
     }
 
     // ATTACH advances the same selection that passed schema and cursor
     // validation. Reopening it would double the metadata reads.
     pub(super) fn bind_target(
         &self,
+        catalog: &Catalog,
         definition: Definition,
         create: bool,
     ) -> Result<(Bound, TelemetryObjectTier<TargetStore<'_>>), LokiApiError> {
         let view = &definition.view;
-        let (source, mut output) = view.validate(self.work).map_err(api_error)?;
+        let (source, mut output, relations) =
+            self.bind_inputs(catalog, &definition.tenant, view)?;
         let owned = view.owned();
         let physical = match &view.target {
             ViewTarget::To(name) => name.clone(),
@@ -365,31 +364,33 @@ impl Storage {
             defaults: target.defaults,
             output,
             source,
+            relations,
             progress,
         };
         Ok((bound, target.tier))
     }
 
-    pub(crate) fn create_view(
+    pub(crate) fn create_view<S: Clone + Into<ViewSource>>(
         &self,
         tenant: &str,
-        view: &MaterializedView,
+        view: &MaterializedView<S>,
         if_not_exists: bool,
         position: impl FnOnce() -> Result<Vec<u64>, LokiApiError>,
     ) -> Result<bool, LokiApiError> {
         self.create_with_rows(tenant, view, if_not_exists, position, None)
     }
 
-    pub(crate) fn create_with_rows(
+    pub(crate) fn create_with_rows<S: Clone + Into<ViewSource>>(
         &self,
         tenant: &str,
-        view: &MaterializedView,
+        view: &MaterializedView<S>,
         if_not_exists: bool,
         position: impl FnOnce() -> Result<Vec<u64>, LokiApiError>,
         seed: Option<ProjectionBatch>,
     ) -> Result<bool, LokiApiError> {
-        view.validate(self.work).map_err(api_error)?;
-        let mut catalog = self.views.write()?;
+        validate_name(&view.name).map_err(api_error)?;
+        let view = view.registered();
+        let mut catalog = self.views.fence()?;
         let _slot = self.writer()?;
         if catalog.find(tenant, &view.name).is_some() {
             return if if_not_exists {
@@ -405,34 +406,38 @@ impl Storage {
         }
         // Capture the end while appends are fenced for this DDL. A later
         // retry on the same name after DROP must never adopt an old cursor.
-        let start = position()?;
+        let start = self.input_position(&catalog, tenant, &view.source, |_| position())?;
         // Leave room for a full-width u64 in every partition, even if the
         // initial vector consists entirely of zeros. A shared target stores
         // each trigger's cursor in the same 64 KiB selection.
-        let cursors = if let ViewTarget::To(name) = &view.target {
-            1 + catalog
+        let charge = |width: usize| 72usize.saturating_add(width.saturating_mul(21));
+        let mut bytes = charge(start.len());
+        if let ViewTarget::To(name) = &view.target {
+            for old in catalog
                 .views
                 .iter()
                 .map(|v| &v.definition)
                 .chain(&catalog.detached)
-                .filter(|old| {
-                    old.tenant == tenant
-                        && matches!(&old.view.target,ViewTarget::To(target) if target == name)
-                })
-                .count()
-        } else {
-            1
-        };
-        let bytes = cursors.saturating_mul(72usize.saturating_add(start.len().saturating_mul(21)));
+            {
+                if old.tenant == tenant
+                    && matches!(&old.view.target,ViewTarget::To(target) if target==name)
+                {
+                    // Named inputs have one generation cursor even when a
+                    // sibling on this target has many signal partitions.
+                    bytes = bytes.saturating_add(charge(old.start.len()));
+                }
+            }
+        }
         if start.is_empty() || bytes > crate::tier::VIEW_POSITION_BYTES {
             return Err(api_error(invalid(
                 "view source positions exceed target pointer capacity",
             )));
         }
-        let identity = serde_json::to_vec(&(tenant, view, catalog.revision, &start))
-            .map_err(|_| api_error(corrupt()))?;
+        // Joined inputs can contain two full sets of projections and filters.
+        // Stream their canonical bytes without retaining a second definition.
         let mut hash = blake3::Hasher::new();
-        hash.update(&identity);
+        serde_json::to_writer(&mut hash, &(tenant, &view, catalog.revision, &start))
+            .map_err(|_| api_error(corrupt()))?;
         if seed.is_some() {
             // A failed directory selection may leave a complete hidden
             // result. A later SELECT may see different retained source rows.
@@ -449,15 +454,15 @@ impl Storage {
         let record = Definition {
             id,
             tenant: tenant.into(),
-            view: view.clone(),
+            view,
             start,
             detached: None,
         };
         let directory = catalog.changed(Some(record.clone()), None)?;
         let bytes = self.directory_bytes(&directory)?;
-        let bound = self.bind_view(record, true)?;
+        let bound = self.bind_view(&catalog, record, true)?;
         if let Some(batch) = seed {
-            let selected = self
+            let (selected, _) = self
                 .publish(
                     tenant,
                     &bound.layout.schema.name,
@@ -487,6 +492,17 @@ impl Storage {
                 Err(api_error(invalid("unknown materialized view")))
             };
         };
+        if catalog
+            .views
+            .iter()
+            .map(|v| &v.definition)
+            .chain(&catalog.detached)
+            .any(|d| d.reads(tenant, name))
+        {
+            return Err(api_error(invalid(
+                "remove dependent views before dropping their input",
+            )));
+        }
         let id = bound.definition.id.clone();
         let directory = catalog.changed(None, Some(&id))?;
         let bytes = self.directory_bytes(&directory)?;

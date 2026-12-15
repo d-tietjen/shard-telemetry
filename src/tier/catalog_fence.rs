@@ -33,6 +33,7 @@ impl CatalogSelection {
             fence: Some(nonce),
             view_positions: None,
             view_base_generation: None,
+            view_rewrite_generation: None,
             projection_schema_revision: None,
         };
         Ok((selection, bytes))

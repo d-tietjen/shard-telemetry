@@ -3,8 +3,8 @@
 use super::measure::*;
 use super::*;
 use shard_telemetry::{
-    ObjectStoreStats, ProjectionColumn, ProjectionOrder, ProjectionQuery, ProjectionResult,
-    ProjectionSchema, ProjectionType, ProjectionValue as V, ViewStatement,
+    ProjectionColumn, ProjectionOrder, ProjectionQuery, ProjectionResult, ProjectionSchema,
+    ProjectionType, ProjectionValue as V, ViewStatement,
 };
 use std::time::Instant;
 
@@ -48,25 +48,6 @@ fn observation(rows: &ProjectionResult, actual: &mut String) {
         actual.push_str(&serde_json::to_string(&fields).expect("encode"));
         actual.push('\n');
     }
-}
-
-type Counters = (ObjectStoreStats, ObjectStoreStats);
-
-fn report(label: &str, before: Counters, after: Counters, start: Instant) {
-    publication(label, before.1, after.1, start);
-    let source = |field: fn(ObjectStoreStats) -> u64| {
-        (field(after.0) - field(before.0)) - (field(after.1) - field(before.1))
-    };
-    eprintln!(
-        "{label} source_GET={} range={} HEAD={} bytes={} PUT={} put_bytes={} CAS={}",
-        source(|x| x.get_requests),
-        source(|x| x.range_requests),
-        source(|x| x.head_requests),
-        source(|x| x.get_bytes + x.range_bytes),
-        source(|x| x.put_requests),
-        source(|x| x.put_bytes),
-        source(|x| x.compare_and_swaps)
-    );
 }
 
 fn control(writer: &EmbeddedTelemetryRuntime, sql: &str, actual: &mut String) {

@@ -161,6 +161,30 @@ sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$AGGREGATING_CONTROL/order.sq
 diff -u "$AGGREGATING_CONTROL/order.jsonl" "$RESULT_DIR/aggregate-order.jsonl"
 echo "PASS aggregating-materialized-views"
 
+# A changed dimension cannot invoke a trigger. The dependent table receives
+# just the selected parent inserts. Check a second-stage failure separately.
+JOIN_CONTROL=$(cd -- "$VIEW_CONTROL/../joins" && pwd)
+sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$JOIN_CONTROL/control.sql" |
+    run_clickhouse local --multiquery | compact_json_rows >"$RESULT_DIR/joins.jsonl"
+diff -u "$JOIN_CONTROL/expected.jsonl" "$RESULT_DIR/joins.jsonl"
+if run_clickhouse local --multiquery <"$JOIN_CONTROL/failure.sql" >"$RESULT_DIR/child-strict.out" 2>"$RESULT_DIR/child-strict.err"; then
+    echo "expected a failed child view INSERT" >&2
+    exit 1
+fi
+grep -Eq 'VIOLATED_CONSTRAINT|Constraint .*refuse_child' "$RESULT_DIR/child-strict.err" || {
+    cat "$RESULT_DIR/child-strict.err" >&2
+    exit 1
+}
+sed -e 's/materialized_views_ignore_errors=0/materialized_views_ignore_errors=1/' \
+    -e '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$JOIN_CONTROL/failure.sql" |
+    run_clickhouse local --multiquery | compact_json_rows >"$RESULT_DIR/child-ignore.jsonl"
+diff -u "$JOIN_CONTROL/failure.jsonl" "$RESULT_DIR/child-ignore.jsonl"
+# Use the same typed scalar rows emitted by real span and metric batches.
+sed '/^SELECT /s/;$/ FORMAT JSONCompactEachRow;/' "$JOIN_CONTROL/nested.sql" |
+    run_clickhouse local --multiquery --output_format_json_quote_64bit_integers=1 | compact_json_rows >"$RESULT_DIR/nested.jsonl"
+diff -u "$JOIN_CONTROL/nested.jsonl" "$RESULT_DIR/nested.jsonl"
+echo "PASS joined-and-chained-materialized-views"
+
 queries=(
     "row-count|SELECT count() AS rows FROM __TABLE__"
     "group-map|SELECT labels['app'] AS app, count() AS rows FROM __TABLE__ GROUP BY app ORDER BY app"

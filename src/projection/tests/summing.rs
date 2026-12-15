@@ -203,7 +203,7 @@ fn nanosecond_bucket_boundaries_floor_before_the_epoch() {
     );
 }
 
-fn summing(column: ViewColumn) -> MaterializedView {
+pub(super) fn summing(column: ViewColumn) -> MaterializedView {
     MaterializedView {
         name: "daily".into(),
         target: ViewTarget::SummingMergeTree {

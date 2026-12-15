@@ -586,14 +586,14 @@ impl DurableTelemetryStore {
             // The reservation checked the digest of these exact bytes. The
             // committed offsets fence every target independently on a retry.
             if let Some(storage) = &self.service.projections {
-                let dispatch = storage.dispatch(topic_partition)?;
+                let dispatch = storage.dispatch(topic_partition)?.with_store(self);
                 if dispatch.active() {
                     let ack = *receipt
                         .partitions
                         .first()
                         .ok_or_else(|| LokiApiError::internal("empty append receipt"))?;
                     dispatch
-                        .encoded(ack, &encoded_envelope)
+                        .receipt(ack, &encoded_envelope)
                         .map_err(|error| error.after_commit(ack))?;
                 }
             }

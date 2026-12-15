@@ -409,6 +409,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             fence: None,
             view_positions: self.view_positions.clone(),
             view_base_generation: self.view_base_generation,
+            view_rewrite_generation: self.view_rewrite_generation,
             projection_schema_revision: self.projection_schema_revision,
         };
         let pointer = &selection.pointer;

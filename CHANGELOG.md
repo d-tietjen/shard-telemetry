@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.20.0] - Unreleased
+
+### Added
+
+- Join bounded dimensions when the left input receives a block, and
+  pass selected blocks to downstream views with restart-safe progress.
+  [#125](https://github.com/d-tietjen/shard-telemetry/pull/125)
+
 ## [0.19.0] - Unreleased
 
 ### Added

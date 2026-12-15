@@ -16,10 +16,11 @@ impl Registry {
         }
         if catalog.views.iter().any(|v| {
             v.definition.tenant == tenant
-                && matches!(&v.definition.view.target,ViewTarget::To(target) if target==name)
+                && (matches!(&v.definition.view.target,ViewTarget::To(target) if target==name)
+                    || v.relations.as_ref().is_some_and(|r| r.uses(name, false)))
         }) {
             return Err(api_error(invalid(
-                "detach views writing this projection before ADD COLUMN",
+                "detach dependent views before ADD COLUMN",
             )));
         }
         Ok(catalog)
@@ -67,7 +68,12 @@ impl Storage {
                 Err(api_error(invalid("unknown materialized view")))
             };
         };
-        view.synchronized(position(view.definition.view.topic())?)?;
+        view.synchronized(self.input_position(
+            &catalog,
+            tenant,
+            &view.definition.view.source,
+            position,
+        )?)?;
         let mut detached = view.definition.clone();
         detached.detached = Some(if permanent {
             DetachMode::Permanent
@@ -103,8 +109,8 @@ impl Storage {
             .cloned()
             .ok_or_else(|| api_error(invalid("unknown detached materialized view")))?;
         record.detached = None;
-        let (mut view, mut tier) = self.bind_target(record, false)?;
-        let next = position(view.definition.view.topic())?;
+        let (mut view, mut tier) = self.bind_target(&catalog, record, false)?;
+        let next = self.input_position(&catalog, tenant, &view.definition.view.source, position)?;
         if next.len() != view.definition.start.len()
             || next
                 .iter()
@@ -130,11 +136,11 @@ impl Storage {
         Ok(true)
     }
 
-    pub(crate) fn modify_view(
+    pub(crate) fn modify_view<S: Clone + Into<ViewSource>>(
         &self,
         tenant: &str,
         name: &str,
-        query: ProjectionSelect,
+        query: ProjectionSelect<S>,
         position: impl FnOnce(TopicId) -> Result<Vec<u64>, LokiApiError>,
     ) -> Result<(), LokiApiError> {
         validate_name(name).map_err(api_error)?;
@@ -143,17 +149,27 @@ impl Storage {
         let old = catalog
             .find(tenant, name)
             .ok_or_else(|| api_error(invalid("unknown materialized view")))?;
-        if query.source != old.definition.view.source {
+        if query.source.clone().into() != old.definition.view.source
+            || catalog
+                .views
+                .iter()
+                .any(|v| v.definition.reads(tenant, name))
+        {
             return Err(api_error(invalid(
                 "MODIFY QUERY must preserve the input relation",
             )));
         }
-        old.synchronized(position(old.definition.view.topic())?)?;
+        old.synchronized(self.input_position(
+            &catalog,
+            tenant,
+            &old.definition.view.source,
+            position,
+        )?)?;
         let mut record = old.definition.clone();
-        record.view = query.bind(name.into(), record.view.target);
+        record.view = query.bind(name.into(), record.view.target).registered();
         let directory = catalog.changed(Some(record.clone()), Some(&record.id))?;
         let bytes = self.directory_bytes(&directory)?;
-        let replacement = self.bind_view(record, false)?;
+        let replacement = self.bind_view(&catalog, record, false)?;
         self.select_directory(
             &mut catalog,
             directory.revision,
