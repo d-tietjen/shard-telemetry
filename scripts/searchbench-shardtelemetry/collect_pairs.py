@@ -5,21 +5,17 @@ from hashlib import sha256
 from http.client import HTTPException
 from io import BytesIO
 import json
-import math
 import os
 from pathlib import Path
 import re
 import signal
 import time
 
-from accounting import MIB, natural, read_json, unique_fields
+from accounting import MIB, natural, read_json
 from fresh_reader import fresh_reader
+from pair_answers import ANSWER_BYTES, IDS, answer, reference, reference_set
 from stream import digest, files_in, identify, line, source_identity
 import verify_loader as gate
-
-
-IDS = range(1, 93)
-ANSWER_BYTES = 4 * MIB
 
 
 def admit(args):
@@ -63,88 +59,17 @@ def reader_settings(report, env):
     return {key: int(value) for key, value in cutoffs.items()}
 
 
-def canonical_row(q, raw):
-    """Only normalize JSON object spelling. Preserve result order, ties, duplicate rows and types."""
-    obj = json.loads(raw, object_pairs_hook=unique_fields)
-    if not isinstance(obj, dict):
-        raise ValueError("expected an answer object")
-    if 54 <= q <= 67:
-        if (set(obj) != {"keys", "count"} or not natural(obj["count"])
-                or not isinstance(obj["keys"], list) or len(obj["keys"]) != (2 if q == 67 else 1)
-                or any(value is not None and not isinstance(value, str) for value in obj["keys"])):
-            raise ValueError("wrong group projection")
-    else:
-        field = "score" if q <= 53 else "severity_text"
-        if (set(obj) != {"timestamp", "message", "resource_attributes_json", field}
-                or natural(obj["timestamp"]) >= 1 << 63 or not isinstance(obj["message"], str)
-                or not isinstance(obj["resource_attributes_json"], str)):
-            raise ValueError("wrong ranked or time projection")
-        if field == "score":
-            if type(obj[field]) not in (int, float) or not math.isfinite(obj[field]):
-                raise ValueError("invalid relevance score")
-        elif not isinstance(obj[field], str):
-            raise ValueError("invalid severity")
-    return line(dict(sorted(obj.items())))
-
-
-def answer(q, source):
-    """Digest the same canonical form for both sides, never a status, row count or timing alone."""
-    h = sha256()
-    rows = size = return_count = 0
-    scalar = q <= 32 or q >= 84
-    while raw := source.readline(MIB + 1):
-        size += len(raw)
-        if size > ANSWER_BYTES or len(raw) > MIB or not raw.endswith(b"\n"):
-            raise ValueError("oversize or incomplete answer")
-        if scalar:
-            if rows or not re.fullmatch(rb"(0|[1-9][0-9]{0,19})\n", raw):
-                raise ValueError("invalid cardinality answer")
-            return_count = natural(int(raw))
-            h.update(raw)
-        else:
-            h.update(canonical_row(q, raw))
-        rows += 1
-    if scalar and not rows:
-        raise ValueError("missing cardinality answer")
-    if ((33 <= q <= 53 or 68 <= q <= 83) and rows > 100) or (q in (57, 58, 59, 67) and rows > 20):
-        raise ValueError("answer exceeds query limit")
-    return h.hexdigest(), return_count if scalar else rows
-
-
 def inputs(report, adapter, references, pinned):
     """Validate every independent answer and query before starting even the first pair."""
-    if references.stat().st_size > MIB or digest(references) != gate.hex_digest(pinned):
-        raise ValueError("reference manifest changed")
-    refs = read_json(references)
-    if (refs["format"] != "adapter-v1" or refs["independent"] is not True
-            or not isinstance(refs["run"], str) or not refs["run"].strip() or refs["run"] == report["run"]
-            or any(refs[k] != report[k] for k in ("source_id", "rows", "query_sha256"))
-            or set(refs["answers"]) != {str(i) for i in IDS}):
-        raise ValueError("incomplete, different or non-independent reference set")
-    gate.hex_digest(refs["provenance_sha256"])
+    refs = reference_set(report, references, pinned)
     mapping = adapter.query_map()
     if len(mapping) != len(IDS) or set(mapping.values()) != set(IDS):
         raise ValueError("adapter must resolve all 92 unique query IDs")
     queries = {q: sql for sql, q in mapping.items()}
     for q in IDS:
-        ref = refs["answers"][str(q)]
         sql = queries[q]
-        if sha256((sql + "\n").encode()).hexdigest() != ref["sql_sha256"]:
-            raise ValueError(f"Q{q:02d} reference used different SQL")
-        item = {"id": q, "sql": sql, "params": adapter.spec(q)}
-        if "unavailable" in ref:
-            reason = ref["unavailable"]
-            if "raw_sha256" in ref or not isinstance(reason, str) or not reason.strip() or len(reason) > 384:
-                raise ValueError("expected one reference or a brief reason for its absence")
-            item["unavailable"] = reason
-        else:
-            path = references.parent / f"Q{q:02d}.answer"
-            if path.stat().st_size > ANSWER_BYTES or digest(path) != ref["raw_sha256"]:
-                raise ValueError(f"Q{q:02d} reference bytes differ")
-            with path.open("rb") as source:
-                item["reference_sha256"], _ = answer(q, source)
-            item["raw_sha256"] = ref["raw_sha256"]
-        yield item
+        yield {"id": q, "sql": sql, "params": adapter.spec(q),
+               **reference(q, sql, refs[str(q)], references.parent)}
 
 
 class Capture(BytesIO):
@@ -223,6 +148,7 @@ def collect(report, adapter, references, pinned, cutoffs, target, reader_binary_
     with (target / "inputs.jsonl").open("xb") as out:
         for item in plan:
             out.write(line(item))
+    header["collection"] = {"references_sha256": pinned, "inputs_sha256": digest(target / "inputs.jsonl")}
     partial = target / "pairs.partial"
     with partial.open("xb") as out:
         out.write(line(header))
@@ -245,8 +171,8 @@ def collect(report, adapter, references, pinned, cutoffs, target, reader_binary_
         summary = gate.pairs(source, report)
     path = target / "pairs.jsonl"
     partial.rename(path)
-    return {"run": report["run"], "pairs_sha256": digest(path), "references_sha256": pinned,
-            "inputs_sha256": digest(target / "inputs.jsonl"), "deadlines_seconds": cutoffs,
+    return {"run": report["run"], "pairs_sha256": digest(path), **header["collection"],
+            "deadlines_seconds": cutoffs,
             "reader_binary_sha256": reader_binary_sha256,
             "counts": summary["counts"], "verified_pairs": summary["verified_pairs"]}
 

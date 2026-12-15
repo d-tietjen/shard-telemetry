@@ -448,7 +448,14 @@ Only run the ShardTelemetry arms.
 
 ## Preserve each query result
 
-Use [the pair collector](pairs.md) or follow the manual procedure below.
+For [the pair collector](pairs.md) supply both `--pairs answers/pairs.jsonl`
+and `--references "$reference_manifest"` when repeating admission. Keep
+the original reference files and all raw captures. The verifier checks the
+saved plan, the reference set and each raw digest. It recomputes canonical
+answers for every `ok` and `different` result.
+
+For a manual run use the procedure below. Compare manual ledgers only
+with other manual ledgers.
 
 Create a new ledger for the admitted run. Its header binds the query
 file, writer, reader, source and scale. Generate the header once, before
@@ -498,8 +505,9 @@ interval. Compare the smoke and 100M arms within their own scale. Keep
 the 1B qualification separate. When both reports include query results,
 the check returns only common verified IDs with matching reference digests.
 It rechecks all 92 cold and warm results on both sides and rejects stale
-status counts, verified ID lists or differing reader modes. Isolated
-pairs also require the same server binary. Rebuild older admissions from their
+status counts or verified ID lists. Query plans, reference manifests and
+reader modes must match. Isolated pairs also require the same server
+binary. Rebuild older admissions from their
 evidence if they lack the reconciled remote control counts or read counters.
 
 Both reports must include the same `pinned_ordered_digest` and each arm's

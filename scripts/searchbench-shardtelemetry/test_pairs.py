@@ -1,7 +1,7 @@
 """Literal offline examples for the first/repeat collector, with no adapter or service."""
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -61,8 +61,10 @@ class PairTest(unittest.TestCase):
         self.adapter = SimpleNamespace(query_map=lambda: self.sql, spec=lambda q: [("q", str(q))],
                                        perform=self.perform)
         self.refs = self.root / "references.json"
+        self.provenance = self.root / "provenance.json"
+        self.provenance.write_bytes(line({"generator": "fixture", "order": "source"}))
         self.index = {"format": "adapter-v1", "independent": True, "run": "other",
-                      "provenance_sha256": "0" * 64, "answers": {},
+                      "provenance_sha256": digest(self.provenance), "answers": {},
                       **{k: self.report[k] for k in ("source_id", "rows", "query_sha256")}}
         for sql, q in self.sql.items():
             raw = example(q)[1]
@@ -163,6 +165,69 @@ class PairTest(unittest.TestCase):
                 out.write(b"c")
             self.assertEqual(out.getvalue(), b"ab")
 
+    def test_generator_record_must_match_before_any_query(self):
+        self.provenance.write_bytes(line({"generator": "replacement"}))
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            self.collect()
+        self.assertFalse(self.calls)
+        self.assertFalse(self.output.exists())
+
+    def test_admission_binds_manifest_plan_and_each_answer_capture(self):
+        collection = self.collect()
+        path = self.output / "pairs.jsonl"
+        with self.assertRaisesRegex(ValueError, "references"):
+            gate.pairs_file(path, self.report)
+        summary = gate.pairs_file(path, self.report, self.refs)
+        for key in ("inputs_sha256", "references_sha256"):
+            self.assertEqual(summary["collection"][key], collection[key])
+        for file in (self.refs, self.provenance, self.root / "Q92.answer", self.output / "inputs.jsonl",
+                     self.output / "Q01.cold", self.output / "Q02.warm", self.output / "Q92.warm"):
+            raw = file.read_bytes()
+            file.write_bytes(raw + b"\n")
+            with self.subTest(file=file.name), self.assertRaises(ValueError):
+                gate.pairs_file(path, self.report, self.refs)
+            file.write_bytes(raw)
+
+        # Replacing the recorded raw digest cannot reconcile a changed canonical answer.
+        ledger = path.read_bytes().splitlines(keepends=True)
+        header = json.loads(ledger[0])
+        del header["collection"]
+        with self.assertRaisesRegex(ValueError, "collector evidence"):
+            gate.pairs(BytesIO(line(header) + b"".join(ledger[1:])), self.report)
+        row = json.loads(ledger[92])
+        (self.output / "Q92.warm").write_bytes(b"4\n")
+        row["warm"]["raw_sha256"] = digest(self.output / "Q92.warm")
+        path.write_bytes(b"".join(ledger[:-1]) + line(row))
+        with self.assertRaisesRegex(ValueError, "canonical"):
+            gate.pairs_file(path, self.report, self.refs)
+
+    def test_comparison_refuses_another_generator_even_when_results_match(self):
+        self.collect()
+        summary = gate.pairs_file(self.output / "pairs.jsonl", self.report, self.refs)
+        other = dict(summary, collection=dict(summary["collection"], references_sha256="b" * 64))
+        baseline = dict(self.report, run="earlier", scope_sha256="b" * 64, query_outcomes=other)
+        with self.assertRaisesRegex(ValueError, "reference"):
+            gate.compare(dict(self.report, query_outcomes=summary), baseline, False)
+
+    def test_admission_command_replays_the_collection_using_the_pinned_ledger(self):
+        self.collect()
+        ledger = self.output / "pairs.jsonl"
+        witness = json.loads(self.args.witness.read_bytes())
+        witness["pairs_sha256"] = digest(ledger)
+        self.args.witness.write_bytes(line(witness))
+        sources = ("corpus", "manifest", "receipt", "readback", "costs", "witness")
+        args = ["verify_loader.py", *(str(getattr(self.args, k)) for k in sources),
+                "--queries", str(self.args.queries), "--pairs", str(ledger), "--references", str(self.refs)]
+        with patch("sys.argv", args), patch("sys.stdout", new_callable=StringIO) as output, \
+             patch.object(gate, "source_identity", return_value=self.report["source_id"]):
+            gate.main()
+            report = json.loads(output.getvalue())
+            self.assertEqual(report["pairs_sha256"], digest(ledger))
+            self.assertEqual(report["query_outcomes"]["verified_pairs"], list(range(5, 93)))
+            ledger.write_bytes(ledger.read_bytes() + b"\n")
+            with self.assertRaisesRegex(ValueError, "digest mismatch for pairs"):
+                gate.main()
+
     def test_real_digests_mixed_outcomes_and_unavailable_reference(self):
         last = self.index["answers"]["92"]
         del last["raw_sha256"]
@@ -174,6 +239,7 @@ class PairTest(unittest.TestCase):
         self.assertEqual(summary["pairs_sha256"], digest(ledger))
         with ledger.open("rb") as source:
             checked = gate.pairs(source, self.report)
+        self.assertEqual(checked, gate.pairs_file(ledger, self.report, self.refs))
         self.assertEqual(checked["verified_pairs"], list(range(5, 92)))
         results = checked["pairs"]
         self.assertEqual(results["1"]["cold"]["status"], "different")
@@ -229,10 +295,10 @@ class PairTest(unittest.TestCase):
         self.assertEqual(summary["reader_binary_sha256"], binary)
         ledger = (self.output / "pairs.jsonl").read_bytes().splitlines(keepends=True)
         admitted = gate.pairs(BytesIO(b"".join(ledger)), self.report)
-        self.assertEqual(gate.pairs_file(self.output / "pairs.jsonl", self.report), admitted)
+        self.assertEqual(gate.pairs_file(self.output / "pairs.jsonl", self.report, self.refs), admitted)
         (self.output / "Q01.s3.jsonl").write_bytes((self.output / "Q02.s3.jsonl").read_bytes())
         with self.assertRaisesRegex(ValueError, "client capture"):
-            gate.pairs_file(self.output / "pairs.jsonl", self.report)
+            gate.pairs_file(self.output / "pairs.jsonl", self.report, self.refs)
         self.assertEqual(admitted["pairs"]["1"]["reader"]["ready_ns"], 111)
         self.assertEqual(admitted["pairs"]["92"]["reader"]["shutdown_ns"], 777)
         self.assertEqual(admitted["pairs"]["5"]["cold"]["elapsed_ns"], 123000)
@@ -250,7 +316,8 @@ class PairTest(unittest.TestCase):
         now = dict(self.report, query_outcomes=admitted)
         external = {"pairs": {q: {k: v for k, v in p.items() if k != "reader"}
                               for q, p in admitted["pairs"].items()},
-                    "verified_pairs": admitted["verified_pairs"], "counts": admitted["counts"]}
+                    "verified_pairs": admitted["verified_pairs"], "counts": admitted["counts"],
+                    "collection": admitted["collection"]}
         for prior in (external, dict(admitted, reader_binary_sha256="e" * 64)):
             with self.assertRaisesRegex(ValueError, "reader"):
                 gate.compare(now, dict(baseline, query_outcomes=prior), False)
