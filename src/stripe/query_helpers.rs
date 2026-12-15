@@ -155,11 +155,19 @@ pub(super) fn same_query_across_partition(left: &LogQuery, right: &LogQuery) -> 
     normalized == *right
 }
 
+pub(super) fn log_append_tenant_matches(query: &LogQuery, tenant: &str) -> bool {
+    query
+        .exact_fields
+        .iter()
+        .all(|field| field.key.as_ref() != "resource.loki.tenant" || field.value.as_ref() == tenant)
+}
+
 pub(super) fn append_matches_query_bounds(query: &LogQuery, append: &IndexedFrameAppend) -> bool {
     query.end_offset.is_none_or(|end| end > append.first_offset)
         && query
             .start_offset
             .is_none_or(|start| start <= append.last_offset)
+        && log_append_tenant_matches(query, &append.tenant)
 }
 
 pub(super) fn frame_matches_query_bounds(query: &LogQuery, frame: &IndexedIngestFrame) -> bool {
@@ -199,11 +207,7 @@ pub(super) fn indexed_frame_candidates_for_append_with_phrase_mode(
     if include_message_phrases {
         constraints = query.required_index_constraints_with_message_phrases(true);
     }
-    if query
-        .exact_fields
-        .iter()
-        .any(|field| field.key.as_ref() == "resource.loki.tenant" && field.value.as_ref() != tenant)
-    {
+    if !log_append_tenant_matches(query, tenant) {
         return Vec::new();
     }
     constraints
@@ -319,8 +323,10 @@ pub(super) fn embedded_message_predicate_candidates(
         LogPredicate::MatchAll => Some((0..index.record_count()).collect()),
         LogPredicate::MatchNone => Some(Vec::new()),
         LogPredicate::Term(term) | LogPredicate::MessageToken { value: term, .. } => {
-            if term.is_empty() || term.bytes().any(|byte| !byte.is_ascii_alphanumeric()) {
-                Some(Vec::new())
+            if !crate::query::clickhouse_token_is_index_safe(term) {
+                // Unicode terms and tokens with underscores are valid, but the
+                // alphanumeric postings cannot identify their exact ordinals.
+                None
             } else {
                 Some(index.term_candidate_ordinals(term))
             }

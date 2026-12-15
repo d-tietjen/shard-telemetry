@@ -198,14 +198,18 @@ impl LogStripe {
     pub(super) fn count_cached_message_predicate_candidates(
         &self,
         query: &LogQuery,
+        first_offset: LogicalOffset,
         frame_id: u64,
         candidates: &[u32],
     ) -> Option<u64> {
-        if query.start_timestamp_unix_nanos.is_none() && query.end_timestamp_unix_nanos.is_none() {
-            return Some(u64::try_from(candidates.len()).unwrap_or(u64::MAX));
+        if !query.needs_absolute_position() {
+            return self.count_cached_exact_candidates(query, frame_id, candidates);
         }
         let cached = self.cached_indexed_frame_if_present(frame_id)?;
-        let count = count_cached_timestamp_candidates(query, &cached, candidates);
+        let count = candidates
+            .iter()
+            .filter(|&&ordinal| cached.position_matches(query, first_offset, ordinal))
+            .count();
         Some(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
@@ -816,35 +820,20 @@ impl LogStripe {
                     matcher.value
                 )))
             }
-            LogPredicate::And(predicates) => {
-                let parts = predicates
-                    .iter()
-                    .filter_map(Self::cached_message_predicate_key)
-                    .collect::<Vec<_>>();
-                (!parts.is_empty()).then(|| {
-                    Arc::from(format!(
-                        "and:{}",
-                        parts
-                            .iter()
-                            .map(AsRef::as_ref)
-                            .collect::<Vec<&str>>()
-                            .join("\u{1f}")
-                    ))
-                })
-            }
-            LogPredicate::Or(predicates) => {
-                let parts = predicates
-                    .iter()
-                    .map(Self::cached_message_predicate_key)
-                    .collect::<Option<Vec<_>>>()?;
-                Some(Arc::from(format!(
-                    "or:{}",
-                    parts
-                        .iter()
-                        .map(AsRef::as_ref)
-                        .collect::<Vec<&str>>()
-                        .join("\u{1f}")
-                )))
+            LogPredicate::And(parts) | LogPredicate::Or(parts) => {
+                use std::fmt::Write;
+                // Omitted children and unframed nested expressions can alias
+                // different predicates. Only cache a complete expression.
+                let mut key = String::from(if matches!(predicate, LogPredicate::And(_)) {
+                    "and:"
+                } else {
+                    "or:"
+                });
+                for part in parts {
+                    let child = Self::cached_message_predicate_key(part)?;
+                    write!(key, "{}:{child}", child.len()).ok()?;
+                }
+                (!parts.is_empty()).then(|| Arc::from(key))
             }
             LogPredicate::Not(predicate) => Self::cached_message_predicate_key(predicate)
                 .map(|part| Arc::from(format!("not:{part}"))),
@@ -956,8 +945,29 @@ impl LogStripe {
         // discover that it cannot narrow the frame. For a mixed AND, the
         // embedded index can still provide a safe token superset while the
         // normal residual field matcher verifies the complete predicate.
-        if cache_key.is_none() {
+        let Some(key) = cache_key else {
             return Ok(None);
+        };
+        let remember = |ordinals: &[u32]| {
+            // A bounded native query drops its frame after this call.
+            if self.native_query_work.is_none() {
+                cached
+                    .message_predicate_candidates
+                    .lock()
+                    .expect("indexed frame message predicate cache lock is not poisoned")
+                    .insert(Arc::clone(key), Arc::from(ordinals));
+            }
+        };
+        // Never cache whole-token postings as proof for a different word
+        // boundary or case rule, even on a limited or ranked query.
+        if needs_original_tokens(&query.predicate) {
+            if !message_predicate_is_message_only(&query.predicate) {
+                return Ok(None);
+            }
+            let candidates =
+                cached.verified_message_ordinals(&query.predicate, self.native_query_work)?;
+            remember(&candidates);
+            return Ok(Some(candidates));
         }
         if let LogPredicate::MessagePhrase {
             terms,
@@ -1036,14 +1046,7 @@ impl LogStripe {
                 },
             ));
             candidates.sort_unstable();
-            cached
-                .message_predicate_candidates
-                .lock()
-                .expect("indexed frame message predicate cache lock is not poisoned")
-                .insert(
-                    Arc::clone(cache_key.expect("message predicate cache key is present")),
-                    Arc::from(candidates.clone()),
-                );
+            remember(&candidates);
             return Ok(Some(candidates));
         }
         if let Some(mut candidates) =
@@ -1072,14 +1075,7 @@ impl LogStripe {
                     })
                     .collect();
             }
-            cached
-                .message_predicate_candidates
-                .lock()
-                .expect("indexed frame message predicate cache lock is not poisoned")
-                .insert(
-                    Arc::clone(cache_key.expect("message predicate cache key is present")),
-                    Arc::from(candidates.clone()),
-                );
+            remember(&candidates);
             return Ok(Some(candidates));
         }
         if let LogPredicate::MessagePhrase {
@@ -1121,13 +1117,7 @@ impl LogStripe {
                     })
                     .collect::<Vec<_>>()
             };
-            if let Some(key) = cache_key {
-                cached
-                    .message_predicate_candidates
-                    .lock()
-                    .expect("indexed frame message predicate cache lock is not poisoned")
-                    .insert(Arc::clone(key), Arc::from(candidates.clone()));
-            }
+            remember(&candidates);
             return Ok(Some(candidates));
         }
         let token_stats_candidate = match &query.predicate {
@@ -1138,13 +1128,7 @@ impl LogStripe {
             _ => None,
         };
         if let Some(candidates) = token_stats_candidate {
-            if let Some(key) = cache_key {
-                cached
-                    .message_predicate_candidates
-                    .lock()
-                    .expect("indexed frame message predicate cache lock is not poisoned")
-                    .insert(Arc::clone(key), Arc::from(candidates.clone()));
-            }
+            remember(&candidates);
             return Ok(Some(candidates));
         }
         if allow_structural_message_fast_path
@@ -1152,31 +1136,9 @@ impl LogStripe {
             && query.terms.is_empty()
             && message_predicate_is_message_only(&query.predicate)
         {
-            let ordinals = (0..frame.record_count()).collect::<Vec<_>>();
-            let messages = decode_structural_messages_with_embedded_index_and_templates(
-                &cached.structural,
-                &ordinals,
-                &cached.embedded_index,
-                &cached.templates,
-            )?;
-            let candidates = ordinals
-                .into_iter()
-                .zip(messages)
-                .filter_map(|(ordinal, message)| {
-                    query
-                        .message_candidate_matches(&message)
-                        .unwrap_or(false)
-                        .then_some(ordinal)
-                })
-                .collect::<Vec<_>>();
-            cached
-                .message_predicate_candidates
-                .lock()
-                .expect("indexed frame message predicate cache lock is not poisoned")
-                .insert(
-                    Arc::clone(cache_key.expect("message predicate cache key is present")),
-                    Arc::from(candidates.clone()),
-                );
+            let candidates =
+                cached.verified_message_ordinals(&query.predicate, self.native_query_work)?;
+            remember(&candidates);
             return Ok(Some(candidates));
         }
         let stats = self.cached_message_token_stats(&cached, frame.record_count())?;
@@ -1188,13 +1150,7 @@ impl LogStripe {
                 &tokens,
                 minimum,
             );
-            if let Some(key) = cache_key {
-                cached
-                    .message_predicate_candidates
-                    .lock()
-                    .expect("indexed frame message predicate cache lock is not poisoned")
-                    .insert(Arc::clone(key), Arc::from(candidates.clone()));
-            }
+            remember(&candidates);
             return Ok(Some(candidates));
         }
         fn token_posting_candidates(
@@ -1347,12 +1303,8 @@ impl LogStripe {
             }
         }
         let candidates = candidates_for(&query.predicate, postings, frame.record_count());
-        if let (Some(key), Some(candidates)) = (cache_key, candidates.as_ref()) {
-            cached
-                .message_predicate_candidates
-                .lock()
-                .expect("indexed frame message predicate cache lock is not poisoned")
-                .insert(Arc::clone(key), Arc::from(candidates.clone()));
+        if let Some(candidates) = &candidates {
+            remember(candidates);
         }
         Ok(candidates)
     }

@@ -4,6 +4,7 @@ use super::*;
 use crate::NativeQueryWorkLimits;
 use crate::production::ReadAdmission;
 use crate::query_work::LogQueryWorkBudget;
+use crate::structural::pack::summary::LayoutMask;
 use crate::tier::QueryGroupLayout;
 use crate::tier_ingest::{DecodedTierIngestFrame, TierIngestIndexReader};
 use std::cmp::Ordering;
@@ -395,8 +396,15 @@ impl LogStripe {
             work,
             &mut Vec::new(),
             |bounds, frame, _| {
-                if let Some(frame) = frame {
-                    self.visit_bounded_log_frame(&row_query, bounds, &frame, typed, fields, emit)?;
+                if let Some((frame, layouts)) = frame {
+                    self.visit_bounded_log_frame(
+                        &row_query,
+                        bounds,
+                        (&frame, layouts),
+                        typed,
+                        fields,
+                        emit,
+                    )?;
                 }
                 Ok(())
             },
@@ -464,15 +472,18 @@ impl LogStripe {
         }
         if let Some(partition) = self.indexed_frame_partitions.get(&query.topic_partition) {
             for append in partition.visible() {
-                if !append_matches_query_bounds(query, append)
-                    || !log_append_tenant_matches(query, &append.tenant)
-                {
+                if !append_matches_query_bounds(query, append) {
                     continue;
                 }
                 for frame in &append.frames {
                     if frame_matches_query_bounds(query, frame) {
                         self.visit_bounded_log_frame(
-                            &row_query, append, frame, typed, fields, emit,
+                            &row_query,
+                            append,
+                            (frame, LayoutMask::ALL),
+                            typed,
+                            fields,
+                            emit,
                         )?;
                     }
                 }
@@ -485,7 +496,7 @@ impl LogStripe {
         &self,
         query: &LogQuery,
         append: &IndexedFrameAppend,
-        frame: &IndexedIngestFrame,
+        (frame, layouts): (&IndexedIngestFrame, LayoutMask),
         typed: bool,
         fields: bool,
         emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
@@ -500,27 +511,22 @@ impl LogStripe {
                     "compressed ingest record ordinal is out of range",
                 ));
             }
+            let ordinal = u32::try_from(ordinal).map_err(|_| TelemetryError::RecordTooLarge)?;
+            if !layouts.includes(&frame.index, ordinal) {
+                continue;
+            }
             let offset = append
                 .first_offset
                 .get()
                 .checked_add(relative.get())
                 .map(LogicalOffset::new)
                 .ok_or(TelemetryError::OffsetExhausted(query.topic_partition))?;
-            let position = DurableLog::new_projected(
-                self.stream_shard_id,
-                query.topic_partition,
-                offset,
-                cached.timestamps[ordinal],
-                Arc::from(""),
-                frame.cohort,
-            );
-            if !query.matches_index_bounds(&position) {
+            if !query.matches_position(offset, cached.timestamps[ordinal as usize]) {
                 continue;
             }
             // A structural template plus one row's variable bytes cannot exceed
             // the admitted frame. Project one ordinal so expanded messages never
             // accumulate for the whole frame before applying predicates/top-K.
-            let ordinal = u32::try_from(ordinal).map_err(|_| TelemetryError::RecordTooLarge)?;
             for mut matched in self.decode_decompressed_frame_candidates(
                 query,
                 append,
@@ -534,7 +540,9 @@ impl LogStripe {
                 &cached,
                 std::slice::from_ref(&ordinal),
                 typed,
-                fields || !query.exact_fields.is_empty() || query.has_residual_predicate(),
+                fields
+                    || !query.exact_fields.is_empty()
+                    || !message_predicate_is_message_only(&query.predicate),
                 None,
                 metadata.as_ref().map(|metadata| metadata.packed.as_ref()),
                 false,
@@ -552,11 +560,4 @@ impl LogStripe {
         }
         Ok(())
     }
-}
-
-pub(super) fn log_append_tenant_matches(query: &LogQuery, tenant: &str) -> bool {
-    query
-        .exact_fields
-        .iter()
-        .all(|field| field.key.as_ref() != "resource.loki.tenant" || field.value.as_ref() == tenant)
 }

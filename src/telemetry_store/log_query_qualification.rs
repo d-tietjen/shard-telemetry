@@ -11,6 +11,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod parallel;
+mod pruning;
 mod summaries;
 
 fn now() -> u64 {

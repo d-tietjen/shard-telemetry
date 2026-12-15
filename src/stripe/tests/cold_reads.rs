@@ -98,6 +98,172 @@ fn interval(first: u64, end: u64) -> LogQuery {
 }
 
 #[test]
+fn limited_projections_preserve_distinct_term_and_token_semantics_on_cache_reuse() {
+    // First and last rows span three verification windows in one frame.
+    let events: Vec<_> = (0..257)
+        .map(|i| OtlpLogEvent {
+            timestamp_unix_nanos: 100 + i,
+            message: if i % 128 == 0 { "résumé_ok" } else { "other" }.into(),
+            fields: Arc::new(vec![MetadataField::new("service", "edge")]),
+            ..Default::default()
+        })
+        .collect();
+    let prepared = prepare_ingest_pack(&events).expect("prepare");
+    let mut stripe = LogStripe::new(SHARD, StripeConfig::default()).expect("stripe");
+    stripe
+        .apply_indexed_ingest_pack(
+            partition(),
+            LogicalOffset::new(40),
+            events.len() as u32,
+            Bytes::from(prepared.payload),
+        )
+        .expect("index");
+    let token = |s: &'static str| LogPredicate::message_token(s, CaseSensitivity::Insensitive);
+    let filtered = |literal: &'static str| {
+        LogQuery::new(partition())
+            .with_predicate(LogPredicate::and(vec![
+                token("résumé_ok"),
+                LogPredicate::message_contains(literal),
+            ]))
+            .with_limit(1)
+    };
+    let first = stripe.query_checked(&filtered("no match")).expect("first");
+    let second = stripe.query_checked(&filtered("résumé_")).expect("second");
+    let mut windows = Vec::new();
+    for predicate in [LogPredicate::term("résumé"), token("résumé_OK")] {
+        let query = LogQuery::new(partition())
+            .with_predicate(predicate)
+            .oldest_first();
+        let _ = stripe
+            .query_checked(&query.clone().with_limit(1))
+            .expect("prime");
+        let offset = |i: u64| LogicalOffset::new(40 + i);
+        for request in [
+            query.clone().with_offset_range(offset(1), offset(128)),
+            query.clone().with_offset_range(offset(128), offset(257)),
+            query
+                .clone()
+                .after(crate::QueryCursor::new(228, offset(128))),
+            query
+                .clone()
+                .sort_by_timestamp()
+                .after(crate::QueryCursor::new(228, offset(128))),
+            query
+                .clone()
+                .with_offset_range(offset(1), offset(128))
+                .with_limit(1),
+        ] {
+            let count = stripe.count_query_checked(&request).expect("window count");
+            let projected = stripe.query_checked(&request).expect("window");
+            windows.push((projected.len(), count));
+        }
+    }
+    assert_eq!(
+        (first.len(), second.len(), windows),
+        (0, 1, [(0, 0), (2, 2), (1, 1), (1, 1), (0, 0)].repeat(2))
+    );
+    let at_edge = |term| LogPredicate::and(vec![LogPredicate::field_exists("service"), term]);
+    let on_service =
+        |term| LogPredicate::and(vec![LogPredicate::field_equals("service", "edge"), term]);
+    // These rows have no tenant attribute. The header binds the whole
+    // append, including cached candidates, for projections and aggregates.
+    for (tenant, expected) in [("test-tenant", 254), ("elsewhere", 0)] {
+        let query = LogQuery::new(partition())
+            .with_field("resource.loki.tenant", tenant)
+            .with_predicate(on_service(token("other")));
+        let projected = stripe.query_checked(&query).expect("project");
+        let count = stripe.count_query_checked(&query).expect("count");
+        let groups = stripe
+            .group_query_partitions_checked(
+                std::slice::from_ref(&query),
+                &[crate::AnalyticsGroupKey::Minute],
+            )
+            .expect("group");
+        assert_eq!(
+            (projected.len() as u64, count, groups.values().sum::<u64>()),
+            (expected, expected, expected),
+            "{tenant}"
+        );
+    }
+    for (predicate, expected) in [
+        (LogPredicate::term("résumé"), 3),
+        (token("RÉSUMÉ_OK"), 0),
+        (token("résumé_OK"), 3),
+        (
+            LogPredicate::or(vec![token("unknown"), LogPredicate::term("résumé")]),
+            3,
+        ),
+        (LogPredicate::negate(token("RÉSUMÉ_OK")), 257),
+        (at_edge(token("résumé_ok")), 3),
+        (at_edge(token("RÉSUMÉ_OK")), 0),
+        (on_service(token("résumé_ok")), 3),
+        (on_service(token("RÉSUMÉ_OK")), 0),
+        (on_service(LogPredicate::negate(token("résumé_OK"))), 254),
+        (on_service(LogPredicate::term("résumé")), 3),
+        (on_service(token("ok")), 0),
+        (
+            LogPredicate::message_phrase(["résumé_OK"], 0, CaseSensitivity::Insensitive),
+            3,
+        ),
+    ] {
+        let query = LogQuery::new(partition()).with_predicate(predicate);
+        let limited = stripe
+            .query_checked(&query.clone().with_limit(1))
+            .expect("limit");
+        let all = stripe.query_checked(&query).expect("repeat");
+        let count = stripe.count_query_checked(&query).expect("count");
+        assert_eq!(
+            (limited.len(), all.len(), count),
+            (expected.min(1), expected, expected as u64),
+            "{query:?}"
+        );
+    }
+}
+
+#[test]
+fn unflushed_terms_and_tokens_distinguish_underscores_and_unicode() {
+    let mut stripe = LogStripe::new(SHARD, StripeConfig::default()).expect("stripe");
+    for (offset, text) in [(0, "ok"), (1, "résumé_ok"), (2, "rare_job")] {
+        stripe.apply_durable(record(offset, text)).expect("append");
+    }
+    let token = |s: &'static str| LogPredicate::message_token(s, CaseSensitivity::Insensitive);
+    for (predicate, expected) in [
+        (token("RÉSUMÉ_OK"), vec![]),
+        (token("résumé_OK"), vec![1]),
+        (token("ok"), vec![0]),
+        (token("RARE_JOB"), vec![2]),
+        (LogPredicate::term("ok"), vec![0, 1]),
+        (LogPredicate::negate(token("ok")), vec![1, 2]),
+        (
+            LogPredicate::message_token_prefix("rare_", CaseSensitivity::Insensitive),
+            vec![2],
+        ),
+        (
+            LogPredicate::message_phrase(["rare_job"], 0, CaseSensitivity::Insensitive),
+            vec![2],
+        ),
+    ] {
+        let query = LogQuery::new(partition())
+            .with_predicate(predicate)
+            .oldest_first();
+        let matches = stripe.query_checked(&query).expect("read");
+        assert_eq!(
+            matches
+                .iter()
+                .map(|m| m.record.record_ref.offset.get())
+                .collect::<Vec<_>>(),
+            expected,
+            "{query:?}"
+        );
+        assert_eq!(
+            stripe.count_query_checked(&query).expect("count"),
+            expected.len() as u64,
+            "{query:?}"
+        );
+    }
+}
+
+#[test]
 fn dense_scan_crosses_the_small_descriptor_window_without_expanding_sparse_reads() {
     const MANY: u64 = 1_100;
     let fixture = Fixture::published_rows(MANY);

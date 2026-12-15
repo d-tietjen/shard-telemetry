@@ -160,12 +160,6 @@ impl LogStripe {
                 if !append_matches_query_bounds(query, &bounds) {
                     continue;
                 }
-                if query.exact_fields.iter().any(|field| {
-                    field.key.as_ref() == "resource.loki.tenant"
-                        && field.value.as_ref() != bounds.tenant.as_ref()
-                }) {
-                    continue;
-                }
                 for cold_frame in &append.frames {
                     if !timestamp_bounds_overlap(
                         query,
@@ -444,12 +438,7 @@ impl LogStripe {
                     frames: Vec::new(),
                     next_checkpoint: None,
                 };
-                if !append_matches_query_bounds(query, &bounds)
-                    || query.exact_fields.iter().any(|field| {
-                        field.key.as_ref() == "resource.loki.tenant"
-                            && field.value.as_ref() != bounds.tenant.as_ref()
-                    })
-                {
+                if !append_matches_query_bounds(query, &bounds) {
                     continue;
                 }
                 for cold_frame in &append.frames {
@@ -632,12 +621,7 @@ impl LogStripe {
                     frames: Vec::new(),
                     next_checkpoint: None,
                 };
-                if !append_matches_query_bounds(query, &bounds)
-                    || query.exact_fields.iter().any(|field| {
-                        field.key.as_ref() == "resource.loki.tenant"
-                            && field.value.as_ref() != bounds.tenant.as_ref()
-                    })
-                {
+                if !append_matches_query_bounds(query, &bounds) {
                     continue;
                 }
                 for cold_frame in &append.frames {

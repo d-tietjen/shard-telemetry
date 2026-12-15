@@ -424,6 +424,26 @@ fn s3_template_aggregates_do_not_need_a_payload_window() {
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].count, 256);
     assert_eq!(groups[0].keys, vec![Some(Arc::from(minute.to_string()))]);
+    // A complete frame can be ruled out for a projected subset, even
+    // though the partial interval prevents emitting a summary count.
+    let mut subset = AnalyticsScanRequest::new("demo");
+    subset.columns = vec![AnalyticsColumn::Offset, AnalyticsColumn::Message];
+    subset.start_timestamp_unix_nanos = Some(start + 100);
+    subset.predicate = shard_telemetry::LogPredicate::message_token_prefix(
+        "unrelated",
+        shard_telemetry::CaseSensitivity::Insensitive,
+    );
+    reader
+        .scan_analytics(&subset, &mut |rows| {
+            assert!(rows.is_empty());
+            Ok(())
+        })
+        .expect("summary excludes this projection");
+    subset.predicate = shard_telemetry::LogPredicate::message_token_prefix(
+        "completed",
+        shard_telemetry::CaseSensitivity::Insensitive,
+    );
+    assert!(reader.scan_analytics(&subset, &mut |_| Ok(())).is_err());
     let stats = reader
         .operational_metrics()
         .object_store

@@ -25,8 +25,8 @@ pub(super) fn hot_predicate_candidates(
             Some(postings.collect_in(start, end, QueryOrder::OldestFirst, None))
         }
         LogPredicate::MessageToken { value, .. } => {
-            if value.is_empty() || value.bytes().any(|byte| !byte.is_ascii_alphanumeric()) {
-                return Some(Vec::new());
+            if !crate::query::clickhouse_token_is_index_safe(value) {
+                return None;
             }
             let normalized = normalize_term(value);
             let Some(term_id) = partition.term_ids.get(normalized.as_ref()) else {
@@ -38,8 +38,8 @@ pub(super) fn hot_predicate_candidates(
             Some(postings.collect_in(start, end, QueryOrder::OldestFirst, None))
         }
         LogPredicate::MessageTokenPrefix { value, .. } => {
-            if value.is_empty() || value.bytes().any(|byte| !byte.is_ascii_alphanumeric()) {
-                return Some(Vec::new());
+            if !crate::query::clickhouse_token_is_index_safe(value) {
+                return None;
             }
             let prefix = normalize_term(value);
             hot_message_token_candidates(partition, start, end, |token| {
@@ -58,14 +58,20 @@ pub(super) fn hot_predicate_candidates(
             hot_message_token_candidates(partition, start, end, |token| regex.is_match(token))
         }
         LogPredicate::MessagePhrase { terms, .. } => {
+            if terms
+                .iter()
+                .any(|t| !crate::query::clickhouse_token_is_index_safe(t))
+            {
+                return None;
+            }
             hot_message_phrase_candidates(partition, terms, start, end)
         }
         LogPredicate::MessageFuzzy {
             value,
             max_distance,
         } => {
-            if value.is_empty() || value.bytes().any(|byte| !byte.is_ascii_alphanumeric()) {
-                return Some(Vec::new());
+            if !crate::query::clickhouse_token_is_index_safe(value) {
+                return None;
             }
             let value = normalize_term(value);
             hot_message_token_candidates(partition, start, end, |token| {
@@ -314,6 +320,26 @@ pub(super) fn hot_message_regex_token_candidates(
     Some(postings.collect_in(start, end, QueryOrder::OldestFirst, None))
 }
 
+/// The term index splits on underscores, while token postings keep them and
+/// fold Unicode case. Neither operation defines exact token comparisons.
+pub(super) fn needs_original_tokens(predicate: &LogPredicate) -> bool {
+    use crate::query::clickhouse_token_is_index_safe;
+    match predicate {
+        LogPredicate::Term(value) | LogPredicate::MessageToken { value, .. } => {
+            !clickhouse_token_is_index_safe(value)
+        }
+        LogPredicate::MessageTokenPrefix { value, .. } => !value.is_ascii(),
+        LogPredicate::MessagePhrase { terms, .. } => {
+            terms.iter().any(|t| !clickhouse_token_is_index_safe(t))
+        }
+        LogPredicate::And(parts) | LogPredicate::Or(parts) => {
+            parts.iter().any(needs_original_tokens)
+        }
+        LogPredicate::Not(part) => needs_original_tokens(part),
+        _ => false,
+    }
+}
+
 pub(super) fn cached_message_predicate_is_exact(predicate: &LogPredicate) -> bool {
     match predicate {
         LogPredicate::MatchAll | LogPredicate::MatchNone => true,
@@ -525,7 +551,7 @@ pub(super) fn hot_predicate_postings<'a>(
         LogPredicate::MessageToken {
             value,
             case_sensitivity: CaseSensitivity::Insensitive,
-        } => Some(
+        } if crate::query::clickhouse_token_is_index_safe(value) => Some(
             partition
                 .term_ids
                 .get(normalize_term(value).as_ref())
@@ -1005,10 +1031,8 @@ pub(super) fn hot_predicate_candidates_are_exact(predicate: &LogPredicate) -> bo
         LogPredicate::And(predicates) | LogPredicate::Or(predicates) => {
             predicates.iter().all(hot_predicate_candidates_are_exact)
         }
-        LogPredicate::MessageToken {
-            case_sensitivity: CaseSensitivity::Insensitive,
-            ..
-        } => true,
+        // A term like "ok" may also come from a single "job_ok" token.
+        // Avoid truncating or inverting these candidates before verification.
         LogPredicate::MessageTokenRegex(_)
         | LogPredicate::MessageToken { .. }
         | LogPredicate::MessageTokenPrefix { .. }

@@ -98,10 +98,10 @@ fn incomplete_or_malformed_summary_never_emits_a_partial_answer() {
         .expect("inline");
     let mut rows = 0;
     let mut check = |data: &[u8]| {
-        Summary::new(data, None).aggregate(
+        Summary::new(data, None).select(
             &frame.index,
             &LogQuery::new(partition),
-            &[AnalyticsGroupKey::Minute],
+            Some(&[AnalyticsGroupKey::Minute]),
             (0, 127),
             |_, _, n| {
                 rows += n;
@@ -117,7 +117,10 @@ fn incomplete_or_malformed_summary_never_emits_a_partial_answer() {
         bad[i] = value;
         assert!(check(&bad[..len]).is_err());
     }
-    assert!(check(&bytes[..len]).expect("complete summary"));
+    assert_eq!(
+        check(&bytes[..len]).expect("complete summary"),
+        LayoutMask::NONE
+    );
     assert_eq!(rows, 128);
 }
 

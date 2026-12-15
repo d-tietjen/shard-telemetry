@@ -1,5 +1,7 @@
 use super::*;
 
+mod coverage;
+
 impl EmbeddedFrameIndex {
     /// Number of records addressed by this frame index.
     #[must_use]
@@ -484,9 +486,13 @@ pub(super) fn normalize_index_term(term: &str) -> Cow<'_, str> {
 }
 
 pub(super) fn membership_hash(value: &[u8]) -> u64 {
+    hash_bytes(value.iter().copied())
+}
+
+fn hash_bytes(bytes: impl Iterator<Item = u8>) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in value {
-        hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    for byte in bytes {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
 }

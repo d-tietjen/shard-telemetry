@@ -183,12 +183,7 @@ impl LogStripe {
                     frames: Vec::new(),
                     next_checkpoint: None,
                 };
-                if !append_matches_query_bounds(query, &bounds)
-                    || query.exact_fields.iter().any(|field| {
-                        field.key.as_ref() == "resource.loki.tenant"
-                            && field.value.as_ref() != bounds.tenant.as_ref()
-                    })
-                {
+                if !append_matches_query_bounds(query, &bounds) {
                     continue;
                 }
                 for cold_frame in &append.frames {
@@ -305,7 +300,7 @@ impl LogStripe {
             return Ok(());
         }
         let cached = self.cached_indexed_frame(frame)?;
-        retain_cached_timestamp_candidates(query, &cached, &mut candidates);
+        cached.retain_visible(query, append.first_offset, &mut candidates);
         if candidates.is_empty() {
             return Ok(());
         }
@@ -337,7 +332,7 @@ impl LogStripe {
                     record: &decoded,
                     absolute_offset,
                 };
-                if query.matches(&view) {
+                if query.matches_with_append_tenant(&view, Some(&append.tenant)) {
                     let key = keys
                         .iter()
                         .map(|group| crate::analytics::decoded_group_value(&decoded, *group))
@@ -735,7 +730,7 @@ impl LogStripe {
                 }
             }
             let mut exact_candidates = exact_candidates.unwrap_or_default();
-            retain_cached_timestamp_candidates(query, &cached, &mut exact_candidates);
+            cached.retain_visible(query, append.first_offset, &mut exact_candidates);
             let count = exact_candidates.len();
             return u64::try_from(count).map_err(|_| TelemetryError::RecordTooLarge);
         }
@@ -771,7 +766,7 @@ impl LogStripe {
                     return Ok(0);
                 }
             }
-            retain_cached_timestamp_candidates(query, &cached, &mut candidates);
+            cached.retain_visible(query, append.first_offset, &mut candidates);
             let count = candidates.len();
             return u64::try_from(count).map_err(|_| TelemetryError::RecordTooLarge);
         }
@@ -805,7 +800,7 @@ impl LogStripe {
                     return Ok(0);
                 }
             }
-            retain_cached_timestamp_candidates(query, &cached, &mut candidates);
+            cached.retain_visible(query, append.first_offset, &mut candidates);
             let count = candidates.len();
             return u64::try_from(count).map_err(|_| TelemetryError::RecordTooLarge);
         }
@@ -824,7 +819,7 @@ impl LogStripe {
         {
             let cached = self.cached_indexed_frame(frame)?;
             let mut candidates = candidates.to_vec();
-            retain_cached_timestamp_candidates(query, &cached, &mut candidates);
+            cached.retain_visible(query, append.first_offset, &mut candidates);
             let count = candidates.len();
             return u64::try_from(count).map_err(|_| TelemetryError::RecordTooLarge);
         }
@@ -881,16 +876,19 @@ impl LogStripe {
                 field.key.as_ref() == "resource.loki.tenant"
                     && field.value.as_ref() == append.tenant.as_ref()
             })
+            // Field postings can narrow a mixed predicate without proving
+            // its token boundaries. Verify that residual against the row.
             && hot_predicate_candidates_are_exact(&query.predicate)
+            && !needs_original_tokens(&query.predicate)
         {
             let cached = self.cached_indexed_frame(frame)?;
-            retain_cached_timestamp_candidates(query, &cached, &mut candidates);
+            cached.retain_visible(query, append.first_offset, &mut candidates);
             let count = candidates.len();
             return u64::try_from(count).map_err(|_| TelemetryError::RecordTooLarge);
         }
         if query.terms.is_empty() && cached_message_candidates.is_some() {
             let cached = self.cached_indexed_frame(frame)?;
-            retain_cached_timestamp_candidates(query, &cached, &mut candidates);
+            cached.retain_visible(query, append.first_offset, &mut candidates);
             if candidates.is_empty() {
                 return Ok(0);
             }
@@ -1251,12 +1249,6 @@ impl LogStripe {
                 if !append_matches_query_bounds(query, &bounds) {
                     continue;
                 }
-                if query.exact_fields.iter().any(|field| {
-                    field.key.as_ref() == "resource.loki.tenant"
-                        && field.value.as_ref() != bounds.tenant.as_ref()
-                }) {
-                    continue;
-                }
                 for cold_frame in &append.frames {
                     if exact_tokens.is_none()
                         && exact_fields.is_empty()
@@ -1269,6 +1261,7 @@ impl LogStripe {
                             )
                         && let Some(count) = self.count_cached_message_predicate_candidates(
                             query,
+                            bounds.first_offset,
                             cold_frame.frame_id,
                             &candidates,
                         )

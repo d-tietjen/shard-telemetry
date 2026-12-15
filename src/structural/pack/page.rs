@@ -229,6 +229,28 @@ impl Builder {
         Ok(expanded)
     }
 
+    // A sole frame knows its entire dictionary cost before the original
+    // template candidate is discarded. If the typed page loses, preserve
+    // that candidate and the borrowed metadata needed by the search index.
+    pub(super) fn accept_single(
+        &mut self,
+        templates: &[u8],
+        original: usize,
+    ) -> TelemetryResult<bool> {
+        let fits = match self.finish(templates) {
+            Ok(()) => {
+                self.profitable(templates.len())
+                    && self.compressed.len() + self.dictionary.len() + 4 < original
+            }
+            Err(TelemetryError::InvalidBlockEncoding(_) | TelemetryError::RecordTooLarge) => false,
+            Err(error) => return Err(error),
+        };
+        if !fits {
+            self.saved = 0;
+        }
+        Ok(fits)
+    }
+
     pub(super) fn finish(&mut self, templates: &[u8]) -> TelemetryResult<()> {
         let out = &mut self.dictionary;
         out.clear();

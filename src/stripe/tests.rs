@@ -2994,7 +2994,7 @@ fn shared_templates_query_retains_only_the_decoder_allocation() {
     let mut work = crate::NativeQueryWorkLimits::for_ram_budget(64 << 20, 1);
     let mut packer = Packer::new(1 << 20, work);
     let packed = packer
-        .pack(&frame, &original)
+        .pack(&frame, &original, false)
         .expect("pack slots")
         .expect("smaller");
     frame.compressed = Bytes::copy_from_slice(packed);

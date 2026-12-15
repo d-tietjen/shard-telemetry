@@ -317,6 +317,71 @@ impl CachedFieldPostings {
 }
 
 impl CachedIndexedFrame {
+    pub(super) fn position_matches(
+        &self,
+        query: &LogQuery,
+        first: LogicalOffset,
+        ordinal: u32,
+    ) -> bool {
+        let i = ordinal as usize;
+        self.offsets
+            .get(i)
+            .and_then(|o| first.get().checked_add(o.get()))
+            .zip(self.timestamps.get(i))
+            .is_some_and(|(offset, &time)| query.matches_position(LogicalOffset::new(offset), time))
+    }
+
+    pub(super) fn retain_visible(
+        &self,
+        query: &LogQuery,
+        first: LogicalOffset,
+        candidates: &mut Vec<u32>,
+    ) {
+        if query.needs_absolute_position() {
+            candidates.retain(|&i| self.position_matches(query, first, i));
+        } else {
+            retain_cached_timestamp_candidates(query, self, candidates);
+        }
+    }
+
+    /// Verify the message predicate in bounded windows. The cache key is
+    /// independent of limits, time bounds, fields and legacy query terms.
+    pub(super) fn verified_message_ordinals(
+        &self,
+        predicate: &LogPredicate,
+        work: Option<crate::NativeQueryWorkLimits>,
+    ) -> TelemetryResult<Vec<u32>> {
+        let mut candidates = Vec::new();
+        let mut window = [0u32; 128];
+        let rows = self.embedded_index.record_count();
+        let chunk = work.map_or(window.len(), |limits| {
+            let per_row = self.structural.len().saturating_add(size_of::<Arc<str>>());
+            window
+                .len()
+                .min(limits.max_winner_records)
+                .min(limits.max_decoded_sidecar_bytes / per_row)
+                .max(1)
+        });
+        for start in (0..rows).step_by(chunk) {
+            let ordinals = &mut window[..chunk.min((rows - start) as usize)];
+            for (ordinal, i) in ordinals.iter_mut().zip(start..) {
+                *ordinal = i;
+            }
+            let messages = decode_structural_messages_with_embedded_index_and_templates(
+                &self.structural,
+                ordinals,
+                &self.embedded_index,
+                &self.templates,
+            )?;
+            for (&ordinal, message) in ordinals.iter().zip(messages) {
+                if crate::query::message_only_predicate_matches(predicate, &message) == Some(true) {
+                    candidates.push(ordinal);
+                }
+            }
+        }
+        Ok(candidates)
+    }
+
     pub(super) fn cache_bytes(&self) -> usize {
         let field_posting_bytes = self
             .field_postings
