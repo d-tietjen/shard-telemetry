@@ -391,6 +391,22 @@ to message counts and minute groups. Logical deletes and filters that
 need typed row values keep their existing row checks. An arbitrary
 resource attribute can differ from a normalized search field.
 
+### Distinct trace joins
+
+For a log cardinality request with `trace_join_service`, the projected
+reader scans the outer filters once per partition and keeps one set of
+distinct trace IDs across owners. It then checks the Loki `service_name`
+label and the normalized OTLP `service.name` resource together. Both passes
+use the same tenant, retained time range, catalog snapshots and partition
+watermarks. A match removes its ID from the set, so duplicates count once
+and rows without a trace ID contribute nothing.
+
+The bounded reader applies its winner count and byte limits to the whole
+set. It returns a capacity error if the exact set cannot fit. The reader
+checks typed filters and logical deletes before adding or removing an ID
+in that same set. Service probes verify the label or typed OTLP attribute
+before accepting a candidate from a normalized search field.
+
 ## Remaining optimization work
 
 The production worker constructs and publishes one immutable query-index

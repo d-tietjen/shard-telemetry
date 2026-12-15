@@ -749,11 +749,6 @@ enum SinkCommand {
         queries: Arc<[LogQuery]>,
         response: SyncSender<(ShardId, TelemetryResult<Vec<TraceId>>)>,
     },
-    QueryTraceIdIntersection {
-        outer_queries: Arc<[LogQuery]>,
-        inner_queries: Arc<[LogQuery]>,
-        response: SyncSender<(ShardId, TelemetryResult<Vec<TraceId>>)>,
-    },
     CountQueries {
         queries: Vec<LogQuery>,
         response: SyncSender<(ShardId, TelemetryResult<u64>)>,

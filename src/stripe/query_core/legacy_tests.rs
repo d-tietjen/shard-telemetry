@@ -256,21 +256,26 @@ fn bounded_legacy_trace_ids_respect_offsets_and_stream_exact_join_membership() {
         let all = fixture.query();
         let left = fixture
             .query()
-            .with_offset_range(LogicalOffset::new(0), LogicalOffset::new(1));
+            .with_offset_range(LogicalOffset::new(6), LogicalOffset::new(7));
         reader.set_query_work_limits(Some(NativeQueryWorkLimits {
             max_winner_records: 1,
             ..work
         }));
-        assert_eq!(
-            reader.query_partitions_checked_trace_id_intersection(
-                &[left],
-                std::slice::from_ref(&all),
-            ).expect("right side is streamed without a second set"),
-            vec![trace_for(0)],
-        );
         assert!(matches!(
-            reader.query_partitions_checked_trace_ids(&[all]),
+            reader.query_partitions_checked_trace_ids(std::slice::from_ref(&all)),
             Err(TelemetryError::InvalidQuery(_)),
         ));
+        let scan = LogScan::open(
+            fixture.partition,
+            fixture.shard,
+            reader.native_query_work,
+            move |request| reader.scan_window(request),
+        )
+        .expect("lease legacy partition");
+        assert_eq!(
+            LogScan::count_trace_id_intersection(vec![scan], left, all, |_| Ok(true), |_| Ok(true))
+                .expect("right side is streamed without a second set"),
+            1,
+        );
     });
 }

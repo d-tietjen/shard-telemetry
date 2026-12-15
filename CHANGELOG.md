@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.11.4] - Unreleased
+
+### Fixed
+
+- Count distinct trace joins across log partitions using one bounded set
+  and one snapshot per partition. Apply logical deletes and typed filters
+  before accepting service labels or OTLP resources.
+  [#116](https://github.com/d-tietjen/shard-telemetry/pull/116)
+
 ## [0.11.3] - Unreleased
 
 ### Changed

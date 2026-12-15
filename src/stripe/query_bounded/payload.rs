@@ -12,6 +12,8 @@ use crate::structural::pack::summary::{Dimensions, LayoutMask, READ_BYTES};
 /// callback compares conservative time/offset bounds with the current page.
 pub(in crate::stripe) enum ProjectedRead<'a> {
     Forward(&'a mut Vec<u8>),
+    /// Trace membership can use token candidates without ranking or sorting.
+    Membership(&'a mut Vec<u8>),
     Page(Option<&'a dyn Fn(u64, u64) -> bool>),
 }
 
@@ -330,7 +332,9 @@ pub(in crate::stripe) fn visit_cold_frames(
         query,
         work,
         match projection {
-            ProjectedRead::Forward(buffer) => ReadMode::Projected(buffer),
+            ProjectedRead::Forward(buffer) | ProjectedRead::Membership(buffer) => {
+                ReadMode::Projected(buffer)
+            }
             ProjectedRead::Page(newest) => ReadMode::Page(*newest),
         },
         &mut |append, frame, last, _, layouts| match frame {

@@ -11,6 +11,8 @@ use crate::production::ReadAdmission;
 use crate::query_work::LogQueryWorkBudget;
 use crate::structural::pack::summary::LayoutMask;
 
+mod trace_join;
+
 const WINDOW: usize = 128;
 
 mod rank;
@@ -201,7 +203,7 @@ impl LogScan {
     }
 
     pub(crate) fn visit(
-        self,
+        &self,
         query: &LogQuery,
         typed: bool,
         fields: bool,
@@ -221,7 +223,7 @@ impl LogScan {
     /// Ranking compares durable positions explicitly and consumes matches
     /// immediately. Skip the per-append reorder buffer even for mixed cohorts.
     pub(crate) fn visit_unordered(
-        self,
+        &self,
         query: &LogQuery,
         typed: bool,
         fields: bool,
@@ -242,7 +244,7 @@ impl LogScan {
     }
 
     fn visit_inner(
-        self,
+        &self,
         query: &LogQuery,
         typed: bool,
         fields: bool,
@@ -265,7 +267,6 @@ impl LogScan {
         row_query
             .exact_fields
             .retain(|f| f.key.as_ref() != "resource.loki.tenant");
-        let ordered = competitive.is_none() && matches!(payload, ProjectedRead::Forward(_));
         let mut decoder = Decoder::new(
             self.shard,
             self.work,
@@ -273,8 +274,9 @@ impl LogScan {
             typed,
             fields,
             competitive,
-            ordered,
+            &payload,
         );
+        let ordered = decoder.ordered;
         let mut offer = |matched: LogMatch, score| {
             if ordered {
                 raw.through(matched.record.record_ref.offset.get(), &mut |row| {
@@ -288,21 +290,22 @@ impl LogScan {
                 .end_offset
                 .map_or(end, |offset| end.min(offset.get().saturating_sub(1)));
             let mut start = query.start_offset.map_or(0, LogicalOffset::get);
-            let mut published = self.window.published;
+            // Borrow the original lease so both passes of a join see the
+            // same catalog. Each pass owns its cursor and any later pulls.
+            let mut initial = self.window.published.as_ref().map(|_| &self.window);
             while start <= end {
                 decoder.check_deadline()?;
                 // A publication between pulls can join already emitted rows
                 // or later writes to a frame intersecting this window.
                 decoder.window = start..=end;
-                let window = if let Some(lease) = published.take() {
-                    ScanWindow {
-                        published: Some(lease),
-                        ..ScanWindow::default()
-                    }
+                let pulled;
+                let window = if let Some(initial) = initial.take() {
+                    initial
                 } else {
-                    (self.pull)(ScanRequest::Frames(self.partition, start, end))?
+                    pulled = (self.pull)(ScanRequest::Frames(self.partition, start, end))?;
+                    &pulled
                 };
-                let through = if let Some(snapshot) = window.published {
+                let through = if let Some(snapshot) = &window.published {
                     let mut range = query.clone();
                     range.start_offset = Some(LogicalOffset::new(start));
                     range.end_offset = end.checked_add(1).map(LogicalOffset::new);
@@ -481,11 +484,12 @@ impl<'a, 'c> Decoder<'a, 'c> {
         typed: bool,
         fields: bool,
         competitive: Option<RankWindow<'c, 'a>>,
-        ordered: bool,
+        projection: &ProjectedRead<'_>,
     ) -> Self {
         // Only a supported token shape may exclude entire payloads. Use the
         // original query here, before pinning a scan window's offset bounds.
-        let indexed = competitive.is_some()
+        let ordered = competitive.is_none() && matches!(projection, ProjectedRead::Forward(_));
+        let indexed = (competitive.is_some() || matches!(projection, ProjectedRead::Membership(_)))
             && (query
                 .exact_message_token_conjunction()
                 .is_some_and(|tokens| !tokens.is_empty())
