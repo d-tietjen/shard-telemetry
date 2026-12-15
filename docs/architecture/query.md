@@ -333,6 +333,22 @@ target.
 See [Benchmarks](../benchmarks.md) for the hot-index and real-pack harnesses,
 provenance requirements, and methodological caveats.
 
+## Counts and grouped log searches
+
+The bounded reader can answer a count or a group directly from
+[template summaries](compression.md#exact-log-aggregates). It reads the
+catalog, manifest and query index. A fully resolved request reads zero
+payload bytes, including on a cold cache. Records awaiting publication
+are checked individually until their immutable group becomes visible.
+
+The fast path requires full offset and timestamp coverage. A cursor,
+a partial frame or an unresolved predicate uses the ordinary candidate
+decoder. A minute group also needs the timestamps in the frame to fall
+within one minute. The public analytics API applies the retention cutoff
+to message counts and minute groups. Logical deletes and filters that
+need typed row values keep their existing row checks. An arbitrary
+resource attribute can differ from a normalized search field.
+
 ## Remaining optimization work
 
 The production worker constructs and publishes one immutable query-index

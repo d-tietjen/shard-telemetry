@@ -254,6 +254,12 @@ scan has already returned and excludes events written after it opened.
 
 ### Upgrading readers and writers
 
+Install 0.11.0 or later on readers and recovery hosts before starting a
+0.11.0 writer. The writer can add [exact log aggregates](../architecture/compression.md#exact-log-aggregates)
+to a `SLTQIX4` index. This reader also opens earlier indexes without a
+rewrite. Earlier readers cannot open the new indexes. A rollback needs
+a compatible reader or a separate snapshot and reconciliation of later writes.
+
 Install 0.10.0 or later on all readers and recovery hosts before starting a
 0.10.0 writer. Older readers cannot interpret a `SLTQIX3` log pack. New
 readers accept earlier packs alongside [typed pages](../architecture/compression.md#typed-log-pages)

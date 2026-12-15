@@ -1121,6 +1121,13 @@ impl LokiStore for DurableTelemetryStore {
             return Ok(());
         }
 
+        // Retention is a time bound for message-only aggregates. Keep
+        // projections with post-filters on their existing row path.
+        let retained_messages = request.labels.is_empty()
+            && request.metadata.is_empty()
+            && request.trace_id.is_none()
+            && request.span_id.is_none()
+            && !analytics_predicate_needs_structural_fields(&request.predicate);
         let indexed_filtered_log_count = request.relation == AnalyticsRelation::Logs
             && request.limit.is_none()
             && request.order.is_none()
@@ -1129,16 +1136,18 @@ impl LokiStore for DurableTelemetryStore {
             && request.scope_attributes.is_empty()
             && request.series_id.is_none()
             && request.name.is_none()
-            && self.retention.is_none()
+            && (self.retention.is_none()
+                || (retained_messages && self.service.bounded_log_queries()))
             && self.deletes.list(&request.tenant)?.is_empty();
         if indexed_filtered_log_count {
+            let start = self.retained_query_start(request.start_timestamp_unix_nanos);
             let queries = self
                 .tenant_partitions(&request.tenant)?
                 .into_iter()
                 .map(|partition| {
                     let mut query =
                         LogQuery::new(partition).with_field(TENANT_FIELD, request.tenant.as_ref());
-                    query.start_timestamp_unix_nanos = request.start_timestamp_unix_nanos;
+                    query.start_timestamp_unix_nanos = start;
                     query.end_timestamp_unix_nanos = request.end_timestamp_unix_nanos;
                     apply_analytics_log_filters(query, request)
                 })
@@ -1174,18 +1183,27 @@ impl LokiStore for DurableTelemetryStore {
             && request.span_id.is_none()
             && request.series_id.is_none()
             && request.name.is_none()
-            && self.retention.is_none()
+            && (self.retention.is_none()
+                || (self.service.bounded_log_queries()
+                    && request
+                        .group_by
+                        .iter()
+                        .all(|k| *k == crate::AnalyticsGroupKey::Minute)
+                    && request.labels.is_empty()
+                    && request.metadata.is_empty()
+                    && !analytics_predicate_needs_structural_fields(&request.predicate)))
             && self.deletes.list(&request.tenant)?.is_empty();
         if !fast_path {
             return crate::analytics::group_analytics_rows(self, request, emit);
         }
         let partitions = self.tenant_partitions(&request.tenant)?;
+        let start = self.retained_query_start(request.start_timestamp_unix_nanos);
         let queries = partitions
             .into_iter()
             .map(|partition| {
                 let mut query =
                     LogQuery::new(partition).with_field(TENANT_FIELD, request.tenant.as_ref());
-                query.start_timestamp_unix_nanos = request.start_timestamp_unix_nanos;
+                query.start_timestamp_unix_nanos = start;
                 query.end_timestamp_unix_nanos = request.end_timestamp_unix_nanos;
                 apply_analytics_log_filters(query, request)
             })

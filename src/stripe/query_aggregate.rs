@@ -35,24 +35,36 @@ impl LogStripe {
             if let Some(work) = self.native_query_work
                 && self.tier.is_some()
             {
-                let typed = keys.iter().any(|key| *key != AnalyticsGroupKey::Minute);
-                self.visit_bounded_tier_log_records(query, work, typed, |record| {
-                    let key = keys
-                        .iter()
-                        .map(|group| crate::analytics::decoded_group_value(record, *group))
-                        .collect::<Vec<_>>();
+                let header = size_of::<(Vec<Option<Arc<str>>>, u64)>()
+                    .saturating_add(keys.len().saturating_mul(size_of::<Option<Arc<str>>>()));
+                if header > work.max_winner_bytes {
+                    return Err(TelemetryError::InvalidQuery(
+                        "group key exceeds the native winner allowance".into(),
+                    ));
+                }
+                let mut add = |key: Vec<Option<Arc<str>>>, rows: u64| {
                     if let Some(count) = groups.get_mut(&key) {
-                        *count = count.checked_add(1).ok_or(TelemetryError::RecordTooLarge)?;
+                        *count = count
+                            .checked_add(rows)
+                            .ok_or(TelemetryError::RecordTooLarge)?;
                     } else {
                         work.winners(groups.len().saturating_add(1))?;
                         let bytes = size_of::<(Vec<Option<Arc<str>>>, u64)>().saturating_add(
                             key.capacity().saturating_mul(size_of::<Option<Arc<str>>>()),
                         );
                         budget.replace(None, &key, bytes)?;
-                        groups.insert(key, 1);
+                        groups.insert(key, rows);
                     }
                     Ok(())
+                };
+                self.visit_resident_log_matches(query, true, true, work, &mut |matched| {
+                    let key = keys
+                        .iter()
+                        .map(|k| crate::analytics::durable_group_value(&matched.record, *k))
+                        .collect();
+                    add(key, 1)
                 })?;
+                self.visit_bounded_tier_log_records(query, work, keys, add)?;
                 continue;
             }
             let message_predicate_key = Self::cached_message_predicate_key(&query.predicate);
@@ -1127,7 +1139,7 @@ impl LogStripe {
                 },
                 work,
                 |group, _, _| {
-                    group.frames(|append, _, last| {
+                    group.frames(|append, _, last, _| {
                         if last && append.tenant.as_ref() == tenant {
                             total = total
                                 .checked_add(u64::from(append.record_count))
@@ -1181,8 +1193,10 @@ impl LogStripe {
     ) -> TelemetryResult<u64> {
         if let Some(work) = self.native_query_work {
             let mut total = 0_u64;
-            self.visit_bounded_tier_log_records(query, work, false, |_| {
-                total = total.checked_add(1).ok_or(TelemetryError::RecordTooLarge)?;
+            self.visit_bounded_tier_log_records(query, work, &[], |_, rows| {
+                total = total
+                    .checked_add(rows)
+                    .ok_or(TelemetryError::RecordTooLarge)?;
                 Ok(())
             })?;
             return Ok(total);
@@ -1372,9 +1386,11 @@ impl LogStripe {
         &self,
         query: &LogQuery,
         work: NativeQueryWorkLimits,
-        typed: bool,
-        mut visit: impl FnMut(&crate::DecodedStructuralRecord) -> TelemetryResult<()>,
+        keys: &[AnalyticsGroupKey],
+        mut visit: impl FnMut(Vec<Option<Arc<str>>>, u64) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
+        use super::query_bounded::FrameInput;
+        let typed = keys.iter().any(|key| *key != AnalyticsGroupKey::Minute);
         let Some(state) = &self.tier else {
             return Ok(());
         };
@@ -1391,8 +1407,15 @@ impl LogStripe {
             &state.payload_cache,
             query,
             work,
-            super::query_bounded::IndexedScan::Count,
-            |append, frame, candidates| {
+            super::query_bounded::IndexedScan::Aggregate(keys),
+            |append, input, candidates| {
+                let frame = match input {
+                    FrameInput::Payload(frame) => frame,
+                    FrameInput::Aggregate(dims, time, rows) => {
+                        let key = dims.key(keys, time, work)?;
+                        return visit(key, rows);
+                    }
+                };
                 let cached = self.cached_indexed_frame(&frame)?;
                 let metadata = typed
                     .then(|| self.cached_typed_metadata(&cached, frame.record_count()))
@@ -1426,7 +1449,11 @@ impl LogStripe {
                             record: &record,
                             absolute_offset,
                         }) {
-                            visit(&record)?;
+                            let key = keys
+                                .iter()
+                                .map(|key| crate::analytics::decoded_group_value(&record, *key))
+                                .collect();
+                            visit(key, 1)?;
                         }
                     }
                 }

@@ -326,12 +326,13 @@ fn shared_templates_mix_legacy_frames_and_bound_both_readers() {
         .expect("write");
     let bytes = Bytes::from(fs::read(&payload).expect("payload"));
     let index = fs::read(&ix).expect("index");
-    assert!(index.starts_with(PACK_INDEX_MAGIC));
+    assert!(index.starts_with(SUMMARY_INDEX_MAGIC));
     let raw = zstd::bulk::decompress(
         &index[QUERY_INDEX_HEADER_BYTES..],
         work().max_control_object_bytes,
     )
     .expect("raw");
+    assert_eq!(raw[0], 2, "template dictionary");
     let literal = b"shared immutable message";
     assert_eq!(
         raw.windows(literal.len()).filter(|w| *w == literal).count(),
@@ -342,6 +343,7 @@ fn shared_templates_mix_legacy_frames_and_bound_both_readers() {
     let mut reader = stream(&index, work()).expect("stream");
     for (i, block) in blocks.iter().enumerate() {
         let item = reader.read_frame(block).expect("streamed");
+        assert_eq!(item.summary.is_some(), i != 1);
         let cold = &ordinary[i].frames[0];
         assert_eq!(cold.templates.is_some(), i != 1);
         if let Some(dict) = &cold.templates {
@@ -521,7 +523,8 @@ fn page_index_mixes_frame_versions_and_ignores_stale_sizing_hints() {
     let (_, old, old_index) = write(None, None);
     let grouping = Some((work(), 8 << 20));
     let (blocks, bytes, index) = write(grouping, None);
-    assert!(index.starts_with(PAGE_INDEX_MAGIC));
+    let (raw, layout) = decode_index_bytes(&index, None).expect("decode");
+    assert!(layout == Layout::Summaries && raw[0] == 3, "typed pages");
     assert!(bytes.len() + index.len() < old.len() + old_index.len());
     let hint = LayoutHint::from_group(4, &appends, &blocks).expect("sizing");
     let checkpoint = TierCheckpoint {

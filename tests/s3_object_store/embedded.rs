@@ -334,3 +334,123 @@ fn all_three_signals_are_exact_after_background_upload_and_cold_open() {
     assert_eq!(points[0].record_ref.offset.get(), 0);
     reader.drain().expect("close");
 }
+
+#[test]
+#[ignore = "requires a disposable S3/MinIO prefix with listing for cleanup"]
+fn s3_template_aggregates_do_not_need_a_payload_window() {
+    use shard_telemetry::{
+        AnalyticsColumn, AnalyticsGroupKey, AnalyticsScanRequest, AnalyticsWireFormat,
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos() as u64;
+    let minute = now / 60_000_000_000 - 1;
+    let start = minute * 60_000_000_000;
+    let fixture = Fixture {
+        directory: std::env::temp_dir().join(format!("aggregate-s3-{}-{now}", std::process::id())),
+        s3: super::contract_config(),
+    };
+    let open = |name: &str, profile, tiny| {
+        let mut config = EmbeddedTelemetryConfig::bounded(
+            fixture.directory.join(name),
+            Duration::from_secs(3600),
+            EmbeddedEvictionPolicy::OffloadToS3(fixture.s3.clone()),
+        )
+        .with_memory_profile(profile, 256 << 20);
+        let budget = config.memory_plan().expect("plan").expect("bounded");
+        if tiny {
+            // Any payload selection has to fail admission before network I/O.
+            config
+                .local_limits
+                .native_query_work
+                .as_mut()
+                .expect("bounded")
+                .max_encoded_block_bytes = 1;
+            config.local_limits.payload_cache.chunk_bytes = 1;
+            config.local_limits.payload_cache.max_read_bytes = 1;
+        }
+        DurableTelemetryStore::open_with_catalog_recovery_limit(
+            config.store,
+            config.object_tier,
+            config.local_limits,
+            Some(shard_telemetry::S3ObjectStorePublicationLimits {
+                max_upload_bytes: budget.publication as usize,
+                max_concurrent_uploads: 1,
+            }),
+            budget.catalog as usize,
+        )
+        .expect("open bounded store")
+    };
+    {
+        let writer = open("writer", EmbeddedMemoryProfile::Writer, false);
+        let rows = (0..256)
+            .map(|i| OtlpLogEvent {
+                timestamp_unix_nanos: start + 255 - i,
+                message: format!("completed job [{i}] at edge").into(),
+                severity_text: "INFO".into(),
+                ..Default::default()
+            })
+            .collect();
+        writer
+            .append_log_events("demo", rows, true)
+            .expect("append");
+        writer.flush(Duration::from_secs(30)).expect("publish");
+    }
+    let reader = open("summary", EmbeddedMemoryProfile::Reader, true);
+    assert!(reader.is_read_only());
+    let mut req = AnalyticsScanRequest::new("demo");
+    req.cardinality_only = true;
+    req.columns = vec![AnalyticsColumn::Offset];
+    req.case_insensitive_message_tokens = vec!["JOB".into()];
+    let mut matches = 0;
+    reader
+        .scan_analytics_cardinality(&req, &mut |n| {
+            matches += n;
+            Ok(())
+        })
+        .expect("summary count");
+    assert_eq!(matches, 256);
+    req.cardinality_only = false;
+    req.group_by = vec![AnalyticsGroupKey::Minute];
+    req.wire_format = AnalyticsWireFormat::JsonLines;
+    let mut groups = Vec::new();
+    reader
+        .scan_analytics_grouped(&req, &mut |rows| {
+            groups.extend_from_slice(rows);
+            Ok(())
+        })
+        .expect("summary groups");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].count, 256);
+    assert_eq!(groups[0].keys, vec![Some(Arc::from(minute.to_string()))]);
+    let stats = reader
+        .operational_metrics()
+        .object_store
+        .expect("object operations");
+    assert_eq!(
+        (
+            stats.put_requests,
+            stats.delete_requests,
+            stats.compare_and_swaps
+        ),
+        (0, 0, 0)
+    );
+    req.case_insensitive_message_tokens = vec!["17".into()];
+    assert!(
+        reader
+            .scan_analytics_grouped(&req, &mut |_| Ok(()))
+            .is_err()
+    );
+    drop(reader);
+    let reader = open("exact", EmbeddedMemoryProfile::Reader, false);
+    groups.clear();
+    reader
+        .scan_analytics_grouped(&req, &mut |rows| {
+            groups.extend_from_slice(rows);
+            Ok(())
+        })
+        .expect("residual group");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].count, 1);
+}

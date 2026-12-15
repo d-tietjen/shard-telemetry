@@ -11,6 +11,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod parallel;
+mod summaries;
 
 fn now() -> u64 {
     u64::try_from(
@@ -110,10 +111,25 @@ fn query_indexes(directory: &Path) -> Vec<(u8, (usize, usize))> {
         let mut file = fs::File::open(path).expect("owned file");
         let mut header = [0; 16];
         if file.read_exact(&mut header).is_ok()
-            && matches!(&header[..8], b"SLTQIX1\0" | b"SLTQIX2\0" | b"SLTQIX3\0")
+            && matches!(
+                &header[..8],
+                b"SLTQIX1\0" | b"SLTQIX2\0" | b"SLTQIX3\0" | b"SLTQIX4\0"
+            )
         {
+            // Summary indexes wrap the same payload dictionary kinds.
+            // Keep checking the physical layout selected by the writer.
+            let kind = if header[6] == b'4' {
+                let mut kind = [0u8];
+                zstd::Decoder::new(file.try_clone().expect("read header"))
+                    .expect("zstd")
+                    .read_exact(&mut kind)
+                    .expect("inner layout");
+                b'0' + kind[0]
+            } else {
+                header[6]
+            };
             lengths.push((
-                header[6],
+                kind,
                 (
                     usize::try_from(file.metadata().expect("index size").len()).expect("size"),
                     usize::try_from(u64::from_le_bytes(header[8..].try_into().expect("length")))

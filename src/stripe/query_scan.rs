@@ -295,6 +295,9 @@ impl LogScan {
                             self.work,
                             super::query_bounded::IndexedScan::Ranked,
                             |append, frame, ordinals| {
+                                let super::query_bounded::FrameInput::Payload(frame) = frame else {
+                                    unreachable!("ranked scan requests payloads")
+                                };
                                 decoder.decode(append, &frame, Some(ordinals), &mut offer)
                             },
                         )?;

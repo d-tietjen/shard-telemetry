@@ -9,7 +9,7 @@ use crate::tier_ingest::{DecodedTierIngestFrame, TierIngestIndexReader};
 use std::cmp::Ordering;
 
 mod payload;
-pub(super) use payload::{IndexedScan, visit_cold_frames, visit_indexed_cold_frames};
+pub(super) use payload::{FrameInput, IndexedScan, visit_cold_frames, visit_indexed_cold_frames};
 
 pub(super) struct AdmittedLogGroup<'a> {
     tier: &'a TelemetryObjectTier<SharedTelemetryObjectStore>,
@@ -73,7 +73,12 @@ pub(super) fn for_each_admitted_log_group(
 impl AdmittedLogGroup<'_> {
     pub(super) fn frames(
         self,
-        mut deliver: impl FnMut(IndexedFrameAppend, DecodedTierIngestFrame, bool) -> TelemetryResult<()>,
+        mut deliver: impl FnMut(
+            IndexedFrameAppend,
+            DecodedTierIngestFrame,
+            bool,
+            Option<crate::structural::pack::summary::Summary<'_>>,
+        ) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         let Self {
             tier,
@@ -115,7 +120,12 @@ impl AdmittedLogGroup<'_> {
                     decoded.last_offset,
                     decoded.record_count,
                 );
-                deliver(bounds, decoded.frame, decoded.last_in_append)
+                deliver(
+                    bounds,
+                    decoded.frame,
+                    decoded.last_in_append,
+                    decoded.summary,
+                )
             })?;
             return reader.finish();
         }
@@ -142,7 +152,7 @@ impl AdmittedLogGroup<'_> {
                                 append.last_offset,
                                 append.record_count,
                             );
-                            deliver(bounds, frame, frames.peek().is_none())?;
+                            deliver(bounds, frame, frames.peek().is_none(), None)?;
                         }
                     }
                     return Ok(());
@@ -177,7 +187,12 @@ impl AdmittedLogGroup<'_> {
                         decoded.last_offset,
                         decoded.record_count,
                     );
-                    deliver(bounds, decoded.frame, decoded.last_in_append)
+                    deliver(
+                        bounds,
+                        decoded.frame,
+                        decoded.last_in_append,
+                        decoded.summary,
+                    )
                 })?;
                 index_reader.finish()
             },
@@ -365,6 +380,39 @@ impl LogStripe {
         if query.limit == Some(0) || query.has_invalid_range() {
             return Ok(());
         }
+        let row_query = self.visit_resident_log_matches(query, typed, fields, work, emit)?;
+        let Some(state) = &self.tier else {
+            return Ok(());
+        };
+        let Some(tier) = state.tiers.get(&query.topic_partition) else {
+            return Ok(());
+        };
+        visit_cold_frames(
+            tier,
+            &state.control_cache,
+            &state.payload_cache,
+            query,
+            work,
+            &mut Vec::new(),
+            |bounds, frame, _| {
+                if let Some(frame) = frame {
+                    self.visit_bounded_log_frame(&row_query, bounds, &frame, typed, fields, emit)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    // Resident rows include an in-flight publication until the new
+    // catalog is installed. Aggregate and row queries share this frontier.
+    pub(super) fn visit_resident_log_matches<'q>(
+        &self,
+        query: &'q LogQuery,
+        typed: bool,
+        fields: bool,
+        work: NativeQueryWorkLimits,
+        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
+    ) -> TelemetryResult<Cow<'q, LogQuery>> {
         if let Some(partition) = self.partitions.get(&query.topic_partition) {
             for indexed in &partition.records {
                 let original = &indexed.record;
@@ -430,26 +478,7 @@ impl LogStripe {
                 }
             }
         }
-        let Some(state) = &self.tier else {
-            return Ok(());
-        };
-        let Some(tier) = state.tiers.get(&query.topic_partition) else {
-            return Ok(());
-        };
-        visit_cold_frames(
-            tier,
-            &state.control_cache,
-            &state.payload_cache,
-            query,
-            work,
-            &mut Vec::new(),
-            |bounds, frame, _| {
-                if let Some(frame) = frame {
-                    self.visit_bounded_log_frame(&row_query, bounds, &frame, typed, fields, emit)?;
-                }
-                Ok(())
-            },
-        )
+        Ok(row_query)
     }
 
     fn visit_bounded_log_frame(

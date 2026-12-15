@@ -6,12 +6,19 @@ use crate::tier::{CachedObjectRange, Payloads};
 use std::ops::Range;
 use std::time::Instant;
 
-type Visitor<'a> = dyn FnMut(&IndexedFrameAppend, Option<IndexedIngestFrame>, bool, Vec<u32>) -> TelemetryResult<()>
+use crate::structural::pack::summary::{Dimensions, READ_BYTES};
+
+pub(in crate::stripe) enum FrameInput<'a> {
+    Payload(IndexedIngestFrame),
+    Aggregate(Dimensions<'a>, u64, u64),
+}
+
+type Visitor<'a> = dyn FnMut(&IndexedFrameAppend, Option<FrameInput<'_>>, bool, Vec<u32>) -> TelemetryResult<()>
     + 'a;
 
 #[derive(Clone, Copy)]
-pub(in crate::stripe) enum IndexedScan {
-    Count,
+pub(in crate::stripe) enum IndexedScan<'a> {
+    Aggregate(&'a [AnalyticsGroupKey]),
     Ranked,
 }
 
@@ -84,12 +91,17 @@ impl Selected {
             ));
         }
         let frame = self.cold.with_payload(bytes);
-        visit(&self.append, Some(frame), self.last, self.ordinals)
+        visit(
+            &self.append,
+            Some(FrameInput::Payload(frame)),
+            self.last,
+            self.ordinals,
+        )
     }
 }
 
 struct Window<'a> {
-    selection: Option<IndexedScan>,
+    selection: Option<IndexedScan<'a>>,
     scan: bool,
     buffer: &'a mut Vec<u8>,
     frames: Vec<Selected>,
@@ -104,7 +116,7 @@ impl<'a> Window<'a> {
     fn new(
         cache: &SsdObjectCache,
         work: NativeQueryWorkLimits,
-        selection: Option<IndexedScan>,
+        selection: Option<IndexedScan<'a>>,
         scan: bool,
         buffer: &'a mut Vec<u8>,
     ) -> Self {
@@ -261,7 +273,11 @@ pub(in crate::stripe) fn visit_cold_frames(
         query,
         work,
         ReadMode::Projected(buffer),
-        &mut |append, frame, last, _| visit(append, frame, last),
+        &mut |append, frame, last, _| match frame {
+            Some(FrameInput::Payload(frame)) => visit(append, Some(frame), last),
+            None => visit(append, None, last),
+            Some(FrameInput::Aggregate(..)) => unreachable!("projected scan requests payloads"),
+        },
     )
 }
 
@@ -271,8 +287,8 @@ pub(in crate::stripe) fn visit_indexed_cold_frames(
     payload_cache: &SsdObjectCache,
     query: &LogQuery,
     work: NativeQueryWorkLimits,
-    selection: IndexedScan,
-    mut visit: impl FnMut(&IndexedFrameAppend, IndexedIngestFrame, Vec<u32>) -> TelemetryResult<()>,
+    selection: IndexedScan<'_>,
+    mut visit: impl FnMut(&IndexedFrameAppend, FrameInput<'_>, Vec<u32>) -> TelemetryResult<()>,
 ) -> TelemetryResult<()> {
     read(
         tier,
@@ -290,7 +306,7 @@ pub(in crate::stripe) fn visit_indexed_cold_frames(
 
 enum ReadMode<'a> {
     Projected(&'a mut Vec<u8>),
-    Indexed(IndexedScan),
+    Indexed(IndexedScan<'a>),
 }
 
 fn read(
@@ -346,7 +362,7 @@ fn read(
     let mut window = Window::new(payload_cache, work, selection, scan, buffer);
     for_each_admitted_log_group(tier, control_cache, range, work, |group, key, metadata| {
         let mut payloads = payload_cache.payloads(tier.object_store(), key, metadata);
-        group.frames(|append, cold, last| {
+        group.frames(|append, cold, last, summary| {
             if !append_matches_query_bounds(query, &append)
                 || !log_append_tenant_matches(query, &append.tenant)
                 || !timestamp_bounds_overlap(
@@ -365,6 +381,44 @@ fn read(
                 return Ok(());
             }
             work.rows(cold.record_count as usize)?;
+            // A summary has no per-row visibility information. Recheck the
+            // entire append for offsets, since physical frames can interleave.
+            if let Some(IndexedScan::Aggregate(keys)) = selection
+                && let Some(summary) = summary
+                && query.after.is_none()
+                && query
+                    .start_offset
+                    .is_none_or(|start| start <= append.first_offset)
+                && query.end_offset.is_none_or(|end| end > append.last_offset)
+                && query.timestamp_matches(cold.min_timestamp_unix_nanos)
+                && query.timestamp_matches(cold.max_timestamp_unix_nanos)
+                && work.max_decoded_sidecar_bytes >= READ_BYTES
+            {
+                if window
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    return Err(TelemetryError::QueryWorkerUnavailable(
+                        "aggregate log read deadline exceeded".into(),
+                    ));
+                }
+                if summary.aggregate(
+                    &cold.index,
+                    query,
+                    keys,
+                    (cold.min_timestamp_unix_nanos, cold.max_timestamp_unix_nanos),
+                    |dims, time, rows| {
+                        visit(
+                            &append,
+                            Some(FrameInput::Aggregate(dims, time, rows)),
+                            last,
+                            Vec::new(),
+                        )
+                    },
+                )? {
+                    return Ok(());
+                }
+            }
             let ordinals = if indexed {
                 let candidates = indexed_frame_candidates_for_append(
                     query,

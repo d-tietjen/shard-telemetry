@@ -5,7 +5,7 @@
 use super::*;
 
 mod columns;
-mod metadata;
+pub(super) mod metadata;
 
 pub(super) const MAGIC: &[u8; 4] = b"SLP3";
 const MAX_CONTEXT_BYTES: usize = 128 << 10;
@@ -72,6 +72,7 @@ pub(super) struct Builder {
     contexts: Contexts,
     aliases: metadata::Aliases,
     typed: Vec<u8>,
+    typed_ready: bool,
     encoded: Vec<u8>,
     pub(super) compressed: Vec<u8>,
     pub(super) dictionary: Vec<u8>,
@@ -110,6 +111,10 @@ impl Builder {
             && frame.record_count() as usize <= MAX_ROWS
     }
 
+    pub(super) fn summary_metadata(&self) -> Option<&[u8]> {
+        self.typed_ready.then_some(&self.typed)
+    }
+
     pub(super) fn used(&self) -> bool {
         self.saved > 0
     }
@@ -128,6 +133,7 @@ impl Builder {
         source: &[u8],
         best: usize,
     ) -> TelemetryResult<Option<usize>> {
+        self.typed_ready = false;
         if !self.eligible(frame) {
             return Ok(None);
         }
@@ -186,6 +192,7 @@ impl Builder {
                 return Err(invalid());
             }
         }
+        self.typed_ready = true;
         let size = typed_size(self.typed.len());
         let expanded = frame.structural_bytes - (at - before) + varint_length(size as u64) + size;
         if expanded > self.limit {

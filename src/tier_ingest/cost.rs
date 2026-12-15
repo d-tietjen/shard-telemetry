@@ -115,7 +115,15 @@ impl Cost {
             append_header(raw, append)?;
             for frame in &append.frames {
                 let bytes = frame.compressed.len() as u64;
-                frame_header(raw, frame, frame.structural_bytes, offset, bytes, false)?;
+                frame_header(
+                    raw,
+                    frame,
+                    frame.structural_bytes,
+                    offset,
+                    bytes,
+                    false,
+                    &[],
+                )?;
                 offset += bytes;
             }
         }
