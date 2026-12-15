@@ -816,7 +816,7 @@ mod query_scan;
 mod query_tier;
 #[cfg(test)]
 pub(crate) use query_scan::take_scan_counts;
-pub(crate) use query_scan::{LogScan, ScanRequest, ScanWindow};
+pub(crate) use query_scan::{LogScan, RankedCandidates, ScanRequest, ScanWindow};
 
 impl ShardStreamDurableSink for LogStripe {
     fn on_durable_append(&mut self, record: DurableLog) -> TelemetryResult<IndexReceipt> {

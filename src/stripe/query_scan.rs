@@ -11,6 +11,9 @@ use crate::structural::pack::summary::LayoutMask;
 
 const WINDOW: usize = 128;
 
+mod rank;
+pub(crate) use rank::RankedCandidates;
+
 pub(crate) enum ScanRequest {
     Open(TopicPartition),
     Frames(TopicPartition, u64, u64),
@@ -121,9 +124,7 @@ impl LogStripe {
 }
 
 type Pull = dyn Fn(ScanRequest) -> TelemetryResult<ScanWindow> + Send;
-/// Returns false only if the message, timestamp and absolute offset already
-/// rule out a winner. Remaining candidates still undergo the full row checks.
-type Competitive<'a> = &'a mut dyn FnMut(&str, u64, u64) -> bool;
+type Offer<'a> = &'a mut dyn FnMut(LogMatch, Option<f64>) -> TelemetryResult<()>;
 
 pub(crate) struct LogScan {
     window: ScanWindow,
@@ -200,7 +201,7 @@ impl LogScan {
         payload: &mut Vec<u8>,
         emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
-        self.visit_inner(query, typed, fields, None, payload, emit)
+        self.visit_inner(query, typed, fields, None, payload, &mut |row, _| emit(row))
     }
 
     /// Ranking compares durable positions explicitly and consumes matches
@@ -210,8 +211,8 @@ impl LogScan {
         query: &LogQuery,
         typed: bool,
         fields: bool,
-        competitive: Competitive<'_>,
-        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
+        competitive: RankedCandidates<'_>,
+        emit: Offer<'_>,
     ) -> TelemetryResult<()> {
         self.visit_inner(
             query,
@@ -228,9 +229,9 @@ impl LogScan {
         query: &LogQuery,
         typed: bool,
         fields: bool,
-        competitive: Option<Competitive<'_>>,
+        competitive: Option<RankedCandidates<'_>>,
         payload: &mut Vec<u8>,
-        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
+        emit: Offer<'_>,
     ) -> TelemetryResult<()> {
         debug_assert_eq!(query.topic_partition, self.partition);
         if query.has_invalid_range() {
@@ -256,11 +257,13 @@ impl LogScan {
             fields,
             competitive,
         );
-        let mut offer = |matched: LogMatch| {
+        let mut offer = |matched: LogMatch, score| {
             if ordered {
-                raw.through(matched.record.record_ref.offset.get(), emit)?;
+                raw.through(matched.record.record_ref.offset.get(), &mut |row| {
+                    emit(row, None)
+                })?;
             }
-            emit(matched)
+            emit(matched, score)
         };
         if let Some(end) = self.window.frame_end {
             let end = query
@@ -359,7 +362,7 @@ impl LogScan {
                 start = through + 1;
             }
         }
-        raw.through(u64::MAX, emit)
+        raw.through(u64::MAX, &mut |row| emit(row, None))
     }
 }
 
@@ -434,7 +437,7 @@ struct Decoder<'a, 'c> {
     window: std::ops::RangeInclusive<u64>,
     typed: bool,
     fields: bool,
-    competitive: Option<Competitive<'c>>,
+    competitive: Option<RankedCandidates<'c>>,
     indexed: bool,
     deadline: Option<std::time::Instant>,
     structural: Vec<u8>,
@@ -450,7 +453,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
         query: &'a LogQuery,
         typed: bool,
         fields: bool,
-        competitive: Option<Competitive<'c>>,
+        competitive: Option<RankedCandidates<'c>>,
     ) -> Self {
         // Only a supported token shape may exclude entire payloads. Use the
         // original query here, before pinning a scan window's offset bounds.
@@ -502,7 +505,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
         append: &IndexedFrameAppend,
         frame: Option<(&IndexedIngestFrame, LayoutMask)>,
         last: bool,
-        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
+        emit: Offer<'_>,
     ) -> TelemetryResult<()> {
         if let Some((frame, layouts)) = frame {
             // The indexed cold visitor already supplies its candidate list.
@@ -528,7 +531,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
             self.reordered
                 .sort_unstable_by_key(|m| m.record.record_ref.offset);
             for matched in self.reordered.drain(..) {
-                emit(matched)?;
+                emit(matched, None)?;
             }
             self.budget = LogQueryWorkBudget::new(Some(self.work));
         }
@@ -541,7 +544,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
         frame: &IndexedIngestFrame,
         mut ordinals: Option<Vec<u32>>,
         layouts: LayoutMask,
-        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
+        emit: Offer<'_>,
     ) -> TelemetryResult<()> {
         self.check_deadline()?;
         self.work.encoded(frame.compressed.len())?;
@@ -589,6 +592,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
             || append.last_offset.get() > *self.window.end();
         #[cfg(test)]
         observe_frame(self.structural.capacity());
+        let mut scores = [0.0; WINDOW];
         for start in (0..n).step_by(chunk) {
             self.check_deadline()?;
             self.selected.clear();
@@ -620,42 +624,27 @@ impl<'a, 'c> Decoder<'a, 'c> {
             let messages = if let Some(competitive) = &mut self.competitive
                 && self.query.exact_fields.is_empty()
             {
-                verified = true;
                 let mut messages = decode_structural_messages_with_embedded_index_and_templates(
                     structural,
                     &self.selected,
                     &frame.index,
                     &templates,
                 )?;
-                let mut input = 0;
-                let mut output = 0;
-                messages.retain(|message| {
-                    let keep = match self.query.message_candidate_matches(message) {
-                        Some(matched) => matched,
-                        None => {
-                            verified = false;
-                            true
-                        }
-                    };
-                    // Preserve the normal error path for invalid positions.
-                    let ordinal = self.selected[input] as usize;
-                    let keep = keep
-                        && append
-                            .first_offset
-                            .get()
-                            .checked_add(offsets[ordinal].get())
-                            .is_none_or(|offset| competitive(message, timestamps[ordinal], offset));
-                    if keep {
-                        self.selected[output] = self.selected[input];
-                        output += 1;
-                    }
-                    input += 1;
-                    keep
-                });
+                verified = rank::Positions {
+                    query: self.query,
+                    base: append.first_offset.get(),
+                    offsets: &offsets,
+                    timestamps: &timestamps,
+                }
+                .select(
+                    competitive,
+                    &mut self.selected,
+                    &mut messages,
+                    &mut scores,
+                )?;
                 if messages.is_empty() {
                     continue;
                 }
-                self.selected.truncate(output);
                 Some(messages)
             } else {
                 None
@@ -680,7 +669,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
                 tables.as_ref(),
                 None,
             )?;
-            for decoded in rows {
+            for (index, decoded) in rows.into_iter().enumerate() {
                 let record = LogStripe::decoded_frame_record(
                     self.shard, self.query, append, frame, decoded,
                 )?;
@@ -699,7 +688,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
                     self.budget.replace(None, &matched.record, 0)?;
                     self.reordered.push(matched);
                 } else {
-                    emit(matched)?;
+                    emit(matched, messages.as_ref().map(|_| scores[index]))?;
                 }
             }
         }

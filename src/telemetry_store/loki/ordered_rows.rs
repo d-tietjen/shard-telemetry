@@ -72,6 +72,7 @@ impl OrderedLogRows {
             timestamp_unix_nanos: i64::try_from(matched.record.timestamp_unix_nanos)
                 .map_err(|_| LokiApiError::internal("timestamp exceeds ClickHouse i64 range"))?,
             offset: matched.record.record_ref.offset.get(),
+            partition: Reverse(matched.record.record_ref.topic_partition.partition_id.get()),
         };
         self.offer_with(SortPosition::Ranked(Reverse(key)), || {
             let Some(mut row) = project(matched)? else {

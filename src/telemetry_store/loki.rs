@@ -1,6 +1,7 @@
 use super::*;
 
 mod ordered_rows;
+mod ranked;
 mod scan_readers;
 use ordered_rows::OrderedLogRows;
 pub(super) use scan_readers::ScanReaders;
@@ -859,72 +860,19 @@ impl LokiStore for DurableTelemetryStore {
                 .map(|q| self.service.log_scan(q.topic_partition))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| LokiApiError::internal(e.to_string()))?;
-            let Some(first) = scans.first() else {
+            if scans.is_empty() {
                 return Ok(());
-            };
-            let mut top = OrderedLogRows::ranked(limit, first.batch_limits());
-            let mut frequencies = Vec::new();
-            // Check the last accepted cutoff before expanding typed columns.
-            // A chunk may see a stale cutoff, so offer_ranked still makes the
-            // final decision. Both callbacks run on this scan's thread.
-            let cutoff = std::cell::Cell::new(None::<RelevanceKey>);
-            let mut probe_frequencies = Vec::new();
-            let mut competitive = |message: &str, timestamp: u64, offset: u64| {
-                let (Some(worst), Ok(timestamp_unix_nanos)) =
-                    (cutoff.get(), i64::try_from(timestamp))
-                else {
-                    return true;
-                };
-                let score = relevance_scorer.score_with_scratch(message, &mut probe_frequencies);
-                RelevanceKey {
-                    score,
-                    timestamp_unix_nanos,
-                    offset,
-                } > worst
-            };
-            let project = |matched: LogMatch| -> Result<Option<AnalyticsRow>, LokiApiError> {
-                if !needs_post_filter {
-                    return crate::analytics::projected_log_row(
-                        &request.tenant,
-                        &matched.record,
-                        &request.columns,
-                    )
-                    .map(Some);
-                }
-                let row = if delete_filter.is_empty() {
-                    analytics_row_from_match(&request.tenant, matched)?
-                } else {
-                    let (row, entry) = analytics_row_and_entry(&request.tenant, matched)?;
-                    if delete_filter.matches(&entry) {
-                        return Ok(None);
-                    }
-                    row
-                };
-                Ok(crate::analytics::row_matches(&row, request).then_some(row))
-            };
-            for (scan, query) in scans.into_iter().zip(&queries) {
-                let mut failure = None;
-                let result = scan.visit_unordered(
-                    query,
-                    include_typed_metadata,
-                    include_fields || !delete_filter.is_empty(),
-                    &mut competitive,
-                    &mut |matched| {
-                        let score = relevance_scorer
-                            .score_with_scratch(&matched.record.message, &mut frequencies);
-                        top.offer_ranked(matched, score, project).map_err(|e| {
-                            failure = Some(e);
-                            crate::TelemetryError::InvalidQuery("ranked scan stopped".into())
-                        })?;
-                        cutoff.set(top.ranked_cutoff());
-                        Ok(())
-                    },
-                );
-                if let Some(error) = failure {
-                    return Err(error);
-                }
-                result.map_err(|e| LokiApiError::internal(e.to_string()))?;
             }
+            let top = ranked::Ranking {
+                request,
+                scorer: &relevance_scorer,
+                deletes: &delete_filter,
+                post_filter: needs_post_filter,
+                typed: include_typed_metadata,
+                fields: include_fields || !delete_filter.is_empty(),
+                limit,
+            }
+            .collect(scans, &queries, self.scan_readers.as_ref())?;
             return top.emit(emit);
         }
 

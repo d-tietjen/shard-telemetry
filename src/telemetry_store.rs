@@ -1064,6 +1064,9 @@ struct RelevanceKey {
     score: f64,
     timestamp_unix_nanos: i64,
     offset: u64,
+    // A serial scan visits partitions in ascending order and keeps the
+    // first exact tie. The same partition must win regardless of scheduling.
+    partition: Reverse<u32>,
 }
 
 struct MessageRelevanceHeapItem {
@@ -1079,6 +1082,7 @@ impl PartialEq for RelevanceKey {
         self.score.total_cmp(&other.score) == CmpOrdering::Equal
             && self.timestamp_unix_nanos == other.timestamp_unix_nanos
             && self.offset == other.offset
+            && self.partition == other.partition
     }
 }
 
@@ -1096,6 +1100,7 @@ impl Ord for RelevanceKey {
             .total_cmp(&other.score)
             .then_with(|| self.timestamp_unix_nanos.cmp(&other.timestamp_unix_nanos))
             .then_with(|| self.offset.cmp(&other.offset))
+            .then_with(|| self.partition.cmp(&other.partition))
     }
 }
 

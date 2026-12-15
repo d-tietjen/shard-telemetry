@@ -92,6 +92,62 @@ fn scan(store: &DurableTelemetryStore, req: &AnalyticsScanRequest) -> Vec<Analyt
 }
 
 #[test]
+fn ranked_window_scores_once_and_expands_only_the_best_positions() {
+    let path = directory("positions");
+    let store = open(&path, 128, 512 << 10);
+    let events = (0..128)
+        .map(|i| {
+            let message = if i % 47 == 0 {
+                "charge charge"
+            } else {
+                "charge"
+            };
+            event(1000 - i, message, &format!("service-{i}"))
+        })
+        .collect::<Vec<_>>();
+    append(&store, 0, &events);
+    let req = request(3);
+    let scorer = crate::analytics::RelevanceScorer::from_request(&req);
+    for cold in [false, true] {
+        if cold {
+            store.flush(Duration::from_secs(30)).expect("publish");
+        }
+        let partition = TopicPartition::new(LOKI_TOPIC_ID, LogicalPartitionId::new(0));
+        let scan = store.service.log_scan(partition).expect("snapshot");
+        let query = apply_analytics_log_filters(LogQuery::new(partition), &req);
+        let mut scored = 0;
+        let mut selected = Vec::new();
+        scan.visit_unordered(
+            &query,
+            true,
+            true,
+            crate::stripe::RankedCandidates {
+                window_limit: 3,
+                score: &mut |message, _, _| {
+                    scored += 1;
+                    Some(scorer.score(message))
+                },
+            },
+            &mut |hit, score| {
+                let row = &hit.record;
+                assert_eq!(score, Some(scorer.score(&row.message)));
+                selected.push(row.record_ref.offset.get());
+                Ok(())
+            },
+        )
+        .expect("rank");
+        eprintln!(
+            "published={cold} scored={scored} decoded={} offsets={selected:?}",
+            selected.len()
+        );
+        assert_eq!(scored, 128);
+        assert_eq!(selected, [0, 47, 94]);
+    }
+    drop(store);
+    fs::remove_dir_all(path).expect("cleanup");
+}
+
+#[test]
 fn projected_winners_stay_bounded_as_the_match_count_grows() {
     let path = directory("count");
     let store = open(&path, 3, 64 * 1024);
