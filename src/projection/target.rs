@@ -241,6 +241,27 @@ impl Storage {
         })
     }
 
+    // Read the selected root under the writer permit. Reconciliation needs
+    // only the committed positions, never schema objects or payload pages.
+    pub(super) fn publication_root(
+        &self,
+        tenant: &str,
+        name: &str,
+        owned: bool,
+    ) -> TelemetryResult<(TelemetryObjectTier<TargetStore<'_>>, ProjectionVersion)> {
+        let target = self.target(tenant, name, owned)?;
+        let partition = target.partition;
+        let (tier, _) = TelemetryObjectTier::open_bounded(
+            target,
+            SHARD,
+            partition,
+            self.config,
+            self.work.max_control_object_bytes,
+        )?;
+        let previous = version(&tier, owned)?;
+        Ok((tier, previous))
+    }
+
     pub(super) fn publish(
         &self,
         tenant: &str,
@@ -248,16 +269,7 @@ impl Storage {
         intent: materialized::Intent<'_>,
         rows: &[Vec<ProjectionValue>],
     ) -> TelemetryResult<(ProjectionVersion, bool)> {
-        let target = self.target(tenant, name, intent.owned())?;
-        let partition = target.partition;
-        let (mut tier, _) = TelemetryObjectTier::open_bounded(
-            target,
-            SHARD,
-            partition,
-            self.config,
-            self.work.max_control_object_bytes,
-        )?;
-        let previous = version(&tier, intent.owned())?;
+        let (mut tier, previous) = self.publication_root(tenant, name, intent.owned())?;
         // An attached trigger holds the catalog guard while publishing.
         // Its layout stays valid until a detach and subsequent attachment.
         let supplied;

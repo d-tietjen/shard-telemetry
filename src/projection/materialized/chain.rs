@@ -62,7 +62,56 @@ impl<'a> Flow<'a> {
                 rows,
             )
             .map_err(api_error)?;
-        if inserted && !view.definition.view.owned() {
+        self.record(view, cursor, version, inserted)?;
+        Ok(inserted.then_some(version.generation))
+    }
+
+    // A lost CURRENT reply and failed confirmation leave the local cursor
+    // behind. Check only failed positions, before decoding input or opening
+    // a dimension that may have changed since the original SELECT.
+    pub(super) fn reconcile(&self, view: &Bound, cursor: Cursor) -> Result<bool, LokiApiError> {
+        let _slot = self.storage.writer()?;
+        let owned = view.definition.view.owned();
+        let (tier, version) = self
+            .storage
+            .publication_root(&view.definition.tenant, &view.layout.schema.name, owned)
+            .map_err(api_error)?;
+        if tier
+            .projection_schema_revision
+            .is_some_and(|digest| digest != view.layout.digest)
+        {
+            return Err(api_error(corrupt()));
+        }
+        let positions = tier.view_positions.as_deref();
+        view.definition
+            .check_cursor(version.generation, positions)
+            .map_err(api_error)?;
+        let selected = positions
+            .and_then(|map| map.get(&view.definition.id))
+            .unwrap_or(&view.definition.start);
+        let next = *selected
+            .get(cursor.partition)
+            .ok_or_else(|| api_error(corrupt()))?;
+        if next == cursor.first {
+            return Ok(false);
+        }
+        if next != cursor.next {
+            return Err(api_error(corrupt()));
+        }
+        // The committed group already belongs to the parent. Children catch
+        // up from that exact group in retry_selected, never from new rows.
+        self.record(view, cursor, version, true)?;
+        Ok(true)
+    }
+
+    fn record(
+        &self,
+        view: &Bound,
+        cursor: Cursor,
+        version: ProjectionVersion,
+        observe: bool,
+    ) -> Result<(), LokiApiError> {
+        if observe && !view.definition.view.owned() {
             self.catalog.observed(
                 &view.definition.tenant,
                 &view.layout.schema.name,
@@ -74,7 +123,7 @@ impl<'a> Flow<'a> {
         progress.next[cursor.partition] = cursor.next;
         progress.target = version;
         progress.errors.remove(&cursor.partition);
-        Ok(inserted.then_some(version.generation))
+        Ok(())
     }
 
     pub(super) fn forward(
@@ -126,7 +175,7 @@ impl<'a> Flow<'a> {
         input: Option<read::InputBlock<'_>>,
         work: NativeQueryWorkLimits,
     ) -> Result<(), LokiApiError> {
-        let position = child.progress()?.next[0];
+        let (position, failed) = child.position(0)?;
         if position >= generation {
             return Ok(());
         }
@@ -141,6 +190,14 @@ impl<'a> Flow<'a> {
                 .set(self.remaining.get().checked_sub(1).ok_or_else(|| {
                     LokiApiError::backend_unavailable("chain work limit reached, retry to continue")
                 })?);
+            let cursor = Cursor {
+                partition: 0,
+                first: position,
+                next: generation,
+            };
+            if failed && self.reconcile(child, cursor)? {
+                return Ok((None, Vec::new()));
+            }
             let rows = if let Some(input) = input {
                 child.evaluate(
                     read::Evaluation {
@@ -152,11 +209,6 @@ impl<'a> Flow<'a> {
             } else {
                 // A rewrite moves the selected generation without inserting rows.
                 Vec::new()
-            };
-            let cursor = Cursor {
-                partition: 0,
-                first: position,
-                next: generation,
             };
             let selected = self.advance(child, cursor, &rows)?;
             Ok((selected, rows))
@@ -281,7 +333,8 @@ impl Storage {
             let snapshot = match self.open_physical(tenant, physical, owned, None) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
-                    self.mark_failed(child, 0, &error.to_string())?;
+                    // A discovery error does not prove that any insert is
+                    // missing. Keep the last real delivery result intact.
                     failure.get_or_insert(error);
                     continue;
                 }

@@ -100,9 +100,12 @@ form. `ProjectionSelect::from(&status.definition)` keeps the typed inputs.
 - Retry a telemetry receipt with the same ID and payload. A writer restart
   or `retry_materialized_views()` also catches up pending stages. A child
   reads the exact missing parent group even after the telemetry WAL is
-  reclaimed. Its parent join stays fixed. A stage that never committed can
-  consult a newer dimension when it retries. For a direct target insert,
-  inspect the selected generation before repeating an ambiguous request.
+  reclaimed. If a publication response and its confirmation were both lost,
+  retry checks the committed cursor before evaluating the join again. A
+  busy parent lookup returns an error to the caller and preserves the
+  child’s previous delivery status. Only a stage that never committed can
+  consult a newer dimension on retry. For a direct target insert, inspect
+  the selected generation before repeating an ambiguous request.
 - Consolidation requires caught-up children. The new generation identifies
   a rewrite, so recovery skips it and delivers each later insert group even
   when the child missed the rewrite checkpoint. Existing snapshot handles

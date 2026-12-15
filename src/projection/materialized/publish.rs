@@ -24,6 +24,17 @@ impl Definition {
     }
 }
 
+impl Bound {
+    pub(super) fn position(&self, partition: usize) -> Result<(u64, bool), LokiApiError> {
+        let state = self.progress()?;
+        let next = *state
+            .next
+            .get(partition)
+            .ok_or_else(|| api_error(corrupt()))?;
+        Ok((next, state.errors.contains_key(&partition)))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::projection) struct Cursor {
     pub(super) partition: usize,
@@ -364,11 +375,7 @@ impl<'a> Dispatch<'a> {
         let mut decoded = None;
         let mut failure = None;
         for view in self.views() {
-            let position = *view
-                .progress()?
-                .next
-                .get(self.index())
-                .ok_or_else(|| api_error(corrupt()))?;
+            let (position, failed) = view.position(self.index())?;
             if position > ack.last_offset || (REPLAY && position != ack.first_offset) {
                 continue;
             }
@@ -378,6 +385,9 @@ impl<'a> Dispatch<'a> {
                     return Err(LokiApiError::backend_unavailable(
                         "waiting for an earlier source block",
                     ));
+                }
+                if failed && flow.reconcile(view, cursor)? {
+                    return Ok((Vec::new(), None));
                 }
                 let rows = if matching {
                     let block = decoded.get_or_insert_with(|| {

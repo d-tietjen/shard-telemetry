@@ -40,6 +40,42 @@ fn with_dimension(name: &str, left: &str, key: &str) -> MaterializedView<ViewSou
 }
 
 #[test]
+fn busy_parent_probe_does_not_block_a_current_child_after_restart() {
+    let fixture = Fixture::new();
+    let storage = fixture.open("writer");
+    storage.create("demo", &schema()).expect("parent");
+    register(&storage, &trigger("child", "Events", "n"));
+    storage
+        .append("demo", "Events", 0, &rows(&[1, 2]))
+        .expect("two rows");
+    let before = storage.views.list("demo").expect("caught up");
+    assert_eq!(before[0].next_offsets, [1]);
+    assert_eq!(before[0].target.rows, 2);
+    assert!(before[0].last_error.is_none());
+    let stats = storage.stats();
+    let busy = storage.reader().expect("hold reader");
+    let error = storage.retry_chains(None, 1).expect_err("busy");
+    assert!(
+        error
+            .to_string()
+            .contains("projection read capacity in use"),
+        "{error}"
+    );
+    drop(busy);
+    assert_eq!(storage.retry_chains(None, 1).expect("no pending groups"), 0);
+    assert_eq!(storage.stats().compare_and_swaps, stats.compare_and_swaps);
+    drop(storage);
+    let fresh = fixture.open("fresh");
+    fresh.load_views(1).expect("directory");
+    assert_eq!(fresh.views.list("demo").expect("status"), before);
+    assert!(
+        fresh
+            .detach_view("demo", "child", true, false, |_| panic!("named input"))
+            .expect("no new insert needed")
+    );
+}
+
+#[test]
 fn interrupted_child_replays_only_its_selected_parent_group_and_never_rejoins() {
     let fixture = Fixture::new();
     let storage = fixture.open("writer");
@@ -68,6 +104,10 @@ fn interrupted_child_replays_only_its_selected_parent_group_and_never_rejoins() 
     let reader = fixture.open("recover");
     reader.load_views(1).expect("directory");
     assert_eq!(reader.views.list("demo").expect("failure persisted"), views);
+    let busy = reader.reader().expect("hold reader");
+    assert!(reader.retry_chains(None, 128).is_err());
+    drop(busy);
+    assert_eq!(reader.views.list("demo").expect("original failure"), views);
     fixture.backend.payloads.lock().expect("reads").clear();
     assert_eq!(
         reader.retry_chains(None, 128).expect("replay exact group"),
@@ -90,6 +130,92 @@ fn interrupted_child_replays_only_its_selected_parent_group_and_never_rejoins() 
         rows[6..],
         [vec![V::String("A".into())], vec![V::String("B".into())]]
     );
+}
+
+// Losing both the publication reply and its confirmation leaves a durable
+// group with an older in-memory cursor. The dimension can change before retry.
+fn retry_selected_join(as_child: bool) {
+    let fixture = Fixture::new();
+    let mut storage = fixture.open("owner");
+    storage.create("demo", &schema()).expect("dimension");
+    let dimension = |label: &str| batch(vec![vec![V::Int64(1), V::String(label.into())]]);
+    storage
+        .append("demo", "Events", 0, &dimension("old"))
+        .expect("label");
+    let left = if as_child {
+        register(&storage, &trigger("input", "logs", "timestamp"));
+        "input"
+    } else {
+        "logs"
+    };
+    register(&storage, &with_dimension("joined", left, "timestamp"));
+    register(&storage, &trigger("output", "joined", "note"));
+    let (ack, bytes) = super::materialized::log_block(0, &["x"], 1);
+    let deliver = || {
+        storage
+            .dispatch(ack.topic_partition)
+            .expect("dispatch")
+            .encoded(ack, &bytes)
+    };
+    if as_child {
+        fixture.backend.fail_nth_page.store(2, Ordering::Relaxed);
+        deliver().expect_err("child pending");
+    }
+    fixture.backend.lose_ack.store(true, Ordering::Relaxed);
+    fixture.backend.fail_readback.store(true, Ordering::Relaxed);
+    if as_child {
+        storage
+            .retry_chains(None, 8)
+            .expect_err("unconfirmed child");
+    } else {
+        deliver().expect_err("unconfirmed parent");
+    }
+    assert_eq!(
+        storage
+            .open("demo", "joined")
+            .expect("selected")
+            .version()
+            .rows,
+        1
+    );
+    storage
+        .append("demo", "Events", 1, &dimension("new"))
+        .expect("second match");
+    // One original match fits, but reevaluating the join would exceed this cap.
+    storage.work.max_decoded_records = 1;
+    storage
+        .dispatch(ack.topic_partition)
+        .expect("dispatch")
+        .receipt(ack, &bytes)
+        .expect("resume selected result");
+    assert_eq!(storage.retry_chains(None, 1).expect("all current"), 0);
+    assert!(
+        storage
+            .views
+            .list("demo")
+            .expect("status")
+            .iter()
+            .all(|status| status.next_offsets == [1]
+                && status.target.rows == 1
+                && status.last_error.is_none())
+    );
+    assert_eq!(
+        storage
+            .sql("demo", "SELECT note FROM output LIMIT 1")
+            .expect("result")
+            .rows,
+        [vec![V::String("old".into())]]
+    );
+}
+
+#[test]
+fn lost_join_receipt_reuses_the_selected_group_before_rechecking_dimensions() {
+    retry_selected_join(false);
+}
+
+#[test]
+fn lost_joined_child_receipt_reuses_its_selected_group_downstream() {
+    retry_selected_join(true);
 }
 
 #[test]
