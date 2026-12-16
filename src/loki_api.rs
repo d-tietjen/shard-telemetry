@@ -320,6 +320,12 @@ pub trait LokiStore: Send + Sync + std::fmt::Debug {
         StoreMetrics::default()
     }
 
+    /// Counts source partitions deferred before a checkpoint change because
+    /// the boundary was busy. Each later flush makes a fresh attempt.
+    fn source_reclaim_deferrals(&self) -> u64 {
+        0
+    }
+
     /// Durably records one validated logical deletion request.
     fn create_delete(
         &self,

@@ -104,6 +104,12 @@ and binary. Never rewrite the format marker to force an upgrade or rollback.
 Alert when readiness is zero, durable-sink pending bytes or checkpoint age
 continues growing, dirty partitions are nonzero, object-store failures rise,
 retention failures rise, or source reclaimed offsets stop advancing while
-ingest continues. Capacity planning must include the local write spool, object
+ingest continues. A rise in `shard_telemetry_source_reclaim_deferrals_total`
+counts partition attempts that encountered a busy checkpoint boundary. A flush
+can still complete with that prefix retained locally. The next pass rechecks
+the published and durable offsets before reclaiming it. Compare deferrals with
+`shard_telemetry_source_reclaimed_offsets_total` to check for ongoing progress.
+
+Capacity planning must include the local write spool, object
 cache, retained compressed payload/index bytes, and the configured S3
 version-retention window.

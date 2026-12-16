@@ -1,4 +1,4 @@
-# Embedded Rust with ShardTelemetry 0.9.5
+# Embedded Rust with ShardTelemetry 0.26.1
 
 The [example](embedded-example.rs) writes a log, an integer gauge and a span
 to a new local directory. It closes the writer, reopens the same directory
@@ -25,13 +25,16 @@ The two directories contain disposable example data.
 
 ## Embed in a separate application
 
-Check [crates.io](https://crates.io/crates/shard-telemetry) for version
-0.9.5 first. If unavailable, use the source commands above.
-The [standalone Cargo manifest](embedded-Cargo.toml.example) pins
-`shard-telemetry = "=0.9.5"` with default features disabled. The example
-uses `shard-stream-core = "=0.4.2"` for placement types. Keep both on the
-same dependency source. A Git checkout and a registry build can supply
-different Rust types even when their versions match.
+The [standalone Cargo manifest](embedded-Cargo.toml.example) targets the
+registry package. First check that crates.io has both
+[shard-telemetry 0.26.1](https://crates.io/crates/shard-telemetry) and
+[shard-stream-core 0.4.3](https://crates.io/crates/shard-stream-core).
+Until both are available, use the source commands above.
+
+Cargo replaces Git dependencies with registry versions when packaging the
+crate. The example disables default features and uses the matching registry
+build of `shard-stream-core` for placement types. Mixing Git and registry
+sources for these types can cause type errors even at the same version.
 
 Run these commands from the directory containing this guide with Rust
 1.93.0 or later.

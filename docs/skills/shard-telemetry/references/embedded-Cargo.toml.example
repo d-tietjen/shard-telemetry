@@ -12,7 +12,8 @@ fast-telemetry = ["dep:fast-telemetry", "shard-telemetry/fast-telemetry"]
 fast-telemetry = { version = "=0.9.0", default-features = false, features = ["runtime"], optional = true }
 opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic", "trace"] }
 prost = "=0.14.6"
-shard-stream-core = "=0.4.2"
-shard-telemetry = { version = "=0.9.5", default-features = false }
+# Registry example. Use only once both exact versions are published.
+shard-stream-core = "=0.4.3"
+shard-telemetry = { version = "=0.26.1", default-features = false }
 
 [workspace]
