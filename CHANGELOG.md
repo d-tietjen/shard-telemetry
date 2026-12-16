@@ -11,6 +11,7 @@ and protocol interfaces when called out in release notes.
 - Send mixed-source logger batches through the native client. Ordinary and
   declared rows retain their own resource, scope and original severity across
   frame splits, reconnects and the existing envelope fallback.
+  [#132](https://github.com/d-tietjen/shard-telemetry/pull/132)
 
 ## [0.24.0] - Unreleased
 
