@@ -307,18 +307,23 @@ impl EmbeddedTelemetryRuntime {
         self.store.append_log_events(tenant, events, wait_for_index)
     }
 
+    /// Synchronously settle one borrowed logger group on an exporter worker.
+    /// The caller owns the fixed logger pool and keeps the input until the
+    /// outcome is reconciled. The conversion allowance includes source and
+    /// origin tables. Reuse an ID only for an identical retry. Partitions
+    /// commit independently. This call does not acknowledge S3 publication.
     #[cfg(feature = "eden-logger")]
-    pub(crate) fn append_eden_batch(
+    pub fn append_eden_group(
         &self,
         config: &crate::EdenLoggerConfig,
         id: u128,
-        batch: &::eden_logger::declared::Batch,
+        group: crate::EdenLogGroup<'_>,
     ) -> crate::EdenLogAck {
         let _lease = match self.begin_ingest() {
             Ok(lease) => lease,
             Err(error) => return crate::EdenLogAck::Rejected(error),
         };
-        self.store.append_eden_batch(config, id, batch)
+        self.store.append_eden_batch(config, id, group)
     }
 
     /// Reads retained, visible events from a single submitted batch in source

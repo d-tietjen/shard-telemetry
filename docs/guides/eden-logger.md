@@ -125,6 +125,70 @@ fn run(directory: &std::path::Path, id: u128) -> Result<(), Box<dyn std::error::
   After eviction or loss of the writer directory, recover the source and
   reconcile existing events before attempting delivery again.
 
+## Interleaved sources on an exporter worker
+
+Use `EmbeddedTelemetryRuntime::append_eden_group` when an existing worker
+collects several resources or instrumentation scopes in one input batch.
+Keep the records in arrival order. Stage them in one ordinary
+`eden_logger::declared::Sink` lease with an empty batch source. Reuse a
+source table and add one `EdenLogOrigin` for each `Outcome::Staged`.
+Filtered events consume no slot. Both `push` and `push_raw` keep their
+normal logging gates.
+
+~~~rust
+use eden_logger::declared::{Context, Outcome, Sink, Source, Value};
+use eden_logger::{LogAudience, LogLevel};
+use shard_telemetry::{
+    EdenLogAck, EdenLogGroup, EdenLogOrigin, EdenLogSeverity, EdenLoggerConfig,
+    EmbeddedTelemetryRuntime,
+};
+
+fn export(
+    db: &EmbeddedTelemetryRuntime,
+    sink: &Sink,
+    config: &EdenLoggerConfig,
+    id: u128,
+    events: &[(u32, Context<'_>, &str, EdenLogSeverity<'_>)],
+) -> Result<Option<EdenLogAck>, eden_logger::declared::Error> {
+    let sources = [
+        Source { resource: &[("service.name", Value::Text("api"))], ..Source::default() },
+        Source { resource: &[("service.name", Value::Text("jobs"))], ..Source::default() },
+    ];
+    let mut batch = sink.batch(Source::default())?;
+    let mut origins = Vec::with_capacity(events.len().min(config.limits.records));
+    for &(source, context, message, original) in events {
+        if batch.push_raw(LogLevel::Info, LogAudience::Internal, context, message)?
+            == Outcome::Staged
+        {
+            origins.push(EdenLogOrigin { source, severity: Some(original) });
+        }
+    }
+    if origins.is_empty() {
+        return Ok(None);
+    }
+    let group = EdenLogGroup::new(&batch, &sources, &origins)?;
+    Ok(Some(db.append_eden_group(config, id, group)))
+}
+~~~
+
+Create the sink with `config.limits` and retain its receiver. This synchronous
+call borrows the lease directly. Do not also submit it to the sink. Keep the
+original input until settlement and reconcile any `Uncertain` outcome before
+reusing the ID. The example borrows a bounded input slice. Long-running workers
+can reuse the origin buffer and source table across calls.
+
+The conversion limit covers the supplied source and origin slices, each
+converted source, original severity strings and rendered rows. Reserve the
+producer's own memory separately. Each source is converted once per batch.
+The writer routes by trace ID or the row's resource, then appends once per
+occupied partition. Changing source does not trigger a flush. The group uses
+the existing structural context dictionary and keeps the original ordinals.
+
+An explicit severity preserves the exact label and a number from 0 through
+24, including an empty label or zero. With `None`, the stored value follows
+the logger level as before. An invalid index, count mismatch, conflicting
+batch source or unsupported number fails before the first write.
+
 ## Reading and shutdown
 
 `query_eden_batch(tenant, id, max_records)` returns retained rows in source

@@ -83,8 +83,8 @@ pub use dictionary::{
 };
 #[cfg(feature = "eden-logger")]
 pub use eden_logger::{
-    EdenLogAck, EdenLogBatch, EdenLogParameter, EdenLogRecord, EdenLogTemplate, EdenLogValue,
-    EdenLogger, EdenLoggerConfig,
+    EdenLogAck, EdenLogBatch, EdenLogGroup, EdenLogOrigin, EdenLogParameter, EdenLogRecord,
+    EdenLogSeverity, EdenLogTemplate, EdenLogValue, EdenLogger, EdenLoggerConfig,
 };
 pub use embedded::{
     EmbeddedEvictionPolicy, EmbeddedMaintenanceWorker, EmbeddedMemoryPlan, EmbeddedMemoryProfile,

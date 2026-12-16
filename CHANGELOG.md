@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.24.0] - Unreleased
+
+### Added
+
+- Submit interleaved resources and scopes in one embedded logger batch.
+  The optional original severity survives independently of the logger's
+  filtering level for both declared messages and ordinary text.
+
 ## [0.23.1] - Unreleased
 
 ### Fixed

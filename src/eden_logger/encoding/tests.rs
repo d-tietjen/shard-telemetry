@@ -2,11 +2,14 @@ use super::*;
 
 #[test]
 fn inline_ordinals_preserve_decimal_spelling() {
-    for position in [0, 1, 9, 10, 255, 256, usize::MAX] {
+    for position in [0, 1, 9, 10, 255, 256, u32::MAX as usize] {
         assert_eq!(
             SourceOrdinal::new(position).expect("ordinal").as_str(),
             position.to_string()
         );
+    }
+    if let Some(too_wide) = (u32::MAX as usize).checked_add(1) {
+        assert!(SourceOrdinal::new(too_wide).is_err());
     }
 }
 

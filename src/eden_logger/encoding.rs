@@ -124,38 +124,36 @@ fn label_name(key: &str) -> String {
     name
 }
 
-struct SourceFields<'a> {
+struct OriginFields<'a> {
     resource: ResourceContext,
     scope: ScopeContext,
     identity: u128,
     resource_id: String,
     scope_id: String,
-    batch_id: String,
     services: Vec<Cow<'a, str>>,
     service_bytes: usize,
-    labels: Vec<(&'a str, String)>,
 }
 
-impl<'a> SourceFields<'a> {
-    fn new(batch: &'a Batch, id: u128, budget: &mut Budget) -> Result<Self, LokiApiError> {
-        for part in [
-            batch.resource_schema_url(),
-            batch.scope_name(),
-            batch.scope_version(),
-            batch.scope_schema_url(),
-        ] {
+impl<'a> OriginFields<'a> {
+    fn new<R: Iterator<Item = Attribute<'a>>>(
+        resource_attrs: impl Fn() -> R,
+        scope_attrs: impl Iterator<Item = Attribute<'a>>,
+        [resource_url, name, version, scope_url]: [&str; 4],
+        budget: &mut Budget,
+    ) -> Result<Self, LokiApiError> {
+        for part in [resource_url, name, version, scope_url] {
             budget.charge(part.len())?;
         }
         let resource = ResourceContext {
-            attributes: Arc::new(attributes(batch.resource(), budget)?),
-            schema_url: batch.resource_schema_url().into(),
+            attributes: Arc::new(attributes(resource_attrs(), budget)?),
+            schema_url: resource_url.into(),
             ..ResourceContext::default()
         };
         let scope = ScopeContext {
-            name: batch.scope_name().into(),
-            version: batch.scope_version().into(),
-            attributes: Arc::new(attributes(batch.scope(), budget)?),
-            schema_url: batch.scope_schema_url().into(),
+            name: name.into(),
+            version: version.into(),
+            attributes: Arc::new(attributes(scope_attrs, budget)?),
+            schema_url: scope_url.into(),
             ..ScopeContext::default()
         };
         let resource_id = resource.id();
@@ -164,7 +162,7 @@ impl<'a> SourceFields<'a> {
         // same scalar spelling as OTLP and is rendered once, including duplicates.
         let mut services = Vec::new();
         let mut service_bytes = 0usize;
-        for (_, value) in batch.resource().filter(|(key, _)| *key == "service.name") {
+        for (_, value) in resource_attrs().filter(|(key, _)| *key == "service.name") {
             budget.charge(size_of::<Cow<'_, str>>())?;
             let name = if let Value::Text(text) = value {
                 Cow::Borrowed(text)
@@ -184,6 +182,79 @@ impl<'a> SourceFields<'a> {
             }
             services.push(name);
         }
+        Ok(Self {
+            identity: resource_id.get(),
+            resource_id: resource_id.to_string(),
+            scope_id: scope.id().to_string(),
+            services,
+            service_bytes,
+            resource,
+            scope,
+        })
+    }
+}
+
+enum Origins<'a> {
+    One(OriginFields<'a>),
+    Table(Vec<OriginFields<'a>>, &'a [EdenLogOrigin<'a>]),
+}
+
+struct SourceFields<'a> {
+    origins: Origins<'a>,
+    batch_id: String,
+    labels: Vec<(&'a str, String)>,
+}
+
+impl<'a> SourceFields<'a> {
+    fn new(
+        input: impl Into<EdenLogGroup<'a>>,
+        id: u128,
+        budget: &mut Budget,
+    ) -> Result<Self, LokiApiError> {
+        let EdenLogGroup {
+            batch,
+            sources,
+            origins,
+        } = input.into();
+        let origins = if origins.is_empty() {
+            Origins::One(OriginFields::new(
+                || batch.resource(),
+                batch.scope(),
+                [
+                    batch.resource_schema_url(),
+                    batch.scope_name(),
+                    batch.scope_version(),
+                    batch.scope_schema_url(),
+                ],
+                budget,
+            )?)
+        } else {
+            // Charge both the borrowed descriptors and the materialized table
+            // before reserving. An unreferenced source still costs space.
+            budget.charge(size_of_val(origins))?;
+            budget.charge(size_of_val(sources))?;
+            // Both context IDs are 128-bit values rendered as 32 hex digits.
+            let width = size_of::<OriginFields<'_>>() + 2 * 32;
+            budget.charge(sources.len().saturating_mul(width))?;
+            let mut table = Vec::new();
+            table
+                .try_reserve_exact(sources.len())
+                .map_err(|_| too_large())?;
+            for src in sources {
+                table.push(OriginFields::new(
+                    || src.resource.iter().copied(),
+                    src.scope.iter().copied(),
+                    [
+                        src.resource_schema_url,
+                        src.scope_name,
+                        src.scope_version,
+                        src.scope_schema_url,
+                    ],
+                    budget,
+                )?);
+            }
+            Origins::Table(table, origins)
+        };
         // Most batches repeat their label layout. Keep one bounded set of
         // prefixed keys and verify the real key at every position. Changed
         // rows need no cache mutation and do not grow a dictionary.
@@ -200,16 +271,30 @@ impl<'a> SourceFields<'a> {
             }
         }
         Ok(Self {
-            identity: resource_id.get(),
-            resource_id: resource_id.to_string(),
-            scope_id: scope.id().to_string(),
+            origins,
             batch_id: format!("{id:032x}"),
-            services,
-            service_bytes,
             labels,
-            resource,
-            scope,
         })
+    }
+
+    fn at(&self, position: usize) -> (&OriginFields<'a>, Option<EdenLogSeverity<'a>>) {
+        match &self.origins {
+            Origins::One(source) => (source, None),
+            Origins::Table(sources, origins) => {
+                // EdenLogGroup validated the immutable slices against the batch.
+                let origin = origins[position];
+                (&sources[origin.source as usize], origin.severity)
+            }
+        }
+    }
+
+    fn cohort(&self) -> CompressionCohortId {
+        match &self.origins {
+            Origins::One(source) => CompressionCohortId::new(source.identity as u64),
+            // A mixed pack has no single service identity. The structural
+            // dictionary still stores the exact resource and scope per row.
+            Origins::Table(..) => CompressionCohortId::UNCLASSIFIED,
+        }
     }
 }
 
@@ -228,21 +313,25 @@ fn canonical_hex(id: &str) -> Cow<'_, str> {
 // Emit the fixed prefix directly from the batch and record. This also keeps
 // the source ordinal inline through encoding, avoiding a string per row.
 const PREFIX_FIELDS: usize = 6;
-const ORDINAL_WIDTH: usize = u64::MAX.ilog10() as usize + 1;
+// Batch ordinals are u32 on disk. Keep the lookup index beside its decimal
+// representation so rows do not need a second copy of the origin metadata.
+const ORDINAL_WIDTH: usize = u32::MAX.ilog10() as usize + 1;
 
 struct SourceOrdinal {
+    index: u32,
     digits: [u8; ORDINAL_WIDTH],
     len: u8,
 }
 
 impl SourceOrdinal {
     fn new(position: usize) -> Result<Self, LokiApiError> {
+        let index = u32::try_from(position).map_err(|_| too_large())?;
         let mut digits = [0; ORDINAL_WIDTH];
         let mut rest = digits.as_mut_slice();
         std::io::Write::write_fmt(&mut rest, format_args!("{position}"))
             .map_err(|_| too_large())?;
         let len = (ORDINAL_WIDTH - rest.len()) as u8;
-        Ok(Self { digits, len })
+        Ok(Self { index, digits, len })
     }
 
     fn as_str(&self) -> &str {
@@ -258,7 +347,7 @@ struct Row<'a> {
     audience: LogAudience,
     template: Option<&'static Template>,
     raw: Option<&'a str>,
-    source: &'a SourceFields<'a>,
+    batch: &'a SourceFields<'a>,
     ordinal: LogicalOffset,
     position: SourceOrdinal,
     tenant: &'a str,
@@ -272,9 +361,13 @@ struct Row<'a> {
 }
 
 impl<'a> Row<'a> {
+    fn source(&self) -> &OriginFields<'a> {
+        self.batch.at(self.position.index as usize).0
+    }
+
     fn new(
         record: &Record<'a>,
-        source: &'a SourceFields<'a>,
+        batch: &'a SourceFields<'a>,
         tenant: &'a str,
         position: usize,
         definitions: &mut HashMap<&'static str, model::Declaration>,
@@ -282,6 +375,10 @@ impl<'a> Row<'a> {
     ) -> Result<Self, LokiApiError> {
         budget.charge(size_of::<Self>())?;
         budget.charge(tenant.len())?;
+        let (source, original) = batch.at(position);
+        if let Some(original) = original {
+            budget.charge(original.text.len())?;
+        }
         budget.charge(source.service_bytes)?;
         let trace_id = record
             .trace_id
@@ -320,7 +417,7 @@ impl<'a> Row<'a> {
             budget.charge(LABEL_PREFIX.len())?;
             budget.charge(key.len())?;
             budget.charge(value.len())?;
-            let name = match source.labels.get(index) {
+            let name = match batch.labels.get(index) {
                 Some((known, name)) if *known == key => Cow::Borrowed(name.as_str()),
                 _ => Cow::Owned(label_name(key)),
             };
@@ -404,7 +501,7 @@ impl<'a> Row<'a> {
             audience: record.audience,
             template: record.template(),
             raw: record.raw(),
-            source,
+            batch,
             ordinal: LogicalOffset::new(0),
             position: SourceOrdinal::new(position)?,
             tenant,
@@ -437,18 +534,18 @@ impl StructuralRecordView for Row<'_> {
     }
 
     fn structural_field_count(&self) -> usize {
-        PREFIX_FIELDS + self.fields.len() + SERVICE_KEYS.len() * self.source.services.len()
+        PREFIX_FIELDS + self.fields.len() + SERVICE_KEYS.len() * self.source().services.len()
     }
 
     fn structural_field(&self, index: usize) -> Option<(&str, &str)> {
         if index < PREFIX_FIELDS {
             return Some(match index {
                 0 => (TENANT_FIELD, self.tenant),
-                1 => (BATCH_FIELD, self.source.batch_id.as_str()),
+                1 => (BATCH_FIELD, &self.batch.batch_id),
                 2 => (ORDINAL, self.position.as_str()),
                 3 => (AUDIENCE, self.audience.as_str()),
-                4 => ("otel.resource.id", self.source.resource_id.as_str()),
-                _ => ("otel.scope.id", self.source.scope_id.as_str()),
+                4 => ("otel.resource.id", self.source().resource_id.as_str()),
+                _ => ("otel.scope.id", self.source().scope_id.as_str()),
             });
         }
         let index = index - PREFIX_FIELDS;
@@ -456,25 +553,33 @@ impl StructuralRecordView for Row<'_> {
             return Some((key.as_ref(), value.as_ref()));
         }
         let projection = index - self.fields.len();
-        let name = self.source.services.get(projection / SERVICE_KEYS.len())?;
+        let name = self
+            .source()
+            .services
+            .get(projection / SERVICE_KEYS.len())?;
         Some((SERVICE_KEYS[projection % SERVICE_KEYS.len()], name.as_ref()))
     }
 
     fn structural_log_metadata(&self) -> Option<StructuralLogMetadataRef<'_>> {
-        Some(StructuralLogMetadataRef {
-            observed_timestamp_unix_nanos: self.observed,
-            body: Some(&self.body),
-            attributes: &self.attributes,
-            resource: &self.source.resource,
-            scope: &self.source.scope,
-            severity_number: match self.level {
+        let (source, original) = self.batch.at(self.position.index as usize);
+        let severity = original.unwrap_or_else(|| EdenLogSeverity {
+            number: match self.level {
                 LogLevel::Trace => 1,
                 LogLevel::Debug => 5,
                 LogLevel::Info => 9,
                 LogLevel::Warn => 13,
                 LogLevel::Error => 17,
             },
-            severity_text: self.level.as_str(),
+            text: self.level.as_str(),
+        });
+        Some(StructuralLogMetadataRef {
+            observed_timestamp_unix_nanos: self.observed,
+            body: Some(&self.body),
+            attributes: &self.attributes,
+            resource: &source.resource,
+            scope: &source.scope,
+            severity_number: severity.number,
+            severity_text: severity.text,
             dropped_attributes_count: 0,
             flags: self.flags,
             trace_id: self.trace_id,
@@ -484,16 +589,23 @@ impl StructuralRecordView for Row<'_> {
     }
 }
 
-pub(crate) fn prepare(
+pub(crate) fn prepare<'a>(
     router: TelemetryRouter,
     config: &EdenLoggerConfig,
     id: u128,
-    batch: &Batch,
+    input: impl Into<EdenLogGroup<'a>>,
 ) -> Result<Vec<NativePartitionAppend>, LokiApiError> {
+    let input = input.into();
+    let batch = input.batch;
+    let count = batch.records().len();
+    if count == 0 || count > config.limits.records || count > u32::MAX as usize || !config.valid() {
+        return Err(LokiApiError::bad_request(
+            "invalid logger batch or buffer budget",
+        ));
+    }
     let mut budget = Budget(config.max_batch_bytes);
-    let source = SourceFields::new(batch, id, &mut budget)?;
-    let identity = source.identity.to_le_bytes();
-    let cohort = CompressionCohortId::new(source.identity as u64);
+    let source = SourceFields::new(input, id, &mut budget)?;
+    let cohort = source.cohort();
     let mut definitions = HashMap::new();
     let mut routed = BTreeMap::<TopicPartition, Vec<Row<'_>>>::new();
     for (position, record) in batch.records().enumerate() {
@@ -505,7 +617,11 @@ pub(crate) fn prepare(
             &mut definitions,
             &mut budget,
         )?;
-        let partition = router.log(&config.tenant, row.trace_id, &identity);
+        let partition = router.log(
+            &config.tenant,
+            row.trace_id,
+            &row.source().identity.to_le_bytes(),
+        );
         let rows = routed.entry(partition).or_default();
         row.ordinal = LogicalOffset::new(rows.len() as u64);
         rows.push(row);
@@ -554,7 +670,7 @@ impl<'a> RoutedLogs<'a> {
         let mut budget = Budget(maximum);
         budget.charge(size_of::<Self>())?;
         let source = SourceFields::new(batch, id, &mut budget)?;
-        let identity = source.identity.to_le_bytes();
+        let identity = source.at(0).0.identity.to_le_bytes();
         let count = batch.records().len();
         let width = size_of::<(TopicPartition, usize, Record<'_>)>();
         budget.charge(count.saturating_mul(width))?;
@@ -578,7 +694,7 @@ impl<'a> RoutedLogs<'a> {
     }
 
     pub(crate) fn cohort(&self) -> CompressionCohortId {
-        CompressionCohortId::new(self.source.identity as u64)
+        self.source.cohort()
     }
 
     pub(crate) fn slice(&self, start: usize) -> (TopicPartition, usize, usize) {
