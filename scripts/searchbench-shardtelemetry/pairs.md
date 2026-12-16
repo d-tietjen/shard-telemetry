@@ -54,9 +54,21 @@ Choose one reader lifecycle for every arm and record the process
 identities, command lines and cache settings. Set
 `ST_RUN_ID`, `ST_REVISION`, `ST_QUERY_FILE` and the same reader environment
 as the [Rust loader procedure](rust/README.md). Export the actual
-`ST_HTTP_PORT`, `ST_TENANT_PARTITIONS` and both deadlines. Use a separate
+`ST_HTTP_PORT`, `ST_TENANT_PARTITIONS` and `ST_RUNTIME_WORKERS`. Use a separate
 POSIX process with no existing alarm timer. Supply a new, private,
 previously absent directory for `--output`.
+
+The collector records these effective settings in `collection.reader_policy`.
+Use the same values on every arm. For an external server, retain its launch
+command so the declared worker count and deadlines can be checked independently.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `ST_RUNTIME_WORKERS` | Required | Positive number of server worker threads |
+| `SEARCHBENCH_QUERY_TIMEOUT` | 120 s | Warm query deadline |
+| `SEARCHBENCH_COLD_TIMEOUT` | Warm deadline | Cold query deadline and fresh reader startup budget |
+| `ST_READER_GRACE_SECONDS` | 600 s | Must exceed the longer deadline plus five seconds |
+| `ST_FLUSH_TIMEOUT_SECONDS` | 600 s | Flush timeout, at most 86,400 seconds and below the server's writer lease |
 
 Keep the external host cap in force. Use the admitted `engine_bytes` as
 `ST_MAX_RAM_BYTES` for both the standalone reader and the collector. This
@@ -116,7 +128,9 @@ Keep results private since captures may contain log messages.
 
 Retain `inputs.jsonl`, the raw `QNN.cold` and `QNN.warm` files, the ledger
 and the collection summary. The ledger includes each raw SHA-256 and binds
-the reference manifest and the exact query plan in its `collection` header.
+the reference manifest, exact query plan and reader policy in its `collection` header.
+Keep older captures without a reader policy as diagnostics. Collect new pairs
+to include them in an automatic comparison.
 A failed or timed-out capture can be partial. An interrupted collection keeps
 `pairs.partial` and cannot be resumed into a mixed run. A complete ledger
 can include unverified results. Only pairs with two verified answers score.

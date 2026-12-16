@@ -52,11 +52,31 @@ def reader_settings(report, env):
             or env.get("ST_HTTP_HOST", "127.0.0.1") != "127.0.0.1" or not env["ST_TOKEN"]
             or not 1 <= int(env["ST_HTTP_PORT"]) <= 65535):
         raise ValueError("timed reader settings differ from admission")
+    return query_deadlines(env)
+
+
+def query_deadlines(env):
     warm = env.get("SEARCHBENCH_QUERY_TIMEOUT") or "120"
     cutoffs = {"cold": env.get("SEARCHBENCH_COLD_TIMEOUT") or warm, "warm": warm}
     if not all(re.fullmatch(r"[1-9][0-9]{0,4}", seconds) for seconds in cutoffs.values()):
         raise ValueError("expected positive query deadlines in seconds")
     return {key: int(value) for key, value in cutoffs.items()}
+
+
+def reader_policy(env):
+    """Capture the same effective settings used by start and the query adapter."""
+    def positive(name, default=None):
+        value = env.get(name) or default
+        if not value or not re.fullmatch(r"[1-9][0-9]{0,19}", value):
+            raise ValueError(f"expected a positive integer for {name}")
+        return int(value)
+
+    return gate.checked_reader_policy({
+        "deadlines_seconds": query_deadlines(env),
+        "runtime_workers": positive("ST_RUNTIME_WORKERS"),
+        "reader_grace_seconds": positive("ST_READER_GRACE_SECONDS", "600"),
+        "flush_timeout_seconds": positive("ST_FLUSH_TIMEOUT_SECONDS", "600"),
+    })
 
 
 def inputs(report, adapter, references, pinned):
@@ -140,6 +160,9 @@ def attempt(item, phase, seconds, perform, target):
 
 
 def collect(report, adapter, references, pinned, cutoffs, target, reader_binary_sha256=None):
+    policy = reader_policy(os.environ)
+    if cutoffs != policy["deadlines_seconds"]:
+        raise ValueError("collector deadlines differ from the reader environment")
     plan = list(inputs(report, adapter, references, pinned))
     header = {"kind": "pairs", **{key: report[key] for key in gate.PAIR_KEYS}}
     if reader_binary_sha256 is not None:
@@ -148,7 +171,8 @@ def collect(report, adapter, references, pinned, cutoffs, target, reader_binary_
     with (target / "inputs.jsonl").open("xb") as out:
         for item in plan:
             out.write(line(item))
-    header["collection"] = {"references_sha256": pinned, "inputs_sha256": digest(target / "inputs.jsonl")}
+    header["collection"] = {"references_sha256": pinned, "inputs_sha256": digest(target / "inputs.jsonl"),
+                            "reader_policy": policy}
     partial = target / "pairs.partial"
     with partial.open("xb") as out:
         out.write(line(header))
@@ -167,6 +191,8 @@ def collect(report, adapter, references, pinned, cutoffs, target, reader_binary_
             out.flush()
     if reader_binary_sha256 is not None and digest(Path(os.environ["ST_BINARY"])) != reader_binary_sha256:
         raise ValueError("reader binary changed during collection")
+    if reader_policy(os.environ) != policy:
+        raise ValueError("reader settings changed during collection")
     with partial.open("rb") as source:
         summary = gate.pairs(source, report)
     path = target / "pairs.jsonl"

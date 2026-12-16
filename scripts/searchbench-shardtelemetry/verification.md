@@ -506,7 +506,9 @@ the 1B qualification separate. When both reports include query results,
 the check returns only common verified IDs with matching reference digests.
 It rechecks all 92 cold and warm results on both sides and rejects stale
 status counts or verified ID lists. Query plans, reference manifests and
-reader modes must match. Isolated pairs also require the same server
+reader modes must match. Automatic collections must also match on both
+query deadlines, worker count, reader grace and flush timeout. The verifier
+rejects old collections that lack these settings. Isolated pairs require the same server
 binary. Rebuild older admissions from their
 evidence if they lack the reconciled remote control counts or read counters.
 

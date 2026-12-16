@@ -37,6 +37,11 @@ class PairTest(unittest.TestCase):
                            ST_CPU_SET="0,1", ST_MAX_RAM_BYTES=str(witness["engine_bytes"]), ST_SHARDS="1",
                            ST_TENANT_PARTITIONS="1", ST_S3_BUCKET="example", ST_S3_PREFIX="test",
                            ST_HTTP_PORT="32100", ST_TOKEN="fixture")
+        env = patch.dict(pairs.os.environ, ST_RUNTIME_WORKERS="2", ST_READER_GRACE_SECONDS="600",
+                         ST_FLUSH_TIMEOUT_SECONDS="600", SEARCHBENCH_COLD_TIMEOUT="15",
+                         SEARCHBENCH_QUERY_TIMEOUT="10")
+        env.start()
+        self.addCleanup(env.stop)
         self.sql = {f"SELECT {i};": i for i in pairs.IDS}
         queries = self.root / "queries.sql"
         queries.write_text("".join(f"-- Q{q} task=literal\n{s}\n" for s, q in self.sql.items()))
@@ -91,10 +96,11 @@ class PairTest(unittest.TestCase):
         return rows, 0.000123
 
     def collect(self, pinned=None):
+        settings = pairs.reader_settings(self.report, dict(pairs.os.environ, **self.reader))
         with patch.object(pairs, "deadline", side_effect=lambda seconds: nullcontext()), \
              patch.object(pairs.time, "monotonic_ns", side_effect=range(1, 1000)):
             return pairs.collect(self.report, self.adapter, self.refs, pinned or digest(self.refs),
-                                 {"cold": 15, "warm": 10}, self.output)
+                                 settings, self.output)
 
     def test_pre_query_report_is_rebuilt_and_rechecked(self):
         # This suite has no BLAKE3 dependency. Only the part-identity function is substituted.
@@ -178,8 +184,12 @@ class PairTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "references"):
             gate.pairs_file(path, self.report)
         summary = gate.pairs_file(path, self.report, self.refs)
-        for key in ("inputs_sha256", "references_sha256"):
+        for key in ("inputs_sha256", "references_sha256", "reader_policy"):
             self.assertEqual(summary["collection"][key], collection[key])
+        self.assertEqual(collection["reader_policy"], {
+            "deadlines_seconds": {"cold": 15, "warm": 10}, "runtime_workers": 2,
+            "reader_grace_seconds": 600, "flush_timeout_seconds": 600,
+        })
         for file in (self.refs, self.provenance, self.root / "Q92.answer", self.output / "inputs.jsonl",
                      self.output / "Q01.cold", self.output / "Q02.warm", self.output / "Q92.warm"):
             raw = file.read_bytes()
@@ -208,6 +218,54 @@ class PairTest(unittest.TestCase):
         baseline = dict(self.report, run="earlier", scope_sha256="b" * 64, query_outcomes=other)
         with self.assertRaisesRegex(ValueError, "reference"):
             gate.compare(dict(self.report, query_outcomes=summary), baseline, False)
+
+    def test_comparison_refuses_different_reader_limits_with_identical_answers(self):
+        self.collect()
+        summary = gate.pairs_file(self.output / "pairs.jsonl", self.report, self.refs)
+        baseline = dict(self.report, run="earlier", scope_sha256="b" * 64, query_outcomes=summary)
+        for field, value in (("SEARCHBENCH_COLD_TIMEOUT", "16"), ("SEARCHBENCH_QUERY_TIMEOUT", "9"),
+                             ("ST_RUNTIME_WORKERS", "3"), ("ST_READER_GRACE_SECONDS", "601"),
+                             ("ST_FLUSH_TIMEOUT_SECONDS", "60")):
+            with self.subTest(setting=field), patch.dict(pairs.os.environ, {field: value}):
+                self.output = self.root / field
+                self.calls.clear()
+                self.collect()
+                other = gate.pairs_file(self.output / "pairs.jsonl", self.report, self.refs)
+                self.assertEqual(summary["pairs"], other["pairs"])
+                with self.assertRaisesRegex(ValueError, "reader"):
+                    gate.compare(dict(self.report, query_outcomes=other), baseline, False)
+
+    def test_reader_controls_are_required_before_collection_and_on_replay(self):
+        for field, value in (("ST_RUNTIME_WORKERS", ""), ("ST_RUNTIME_WORKERS", "0"),
+                             ("ST_READER_GRACE_SECONDS", "20"), ("ST_FLUSH_TIMEOUT_SECONDS", "86401")):
+            with self.subTest(setting=field), patch.dict(pairs.os.environ, {field: value}), \
+                 self.assertRaises(ValueError):
+                self.collect()
+        with self.assertRaisesRegex(ValueError, "deadlines differ"):
+            pairs.collect(self.report, self.adapter, self.refs, digest(self.refs),
+                          {"cold": 14, "warm": 10}, self.output)
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.output.exists())
+
+        self.collect()
+        summary = gate.pairs_file(self.output / "pairs.jsonl", self.report, self.refs)
+        policy = summary["collection"].pop("reader_policy")
+        with self.assertRaisesRegex(ValueError, "collector evidence"):
+            gate.checked_pairs(summary)
+        for changes in ({"runtime_workers": True}, {"flush_timeout_seconds": 0},
+                        {"reader_grace_seconds": 20}, {"deadlines_seconds": {"cold": 15}},
+                        {"deadlines_seconds": {"cold": "15", "warm": 10}}):
+            summary["collection"]["reader_policy"] = dict(policy, **changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                gate.checked_pairs(summary)
+
+    def test_default_reader_controls_match_the_explicit_settings(self):
+        default = pairs.reader_policy({"ST_RUNTIME_WORKERS": "2"})
+        self.assertEqual(default, pairs.reader_policy({
+            "ST_RUNTIME_WORKERS": "2", "ST_FLUSH_TIMEOUT_SECONDS": "600",
+            "ST_READER_GRACE_SECONDS": "600", "SEARCHBENCH_COLD_TIMEOUT": "120",
+            "SEARCHBENCH_QUERY_TIMEOUT": "120",
+        }))
 
     def test_admission_command_replays_the_collection_using_the_pinned_ledger(self):
         self.collect()

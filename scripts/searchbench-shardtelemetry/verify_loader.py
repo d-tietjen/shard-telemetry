@@ -8,7 +8,7 @@ import re
 
 from accounting import CAPTURE_PHASES, INGESTION_PHASES, MIB, NATIVE_ACK_BYTES, flag, natural, read_json, records
 from declared_readback import DECLARED_COLUMNS, checked_coverage
-from fresh_reader import verify_capture
+from fresh_reader import MAX_FLUSH_SECONDS, verify_capture
 from pair_answers import check_collection
 from stream import digest, files_in, identify, source_identity
 
@@ -530,6 +530,21 @@ def pairs_file(path, admission, references=None):
     return summary
 
 
+def checked_reader_policy(policy):
+    """Validate both freshly collected and replayed query limits."""
+    keys = {"deadlines_seconds", "runtime_workers", "reader_grace_seconds", "flush_timeout_seconds"}
+    if not isinstance(policy, dict) or set(policy) != keys:
+        raise ValueError("missing or invalid reader policy")
+    deadlines = policy["deadlines_seconds"]
+    if (not isinstance(deadlines, dict) or set(deadlines) != {"cold", "warm"}
+            or any(not 1 <= natural(n) <= 99999 for n in deadlines.values())
+            or not natural(policy["runtime_workers"])
+            or not 1 <= natural(policy["flush_timeout_seconds"]) <= MAX_FLUSH_SECONDS
+            or natural(policy["reader_grace_seconds"]) <= max(deadlines.values()) + 5):
+        raise ValueError("invalid reader limits or grace shorter than the server requires")
+    return policy
+
+
 def pair_summary(rows, reader_binary_sha256=None, collection=None):
     if reader_binary_sha256 is not None and collection is None:
         raise ValueError("fresh readers require collector evidence")
@@ -592,9 +607,12 @@ def pair_summary(rows, reader_binary_sha256=None, collection=None):
     if reader_binary_sha256 is not None:
         results["reader_binary_sha256"] = hex_digest(reader_binary_sha256)
     if collection is not None:
-        if not isinstance(collection, dict) or set(collection) != {"references_sha256", "inputs_sha256"}:
+        if (not isinstance(collection, dict)
+                or set(collection) != {"references_sha256", "inputs_sha256", "reader_policy"}):
             raise ValueError("invalid collector evidence")
-        results["collection"] = {key: hex_digest(value) for key, value in collection.items()}
+        results["collection"] = {"references_sha256": hex_digest(collection["references_sha256"]),
+                                 "inputs_sha256": hex_digest(collection["inputs_sha256"]),
+                                 "reader_policy": checked_reader_policy(collection["reader_policy"])}
     return results
 
 
@@ -666,7 +684,7 @@ def compare(run, baseline, protocol_only):
         if previous.get("reader_binary_sha256") != current.get("reader_binary_sha256"):
             raise ValueError("query reader lifecycle or binary differs")
         if previous.get("collection") != current.get("collection"):
-            raise ValueError("query plan or reference manifest differs")
+            raise ValueError("query reader settings, plan or reference manifest differ")
         common = set(previous["verified_pairs"]) & set(current["verified_pairs"])
         for i in common:
             if previous["pairs"][str(i)]["reference_sha256"] != current["pairs"][str(i)]["reference_sha256"]:

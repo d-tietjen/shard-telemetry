@@ -13,6 +13,7 @@ from stream import digest
 
 START = Path(__file__).resolve().with_name("start")
 READ_ONLY = b"telemetry archive is read-only."
+MAX_FLUSH_SECONDS = 86400
 
 
 def wait_ready(child, log, port, timeout):
@@ -65,7 +66,7 @@ def fresh_reader(q, output, timeout):
     if not os.environ.get("ST_S3_BUCKET") or not os.environ.get("ST_MAX_RAM_BYTES"):
         raise ValueError("fresh readers require an S3 archive and a memory cap")
     flush = int(os.environ.get("ST_FLUSH_TIMEOUT_SECONDS") or "600")
-    if not 1 <= flush <= 86400:
+    if not 1 <= flush <= MAX_FLUSH_SECONDS:
         raise ValueError("invalid reader flush timeout")
     capture = output.resolve() / f"Q{q:02d}.s3.jsonl"
     if capture.exists():
