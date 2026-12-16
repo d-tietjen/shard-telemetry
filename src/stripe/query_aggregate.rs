@@ -963,6 +963,7 @@ impl LogStripe {
             return u64::try_from(matches).map_err(|_| TelemetryError::RecordTooLarge);
         }
         let cached = self.cached_indexed_frame(frame)?;
+        let metadata = self.query_typed_metadata(query, &cached, frame.record_count(), false)?;
         let matches = decode_structural_records_with_cached_frame_data(
             &cached.structural,
             &candidates,
@@ -973,7 +974,7 @@ impl LogStripe {
             false,
             true,
             None,
-            None,
+            metadata.as_deref(),
             Some(&cached.attribute_tables),
         )?
         .into_iter()
@@ -984,10 +985,13 @@ impl LogStripe {
                 .checked_add(record.offset.get())
                 .map(LogicalOffset::new);
             absolute_offset.is_some_and(|absolute_offset| {
-                query.matches_index_candidate(&AbsoluteDecodedRecordView {
-                    record,
-                    absolute_offset,
-                })
+                query.matches_with_append_tenant(
+                    &AbsoluteDecodedRecordView {
+                        record,
+                        absolute_offset,
+                    },
+                    Some(&append.tenant),
+                )
             })
         })
         .count();
@@ -1411,9 +1415,8 @@ impl LogStripe {
                     }
                 };
                 let cached = self.cached_indexed_frame(&frame)?;
-                let metadata = typed
-                    .then(|| self.cached_typed_metadata(&cached, frame.record_count()))
-                    .transpose()?;
+                let metadata =
+                    self.query_typed_metadata(query, &cached, frame.record_count(), typed)?;
                 for ordinal in candidates {
                     for record in decode_structural_records_with_cached_frame_data(
                         &cached.structural,
@@ -1425,7 +1428,7 @@ impl LogStripe {
                         typed,
                         true,
                         None,
-                        metadata.as_ref().map(|metadata| metadata.packed.as_ref()),
+                        metadata.as_deref(),
                         Some(&cached.attribute_tables),
                     )? {
                         if record.offset.get() >= u64::from(append.record_count) {

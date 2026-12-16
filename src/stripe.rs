@@ -329,6 +329,10 @@ struct AbsoluteDecodedRecordView<'a> {
 }
 
 impl StructuralRecordView for AbsoluteDecodedRecordView<'_> {
+    fn structural_log_metadata(&self) -> Option<crate::structural::StructuralLogMetadataRef<'_>> {
+        self.record.structural_log_metadata()
+    }
+
     fn structural_offset(&self) -> LogicalOffset {
         self.absolute_offset
     }
@@ -385,7 +389,7 @@ struct CachedIndexedFrame {
     message_bodies: Mutex<CachedFrameMessages>,
     metadata_fields: Mutex<CachedFrameFields>,
     trace_ids: Mutex<Option<Arc<[Option<TraceId>]>>>,
-    typed_metadata: Mutex<Option<Arc<CachedTypedMetadata>>>,
+    typed_metadata: Mutex<Option<CachedTypedMetadata>>,
     exact_message_terms: Mutex<ExactMessageTermPostings>,
     message_token_stats: Mutex<Option<Arc<CachedMessageTokenStats>>>,
     message_predicate_candidates: Mutex<HashMap<Arc<str>, Arc<[u32]>>>,

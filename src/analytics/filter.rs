@@ -1,6 +1,14 @@
 use super::*;
 
 pub(crate) fn row_matches(row: &AnalyticsRow, request: &AnalyticsScanRequest) -> bool {
+    row_matches_with_log(row, request, None)
+}
+
+pub(crate) fn row_matches_with_log(
+    row: &AnalyticsRow,
+    request: &AnalyticsScanRequest,
+    log: Option<&DurableLog>,
+) -> bool {
     let timestamp = u64::try_from(row.timestamp_unix_nanos).ok();
     if request
         .start_timestamp_unix_nanos
@@ -44,7 +52,7 @@ pub(crate) fn row_matches(row: &AnalyticsRow, request: &AnalyticsScanRequest) ->
                 message_has_clickhouse_token(message, term, CaseSensitivity::Insensitive)
             })
         })
-        && predicate_matches_row(&request.predicate, row)
+        && predicate_matches_row(&request.predicate, row, log)
 }
 
 pub(super) fn fields_match(values: &BTreeMap<String, String>, expected: &[MetadataField]) -> bool {
@@ -53,7 +61,11 @@ pub(super) fn fields_match(values: &BTreeMap<String, String>, expected: &[Metada
     })
 }
 
-pub(super) fn predicate_matches_row(predicate: &LogPredicate, row: &AnalyticsRow) -> bool {
+fn predicate_matches_row(
+    predicate: &LogPredicate,
+    row: &AnalyticsRow,
+    log: Option<&DurableLog>,
+) -> bool {
     let message = row.message.as_deref().unwrap_or_default();
     match predicate {
         LogPredicate::MatchAll => true,
@@ -95,6 +107,27 @@ pub(super) fn predicate_matches_row(predicate: &LogPredicate, row: &AnalyticsRow
             key,
             comparison,
             value,
+        } if key.as_ref() == crate::query::SEVERITY_NUMBER => {
+            // The projection drops normalized fields. Match the original
+            // record with the same OTLP and Loki keys as the index query.
+            if let Some(log) = log {
+                crate::query::numeric_field_matches(log, key, *comparison, *value)
+                    || crate::query::numeric_field_matches(
+                        log,
+                        crate::query::LOKI_SEVERITY_NUMBER,
+                        *comparison,
+                        *value,
+                    )
+            } else {
+                row.severity_number.is_some_and(|number| {
+                    numeric_matches_row(i128::from(number), *comparison, *value)
+                })
+            }
+        }
+        LogPredicate::FieldNumeric {
+            key,
+            comparison,
+            value,
         } => row_has_field(row, key, |_, observed| {
             observed
                 .parse::<i128>()
@@ -102,11 +135,11 @@ pub(super) fn predicate_matches_row(predicate: &LogPredicate, row: &AnalyticsRow
         }),
         LogPredicate::And(predicates) => predicates
             .iter()
-            .all(|predicate| predicate_matches_row(predicate, row)),
+            .all(|predicate| predicate_matches_row(predicate, row, log)),
         LogPredicate::Or(predicates) => predicates
             .iter()
-            .any(|predicate| predicate_matches_row(predicate, row)),
-        LogPredicate::Not(predicate) => !predicate_matches_row(predicate, row),
+            .any(|predicate| predicate_matches_row(predicate, row, log)),
+        LogPredicate::Not(predicate) => !predicate_matches_row(predicate, row, log),
     }
 }
 
@@ -157,7 +190,7 @@ pub(super) fn row_has_field(
             .get(name)
             .is_some_and(|value| predicate(key, value));
     }
-    if key == "otel.severity_number" {
+    if key == crate::query::SEVERITY_NUMBER {
         return row
             .severity_number
             .map(|value| value.to_string())

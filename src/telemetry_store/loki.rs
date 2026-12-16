@@ -641,7 +641,11 @@ impl LokiStore for DurableTelemetryStore {
         }
         let mut output = scan_readers::Output::new(
             limit,
-            post_filter_include_typed_metadata,
+            if project_only {
+                include_typed_metadata
+            } else {
+                post_filter_include_typed_metadata
+            },
             post_filter_include_fields || !delete_filter.is_empty(),
         );
         for (partition, scan) in scans {
@@ -672,15 +676,17 @@ impl LokiStore for DurableTelemetryStore {
                         &request.columns,
                     )?
                 } else if delete_filter.is_empty() {
-                    analytics_row_from_match(&request.tenant, matched)?
+                    analytics_row_from_match(&request.tenant, &matched)?
                 } else {
-                    let (row, entry) = analytics_row_and_entry(&request.tenant, matched)?;
+                    let (row, entry) = analytics_row_and_entry(&request.tenant, &matched)?;
                     if delete_filter.matches(&entry) {
                         return Ok(None);
                     }
                     row
                 };
-                if !project_only && !crate::analytics::row_matches(&row, request) {
+                if !project_only
+                    && !crate::analytics::row_matches_with_log(&row, request, Some(&matched.record))
+                {
                     return Ok(None);
                 }
                 if let Some(ordered_rows) = &mut ordered_rows {
@@ -924,7 +930,11 @@ impl LokiStore for DurableTelemetryStore {
                             &columns,
                         )
                         .map_err(invalid_row)?;
-                        if !crate::analytics::row_matches(&row, request) {
+                        if !crate::analytics::row_matches_with_log(
+                            &row,
+                            request,
+                            Some(&matched.record),
+                        ) {
                             return Ok(false);
                         }
                     }

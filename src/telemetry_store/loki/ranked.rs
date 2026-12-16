@@ -110,15 +110,18 @@ impl Ranking<'_> {
                 .map(Some);
             }
             let row = if self.deletes.is_empty() {
-                analytics_row_from_match(&self.request.tenant, matched)?
+                analytics_row_from_match(&self.request.tenant, &matched)?
             } else {
-                let (row, entry) = analytics_row_and_entry(&self.request.tenant, matched)?;
+                let (row, entry) = analytics_row_and_entry(&self.request.tenant, &matched)?;
                 if self.deletes.matches(&entry) {
                     return Ok(None);
                 }
                 row
             };
-            Ok(crate::analytics::row_matches(&row, self.request).then_some(row))
+            Ok(
+                crate::analytics::row_matches_with_log(&row, self.request, Some(&matched.record))
+                    .then_some(row),
+            )
         })?;
         Ok(top.ranked_cutoff())
     }

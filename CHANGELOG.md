@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.23.1] - Unreleased
+
+### Fixed
+
+- Numeric severity searches now include raw and declared logger records in
+  existing archives, even when the query selects only timestamps and messages.
+  [#130](https://github.com/d-tietjen/shard-telemetry/pull/130)
+
 ## [0.23.0] - Unreleased
 
 ### Added

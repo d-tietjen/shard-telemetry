@@ -310,6 +310,27 @@ pub(super) fn decode_structural_records_internal_with_projection_and_messages(
             let index = usize::try_from(record_ordinal).map_err(|_| {
                 TelemetryError::InvalidBlockEncoding("record ordinal does not fit usize")
             })?;
+            // Preserve both severity columns when the filter needed the
+            // typed lane. Borrow the table without expanding the other fields.
+            let (severity_number, severity_text) = if let Some(packed) = cached_typed_metadata
+                && let Some(row) =
+                    packed
+                        .rows
+                        .get(index)
+                        .ok_or(TelemetryError::InvalidBlockEncoding(
+                            "typed metadata ordinal out of range",
+                        ))? {
+                (
+                    row.severity_number,
+                    resolve_optional_string(
+                        &packed.strings,
+                        row.severity_text_id,
+                        "severity text",
+                    )?,
+                )
+            } else {
+                (0, projected_empty_text())
+            };
             decoded.push(DecodedStructuralRecord {
                 offset: offsets[index],
                 timestamp_unix_nanos: timestamps[index],
@@ -320,8 +341,8 @@ pub(super) fn decode_structural_records_internal_with_projection_and_messages(
                 attributes: projected_empty_telemetry_attributes(),
                 resource: Arc::clone(projected_empty_resource_context()),
                 scope: Arc::clone(projected_empty_scope_context()),
-                severity_number: 0,
-                severity_text: projected_empty_text(),
+                severity_number,
+                severity_text,
                 dropped_attributes_count: 0,
                 flags: 0,
                 trace_id: None,
@@ -503,7 +524,7 @@ pub(crate) fn decode_structural_attribute_tables(
 pub(crate) fn decode_structural_typed_metadata(
     encoded: &[u8],
     record_count: usize,
-) -> TelemetryResult<(PackedLogMetadata, usize)> {
+) -> TelemetryResult<Option<(PackedLogMetadata, usize)>> {
     if encoded.get(..STRUCTURAL_BLOCK_MAGIC.len()) != Some(STRUCTURAL_BLOCK_MAGIC) {
         return Err(TelemetryError::InvalidBlockEncoding(
             "missing structural block magic",
@@ -525,19 +546,10 @@ pub(crate) fn decode_structural_typed_metadata(
         return Err(TelemetryError::InvalidBlockEncoding("trailing bytes"));
     }
     if typed_metadata_section.is_empty() {
-        return Ok((
-            PackedLogMetadata {
-                bodies: Vec::new(),
-                attribute_sets: Vec::new(),
-                resources: Vec::new(),
-                scopes: Vec::new(),
-                strings: Vec::new(),
-                rows: vec![None; record_count],
-            },
-            0,
-        ));
+        // An absent lane needs no row-sized placeholder array.
+        return Ok(None);
     }
-    decode_packed_typed_metadata_with_size(typed_metadata_section, record_count)
+    decode_packed_typed_metadata_with_size(typed_metadata_section, record_count).map(Some)
 }
 
 /// Decodes only selected trace IDs from the packed typed metadata lane.
@@ -1111,7 +1123,7 @@ pub(super) fn resolve_optional_string(
     label: &'static str,
 ) -> TelemetryResult<Arc<str>> {
     if id == EMPTY_STRING_ID {
-        return Ok(Arc::from(""));
+        return Ok(projected_empty_text());
     }
     resolve_metadata_value(
         strings,

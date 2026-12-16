@@ -1,6 +1,6 @@
 [package]
 name = "shard-telemetry"
-version = "0.23.0"
+version = "0.23.1"
 edition = "2024"
 license = "Apache-2.0"
 description = "Signal-native, object-tiered observability storage for shard-stream"
@@ -102,7 +102,7 @@ zrip = "0.8"
 
 [dev-dependencies]
 # Applications choose their own logging levels and audiences.
-eden_logger = { workspace = true, features = ["log-info", "log-internal"] }
+eden_logger = { workspace = true, features = ["log-info", "log-warn", "log-error", "log-internal"] }
 
 [lints.rust]
 unsafe_code = "deny"
