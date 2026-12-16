@@ -161,6 +161,8 @@ fn explicit_transport_preserves_other_real_builder_options_and_legacy_none_path(
 
 #[derive(Clone, Copy)]
 enum Behavior {
+    #[cfg(feature = "s3-client-observations")]
+    Resume,
     ScanRange,
     Fail503,
     Immutable,
@@ -221,6 +223,28 @@ impl Endpoint {
                     log.push(request.clone());
                 }
                 notice.send(()).map_err(|e| e.to_string())?;
+                #[cfg(feature = "s3-client-observations")]
+                if matches!(behavior, Behavior::Resume) {
+                    let range = request.headers.get("range").map(String::as_str);
+                    if range.is_none() {
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nETag: \"immutable\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\nabc")
+                            .map_err(|e| e.to_string())?;
+                    } else if range == Some("bytes=3-8") {
+                        respond(
+                            &mut stream,
+                            "206 Partial Content",
+                            &[
+                                ("Content-Range", "bytes 3-8/9"),
+                                ("ETag", "\"immutable\""),
+                                ("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"),
+                            ],
+                            b"defghi",
+                        )?;
+                    } else {
+                        return Err("unexpected resume range".into());
+                    }
+                    continue;
+                }
                 if matches!(behavior, Behavior::ScanRange) {
                     let range = match request.headers.get("range").map(String::as_str) {
                         Some("bytes=16-65551") => "bytes 16-65551/131072",
@@ -361,6 +385,20 @@ impl Endpoint {
         limits: S3ObjectStoreTransportLimits,
         publication: Option<S3ObjectStorePublicationLimits>,
     ) -> S3ObjectStore {
+        self.open(
+            limits,
+            publication,
+            #[cfg(feature = "s3-client-observations")]
+            None,
+        )
+    }
+
+    fn open(
+        &self,
+        limits: S3ObjectStoreTransportLimits,
+        publication: Option<S3ObjectStorePublicationLimits>,
+        #[cfg(feature = "s3-client-observations")] output: Option<&Path>,
+    ) -> S3ObjectStore {
         let mut config = config();
         config.endpoint = Some(self.url.clone());
         config.allow_http = true;
@@ -386,8 +424,15 @@ impl Endpoint {
             )
             .expect("bounded publication fixture")
         });
-        S3ObjectStore::start_with_builder(config, 1, builder, publication)
-            .expect("real provider runtime")
+        S3ObjectStore::start_with_builder(
+            config,
+            1,
+            builder,
+            publication,
+            #[cfg(feature = "s3-client-observations")]
+            output,
+        )
+        .expect("real provider runtime")
     }
 
     fn snapshot(&self) -> Vec<Request> {
@@ -572,7 +617,12 @@ fn dense_scan_streams_ranges_into_the_same_allocation_and_rejects_shifted_data()
     for key in ["first", "middle", "last"] {
         let bytes = cache
             .payloads(&store, key, &metadata)
-            .span(16..65552, buffer)
+            .span(
+                16..65552,
+                Some(buffer),
+                #[cfg(feature = "s3-client-observations")]
+                std::slice::from_ref(&(16..65552)),
+            )
             .expect("valid range");
         assert_eq!(bytes.as_ptr(), original);
         assert_eq!(bytes.len(), 65536);
@@ -585,7 +635,12 @@ fn dense_scan_streams_ranges_into_the_same_allocation_and_rejects_shifted_data()
     assert!(
         cache
             .payloads(&store, "shifted", &metadata)
-            .span(0..65536, buffer)
+            .span(
+                0..65536,
+                Some(buffer),
+                #[cfg(feature = "s3-client-observations")]
+                std::slice::from_ref(&(0..65536)),
+            )
             .is_err()
     );
     let cached = cache
@@ -1169,3 +1224,7 @@ fn profiled_uploads_share_one_charge_until_the_last_body_drops() {
         );
     }
 }
+
+#[cfg(feature = "s3-client-observations")]
+#[path = "observation_tests.rs"]
+mod observation_tests;

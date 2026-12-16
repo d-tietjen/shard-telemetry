@@ -34,6 +34,22 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --all-features --no-deps --locked
 
+  loader-contract:
+    name: Offline loader correctness
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.93.0 --profile minimal --component rustfmt,clippy
+      - name: Check the isolated loader using literal inputs
+        working-directory: scripts/searchbench-shardtelemetry
+        run: |
+          cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+          cargo clippy --manifest-path rust/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path rust/Cargo.toml --all-targets --locked
+          python3 -B -m unittest -v test_inventory.py test_loader.py test_pairs.py test_server.py
+
   supply-chain:
     name: Dependency and license gate
     runs-on: ubuntu-latest

@@ -4,6 +4,21 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.26.0] - Unreleased
+
+### Added
+
+- Compare embedded, native and OTLP ingestion with the
+  [streaming SearchBench loader](scripts/searchbench-shardtelemetry/rust/README.md).
+  Verify typed results from a fresh reader and reconcile transfer and storage
+  observations before comparing query pairs. Optionally start a fresh
+  read-only server per pair and record startup and shutdown separately.
+- Opt in to redacted native frame counts and S3 client attempt measurements
+  with the `native-client-observations` and `s3-client-observations` features.
+  See how many bytes a range read fetched beyond the selected intervals
+  and which reads have incomplete measurements.
+  [#129](https://github.com/d-tietjen/shard-telemetry/pull/129)
+
 ## [0.25.1] - Unreleased
 
 ### Fixed

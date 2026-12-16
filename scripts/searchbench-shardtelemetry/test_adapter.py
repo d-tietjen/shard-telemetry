@@ -47,6 +47,14 @@ def corpus():
 
 
 class SearchBenchAdapterTest(unittest.TestCase):
+    def test_legacy_request_groups_nonadjacent_records_by_context(self):
+        table = corpus().take([0, 1, 0])
+        table = table.set_column(table.schema.get_field_index("Body"), "Body", pa.array(["A1", "B", "A2"]))
+        request = ExportLogsServiceRequest.FromString(adapter.make_otlp(table))
+        groups = [[record.body.string_value for scope in resource.scope_logs for record in scope.log_records]
+                  for resource in request.resource_logs]
+        self.assertEqual(groups, [["A1", "A2"], ["B"]])
+
     def test_record_batch_slices_match_the_reference_arrow_maps(self):
         pairs = [("route", "/α"), ("route", "/β"), ("empty", "")]
         table = pa.concat_tables([corpus()] * 2).combine_chunks()

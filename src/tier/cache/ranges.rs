@@ -23,6 +23,8 @@ enum Access {
 
 struct Plan<'a> {
     ranges: &'a [Range<u64>],
+    #[cfg(feature = "s3-client-observations")]
+    selected: Option<&'a [Range<u64>]>,
     size: u64,
     chunk: u64,
     transfer: u64,
@@ -68,6 +70,8 @@ impl<'a> Plan<'a> {
         }
         let plan = Self {
             ranges,
+            #[cfg(feature = "s3-client-observations")]
+            selected: None,
             size,
             chunk: config.chunk_bytes.min(transfer),
             transfer,
@@ -239,27 +243,43 @@ pub(crate) struct Payloads<'a, S> {
 impl Payloads<'_, SharedTelemetryObjectStore> {
     /// A contiguous cold miss can use the caller's allocation from the
     /// previous window. Keep ordinary scatter semantics around cache hits.
-    pub(crate) fn span(&self, range: Range<u64>, buffer: Vec<u8>) -> TelemetryResult<Bytes> {
+    pub(crate) fn span(
+        &self,
+        range: Range<u64>,
+        buffer: Option<Vec<u8>>,
+        #[cfg(feature = "s3-client-observations")] selected: &[Range<u64>],
+    ) -> TelemetryResult<Bytes> {
         let plan = Plan::new(
             self.cache.config,
             self.metadata.bytes,
             std::slice::from_ref(&range),
             Access::Independent,
         )?;
-        let object = object_id(self.key, &self.metadata.version_token);
-        let first = plan.extent(0, range.start);
-        if !range.is_empty()
-            && self.cache.nearby(object, &first)?.is_none()
-            && self.cache.join_misses(object, &plan, 0, first)? == range
-        {
-            let received = self.store.read_span(self.key, range.clone(), buffer)?;
-            let bytes = Bytes::from(received);
-            self.cache
-                .install_run(object, &range, plan.chunk, plan.deadline, &bytes, true)?;
-            return Ok(bytes);
+        if let Some(buffer) = buffer {
+            let object = object_id(self.key, &self.metadata.version_token);
+            let first = plan.extent(0, range.start);
+            if !range.is_empty()
+                && self.cache.nearby(object, &first)?.is_none()
+                && self.cache.join_misses(object, &plan, 0, first)? == range
+            {
+                let read = || self.store.read_span(self.key, range.clone(), buffer);
+                #[cfg(feature = "s3-client-observations")]
+                let read = || crate::s3_object_store::with_selection(&range, selected, read);
+                let received = read()?;
+                let bytes = Bytes::from(received);
+                self.cache
+                    .install_run(object, &range, plan.chunk, plan.deadline, &bytes, true)?;
+                return Ok(bytes);
+            }
         }
-        drop(buffer);
-        self.single(range)
+        // Even a split fetch must retain the original frame boundaries.
+        #[cfg(feature = "s3-client-observations")]
+        let plan = Plan {
+            selected: Some(selected),
+            ..plan
+        };
+        self.cache
+            .read_one(self.store, self.key, self.metadata, plan)
     }
 }
 
@@ -451,6 +471,16 @@ impl SsdObjectCache {
                 Access::Independent
             },
         )?;
+        self.read_one(store, key, metadata, plan)
+    }
+
+    fn read_one<S: TelemetryObjectStore>(
+        &self,
+        store: &S,
+        key: &str,
+        metadata: &ObjectMetadata,
+        plan: Plan<'_>,
+    ) -> TelemetryResult<Bytes> {
         let mut result = CachedObjectRange::default();
         self.read_into(
             store,
@@ -496,7 +526,16 @@ impl SsdObjectCache {
                         }
                     }
                     let run = self.join_misses(object, &plan, index, extent)?;
-                    let bytes = self.fetch(store, key, object, &run, plan.chunk, plan.deadline)?;
+                    let read = || self.fetch(store, key, object, &run, plan.chunk, plan.deadline);
+                    #[cfg(feature = "s3-client-observations")]
+                    let read = || {
+                        crate::s3_object_store::with_selection(
+                            &run,
+                            plan.selected.unwrap_or(&plan.ranges[index..]),
+                            read,
+                        )
+                    };
+                    let bytes = read()?;
                     (run, bytes)
                 };
             let share = plan.share_response(index, offset, &fetched);

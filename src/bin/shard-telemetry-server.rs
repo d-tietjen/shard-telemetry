@@ -353,6 +353,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let result = dial9::block_on(&runtime, run(arguments, worker_threads, memory));
     drop(runtime);
     recorder.graceful_shutdown(std::time::Duration::from_secs(1));
+    #[cfg(feature = "s3-client-observations")]
+    shard_telemetry::S3ObjectStore::finish_client_observations()?;
     result
 }
 
@@ -368,7 +370,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .max_blocking_threads(blocking_threads)
         .enable_all()
         .build()?;
-    runtime.block_on(run(arguments, worker_threads, memory))
+    let result = runtime.block_on(run(arguments, worker_threads, memory));
+    #[cfg(feature = "s3-client-observations")]
+    {
+        drop(runtime);
+        shard_telemetry::S3ObjectStore::finish_client_observations()?;
+    }
+    result
 }
 
 async fn run(

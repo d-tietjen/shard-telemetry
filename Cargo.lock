@@ -3343,7 +3343,7 @@ dependencies = [
 
 [[package]]
 name = "shard-telemetry"
-version = "0.25.1"
+version = "0.26.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -3367,6 +3367,7 @@ dependencies = [
  "form_urlencoded",
  "fs2",
  "futures-util",
+ "http-body",
  "libdeflater",
  "lz4",
  "lz4_flex",

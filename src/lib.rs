@@ -141,6 +141,8 @@ pub use metric::{
     decode_metric_chunk, encode_metric_chunk, prometheus_string_labels,
 };
 pub use native_client::{NativeClientConfig, NativeClientError, ShardTelemetryClient};
+#[cfg(feature = "native-client-observations")]
+pub use native_client::{NativeExchange, NativeExchangeKind, NativeExchangeObserver};
 #[cfg(feature = "eden-logger")]
 pub use native_client::{
     NativeLogTransferConfig, NativeLogTransferError, NativeLogTransferFormat,

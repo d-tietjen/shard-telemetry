@@ -47,7 +47,7 @@ if [[ -n "${ST_S3_BUCKET:-}" || -n "${ST_MAX_RAM_BYTES:-}" ]]; then
     fi
 fi
 
-taskset -c "${ST_CPU_SET:-0-31}" "$ST_BINARY" "${settings[@]}" \
+server=(taskset -c "${ST_CPU_SET:-0-31}" "$ST_BINARY" "${settings[@]}" \
     --listen "127.0.0.1:${ST_HTTP_PORT}" \
     --native-listen "127.0.0.1:${ST_NATIVE_PORT:-32101}" \
     --otlp-grpc-listen "127.0.0.1:${ST_GRPC_PORT:-34317}" \
@@ -59,6 +59,9 @@ taskset -c "${ST_CPU_SET:-0-31}" "$ST_BINARY" "${settings[@]}" \
     --tenant-partitions "${ST_TENANT_PARTITIONS:-256}" \
     --flush-timeout-seconds "${ST_FLUSH_TIMEOUT_SECONDS:-600}" \
     --append-linger-micros "${ST_APPEND_LINGER_MICROS:-250}" \
-    --clickhouse-token-file "$ST_TOKEN_FILE" \
-    >"$ST_ENGINE_DATA_DIR/server.log" 2>&1 &
+    --clickhouse-token-file "$ST_TOKEN_FILE")
+if [[ ${1:-} == --foreground ]]; then
+    exec "${server[@]}"
+fi
+"${server[@]}" >"$ST_ENGINE_DATA_DIR/server.log" 2>&1 &
 echo $! >"$ST_ENGINE_DATA_DIR/pid"
