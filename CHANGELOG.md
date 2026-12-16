@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.25.0] - Unreleased
+
+### Added
+
+- Send mixed-source logger batches through the native client. Ordinary and
+  declared rows retain their own resource, scope and original severity across
+  frame splits, reconnects and the existing envelope fallback.
+  [#132](https://github.com/d-tietjen/shard-telemetry/pull/132)
+
 ## [0.24.0] - Unreleased
 
 ### Added

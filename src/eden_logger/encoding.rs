@@ -664,24 +664,27 @@ impl<'a> RoutedLogs<'a> {
         router: TelemetryRouter,
         tenant: &'a str,
         id: u128,
-        batch: &'a Batch,
+        input: impl Into<EdenLogGroup<'a>>,
         maximum: usize,
     ) -> Result<Self, LokiApiError> {
+        let input = input.into();
         let mut budget = Budget(maximum);
         budget.charge(size_of::<Self>())?;
-        let source = SourceFields::new(batch, id, &mut budget)?;
-        let identity = source.at(0).0.identity.to_le_bytes();
-        let count = batch.records().len();
+        let source = SourceFields::new(input, id, &mut budget)?;
+        let count = input.record_count();
         let width = size_of::<(TopicPartition, usize, Record<'_>)>();
         budget.charge(count.saturating_mul(width))?;
         let mut records = Vec::new();
         records.try_reserve_exact(count).map_err(|_| too_large())?;
         budget.charge((records.capacity() - count).saturating_mul(width))?;
-        for (ordinal, record) in batch.records().enumerate() {
+        for (ordinal, record) in input.batch.records().enumerate() {
             let trace = record
                 .trace_id
                 .and_then(decode_hex_id)
                 .and_then(|bytes| TraceId::from_bytes(bytes).ok());
+            // Routing and encoding both index the borrowed table by the
+            // original ordinal, even after partition sorting and frame splits.
+            let identity = source.at(ordinal).0.identity.to_le_bytes();
             records.push((router.log(tenant, trace, &identity), ordinal, record));
         }
         records.sort_unstable_by_key(|(topic, ordinal, _)| (*topic, *ordinal));

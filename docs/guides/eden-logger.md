@@ -244,6 +244,18 @@ async fn forward(
 }
 ~~~
 
+For interleaved resources or original severity, build the same borrowed
+[group](#interleaved-sources-on-an-exporter-worker) as the embedded writer.
+Pass it to `client.append_eden_group(id, group, &limits).await`. The routing
+table uses the trace ID when present and each event's resource otherwise.
+Both native formats carry the selected contexts and severity in the frame.
+The next group can assign different sources to the same table slots.
+
+The sender charges the source table and row references once against
+`max_sender_bytes`, including unreferenced entries. Only the current slice
+needs conversion space. Keep the producer lease, source table and origins
+alive and unchanged until you have reconciled the outcome.
+
 The sender uses the first connection slot exclusively for the submission.
 It starts immediately, groups records by partition and preserves their
 original ordinals. Each frame has its own durable receipt. A smaller sender
