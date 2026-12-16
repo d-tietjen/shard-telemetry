@@ -1,5 +1,6 @@
 """Regression tests for independent SearchBench Parquet and Arrow verification."""
 
+from collections import Counter
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import pyarrow.parquet as pq
 
 from declared_readback import DECLARED_COLUMNS
 from test_adapter import corpus
+import stream
 import verify_readback as verify
 
 
@@ -62,6 +64,64 @@ def read(data):
         connection.return_value.getresponse.return_value = Response(data)
         verify.scan_arrow({}, result, 1)
     return result
+
+
+class ProducerRowsTest(unittest.TestCase):
+    def test_slices_do_not_split_a_frame_or_change_the_pinned_bytes(self):
+        import argparse
+        from blake3 import blake3
+
+        count = 2 * stream.EMISSION_ROWS + 3
+        table = corpus().take([i % 2 for i in range(count)])
+        with TemporaryDirectory() as work:
+            folder = Path(work)
+            part = folder / "part.parquet"
+            pq.write_table(table, part)
+            args = argparse.Namespace(command="pin", corpus=part, queries=Path(__file__),
+                                      arrow_mib=16, batch_rows=4096, expected_rows=count,
+                                      max_request_bytes=16 << 20, manifest=folder / "pin.json")
+            pin = io.BytesIO()
+            stream.produce(args, pin)
+            args.manifest.write_bytes(pin.getvalue())
+            args.command = "emit"
+            out = io.BytesIO()
+            with patch.object(stream, "emission_rows", wraps=stream.emission_rows) as decode:
+                stream.produce(args, out)
+        self.assertEqual([call.args[0].num_rows for call in decode.call_args_list],
+                         [stream.EMISSION_ROWS, stream.EMISSION_ROWS, 3])
+        frames, end, _ = out.getvalue().rsplit(b"\n", 2)
+        self.assertEqual(json.loads(end)["rows"], count)
+        self.assertEqual(len(frames.splitlines()), 1 + count)
+        self.assertEqual(blake3(stream.ORDER_DOMAIN + frames + b"\n").hexdigest(),
+                         json.loads(pin.getvalue())["ordered_digest"])
+
+    def test_emission_matches_the_independent_pin_for_sliced_maps(self):
+        fixture = corpus().to_batches()[0].take([0, 1, 0, 1, 0])
+        attrs = pa.map_(pa.string(), pa.string())
+        entries = [[("ignored", "before")], [("é", "x"), ("é", "y"), ("", "")],
+                   [], [("key", 'line\n"quoted"')], [("ignored", "after")]]
+        index = fixture.schema.get_field_index("LogAttributes")
+        fixture = fixture.set_column(index, "LogAttributes", pa.array(entries, type=attrs))
+        for start, length in ((1, 3), (2, 1), (3, 1), (3, 0)):
+            batch = fixture.slice(start, length)
+            expected = verify.batch_rows(batch, verify.SOURCE_COLUMNS, {"Timestamp", "TimestampTime"})
+            actual = stream.emission_rows(batch, verify.SOURCE_COLUMNS)
+            self.assertEqual([stream.line(row) for row in expected], [stream.line(row) for row in actual])
+
+    def test_emission_preserves_missing_ids_and_rejects_invalid_text(self):
+        batch = corpus().to_batches()[0]
+        for name in ("TraceId", "SpanId"):
+            index = batch.schema.get_field_index(name)
+            batch = batch.set_column(index, name, pa.array([None, ""], pa.string()))
+        absent = Counter()
+        rows = [stream.checked_row(row, absent) for row in stream.emission_rows(batch, verify.SOURCE_COLUMNS)]
+        self.assertEqual(absent, {"trace_id": 1, "span_id": 1})
+        self.assertEqual([row[2:4] for row in rows], [["", ""], ["", ""]])
+        for value in (None, [("key", None)]):
+            attrs = pa.array([value, []], pa.map_(pa.string(), pa.string()))
+            bad = batch.set_column(batch.schema.get_field_index("LogAttributes"), "LogAttributes", attrs)
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "typed map"):
+                stream.checked_row(next(stream.emission_rows(bad, verify.SOURCE_COLUMNS)), Counter())
 
 
 class ReadbackTest(unittest.TestCase):

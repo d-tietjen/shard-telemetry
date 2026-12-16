@@ -177,6 +177,25 @@ def client_summary(raw):
 
 
 class S3ClientTests(unittest.TestCase):
+    def test_single_and_batched_delete_bodies(self):
+        single = dict(GET_REMAINDER, operation="DELETE", index=1, retry=False,
+                      status=204, polled_body_bytes=0)
+        batch = dict(single, index=2, status=200, submitted_body_bytes=340, polled_body_bytes=509)
+        report = client_summary(lines([single, batch, CLIENT_END]).getvalue())
+        deletes = report["client_attempts"]["DELETE"]
+        self.assertEqual((deletes["operations"], deletes["attempts"], deletes["ok"]), (2, 2, 2))
+        self.assertEqual((deletes["submitted_body_bytes"], deletes["polled_body_bytes"]), (340, 509))
+        sizes = report["body_counts_by_byte_upper_bound"]
+        self.assertEqual(sizes["DELETE/submitted"], {0: 1, 512: 1})
+        self.assertEqual(sizes["DELETE/polled"], {0: 1, 512: 1})
+        self.assertFalse(report["physical_comparison_complete"])
+
+    def test_bodyless_operations_reject_submitted_bytes(self):
+        for operation in ("GET", "HEAD", "MULTIPART_ABORT"):
+            row = dict(GET_REMAINDER, index=1, retry=False, operation=operation, submitted_body_bytes=1)
+            with self.subTest(operation=operation), self.assertRaisesRegex(ValueError, "inconsistent"):
+                client_summary(lines([row, dict(CLIENT_END, records=1)]).getvalue())
+
     def test_interleaved_resume_and_absent_reply(self):
         put = dict(GET_PREFIX, index=2, operation="PUT", submitted_body_bytes=17,
                    polled_body_bytes=0, status=None, body="none", outcome="error")

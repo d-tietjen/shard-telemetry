@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 from hashlib import sha256
+from itertools import islice, pairwise
 import json
 from pathlib import Path
 import re
@@ -13,11 +14,13 @@ from accounting import read_json
 
 MIB = 1 << 20
 MAX_PARTS = 4096
+EMISSION_ROWS = 1024
 ORDER_DOMAIN = b"shard-telemetry/input-order/v1\0"
+ENCODE = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode
 
 
 def line(obj):
-    result = (json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode()
+    result = (ENCODE(obj) + "\n").encode()
     if len(result) > MIB:
         raise ValueError("source row or manifest exceeds 1 MiB")
     return result
@@ -88,6 +91,58 @@ def checked_row(row, absent):
     return row
 
 
+def batch_text(array):
+    """Decode repeated text once per slice, bounding temporary dictionary size."""
+    import pyarrow as pa
+
+    if (not len(array) or array.null_count or not pa.types.is_string(array.type)
+            or len(array) > 65536 or array.nbytes > MIB):
+        return array.to_pylist()
+    encoded = array.dictionary_encode()
+    ids = encoded.indices
+    if not pa.types.is_int32(ids.type):
+        return array.to_pylist()
+    indices = memoryview(ids.buffers()[1]).cast("i")[ids.offset:ids.offset + len(ids)]
+    return map(encoded.dictionary.to_pylist().__getitem__, indices)
+
+
+def batch_maps(array):
+    """Rebuild ordered pairs from the sliced child vectors, including repeated keys."""
+    if array.null_count:
+        return array.to_pylist()
+    offsets = array.offsets.to_pylist()
+    start, length = offsets[0], offsets[-1] - offsets[0]
+    keys = batch_text(array.keys.slice(start, length))
+    values = batch_text(array.items.slice(start, length))
+    pairs = zip(keys, values, strict=True)
+    return [list(islice(pairs, end - begin)) for begin, end in pairwise(offsets)]
+
+
+def emission_rows(batch, columns):
+    """Materialize one producer slice. Pinning stays independent."""
+    import pyarrow as pa
+
+    arrays = []
+    for name in columns:
+        array = batch.column(name)
+        if name in ("Timestamp", "TimestampTime"):
+            values = array.cast(pa.int64()).to_pylist()
+        elif pa.types.is_map(array.type):
+            values = batch_maps(array)
+        elif name in ("Body", "TraceId", "SpanId"):
+            values = array.to_pylist()
+        else:
+            values = batch_text(array)
+        arrays.append(values)
+    return zip(*arrays, strict=True)
+
+
+def emission_slices(batch):
+    """Limit live Python objects independently of the caller's wire batch size."""
+    for start in range(0, batch.num_rows, EMISSION_ROWS):
+        yield batch.slice(start, EMISSION_ROWS)
+
+
 def produce(args, output):
     cpu = time.process_time_ns()
     setup_start = time.monotonic_ns()
@@ -146,26 +201,35 @@ def produce(args, output):
                     pair_count += column.offsets[-1].as_py() - column.offsets[0].as_py()
                 if pair_count > 262144:
                     raise ValueError("too many attribute pairs, reduce the pinned batch row count")
-                data = batch_rows(batch, SOURCE_COLUMNS, {"Timestamp", "TimestampTime"})
                 decode_ns += time.monotonic_ns() - start
                 start = time.monotonic_ns()
                 frame = bytearray(line({"kind": "batch", "rows": batch.num_rows, "arrow_bytes": batch.nbytes}))
-                for incoming in data:
-                    row = checked_row(incoming, absent)
-                    frame.extend(line(row))
-                    if len(frame) > 64 * MIB:
-                        raise ValueError("oversize stream batch, reduce the pinned batch row count")
+                encode_ns += time.monotonic_ns() - start
+                for part in (batch,) if pinning else emission_slices(batch):
+                    start = time.monotonic_ns()
                     if pinning:
-                        typed.add(source_row(row))
-                    rows += 1
+                        data = batch_rows(part, SOURCE_COLUMNS, {"Timestamp", "TimestampTime"})
+                    else:
+                        data = emission_rows(part, SOURCE_COLUMNS)
+                    decode_ns += time.monotonic_ns() - start
+                    start = time.monotonic_ns()
+                    for incoming in data:
+                        row = checked_row(incoming, absent)
+                        frame.extend(line(row))
+                        if len(frame) > 64 * MIB:
+                            raise ValueError("oversize stream batch, reduce the pinned batch row count")
+                        if pinning:
+                            typed.add(source_row(row))
+                        rows += 1
+                    del data
+                    encode_ns += time.monotonic_ns() - start
                 if pinning:
                     ordered.update(frame)
-                encode_ns += time.monotonic_ns() - start
-                if not pinning:
+                else:
                     start = time.monotonic_ns()
                     output.write(frame)
                     pipe_ns += time.monotonic_ns() - start
-                del frame, data, batch
+                del frame, part, batch
     if rows != expected:
         raise ValueError("incomplete Parquet data")
     if pinning:

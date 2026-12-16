@@ -111,6 +111,10 @@ An HTTP 200 can still lead to a retry. Metadata-only GETs may leave the
 body unread.
 
 * `submitted_body_bytes` is the body size handed to the client.
+  `DELETE` identifies the storage operation. A single-object HTTP DELETE
+  can have an empty body. The S3 client can also send a DeleteObjects
+  POST with an XML body for a single key. Both forms count their actual
+  submitted and polled bytes.
 * `polled_body_bytes` counts only data frames polled from that reply.
   `body` distinguishes `none`, `complete`, `incomplete` and `error`.
 * `index` orders emitted attempts across concurrent operations. The

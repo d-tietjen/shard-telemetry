@@ -36,13 +36,15 @@ def summarize(source, expected_sha256):
         op, body, outcome = row["operation"], row["body"], row["outcome"]
         sent, polled = natural(row["submitted_body_bytes"]), natural(row["polled_body_bytes"])
         status, retry = row["status"], flag(row["retry"])
+        # DELETE describes the store operation. DeleteObjects sends an XML
+        # request body even when the client submits a single object.
         if (body not in ("none", "complete", "incomplete", "error")
                 or outcome not in ("ok", "retried", "error", "cancelled")
                 or (status is None) != (body == "none")
                 or (status is not None and not 100 <= natural(status) <= 999)
                 or (status is None and polled)
                 or (outcome == "ok" and body in ("none", "error"))
-                or (op in ("GET", "DELETE", "HEAD", "MULTIPART_ABORT") and sent)):
+                or (op in ("GET", "HEAD", "MULTIPART_ABORT") and sent)):
             raise ValueError("inconsistent client attempt")
         if retry and not pending[op]:
             raise ValueError("unexpected client retry")
