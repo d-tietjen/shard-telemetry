@@ -11,6 +11,7 @@ and protocol interfaces when called out in release notes.
 - Reduce writer stalls during one-row log queries. Bounded readers compare
   timestamps and offsets before decoding fields and skip published payloads
   that cannot improve a newest-first result.
+  [#133](https://github.com/d-tietjen/shard-telemetry/pull/133)
 
 ## [0.25.0] - Unreleased
 
