@@ -50,7 +50,8 @@ pub(super) async fn metrics(State(state): State<ApiState>) -> Response {
          shard_telemetry_retention_runs_total {}\n\
              shard_telemetry_retention_advanced_offsets_total {}\n\
              shard_telemetry_retention_failures_total {}\n\
-             shard_telemetry_source_reclaimed_offsets_total {}\n",
+             shard_telemetry_source_reclaimed_offsets_total {}\n\
+             shard_telemetry_source_reclaim_deferrals_total {}\n",
         u8::from(ready),
         store.pending_items,
         store.pending_bytes,
@@ -63,6 +64,7 @@ pub(super) async fn metrics(State(state): State<ApiState>) -> Response {
         store.retention_advanced_offsets,
         store.retention_failures,
         store.source_reclaimed_offsets,
+        state.store.source_reclaim_deferrals(),
     );
     output.push_str(&format!(
         "shard_telemetry_retired_object_groups_total {}\n\

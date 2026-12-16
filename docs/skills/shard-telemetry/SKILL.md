@@ -7,7 +7,7 @@ description: Embed ShardTelemetry in a Rust application or run its standalone se
 
 Start with the exact version the application uses. Check its Cargo dependency or
 server build before selecting APIs, features, or endpoints. Use the embedded
-recipe for ShardTelemetry 0.9.5. The standalone walkthrough uses the older
+recipe for ShardTelemetry 0.26.1. The standalone walkthrough uses the older
 0.2.0 server. Match source builds to the documentation in the same checkout.
 
 ## Choose the recipe

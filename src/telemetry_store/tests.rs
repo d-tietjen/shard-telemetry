@@ -19,6 +19,7 @@ use crate::ingest_pack::{decode_ingest_pack, validate_ingest_pack};
 
 mod materialized;
 mod ranked;
+mod source_reclamation;
 
 #[test]
 fn append_submission_pool_preserves_grouping_concurrency() {
@@ -1115,6 +1116,7 @@ fn object_tier_flushes_queries_cold_and_recovers_without_source_replay() {
         .reclaim_source_packs()
         .expect("reclaim only the selected prefix");
     assert_eq!(prefix, 1);
+    assert_eq!(store.operational_metrics().source_reclaimed_offsets, 1);
     let watermarks = store
         .engine
         .watermarks(log_partition)
@@ -1131,7 +1133,7 @@ fn object_tier_flushes_queries_cold_and_recovers_without_source_replay() {
 
     LokiStore::flush(&store, Duration::from_secs(30)).expect("object tier flushes");
     assert_eq!(store.operational_metrics().retained_payload_bytes, Some(0));
-    assert_eq!(store.operational_metrics().source_reclaimed_offsets, 1);
+    assert_eq!(store.operational_metrics().source_reclaimed_offsets, 2);
     assert_eq!(
         store
             .engine

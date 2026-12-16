@@ -4,12 +4,23 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.26.1] - Unreleased
+
+### Fixed
+
+- Keep the writer ready when an in-flight append prevents reclaiming a
+  published source prefix. ShardStream 0.4.3 leaves that checkpoint unchanged.
+  The next flush retries the partition, while other partitions can advance.
+  Track deferred attempts with `shard_telemetry_source_reclaim_deferrals_total`.
+  Storage errors still fail the flush. No storage format or acknowledgement
+  changes are required.
+
 ## [0.26.0] - Unreleased
 
 ### Added
 
 - Compare embedded, native and OTLP ingestion with the
-  [streaming SearchBench loader](scripts/searchbench-shardtelemetry/rust/README.md).
+  [streaming SearchBench loader](https://github.com/d-tietjen/shard-telemetry/blob/c6931beaa00f992d8121d734b37bf5970abfe8d1/scripts/searchbench-shardtelemetry/rust/README.md).
   Verify typed results from a fresh reader and reconcile transfer and storage
   observations before comparing query pairs. Optionally start a fresh
   read-only server per pair and record startup and shutdown separately.

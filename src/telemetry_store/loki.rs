@@ -1178,9 +1178,7 @@ impl LokiStore for DurableTelemetryStore {
                     }
                 })?;
                 if self.object_tier_enabled {
-                    let reclaimed = self.reclaim_source_packs()?;
-                    self.source_reclaimed_offsets
-                        .fetch_add(reclaimed, Ordering::Relaxed);
+                    self.reclaim_source_packs()?;
                 }
                 self.engine.sync().map_err(engine_error)?;
                 return Ok(());
@@ -1193,6 +1191,10 @@ impl LokiStore for DurableTelemetryStore {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    fn source_reclaim_deferrals(&self) -> u64 {
+        self.source_reclaim_deferrals.load(Ordering::Relaxed)
     }
 
     fn operational_metrics(&self) -> StoreMetrics {

@@ -458,6 +458,7 @@ pub struct StoreState {
     max_object_payload_bytes_per_partition: Option<u64>,
     source_affine_topics: BTreeSet<TopicId>,
     source_reclaimed_offsets: AtomicU64,
+    source_reclaim_deferrals: AtomicU64,
     retired_object_groups: AtomicU64,
     retired_object_payload_bytes: AtomicU64,
     retired_object_keys: AtomicU64,

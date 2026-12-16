@@ -36,14 +36,26 @@ impl DurableTelemetryStore {
             if retained_start <= watermarks.log_start {
                 continue;
             }
-            self.engine
-                .truncate_partition(partition, retained_start)
-                .map_err(engine_error)?;
-            reclaimed = reclaimed.saturating_add(
-                retained_start
-                    .get()
-                    .saturating_sub(watermarks.log_start.get()),
-            );
+            let updated = match self.engine.truncate_partition(partition, retained_start) {
+                Ok(updated) => updated,
+                // An append can reserve the stable boundary after the snapshot.
+                // This refusal precedes any checkpoint change. Leave the WAL in
+                // place and recompute all three bounds on the next flush.
+                Err(EngineError::OperationBusy(_)) => {
+                    self.source_reclaim_deferrals
+                        .fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                Err(error) => return Err(engine_error(error)),
+            };
+            let advanced = updated
+                .log_start
+                .get()
+                .saturating_sub(watermarks.log_start.get());
+            // Record completed partitions even if a later one fails.
+            self.source_reclaimed_offsets
+                .fetch_add(advanced, Ordering::Relaxed);
+            reclaimed = reclaimed.saturating_add(advanced);
         }
         Ok(reclaimed)
     }
