@@ -103,6 +103,55 @@ fn exact_mapper_output_matches_every_field_of_the_typed_control() -> Result<()> 
 }
 
 #[test]
+fn direct_batch_shares_only_exact_source_contexts() -> Result<()> {
+    use std::sync::Arc;
+
+    let mut rows = [row(), row(), row(), row()];
+    rows[1].scope_version = "new".into();
+    rows[2].timestamp += 7;
+    rows[2].number = 0;
+    rows[2].severity.clear();
+    rows[2].trace.clear();
+    rows[2].span.clear();
+    rows[2].body = "another message".into();
+    rows[2].attributes = vec![("a".into(), "x".into()), ("a".into(), "y".into())];
+    rows[3].resource.reverse();
+    let events = mapping::direct_batch(&rows)?;
+    assert_eq!(events.len(), rows.len());
+    for (event, source) in events.iter().zip(&rows) {
+        assert_eq!(event, &mapping::direct(source)?);
+    }
+    assert!(Arc::ptr_eq(&events[0].resource, &events[2].resource));
+    assert!(Arc::ptr_eq(&events[0].scope, &events[2].scope));
+    assert!(Arc::ptr_eq(
+        &events[0].fields[0].key,
+        &events[2].fields[0].key
+    ));
+    assert!(!Arc::ptr_eq(&events[0].scope, &events[1].scope));
+    assert!(!Arc::ptr_eq(&events[0].resource, &events[3].resource));
+    let next = mapping::direct_batch(&rows[..1])?;
+    assert!(!Arc::ptr_eq(&events[0].resource, &next[0].resource));
+    Ok(())
+}
+
+#[test]
+fn direct_projection_checks_full_context_even_when_slots_collide() -> Result<()> {
+    // More unique scopes than there are slots. Each schema URL affects the
+    // identity even when the service, name, version and cohort are identical.
+    let mut rows: Vec<Row> = (0..1025).map(|_| row()).collect();
+    for (index, input) in rows.iter_mut().enumerate() {
+        input.scope_url = format!("scope/{index}");
+    }
+    let events = mapping::direct_batch(&rows)?;
+    assert_eq!(events.len(), rows.len());
+    for (source, event) in rows.iter().zip(&events) {
+        assert_eq!(event, &mapping::direct(source)?);
+    }
+    assert!(mapping::direct_batch(&[])?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn interleaved_contexts_are_never_globally_regrouped() -> Result<()> {
     let mut rows = [row(), row(), row()];
     rows[1].scope_version = "v2".into();
@@ -110,6 +159,7 @@ fn interleaved_contexts_are_never_globally_regrouped() -> Result<()> {
     rows[2].body = "last".into();
     assert_eq!(rows.chunk_by(Row::same_context).count(), 3);
     let decoded = OtlpLogDecoder.decode(&mapping::otlp(&rows, 8192)?)?;
+    assert_eq!(decoded, mapping::direct_batch(&rows)?);
     assert_eq!(
         decoded,
         rows.iter()

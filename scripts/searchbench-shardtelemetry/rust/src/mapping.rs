@@ -1,5 +1,6 @@
 //! Map only values the public integrations can actually carry.
 use std::collections::{BTreeMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use eden_logger::declared::{
@@ -280,26 +281,6 @@ pub fn otlp(rows: &[Row], max_bytes: usize) -> Result<Vec<u8>> {
     Ok(request.encode_to_vec())
 }
 
-fn typed(pairs: &Pairs) -> Arc<Vec<TelemetryAttribute>> {
-    Arc::new(
-        pairs
-            .iter()
-            .map(|(k, v)| {
-                TelemetryAttribute::new(k.as_str(), TelemetryValue::String(v.as_str().into()))
-            })
-            .collect(),
-    )
-}
-
-fn fields(out: &mut Vec<MetadataField>, prefix: &str, attrs: &Pairs) {
-    out.extend(
-        attrs
-            .iter()
-            .filter(|(key, _)| !key.is_empty())
-            .map(|(key, value)| MetadataField::new(format!("{prefix}{key}"), value.as_str())),
-    );
-}
-
 // Match the public decoder's service/scope cohort without building any protobuf.
 fn cohort(row: &Row) -> CompressionCohortId {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
@@ -311,22 +292,75 @@ fn cohort(row: &Row) -> CompressionCohortId {
     CompressionCohortId::new(hash)
 }
 
-/// Lossless typed control using the normalized event API.
+// Entries name a completed event and the length of its shared metadata prefix.
+// The table never owns a row or survives a call to direct_batch.
+const SOURCE_SLOTS: usize = 1024;
+type SourceIndex = [Option<(usize, usize)>; SOURCE_SLOTS];
+pub const SOURCE_INDEX_BYTES: usize = size_of::<SourceIndex>();
+
+fn source_slot(row: &Row) -> usize {
+    let mut hasher = DefaultHasher::new();
+    row.resource.hash(&mut hasher);
+    row.scope.hash(&mut hasher);
+    row.scope_name.hash(&mut hasher);
+    row.scope_version.hash(&mut hasher);
+    row.resource_url.hash(&mut hasher);
+    row.scope_url.hash(&mut hasher);
+    hasher.finish() as usize % SOURCE_SLOTS
+}
+
+/// Convert a bounded input batch in order. A collision only loses reuse.
+pub fn direct_batch(rows: &[Row]) -> Result<Vec<OtlpLogEvent>> {
+    let mut sources: SourceIndex = [None; SOURCE_SLOTS];
+    let mut events = Vec::new();
+    events.try_reserve_exact(rows.len())?;
+    for row in rows {
+        let slot = &mut sources[source_slot(row)];
+        let prior = slot.and_then(|(index, prefix)| {
+            let other = &rows[index];
+            (row.service == other.service && row.same_context(other))
+                .then(|| (&events[index], prefix))
+        });
+        let (event, prefix) = project(row, prior)?;
+        *slot = Some((events.len(), prefix));
+        events.push(event);
+    }
+    Ok(events)
+}
+
+#[cfg(test)]
 pub fn direct(row: &Row) -> Result<OtlpLogEvent> {
-    let resource = ResourceContext {
+    Ok(project(row, None)?.0)
+}
+
+fn attributes(
+    pairs: &Pairs,
+    prefix: &str,
+    projected: &mut Vec<MetadataField>,
+) -> Arc<Vec<TelemetryAttribute>> {
+    Arc::new(
+        pairs
+            .iter()
+            .map(|(key, text)| {
+                let value = Arc::<str>::from(text.as_str());
+                if !key.is_empty() {
+                    projected.push(MetadataField::new(format!("{prefix}{key}"), value.clone()));
+                }
+                TelemetryAttribute::new(key.as_str(), TelemetryValue::String(value))
+            })
+            .collect(),
+    )
+}
+
+fn project_source(
+    row: &Row,
+    projected: &mut Vec<MetadataField>,
+) -> (Arc<ResourceContext>, Arc<ScopeContext>) {
+    let resource = Arc::new(ResourceContext {
         schema_url: row.resource_url.as_str().into(),
-        attributes: typed(&row.resource),
+        attributes: attributes(&row.resource, "resource.", projected),
         ..Default::default()
-    };
-    let scope = ScopeContext {
-        name: row.scope_name.as_str().into(),
-        version: row.scope_version.as_str().into(),
-        schema_url: row.scope_url.as_str().into(),
-        attributes: typed(&row.scope),
-        ..Default::default()
-    };
-    let mut projected = Vec::new();
-    fields(&mut projected, "resource.", &row.resource);
+    });
     if row.resource.iter().any(|(k, _)| k == "service.name") {
         projected.push(MetadataField::new("service.name", row.service.as_str()));
     }
@@ -342,45 +376,74 @@ pub fn direct(row: &Row) -> Result<OtlpLogEvent> {
             row.scope_version.as_str(),
         ));
     }
-    fields(&mut projected, "scope.", &row.scope);
+    let scope = Arc::new(ScopeContext {
+        name: row.scope_name.as_str().into(),
+        version: row.scope_version.as_str().into(),
+        schema_url: row.scope_url.as_str().into(),
+        attributes: attributes(&row.scope, "scope.", projected),
+        ..Default::default()
+    });
     projected.push(MetadataField::new(
         "otel.resource.id",
         resource.id().to_string(),
     ));
     projected.push(MetadataField::new("otel.scope.id", scope.id().to_string()));
+    (resource, scope)
+}
+
+fn project(row: &Row, prior: Option<(&OtlpLogEvent, usize)>) -> Result<(OtlpLogEvent, usize)> {
+    // Five source fields, four event fields, and at most one field per attribute.
+    let mut projected = Vec::new();
+    projected.try_reserve_exact(row.resource.len() + row.scope.len() + row.attributes.len() + 9)?;
+    let (resource, scope, compression_cohort) = if let Some((source, prefix)) = prior {
+        projected.extend_from_slice(&source.fields[..prefix]);
+        (
+            source.resource.clone(),
+            source.scope.clone(),
+            source.compression_cohort,
+        )
+    } else {
+        let (resource, scope) = project_source(row, &mut projected);
+        (resource, scope, cohort(row))
+    };
+    let prefix = projected.len();
     if row.number != 0 {
         projected.push(MetadataField::new(
             "otel.severity_number",
             row.number.to_string(),
         ));
     }
-    for (name, text) in [
-        ("otel.severity_text", &row.severity),
-        ("otel.trace_id", &row.trace),
-        ("otel.span_id", &row.span),
-    ] {
+    let severity_text = Arc::<str>::from(row.severity.as_str());
+    if !severity_text.is_empty() {
+        projected.push(MetadataField::new(
+            "otel.severity_text",
+            severity_text.clone(),
+        ));
+    }
+    for (name, text) in [("otel.trace_id", &row.trace), ("otel.span_id", &row.span)] {
         if !text.is_empty() {
             projected.push(MetadataField::new(name, text.as_str()));
         }
     }
-    fields(&mut projected, "attr.", &row.attributes);
+    let attributes = attributes(&row.attributes, "attr.", &mut projected);
     let message = Arc::<str>::from(row.body.as_str());
-    Ok(OtlpLogEvent {
+    let event = OtlpLogEvent {
         timestamp_unix_nanos: row.timestamp,
         observed_timestamp_unix_nanos: row.observed()?,
         body: Some(TelemetryValue::String(message.clone())),
         message,
         fields: Arc::new(projected),
-        attributes: typed(&row.attributes),
-        resource: Arc::new(resource),
-        scope: Arc::new(scope),
+        attributes,
+        resource,
+        scope,
         severity_number: row.number,
-        severity_text: row.severity.as_str().into(),
+        severity_text,
         flags: row.flags,
         trace_id: id(&row.trace)?.map(TraceId::from_bytes).transpose()?,
         span_id: id(&row.span)?.map(SpanId::from_bytes).transpose()?,
-        compression_cohort: cohort(row),
+        compression_cohort,
         event_name: "".into(),
         dropped_attributes_count: 0,
-    })
+    };
+    Ok((event, prefix))
 }

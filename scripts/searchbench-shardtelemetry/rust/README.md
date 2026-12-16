@@ -96,8 +96,13 @@ decoded rows, then the larger of the two conversion allowances.
 
 * `logger_bytes` covers the full declared pool, handles, borrowed attribute
   views and a 32 MiB sender window.
-* `projection_bytes` allows for owned event and metadata projections and
-  a serialized request on the direct and OTLP paths.
+* `projection_bytes` allows for owned events, metadata projections, the
+  direct producer's source index and a serialized request. The index uses
+  1,024 slots (24 KiB on a 64-bit target) and resets on every input batch.
+  Each slot points to a previously converted event. Only a full match of
+  the resource, scope, schema URLs and ordered attributes permits reuse.
+  A collision rebuilds the projection. Record order and batch boundaries
+  stay unchanged.
 
 The plan adds `observation_bytes` of 512 KiB on every arm, including the
 controls. This covers the sender's 64 KiB file buffer, record scratch,

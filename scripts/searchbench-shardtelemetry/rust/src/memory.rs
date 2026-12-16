@@ -7,7 +7,7 @@ use shard_telemetry::{EdenLoggerConfig, MetadataField, OtlpLogEvent, TelemetryAt
 use crate::Result;
 use crate::config::{Config, number};
 use crate::input::{MAX_PAIRS, MAX_STREAM_BATCH, MIB, Pin, Row};
-use crate::mapping::TEMPLATE_COUNT;
+use crate::mapping::{SOURCE_INDEX_BYTES, TEMPLATE_COUNT};
 
 pub const SENDER_BYTES: usize = 32 * MIB;
 // Reserve the same allowance on every arm for the observer's bounded file
@@ -65,6 +65,7 @@ impl Plan {
         // indexed metadata and a serialized payload instead of a logger pool.
         let projection_bytes = (2 * MAX_STREAM_BATCH
             + request
+            + SOURCE_INDEX_BYTES
             + pin.batch_rows * size_of::<OtlpLogEvent>()
             + MAX_PAIRS * size_of::<TelemetryAttribute>()
             + (MAX_PAIRS + 12 * pin.batch_rows) * size_of::<MetadataField>())

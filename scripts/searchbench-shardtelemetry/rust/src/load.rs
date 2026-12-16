@@ -228,9 +228,7 @@ impl Destination {
                 }
             })?;
         } else if let Some(db) = &self.db {
-            let events = stats
-                .conversion
-                .measure(|| rows.iter().map(mapping::direct).collect())?;
+            let events = stats.conversion.measure(|| mapping::direct_batch(rows))?;
             stats.ack.measure(|| {
                 let ack = calls.call(|| db.append_log_events(&cfg.tenant, events, true))?;
                 transfer.confirm(&ack.partitions, expected)
