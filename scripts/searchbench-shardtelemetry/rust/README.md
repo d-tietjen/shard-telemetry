@@ -151,8 +151,12 @@ The producer materializes up to 1,024 rows at a time inside the same frame.
 It reuses strings within each slice, including attribute keys and values,
 and walks map offsets in order to preserve duplicate keys and empty maps.
 Temporary dictionaries skip vectors larger than 1 MiB or 65,536 entries.
-Bodies and trace and span IDs pass through directly. Pinning and independent
-readback use the original Arrow conversion. The ordered digest covers the
+Bodies and trace and span IDs pass through directly.
+The emitter checks the three attribute maps once per batch when all maps,
+keys and values are non-null and both child vectors contain UTF-8 strings.
+Otherwise it validates each pair as it does during pinning. Scalar fields
+and IDs are always checked per row. Pinning and independent readback use
+the original Arrow conversion. The ordered digest covers the
 same uncompressed stream bytes regardless of the internal slice boundaries.
 
 Limits are 4,096 parts, 1 MiB per line or manifest, 65,536 rows,

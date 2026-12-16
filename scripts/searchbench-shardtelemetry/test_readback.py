@@ -85,8 +85,12 @@ class ProducerRowsTest(unittest.TestCase):
             args.manifest.write_bytes(pin.getvalue())
             args.command = "emit"
             out = io.BytesIO()
-            with patch.object(stream, "emission_rows", wraps=stream.emission_rows) as decode:
+            with (
+                patch.object(stream, "emission_rows", wraps=stream.emission_rows) as decode,
+                patch.object(stream, "checked_row", wraps=stream.checked_row) as per_row,
+            ):
                 stream.produce(args, out)
+            self.assertEqual(per_row.call_count, 0)
         self.assertEqual([call.args[0].num_rows for call in decode.call_args_list],
                          [stream.EMISSION_ROWS, stream.EMISSION_ROWS, 3])
         frames, end, _ = out.getvalue().rsplit(b"\n", 2)
@@ -94,6 +98,37 @@ class ProducerRowsTest(unittest.TestCase):
         self.assertEqual(len(frames.splitlines()), 1 + count)
         self.assertEqual(blake3(stream.ORDER_DOMAIN + frames + b"\n").hexdigest(),
                          json.loads(pin.getvalue())["ordered_digest"])
+
+    def test_emission_rejects_invalid_maps_even_in_a_later_slice(self):
+        import argparse
+
+        count = stream.EMISSION_ROWS + 1
+        good = corpus().take([0] * count)
+        strings = pa.map_(pa.string(), pa.string())
+        cases = (
+            ("ResourceAttributes", strings, None),
+            ("ScopeAttributes", strings, [("key", None)]),
+            ("LogAttributes", pa.map_(pa.string(), pa.int64()), [("key", 1)]),
+            ("ResourceAttributes", pa.map_(pa.int64(), pa.string()), [(1, "value")]),
+        )
+        with TemporaryDirectory() as work:
+            part = Path(work) / "part.parquet"
+            manifest = Path(work) / "pin.json"
+            for name, dtype, value in cases:
+                with self.subTest(name=name, value=value):
+                    column = pa.array([[]] * (count - 1) + [value], dtype)
+                    table = good.set_column(good.schema.get_field_index(name), name, column)
+                    pq.write_table(table, part)
+                    files = stream.identify([part])
+                    manifest.write_text(json.dumps(dict(
+                        version=1, files=files, source_id=stream.source_identity(files),
+                        arrow_bytes=16 << 20, batch_rows=4096, reference={"rows": count},
+                        null_ids_as_absent={"trace_id": 0, "span_id": 0})))
+                    out = io.BytesIO()
+                    args = argparse.Namespace(command="emit", corpus=part, manifest=manifest)
+                    with self.assertRaisesRegex(ValueError, "typed map"):
+                        stream.produce(args, out)
+                    self.assertEqual(out.getvalue(), b"")
 
     def test_emission_matches_the_independent_pin_for_sliced_maps(self):
         fixture = corpus().to_batches()[0].take([0, 1, 0, 1, 0])

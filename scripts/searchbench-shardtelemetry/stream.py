@@ -64,7 +64,7 @@ def check_columns(names, expected):
         raise ValueError("missing, duplicate or unsupported Parquet source column")
 
 
-def checked_row(row, absent):
+def checked_scalars(row, absent):
     # Empty ID strings and absent IDs both encode the OTLP absent-ID case.
     row = list(row)
     if len(row) != 16:
@@ -83,6 +83,11 @@ def checked_row(row, absent):
         raise ValueError("timestamp, flags or severity exceeds the typed readback range")
     if any(type(row[i]) is not str for i in (2, 3, 6, 7, 8, 9, 10, 11, 12)):
         raise ValueError("unsupported non-string or null text field")
+    return row
+
+
+def checked_row(row, absent):
+    row = checked_scalars(row, absent)
     for pairs in row[13:]:
         if not isinstance(pairs, list) or any(
                 type(pair) not in (tuple, list) or len(pair) != 2
@@ -194,17 +199,26 @@ def produce(args, output):
                 # Avoid expanding an oversized map into Python tuples before
                 # enforcing the shared attribute allowance.
                 pair_count = 0
+                literal_maps = not pinning
                 for name in SOURCE_COLUMNS[13:]:
                     column = batch.column(batch.schema.get_field_index(name))
                     if not pa.types.is_map(column.type):
                         raise ValueError(f"{name} must be a Parquet map")
                     pair_count += column.offsets[-1].as_py() - column.offsets[0].as_py()
+                    # batch_maps builds lists of pairs from these exact vectors.
+                    # Non-null UTF-8 vectors prove the pair types for every slice.
+                    if literal_maps:
+                        literal_maps = column.null_count == 0 and all(
+                            pa.types.is_string(child.type) and child.null_count == 0
+                            for child in (column.keys, column.items)
+                        )
                 if pair_count > 262144:
                     raise ValueError("too many attribute pairs, reduce the pinned batch row count")
                 decode_ns += time.monotonic_ns() - start
                 start = time.monotonic_ns()
                 frame = bytearray(line({"kind": "batch", "rows": batch.num_rows, "arrow_bytes": batch.nbytes}))
                 encode_ns += time.monotonic_ns() - start
+                check = checked_scalars if literal_maps else checked_row
                 for part in (batch,) if pinning else emission_slices(batch):
                     start = time.monotonic_ns()
                     if pinning:
@@ -214,7 +228,7 @@ def produce(args, output):
                     decode_ns += time.monotonic_ns() - start
                     start = time.monotonic_ns()
                     for incoming in data:
-                        row = checked_row(incoming, absent)
+                        row = check(incoming, absent)
                         frame.extend(line(row))
                         if len(frame) > 64 * MIB:
                             raise ValueError("oversize stream batch, reduce the pinned batch row count")
