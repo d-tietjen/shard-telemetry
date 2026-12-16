@@ -1,5 +1,10 @@
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PROJECTED_ORDINALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl LogStripe {
     pub(super) fn query_indexed_frame(
         &self,
@@ -658,6 +663,8 @@ impl LogStripe {
         candidates_are_exact: bool,
         message_predicate_checked: bool,
     ) -> TelemetryResult<Vec<LogMatch>> {
+        #[cfg(test)]
+        PROJECTED_ORDINALS.set(PROJECTED_ORDINALS.get() + candidates.len());
         let mut matches = Vec::with_capacity(
             candidates
                 .len()

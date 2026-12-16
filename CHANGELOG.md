@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.25.1] - Unreleased
+
+### Fixed
+
+- Reduce writer stalls during one-row log queries. Bounded readers compare
+  timestamps and offsets before decoding fields and skip published payloads
+  that cannot improve a newest-first result.
+
 ## [0.25.0] - Unreleased
 
 ### Added

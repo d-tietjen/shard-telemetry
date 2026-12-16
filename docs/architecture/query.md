@@ -80,6 +80,21 @@ eligible input. Cancellation releases the snapshot cursors without starting
 additional payload reads. A newest-first result that cannot fit the configured
 winner count or byte allowance returns an error.
 
+### One-row queries on an embedded writer
+
+For a one-row page the stripe starts at the requested end of the resident
+append log. When only the tenant, ranges and cursor constrain the page,
+it compares timestamp and offset columns before reconstructing at most
+one record per competitive frame. The append header supplies the tenant.
+Text and field filters still examine candidates before accepting a winner.
+Counts, trace membership and ranked searches retain their own selection rules.
+
+A newest-first timestamp query can pass the winning position to the object
+reader. The reader checks conservative time and offset bounds before fetching
+another payload. A sealed append stays visible until publication installs
+its replacement. Decoder and result budgets still apply to selected frames,
+and cancellation interrupts a long position scan.
+
 ### Ranked logs with projected fields
 
 Ranking uses one result heap for the entire request. A worker scores each

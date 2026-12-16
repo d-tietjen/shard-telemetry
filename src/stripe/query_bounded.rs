@@ -1,12 +1,12 @@
 //! Native log traversal decodes one payload at a time and bounds pending reads and winners.
 
 use super::*;
-use crate::NativeQueryWorkLimits;
 use crate::production::ReadAdmission;
 use crate::query_work::LogQueryWorkBudget;
 use crate::structural::pack::summary::LayoutMask;
 use crate::tier::QueryGroupLayout;
 use crate::tier_ingest::{DecodedTierIngestFrame, TierIngestIndexReader};
+use crate::{NativeQueryWorkLimits, QueryCursor};
 use std::cmp::Ordering;
 
 mod payload;
@@ -33,9 +33,7 @@ pub(super) fn for_each_admitted_log_group(
     newest: Option<&dyn Fn(u64, u64) -> bool>,
     mut visit: impl FnMut(AdmittedLogGroup<'_>, &str, &ObjectMetadata) -> TelemetryResult<()>,
 ) -> TelemetryResult<()> {
-    let deadline = ReadAdmission::current()
-        .as_deref()
-        .map(ReadAdmission::deadline);
+    let deadline = ReadAdmission::current_deadline();
     let filter = newest.map(crate::tier::GroupFilter::Newest);
     tier.for_each_query_group_cached_until(range, cache, filter, Some(work), deadline, |group| {
         let layout = tier.query_group_layout(
@@ -208,6 +206,48 @@ impl AdmittedLogGroup<'_> {
     }
 }
 
+// Only the outer tenant gate may have removed a constraint. Any residual
+// condition can reject the best position and must still examine the row.
+fn positions_suffice(query: &LogQuery, ordering: &LogQuery) -> bool {
+    query.sort == ordering.sort
+        && query.order == ordering.order
+        && query.exact_fields.is_empty()
+        && query.terms.is_empty()
+        && matches!(query.predicate, LogPredicate::MatchAll)
+}
+
+/// A page only needs rows capable of replacing its head. Consumers such as
+/// counts, relevance searches and trace joins must still see every match.
+pub(super) trait BoundedLogOutput {
+    fn emit(&mut self, row: LogMatch) -> TelemetryResult<()>;
+
+    fn head(&self) -> Option<(&LogQuery, Option<QueryCursor>)> {
+        None
+    }
+}
+
+impl<F: FnMut(LogMatch) -> TelemetryResult<()>> BoundedLogOutput for F {
+    fn emit(&mut self, row: LogMatch) -> TelemetryResult<()> {
+        self(row)
+    }
+}
+
+impl BoundedLogOutput for LogWinners<'_> {
+    fn emit(&mut self, row: LogMatch) -> TelemetryResult<()> {
+        self.offer(row)
+    }
+
+    fn head(&self) -> Option<(&LogQuery, Option<QueryCursor>)> {
+        (self.query.limit == Some(1)).then(|| {
+            let boundary = self
+                .heap
+                .peek()
+                .map(|row| self.query.cursor_for(&row.matched.record));
+            (self.query, boundary)
+        })
+    }
+}
+
 struct LogWinner<'a> {
     query: &'a LogQuery,
     matched: LogMatch,
@@ -327,9 +367,7 @@ impl LogStripe {
             "missing native log query limits",
         ))?;
         let mut winners = LogWinners::new(query, work);
-        self.visit_bounded_log_matches(query, typed, fields, work, &mut |matched| {
-            winners.offer(matched)
-        })?;
+        self.visit_bounded_log_matches(query, typed, fields, work, &mut winners)?;
         Ok(winners.finish())
     }
 
@@ -357,9 +395,7 @@ impl LogStripe {
             }
             let mut winners = LogWinners::new(ordering, work);
             for query in queries {
-                self.visit_bounded_log_matches(query, typed, fields, work, &mut |matched| {
-                    winners.offer(matched)
-                })?;
+                self.visit_bounded_log_matches(query, typed, fields, work, &mut winners)?;
             }
             return Ok(winners.finish());
         }
@@ -383,17 +419,38 @@ impl LogStripe {
         typed: bool,
         fields: bool,
         work: NativeQueryWorkLimits,
-        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
+        output: &mut dyn BoundedLogOutput,
     ) -> TelemetryResult<()> {
         if query.limit == Some(0) || query.has_invalid_range() {
             return Ok(());
         }
-        let row_query = self.visit_resident_log_matches(query, typed, fields, work, emit)?;
+        let row_query = self.visit_resident_log_matches(query, typed, fields, work, output)?;
         let Some(state) = &self.tier else {
             return Ok(());
         };
         let Some(tier) = state.tiers.get(&query.topic_partition) else {
             return Ok(());
+        };
+        // The cold reader rechecks this bound before each range request.
+        // Share only a copy of the winning position with the catalog walker.
+        let cutoff = std::cell::Cell::new(None);
+        let newest = output.head().is_some_and(|(ordering, current)| {
+            cutoff.set(current);
+            ordering.sort == crate::QuerySort::Timestamp
+                && ordering.order == QueryOrder::NewestFirst
+                && positions_suffice(&row_query, ordering)
+        });
+        let competitive = |timestamp, offset| {
+            let best = QueryCursor::new(timestamp, LogicalOffset::new(offset));
+            cutoff
+                .get()
+                .is_none_or(|current| query.compare_positions(best, current).is_lt())
+        };
+        let mut buffer = Vec::new();
+        let mut read = if newest {
+            ProjectedRead::Page(Some(&competitive))
+        } else {
+            ProjectedRead::Forward(&mut buffer)
         };
         visit_cold_frames(
             tier,
@@ -401,7 +458,7 @@ impl LogStripe {
             &state.payload_cache,
             query,
             work,
-            &mut ProjectedRead::Forward(&mut Vec::new()),
+            &mut read,
             |bounds, frame, _| {
                 if let Some((frame, layouts)) = frame {
                     self.visit_bounded_log_frame(
@@ -410,8 +467,11 @@ impl LogStripe {
                         (&frame, layouts),
                         typed,
                         fields,
-                        emit,
+                        output,
                     )?;
+                    if newest {
+                        cutoff.set(output.head().and_then(|(_, current)| current));
+                    }
                 }
                 Ok(())
             },
@@ -426,7 +486,7 @@ impl LogStripe {
         typed: bool,
         fields: bool,
         work: NativeQueryWorkLimits,
-        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
+        output: &mut dyn BoundedLogOutput,
     ) -> TelemetryResult<Cow<'q, LogQuery>> {
         if let Some(partition) = self.partitions.get(&query.topic_partition) {
             for indexed in &partition.records {
@@ -462,7 +522,7 @@ impl LogStripe {
                     }
                     projected
                 };
-                emit(LogMatch { record })?;
+                output.emit(LogMatch { record })?;
             }
         }
         // Native and legacy frame records may carry tenant only in the append
@@ -479,11 +539,17 @@ impl LogStripe {
                 .retain(|field| field.key.as_ref() != "resource.loki.tenant");
         }
         if let Some(partition) = self.indexed_frame_partitions.get(&query.topic_partition) {
-            for append in partition.visible() {
+            // Start at the requested end of the append log, including any
+            // sealed prefix still visible during publication. Arrival order
+            // alone never proves that a different frame can be skipped.
+            let newest = output
+                .head()
+                .is_some_and(|(order, _)| order.order == QueryOrder::NewestFirst);
+            let visit = |append: &IndexedFrameAppend| {
                 if !append_matches_query_bounds(query, append) {
-                    continue;
+                    return Ok(());
                 }
-                for frame in &append.frames {
+                let frame = |frame: &IndexedIngestFrame| {
                     if frame_matches_query_bounds(query, frame) {
                         self.visit_bounded_log_frame(
                             &row_query,
@@ -491,10 +557,21 @@ impl LogStripe {
                             (frame, LayoutMask::ALL),
                             typed,
                             fields,
-                            emit,
+                            output,
                         )?;
                     }
+                    Ok(())
+                };
+                if newest {
+                    append.frames.iter().rev().try_for_each(frame)
+                } else {
+                    append.frames.iter().try_for_each(frame)
                 }
+            };
+            if newest {
+                partition.visible().rev().try_for_each(visit)?;
+            } else {
+                partition.visible().try_for_each(visit)?;
             }
         }
         Ok(row_query)
@@ -507,29 +584,43 @@ impl LogStripe {
         (frame, layouts): (&IndexedIngestFrame, LayoutMask),
         typed: bool,
         fields: bool,
-        emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
+        output: &mut dyn BoundedLogOutput,
     ) -> TelemetryResult<()> {
-        let cached = self.cached_indexed_frame(frame)?;
-        let metadata = self.query_typed_metadata(query, &cached, frame.record_count(), typed)?;
-        for (ordinal, relative) in cached.offsets.iter().enumerate() {
-            if relative.get() >= u64::from(append.record_count) {
-                return Err(TelemetryError::InvalidBlockEncoding(
-                    "compressed ingest record ordinal is out of range",
+        let deadline = ReadAdmission::current_deadline();
+        let check = || {
+            if ReadAdmission::scan_stopped()
+                || deadline.is_some_and(|end| std::time::Instant::now() >= end)
+            {
+                return Err(TelemetryError::QueryWorkerUnavailable(
+                    "bounded log query stopped or exceeded its deadline".into(),
                 ));
             }
-            let ordinal = u32::try_from(ordinal).map_err(|_| TelemetryError::RecordTooLarge)?;
-            if !layouts.includes(&frame.index, ordinal) {
-                continue;
+            Ok(())
+        };
+        check()?;
+        let mut positions_only = false;
+        if let Some((order, boundary)) = output.head() {
+            if let Some(boundary) = boundary {
+                // The timestamp and offset extrema need not belong to the
+                // same event. Together they form an optimistic bound in
+                // either direction, including equal timestamp ties.
+                let best = match order.order {
+                    QueryOrder::NewestFirst => {
+                        QueryCursor::new(frame.max_timestamp_unix_nanos, append.last_offset)
+                    }
+                    QueryOrder::OldestFirst => {
+                        QueryCursor::new(frame.min_timestamp_unix_nanos, append.first_offset)
+                    }
+                };
+                if !order.compare_positions(best, boundary).is_lt() {
+                    return Ok(());
+                }
             }
-            let offset = append
-                .first_offset
-                .get()
-                .checked_add(relative.get())
-                .map(LogicalOffset::new)
-                .ok_or(TelemetryError::OffsetExhausted(query.topic_partition))?;
-            if !query.matches_position(offset, cached.timestamps[ordinal as usize]) {
-                continue;
-            }
+            positions_only = positions_suffice(query, order);
+        }
+        let cached = self.cached_indexed_frame(frame)?;
+        let metadata = self.query_typed_metadata(query, &cached, frame.record_count(), typed)?;
+        let mut project = |ordinal: u32| -> TelemetryResult<()> {
             // A structural template plus one row's variable bytes cannot exceed
             // the admitted frame. Project one ordinal so expanded messages never
             // accumulate for the whole frame before applying predicates/top-K.
@@ -560,9 +651,48 @@ impl LogStripe {
                     if !typed && !fields {
                         matched.record.fields = Arc::new(Vec::new());
                     }
-                    emit(matched)?;
+                    output.emit(matched)?;
                 }
             }
+            Ok(())
+        };
+        let mut best: Option<(u32, QueryCursor)> = None;
+        for (ordinal, relative) in cached.offsets.iter().enumerate() {
+            if ordinal % 256 == 255 {
+                check()?;
+            }
+            if relative.get() >= u64::from(append.record_count) {
+                return Err(TelemetryError::InvalidBlockEncoding(
+                    "compressed ingest record ordinal is out of range",
+                ));
+            }
+            let ordinal = u32::try_from(ordinal).map_err(|_| TelemetryError::RecordTooLarge)?;
+            if !layouts.includes(&frame.index, ordinal) {
+                continue;
+            }
+            let offset = append
+                .first_offset
+                .get()
+                .checked_add(relative.get())
+                .map(LogicalOffset::new)
+                .ok_or(TelemetryError::OffsetExhausted(query.topic_partition))?;
+            if !query.matches_position(offset, cached.timestamps[ordinal as usize]) {
+                continue;
+            }
+            if positions_only {
+                let position = QueryCursor::new(cached.timestamps[ordinal as usize], offset);
+                if best
+                    .is_none_or(|(_, current)| query.compare_positions(position, current).is_lt())
+                {
+                    best = Some((ordinal, position));
+                }
+            } else {
+                project(ordinal)?;
+            }
+        }
+        if let Some((ordinal, _)) = best {
+            check()?;
+            project(ordinal)?;
         }
         Ok(())
     }
