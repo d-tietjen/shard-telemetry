@@ -617,7 +617,12 @@ fn dense_scan_streams_ranges_into_the_same_allocation_and_rejects_shifted_data()
     for key in ["first", "middle", "last"] {
         let bytes = cache
             .payloads(&store, key, &metadata)
-            .span(16..65552, buffer)
+            .span(
+                16..65552,
+                Some(buffer),
+                #[cfg(feature = "s3-client-observations")]
+                std::slice::from_ref(&(16..65552)),
+            )
             .expect("valid range");
         assert_eq!(bytes.as_ptr(), original);
         assert_eq!(bytes.len(), 65536);
@@ -630,7 +635,12 @@ fn dense_scan_streams_ranges_into_the_same_allocation_and_rejects_shifted_data()
     assert!(
         cache
             .payloads(&store, "shifted", &metadata)
-            .span(0..65536, buffer)
+            .span(
+                0..65536,
+                Some(buffer),
+                #[cfg(feature = "s3-client-observations")]
+                std::slice::from_ref(&(0..65536)),
+            )
             .is_err()
     );
     let cached = cache

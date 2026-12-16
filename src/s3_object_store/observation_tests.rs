@@ -24,6 +24,7 @@ fn observe(endpoint: &Endpoint, retries: usize, run: impl FnOnce(&S3ObjectStore)
         "localhost",
         "127.0.0.1",
         "private",
+        "payload-secret",
         "bucket",
         "writer",
         "fixture-upload",
@@ -103,6 +104,48 @@ fn resumed_get_counts_only_the_polled_prefix_and_remainder() {
     assert_eq!(rows[1]["body"], "complete");
     assert_eq!(rows[1]["retry"], true);
     assert_eq!(rows[1]["outcome"], "ok");
+}
+
+#[test]
+fn range_observer_counts_selected_intervals_once_and_clears_the_scope() {
+    let endpoint = Endpoint::new(Behavior::ScanRange);
+    let rows = observe(&endpoint, 0, |store| {
+        let range = 16..65552;
+        let selected = [0..18, 18..23, 19..21, 48..48, 65549..65553];
+        let key = "private/groups/payload-secret";
+        let shared = crate::SharedTelemetryObjectStore::for_s3(store.clone());
+        let metadata = ObjectMetadata {
+            bytes: 131072,
+            version_token: "immutable".into(),
+            content_digest: String::new(),
+        };
+        let file = FixtureFile::new();
+        let directory = file.0.with_extension("cache");
+        let cache = crate::SsdObjectCache::open(&directory, crate::SsdCacheConfig::default())
+            .expect("cache");
+        for (name, buffer) in [(key, Some(Vec::new())), ("private/payload-other", None)] {
+            let source = cache.payloads(&shared, name, &metadata);
+            let body = source.span(range.clone(), buffer, &selected).expect("read");
+            assert_eq!(body.len(), 65536);
+            assert_eq!(source.single(range.clone()).expect("cached"), body);
+        }
+        assert_eq!(
+            store.get_range(key, range).expect("full selection").len(),
+            65536
+        );
+        drop(cache);
+        std::fs::remove_dir_all(directory).expect("cleanup");
+    });
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        assert_eq!(row["component"], "payload");
+        assert_eq!(row["response_length"], 65536);
+        assert_eq!(row["service_ack"], false);
+        assert_eq!(row["polled_body_bytes"], 65536);
+    }
+    assert_eq!(rows[0]["selected_bytes"], 10);
+    assert_eq!(rows[1]["selected_bytes"], 10);
+    assert!(rows[2]["selected_bytes"].is_null());
 }
 
 #[test]

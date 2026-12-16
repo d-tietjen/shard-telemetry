@@ -15,6 +15,8 @@ and protocol interfaces when called out in release notes.
   read-only server per pair and record startup and shutdown separately.
 - Opt in to redacted native frame counts and S3 client attempt measurements
   with the `native-client-observations` and `s3-client-observations` features.
+  See how many bytes a range read fetched beyond the selected intervals
+  and which reads have incomplete measurements.
   [#129](https://github.com/d-tietjen/shard-telemetry/pull/129)
 
 ## [0.25.1] - Unreleased

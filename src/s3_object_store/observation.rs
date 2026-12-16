@@ -35,6 +35,37 @@ pub(super) enum Operation {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Component {
+    CatalogControl,
+    CatalogRoot,
+    CatalogPage,
+    Manifest,
+    Payload,
+    QueryIndex,
+    DictionaryCatalog,
+    Dictionary,
+    Unknown,
+}
+
+impl Component {
+    // Only emit a fixed label. Neither the path nor identifiers go in the trace.
+    fn from_path(path: &str) -> Self {
+        match path.rsplit('/').next().unwrap_or_default() {
+            "CURRENT" | "PENDING" => Self::CatalogControl,
+            s if s.starts_with("root-") => Self::CatalogRoot,
+            s if s.starts_with("page-") => Self::CatalogPage,
+            s if s.starts_with("manifest-") => Self::Manifest,
+            s if s.starts_with("payload-") => Self::Payload,
+            s if s.starts_with("query-index-") => Self::QueryIndex,
+            s if s.starts_with("dictionary-catalog-") => Self::DictionaryCatalog,
+            s if s.starts_with("dictionary-") => Self::Dictionary,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct Attempt {
     kind: &'static str,
     index: u64,
@@ -42,6 +73,10 @@ struct Attempt {
     retry: bool,
     submitted_body_bytes: usize,
     polled_body_bytes: u64,
+    component: Component,
+    selected_bytes: Option<u64>,
+    response_length: Option<u64>,
+    service_ack: bool,
     status: Option<u16>,
     body: &'static str,
     outcome: &'static str,
@@ -71,6 +106,38 @@ impl Output {
 // Retain only the completion signal here, never an owner of the file.
 thread_local! {
     static CLOSING: Cell<Option<Receiver<()>>> = const { Cell::new(None) };
+    static SELECTED: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+pub(super) fn selected_bytes() -> Option<u64> {
+    SELECTED.get()
+}
+
+/// Count the union of sorted requested intervals clipped to this cache miss.
+/// Only a byte count crosses into the provider task. A cache hit never enters it.
+pub(crate) fn with_selection<T>(
+    fetched: &Range<u64>,
+    ranges: &[Range<u64>],
+    read: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SELECTED.set(self.0);
+        }
+    }
+    let mut end = fetched.start;
+    let mut total = 0;
+    for range in ranges {
+        if range.start >= fetched.end || end >= fetched.end {
+            break;
+        }
+        let through = range.end.min(fetched.end);
+        total += through.saturating_sub(end.max(range.start));
+        end = end.max(through);
+    }
+    let _restore = Restore(SELECTED.replace(Some(total)));
+    read()
 }
 
 impl S3ObjectStore {
@@ -179,6 +246,10 @@ impl Request {
                 retry,
                 submitted_body_bytes,
                 polled_body_bytes: 0,
+                component: Component::Unknown,
+                selected_bytes: None,
+                response_length: None,
+                service_ack: false,
                 status: None,
                 body: "none",
                 outcome: "cancelled",
@@ -201,14 +272,18 @@ impl Drop for Request {
 }
 
 tokio::task_local! {
-    static RECORDING: ();
+    static RECORDING: Option<u64>;
     static REQUEST: RefCell<Request>;
 }
 
 /// Enter the marker only for stores configured with a recorder.
-pub(super) async fn dispatch<F: Future>(enabled: bool, operation: F) -> F::Output {
+pub(super) async fn dispatch<F: Future>(
+    enabled: bool,
+    selected: Option<u64>,
+    operation: F,
+) -> F::Output {
     if enabled {
-        RECORDING.scope((), operation).await
+        RECORDING.scope(selected, operation).await
     } else {
         operation.await
     }
@@ -275,10 +350,26 @@ impl HttpService for Client {
             }
             return self.inner.execute(request).await;
         }
+        update(|a| {
+            a.component = Component::from_path(request.uri().path());
+            if matches!(a.operation, Operation::Get) {
+                a.selected_bytes = RECORDING.try_with(|n| *n).ok().flatten();
+            }
+        });
         let response = self.inner.execute(request).await?;
         let (parts, body) = response.into_parts();
         update(|a| {
             a.status = Some(parts.status.as_u16());
+            a.service_ack = parts.headers.contains_key("x-amz-request-id");
+            // A HEAD Content-Length describes the object, not a response body.
+            a.response_length = if matches!(a.operation, Operation::Head) || parts.status == 204 {
+                Some(0)
+            } else {
+                parts
+                    .headers
+                    .get("content-length")
+                    .and_then(|n| n.to_str().ok()?.parse().ok())
+            };
             a.body = if body.is_end_stream() {
                 "complete"
             } else {

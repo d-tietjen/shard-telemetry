@@ -1,5 +1,7 @@
 #[cfg(feature = "s3-client-observations")]
 mod observation;
+#[cfg(feature = "s3-client-observations")]
+pub(crate) use observation::with_selection;
 mod transport;
 mod transport_publication;
 
@@ -345,6 +347,8 @@ impl S3ObjectStore {
         let (response, receiver) = sync_channel(1);
         #[cfg(feature = "s3-client-observations")]
         let capture = self.capture.clone();
+        #[cfg(feature = "s3-client-observations")]
+        let selected = observation::selected_bytes();
         self.sender
             .send(Box::new(move |store| {
                 Box::pin(async move {
@@ -353,10 +357,9 @@ impl S3ObjectStore {
                     let _read = read;
                     #[cfg(feature = "s3-client-observations")]
                     let operation = |store| {
-                        observation::dispatch(
-                            capture.is_some(),
-                            async move { operation(store).await },
-                        )
+                        observation::dispatch(capture.is_some(), selected, async move {
+                            operation(store).await
+                        })
                     };
                     let result = match deadline {
                         Some(deadline) if deadline <= Instant::now() => Err(read_deadline_error()),

@@ -124,6 +124,26 @@ body unread.
   reducer checks sequence, retry balances by operation and the terminal
   record count. It streams records of at most 512 bytes and groups sizes
   by the same power-of-two upper bounds as physical accounting.
+* `component` is a fixed label inferred from the final object name.
+  Unrecognized shapes receive `unknown`. Reconcile labels against
+  the complete [version inventory](#measure-retained-files-and-object-versions).
+  `service_ack` records whether a request ID header was present. Its
+  value stays out of the file. `response_length` is the declared body
+  length, zero for HEAD and 204 responses, or null when unknown.
+* For a planned range miss, `selected_bytes` is the union of the requested
+  intervals inside this fetch. A dense scan retains the original frame
+  bounds across split requests. For a 100-byte response covering ranges
+  `0..40`, `30..50` and `80..100`, the reader selected 70 bytes and fetched
+  30 extra. A cache hit adds no request. A later cache hit can use bytes
+  counted as gaps on the initial miss. An ordinary GET with no interval
+  selection consumes the entire successfully read object or range.
+
+The optional `selection` summary counts bytes only for complete, successful
+GETs with a matching body length and no retry. Keep unresolved attempts
+and bytes separate, including interrupted reads and resumes. All records
+within a capture must use one format. Earlier captures produce no selection
+summary. The summary measures bytes selected at the time of a cache miss.
+It cannot tell how many rows survive decoding or filtering.
 
 Keep the build features fixed. With recording disabled, observation-enabled
 builds check whether a recorder is present and skip native byte accounting
@@ -132,7 +152,7 @@ and S3 request scopes. The default product build omits both features.
 Capture time, memory and disk are part of the experiment. A failed recorder
 omits the trailer and leaves the storage result unchanged. This boundary
 cannot establish lower-level retries, partial writes, unread response bytes,
-network overhead, useful intervals, phase, component or charges. The report
+network overhead, later cache reuse, execution phase or charges. The report
 always sets `physical_comparison_complete` to false. Keep the independent
 physical observations and pricing described below.
 

@@ -177,6 +177,40 @@ def client_summary(raw):
 
 
 class S3ClientTests(unittest.TestCase):
+    def test_planner_bytes_exclude_gaps_and_unconfirmed_bodies(self):
+        first = dict(GET_REMAINDER, index=1, retry=False, component="payload", service_ack=True,
+                     selected_bytes=4, response_length=6)
+        control = dict(first, index=2, component="catalog_root", selected_bytes=None, status=200)
+        report = client_summary(lines([first, control, CLIENT_END]).getvalue())
+        self.assertEqual(report["selection"]["payload"]["selected_bytes"], 4)
+        self.assertEqual(report["selection"]["payload"]["gap_bytes"], 2)
+        self.assertEqual(report["selection"]["catalog_root"]["selected_bytes"], 6)
+        self.assertFalse(report["physical_comparison_complete"])
+        for partial in (dict(first, body="incomplete", polled_body_bytes=3),
+                        dict(first, response_length=None), dict(first, outcome="error", body="error")):
+            report = client_summary(lines([partial, control, CLIENT_END]).getvalue())
+            self.assertEqual(report["selection"]["payload"]["unresolved_gets"], 1)
+            self.assertEqual(report["selection"]["payload"].get("selected_bytes", 0), 0)
+        for invalid in (dict(first, selected_bytes=7), dict(first, selected_bytes=False),
+                        dict(first, component="bad"), dict(first, response_length=5),
+                        dict(first, service_ack=1), dict(first, selected_bytes=-1)):
+            with self.assertRaises(ValueError):
+                client_summary(lines([invalid, control, CLIENT_END]).getvalue())
+        with self.assertRaises(ValueError):
+            client_summary(lines([first, dict(GET_REMAINDER, retry=False), CLIENT_END]).getvalue())
+        empty = client_summary(lines([dict(first, selected_bytes=0), control, CLIENT_END]).getvalue())
+        self.assertEqual(empty["selection"]["payload"]["gap_bytes"], 6)
+
+    def test_stream_resume_does_not_double_count_the_selection(self):
+        detail = dict(component="payload", selected_bytes=8, response_length=9, service_ack=True)
+        fragment = dict(GET_PREFIX, **detail)
+        resume = dict(GET_REMAINDER, **detail)
+        resume["response_length"] = 6
+        stats = client_summary(lines([fragment, resume, CLIENT_END]).getvalue())["selection"]["payload"]
+        self.assertEqual(stats["unresolved_gets"], 2)
+        self.assertEqual(stats.get("selected_bytes", 0), 0)
+        self.assertEqual(stats["polled_body_bytes"], 9)
+
     def test_single_and_batched_delete_bodies(self):
         single = dict(GET_REMAINDER, operation="DELETE", index=1, retry=False,
                       status=204, polled_body_bytes=0)

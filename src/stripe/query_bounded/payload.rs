@@ -200,11 +200,12 @@ impl<'a> Window<'a> {
         };
         let dense = if let Some(span) = span {
             let base = span.start;
-            let bytes = if self.scan {
-                payloads.span(span, std::mem::take(self.buffer))?
-            } else {
-                payloads.single(span)?
-            };
+            let bytes = payloads.span(
+                span,
+                self.scan.then(|| std::mem::take(self.buffer)),
+                #[cfg(feature = "s3-client-observations")]
+                &self.ranges,
+            )?;
             Some((base, bytes))
         } else {
             None
