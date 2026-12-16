@@ -1301,6 +1301,39 @@ pub struct TierQueryRange {
 }
 
 impl TierQueryRange {
+    /// Log windows are half-open. A missing upper bound includes the last
+    /// representable timestamp, while an exclusive end of zero is empty.
+    pub(crate) fn log_window(start: Option<u64>, end: Option<u64>) -> Option<Self> {
+        if end.is_some_and(|end| end <= start.unwrap_or_default()) {
+            return None;
+        }
+        Some(Self {
+            min_timestamp_unix_nanos: start,
+            max_timestamp_unix_nanos: end.map(|end| end - 1),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn for_log_query(query: &crate::LogQuery) -> Option<Self> {
+        let mut range = Self::log_window(
+            query.start_timestamp_unix_nanos,
+            query.end_timestamp_unix_nanos,
+        )?;
+        range.first_offset = query.start_offset.map(|offset| offset.get());
+        if let Some(end) = query.end_offset {
+            range.last_offset = Some(end.get().checked_sub(1)?);
+        }
+        Some(range)
+    }
+
+    pub(crate) fn overlaps_time(self, min_timestamp: u64, max_timestamp: u64) -> bool {
+        self.min_timestamp_unix_nanos
+            .is_none_or(|start| max_timestamp >= start)
+            && self
+                .max_timestamp_unix_nanos
+                .is_none_or(|last| min_timestamp <= last)
+    }
+
     fn validate(self) -> TelemetryResult<()> {
         if self
             .first_offset
@@ -1332,12 +1365,7 @@ impl TierQueryRange {
             && self
                 .last_offset
                 .is_none_or(|query_last| first_offset <= query_last)
-            && self
-                .min_timestamp_unix_nanos
-                .is_none_or(|query_min| max_timestamp >= query_min)
-            && self
-                .max_timestamp_unix_nanos
-                .is_none_or(|query_max| min_timestamp <= query_max)
+            && self.overlaps_time(min_timestamp, max_timestamp)
             && self.signal_identity.is_none_or(|identity| {
                 min_signal_identity
                     .zip(max_signal_identity)

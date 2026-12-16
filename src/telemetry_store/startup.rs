@@ -745,8 +745,20 @@ impl DurableTelemetryStore {
         &self,
         tenant: &str,
     ) -> Result<Vec<TopicPartition>, LokiApiError> {
+        self.log_partitions_in(tenant, None, None)
+    }
+
+    pub(super) fn log_partitions_in(
+        &self,
+        tenant: &str,
+        start: Option<u64>,
+        end: Option<u64>,
+    ) -> Result<Vec<TopicPartition>, LokiApiError> {
+        let Some(range) = crate::TierQueryRange::log_window(start, end) else {
+            return Ok(Vec::new());
+        };
         self.service
-            .active_log_partitions(Arc::from(tenant))
+            .active_log_partitions(Arc::from(tenant), range)
             .map_err(|error| LokiApiError::internal(error.to_string()))
     }
 

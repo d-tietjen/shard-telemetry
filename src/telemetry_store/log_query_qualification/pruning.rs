@@ -56,6 +56,63 @@ fn stored_bytes(path: &Path) -> u64 {
 }
 
 #[test]
+fn cold_log_windows_only_open_overlapping_groups() {
+    let (config, time) = prepared();
+    let boundary = time + 4 * ROWS;
+    for (name, start, end, expected_reads) in [
+        ("before", None, Some(time), 0),
+        ("after", Some(time + PACKS * ROWS), None, 0),
+        ("one", Some(boundary - 1), Some(boundary), 4),
+        ("two", Some(boundary - 1), Some(boundary + 1), 7),
+    ] {
+        // Each reader starts with an empty local cache over the same eight packs.
+        let mut local = config
+            .clone()
+            .with_memory_profile(EmbeddedMemoryProfile::Reader, 256 << 20);
+        local.store.data_directory = local.store.data_directory.join(name);
+        let store = open(&local);
+        let mut request = AnalyticsScanRequest::new("local");
+        request.start_timestamp_unix_nanos = start;
+        request.end_timestamp_unix_nanos = end;
+        request.columns = vec![AnalyticsColumn::Offset, AnalyticsColumn::Message];
+        let mut actual = Vec::new();
+        let stats = || store.service.object_store_stats().expect("object requests");
+        let before = stats();
+        let (alive, stop) = tokio::sync::watch::channel(());
+        drop(alive);
+        crate::production::ReadAdmission::with_scan_stop(stop, || {
+            store
+                .scan_analytics(&request, &mut |_| panic!("cancelled scan emitted a row"))
+                .expect_err("even a disjoint scan must surface cancellation");
+        });
+        assert_eq!(stats(), before);
+        store
+            .scan_analytics(&request, &mut |rows| {
+                actual.extend(rows.iter().map(|row| (row.offset, row.message.clone())));
+                Ok(())
+            })
+            .expect("scan window");
+        let after = stats();
+        let expected = (0..PACKS * ROWS)
+            .filter_map(|i| {
+                let row = input(time, i);
+                (start.is_none_or(|start| row.timestamp_unix_nanos >= start)
+                    && end.is_none_or(|end| row.timestamp_unix_nanos < end))
+                .then_some((i, Some(row.message)))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        let reads =
+            after.get_requests + after.range_requests - before.get_requests - before.range_requests;
+        let bytes = after.get_bytes + after.range_bytes - before.get_bytes - before.range_bytes;
+        eprintln!("{name} rows={} reads={reads} bytes={bytes}", actual.len());
+        // One page, then a manifest, index and payload per overlapping group.
+        assert_eq!(reads, expected_reads, "{name}");
+    }
+    fs::remove_dir_all(config.store.data_directory).expect("remove owned fixture");
+}
+
+#[test]
 fn projection_prunes_cold_misses_and_fetches_only_rare_candidates() {
     use CaseSensitivity::Insensitive;
     let (config, time) = prepared();

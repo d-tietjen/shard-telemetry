@@ -502,11 +502,12 @@ impl TelemetryService {
         )
     }
 
-    /// Resolves the exact logical log partitions currently containing a
-    /// tenant across hot, compressed, and object-tier stripe state.
+    /// Resolves logical partitions containing the tenant and possibly
+    /// overlapping the requested times across resident and published logs.
     pub(crate) fn active_log_partitions(
         &self,
         tenant: Arc<str>,
+        range: TierQueryRange,
     ) -> TelemetryResult<Vec<TopicPartition>> {
         // Never wait for a stripe with its invalidation lock held. An append
         // ahead of discovery in the queue needs this same lock to finish.
@@ -515,7 +516,11 @@ impl TelemetryService {
                 "active log partition cache lock poisoned".into(),
             )
         };
-        let generation = if let Some(cache) = &self.active_log_partition_cache {
+        let cache = self
+            .active_log_partition_cache
+            .as_ref()
+            .filter(|_| range == TierQueryRange::default());
+        let generation = if let Some(cache) = cache {
             let current = cache.lock().map_err(poisoned)?;
             if let Some(partitions) = current.entries.get(&tenant) {
                 return Ok(partitions.clone());
@@ -531,6 +536,8 @@ impl TelemetryService {
             |_, response| {
                 Some(SinkCommand::ActiveLogPartitions {
                     tenant: Arc::clone(&tenant),
+                    range,
+                    stop: crate::production::ReadAdmission::scan_stop(),
                     response: response.clone(),
                 })
             },
@@ -541,7 +548,7 @@ impl TelemetryService {
         )?;
         partitions.sort_unstable();
         partitions.dedup();
-        if let (Some(cache), Some(observed)) = (&self.active_log_partition_cache, generation) {
+        if let (Some(cache), Some(observed)) = (cache, generation) {
             let mut current = cache.lock().map_err(poisoned)?;
             if current.generation == observed && observed != u64::MAX {
                 current.entries.insert(tenant, partitions.clone());

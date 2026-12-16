@@ -35,7 +35,12 @@ impl DurableTelemetryStore {
                     .map_err(|error| LokiApiError::bad_request(error.to_string()))
             })
             .transpose()?;
-        let partitions = self.tenant_partitions(&request.query.tenant)?;
+        let start = self.retained_query_start(request.query.start_timestamp_unix_nanos);
+        let partitions = self.log_partitions_in(
+            &request.query.tenant,
+            start,
+            request.query.end_timestamp_unix_nanos,
+        )?;
         if cursor.is_some_and(|cursor| {
             !partitions
                 .iter()
@@ -51,8 +56,7 @@ impl DurableTelemetryStore {
                 .sort_by_timestamp()
                 .with_limit(1)
                 .with_field(TENANT_FIELD, request.query.tenant.as_str());
-            query.start_timestamp_unix_nanos =
-                self.retained_query_start(request.query.start_timestamp_unix_nanos);
+            query.start_timestamp_unix_nanos = start;
             query.end_timestamp_unix_nanos = request.query.end_timestamp_unix_nanos;
             if request.query.direction == NativeQueryDirection::NewestFirst {
                 query = query.newest_first();
@@ -257,16 +261,16 @@ impl DurableTelemetryStore {
         &self,
         request: &NativeQuery,
     ) -> Result<Vec<LogMatch>, LokiApiError> {
+        let start = self.retained_query_start(request.start_timestamp_unix_nanos);
         let queries = self
-            .tenant_partitions(&request.tenant)?
+            .log_partitions_in(&request.tenant, start, request.end_timestamp_unix_nanos)?
             .into_iter()
             .map(|partition| {
                 let mut query = LogQuery::new(partition)
                     .sort_by_timestamp()
                     .with_limit(request.limit as usize)
                     .with_field(TENANT_FIELD, request.tenant.as_str());
-                query.start_timestamp_unix_nanos =
-                    self.retained_query_start(request.start_timestamp_unix_nanos);
+                query.start_timestamp_unix_nanos = start;
                 query.end_timestamp_unix_nanos = request.end_timestamp_unix_nanos;
                 if request.direction == NativeQueryDirection::NewestFirst {
                     query = query.newest_first();
@@ -299,7 +303,10 @@ impl DurableTelemetryStore {
         let result_limit = request.limit as usize;
         let page_limit = result_limit.clamp(1_024, 8_192);
         let mut accepted = Vec::<(LokiEntry, u64)>::new();
-        for partition in self.tenant_partitions(&request.tenant)? {
+        let start = self.retained_query_start(request.start_timestamp_unix_nanos);
+        for partition in
+            self.log_partitions_in(&request.tenant, start, request.end_timestamp_unix_nanos)?
+        {
             let mut after = None;
             let mut accepted_from_partition = 0usize;
             loop {
@@ -307,8 +314,7 @@ impl DurableTelemetryStore {
                     .sort_by_timestamp()
                     .with_limit(page_limit)
                     .with_field(TENANT_FIELD, request.tenant.as_str());
-                query.start_timestamp_unix_nanos =
-                    self.retained_query_start(request.start_timestamp_unix_nanos);
+                query.start_timestamp_unix_nanos = start;
                 query.end_timestamp_unix_nanos = request.end_timestamp_unix_nanos;
                 query.after = after;
                 if request.direction == NativeQueryDirection::NewestFirst {

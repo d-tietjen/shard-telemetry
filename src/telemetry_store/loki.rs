@@ -63,10 +63,6 @@ impl DurableTelemetryStore {
         if limit == 0 || end_timestamp_unix_nanos < 0 {
             return Ok(LokiQueryResult::default());
         }
-        let partitions = self.tenant_partitions(tenant)?;
-        if partitions.is_empty() {
-            return Ok(LokiQueryResult::default());
-        }
         let start = u64::try_from(start_timestamp_unix_nanos).unwrap_or_default();
         // Loki range bounds are inclusive. The native log query uses an
         // exclusive upper bound, so widen the converted end by one tick.
@@ -74,6 +70,10 @@ impl DurableTelemetryStore {
             .unwrap_or(u64::MAX)
             .saturating_add(1);
         let start = self.retained_query_start(Some(start));
+        let partitions = self.log_partitions_in(tenant, start, Some(end))?;
+        if partitions.is_empty() {
+            return Ok(LokiQueryResult::default());
+        }
         let delete_requests = self.deletes.list(tenant)?;
         let exact_selector = selector.is_exact_label_only();
         let bounded_candidates = exact_selector && delete_requests.is_empty();
@@ -193,19 +193,14 @@ impl LokiStore for DurableTelemetryStore {
     }
 
     fn entries(&self, tenant: &str) -> Result<Vec<LokiEntry>, LokiApiError> {
+        let cutoff = self.retention_cutoff();
         let queries = self
-            .tenant_partitions(tenant)?
+            .log_partitions_in(tenant, cutoff, None)?
             .into_iter()
             .map(|partition| {
-                LogQuery::new(partition)
+                let mut query = LogQuery::new(partition)
                     .sort_by_timestamp()
-                    .with_field(TENANT_FIELD, tenant)
-            })
-            .collect::<Vec<_>>();
-        let cutoff = self.retention_cutoff();
-        let queries = queries
-            .into_iter()
-            .map(|mut query| {
+                    .with_field(TENANT_FIELD, tenant);
                 query.start_timestamp_unix_nanos = cutoff;
                 query
             })
@@ -494,7 +489,11 @@ impl LokiStore for DurableTelemetryStore {
             );
             vec![router.log(&request.tenant, Some(trace_id), &[])]
         } else {
-            self.tenant_partitions(&request.tenant)?
+            self.log_partitions_in(
+                &request.tenant,
+                request.start_timestamp_unix_nanos,
+                request.end_timestamp_unix_nanos,
+            )?
         };
         if index_complete_log_scan && page.is_none() {
             let queries = partitions
@@ -508,8 +507,7 @@ impl LokiStore for DurableTelemetryStore {
                     if let Some(limit) = request.limit {
                         query = query.with_limit(limit);
                     }
-                    query.start_timestamp_unix_nanos =
-                        self.retained_query_start(request.start_timestamp_unix_nanos);
+                    query.start_timestamp_unix_nanos = request.start_timestamp_unix_nanos;
                     query.end_timestamp_unix_nanos = request.end_timestamp_unix_nanos;
                     apply_analytics_log_filters(query, request)
                 })
@@ -724,14 +722,14 @@ impl LokiStore for DurableTelemetryStore {
             return Ok(());
         }
         let delete_filter = LogicalDeleteFilter::compile(&self.deletes.list(&request.tenant)?)?;
+        let start = self.retained_query_start(request.start_timestamp_unix_nanos);
         let queries = self
-            .tenant_partitions(&request.tenant)?
+            .log_partitions_in(&request.tenant, start, request.end_timestamp_unix_nanos)?
             .into_iter()
             .map(|partition| {
                 let mut query =
                     LogQuery::new(partition).with_field(TENANT_FIELD, request.tenant.as_ref());
-                query.start_timestamp_unix_nanos =
-                    self.retained_query_start(request.start_timestamp_unix_nanos);
+                query.start_timestamp_unix_nanos = start;
                 query.end_timestamp_unix_nanos = request.end_timestamp_unix_nanos;
                 apply_analytics_log_filters(query, request)
             })
@@ -884,13 +882,14 @@ impl LokiStore for DurableTelemetryStore {
             return crate::loki_api::scan_distinct_trace_cardinality_by_rows(self, request, emit);
         }
 
-        let partitions = self.tenant_partitions(&request.tenant)?;
+        let start = self.retained_query_start(request.start_timestamp_unix_nanos);
+        let partitions =
+            self.log_partitions_in(&request.tenant, start, request.end_timestamp_unix_nanos)?;
         let Some(&first) = partitions.first() else {
             return emit(0);
         };
         let mut scope = LogQuery::new(first).with_field(TENANT_FIELD, request.tenant.as_ref());
-        scope.start_timestamp_unix_nanos =
-            self.retained_query_start(request.start_timestamp_unix_nanos);
+        scope.start_timestamp_unix_nanos = start;
         scope.end_timestamp_unix_nanos = request.end_timestamp_unix_nanos;
         let outer = apply_analytics_log_filters(scope.clone(), request);
         if let Some(service) = &request.trace_join_service {
@@ -1033,7 +1032,7 @@ impl LokiStore for DurableTelemetryStore {
         if indexed_filtered_log_count {
             let start = self.retained_query_start(request.start_timestamp_unix_nanos);
             let queries = self
-                .tenant_partitions(&request.tenant)?
+                .log_partitions_in(&request.tenant, start, request.end_timestamp_unix_nanos)?
                 .into_iter()
                 .map(|partition| {
                     let mut query =
@@ -1087,8 +1086,9 @@ impl LokiStore for DurableTelemetryStore {
         if !fast_path {
             return crate::analytics::group_analytics_rows(self, request, emit);
         }
-        let partitions = self.tenant_partitions(&request.tenant)?;
         let start = self.retained_query_start(request.start_timestamp_unix_nanos);
+        let partitions =
+            self.log_partitions_in(&request.tenant, start, request.end_timestamp_unix_nanos)?;
         let queries = partitions
             .into_iter()
             .map(|partition| {

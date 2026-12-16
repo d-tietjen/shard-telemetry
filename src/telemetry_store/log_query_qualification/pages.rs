@@ -24,6 +24,10 @@ fn config(name: &str, winners: usize) -> EmbeddedTelemetryConfig {
 }
 
 fn append(store: &DurableTelemetryStore, partition: u32, input: &[(u64, &str)]) {
+    append_for(store, "pages", partition, input);
+}
+
+fn append_for(store: &DurableTelemetryStore, tenant: &str, partition: u32, input: &[(u64, &str)]) {
     let events = input
         .iter()
         .map(|&(time, message)| {
@@ -58,7 +62,7 @@ fn append(store: &DurableTelemetryStore, partition: u32, input: &[(u64, &str)]) 
                     LOKI_TOPIC_ID,
                     LogicalPartitionId::new(partition),
                 ),
-                envelope: crate::prepare_log_envelope("pages", &events).expect("pack"),
+                envelope: crate::prepare_log_envelope(tenant, &events).expect("pack"),
                 transient_context: None,
             },
             true,
@@ -114,6 +118,64 @@ fn collect(store: &DurableTelemetryStore, request: &AnalyticsScanRequest) -> (Ve
         after.source_bytes - before.source_bytes
     );
     (rows, frames)
+}
+
+#[test]
+fn log_window_keeps_late_and_hot_duplicates_across_owners_and_restart() {
+    let config = config("log-window", 32);
+    let store = open(&config);
+    let publish = || store.flush(Duration::from_secs(30)).expect("publish");
+    append(&store, 0, &[(99, "before"), (100, "same"), (100, "same")]);
+    append(&store, 1, &[(101, "end")]);
+    publish();
+    append_for(&store, "other", 0, &[(100, "foreign")]);
+    append_for(&store, "other", 2, &[(100, "foreign")]);
+    append(&store, 1, &[(900, "later")]);
+    publish();
+    append(&store, 1, &[(100, "late")]);
+    publish();
+    append(&store, 0, &[(100, "same")]);
+    append(&store, 3, &[(100, "hot")]);
+
+    let verify = |store: &DurableTelemetryStore| {
+        let mut req = request();
+        req.start_timestamp_unix_nanos = Some(100);
+        req.end_timestamp_unix_nanos = Some(101);
+        let (mut hits, _) = collect(store, &req);
+        hits.sort_unstable();
+        assert_eq!(
+            hits,
+            [
+                (100, 0, 3, Arc::from("hot")),
+                (100, 1, 0, Arc::from("same")),
+                (100, 2, 0, Arc::from("same")),
+                (100, 2, 1, Arc::from("late")),
+                (100, 4, 0, Arc::from("same")),
+            ]
+        );
+        let count = |request: &AnalyticsScanRequest| {
+            let mut total = 0;
+            store
+                .scan_analytics_cardinality(request, &mut |n| {
+                    total += n;
+                    Ok(())
+                })
+                .expect("exact count");
+            total
+        };
+        assert_eq!(count(&req), 5);
+        assert_eq!(count(&request()), 8);
+        req.tenant = Arc::from("other");
+        assert_eq!(count(&req), 2);
+        assert_eq!(count(&AnalyticsScanRequest::new("missing")), 0);
+    };
+    verify(&store);
+    publish();
+    drop(store);
+    let reader = open(&config);
+    verify(&reader);
+    drop(reader);
+    fs::remove_dir_all(config.store.data_directory).expect("cleanup");
 }
 
 #[test]

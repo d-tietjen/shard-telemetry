@@ -14,6 +14,6 @@ opentelemetry-proto = { version = "=0.33.1", default-features = false, features 
 prost = "=0.14.6"
 # Registry example. Use only once both exact versions are published.
 shard-stream-core = "=0.4.3"
-shard-telemetry = { version = "=0.26.1", default-features = false }
+shard-telemetry = { version = "=0.26.2", default-features = false }
 
 [workspace]

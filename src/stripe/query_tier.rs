@@ -87,16 +87,10 @@ impl LogStripe {
         let exact_candidates_are_exact = exact_tokens
             .as_deref()
             .is_some_and(|tokens| !tokens.is_empty() || !exact_fields.is_empty());
-        let mut groups = tier.candidate_groups_cached(
-            TierQueryRange {
-                first_offset: query.start_offset.map(LogicalOffset::get),
-                last_offset: query.end_offset.map(LogicalOffset::get),
-                min_timestamp_unix_nanos: query.start_timestamp_unix_nanos,
-                max_timestamp_unix_nanos: query.end_timestamp_unix_nanos,
-                signal_identity: None,
-            },
-            &state.control_cache,
-        )?;
+        let Some(range) = TierQueryRange::for_log_query(query) else {
+            return Ok(Vec::new());
+        };
+        let mut groups = tier.candidate_groups_cached(range, &state.control_cache)?;
         match query.order {
             QueryOrder::NewestFirst => groups.sort_unstable_by(|left, right| {
                 right
@@ -398,16 +392,10 @@ impl LogStripe {
             .map(|field| (field.key.clone(), field.value.clone()))
             .collect::<Vec<_>>();
         let mut matches = Vec::new();
-        let groups = tier.candidate_groups_cached(
-            TierQueryRange {
-                first_offset: query.start_offset.map(LogicalOffset::get),
-                last_offset: query.end_offset.map(LogicalOffset::get),
-                min_timestamp_unix_nanos: query.start_timestamp_unix_nanos,
-                max_timestamp_unix_nanos: query.end_timestamp_unix_nanos,
-                signal_identity: None,
-            },
-            &state.control_cache,
-        )?;
+        let Some(range) = TierQueryRange::for_log_query(query) else {
+            return Ok(Vec::new());
+        };
+        let groups = tier.candidate_groups_cached(range, &state.control_cache)?;
         for group in groups {
             let manifest = tier.load_group_cached(&group, &state.control_cache)?;
             let query_artifact = manifest
@@ -580,16 +568,10 @@ impl LogStripe {
             .filter(|field| field.key.as_ref() != "resource.loki.tenant")
             .map(|field| (field.key.clone(), field.value.clone()))
             .collect::<Vec<_>>();
-        let groups = tier.candidate_groups_cached(
-            TierQueryRange {
-                first_offset: query.start_offset.map(LogicalOffset::get),
-                last_offset: query.end_offset.map(LogicalOffset::get),
-                min_timestamp_unix_nanos: query.start_timestamp_unix_nanos,
-                max_timestamp_unix_nanos: query.end_timestamp_unix_nanos,
-                signal_identity: None,
-            },
-            &state.control_cache,
-        )?;
+        let Some(range) = TierQueryRange::for_log_query(query) else {
+            return Ok(Vec::new());
+        };
+        let groups = tier.candidate_groups_cached(range, &state.control_cache)?;
         let mut trace_ids = Vec::new();
         for group in groups {
             let manifest = tier.load_group_cached(&group, &state.control_cache)?;

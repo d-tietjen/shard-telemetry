@@ -166,17 +166,35 @@ fn independent_readers_leave_expired_catalog_cleanup_to_the_writer() {
         // Three signals, one shard and one partition. Only CURRENT and PENDING.
         assert_eq!(startup.head_requests, 6);
         assert_eq!(reader.projection_object_stats(), Some(Default::default()));
-        let rows = reader
-            .query_native(&NativeQuery {
-                tenant: "demo".into(),
-                labels: Default::default(),
-                terms: vec![],
-                start_timestamp_unix_nanos: None,
-                end_timestamp_unix_nanos: None,
-                limit: 4,
-                direction: NativeQueryDirection::OldestFirst,
-            })
-            .expect("logs");
+        let mut query = NativeQuery {
+            tenant: "demo".into(),
+            labels: Default::default(),
+            terms: vec![],
+            start_timestamp_unix_nanos: None,
+            end_timestamp_unix_nanos: Some(now),
+            limit: 4,
+            direction: NativeQueryDirection::OldestFirst,
+        };
+        let reads = || {
+            let ops = reader.object_store_stats().expect("S3 reads");
+            ops.get_requests + ops.range_requests - startup.get_requests - startup.range_requests
+        };
+        assert!(
+            reader
+                .query_native(&query)
+                .expect("before archive")
+                .is_empty()
+        );
+        assert_eq!(reads(), 0, "a disjoint page needs no S3 reads");
+        query.start_timestamp_unix_nanos = Some(now + 1);
+        query.end_timestamp_unix_nanos = Some(now + 2);
+        let single = reader.query_native(&query).expect("middle group");
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].line, "line 1");
+        assert_eq!(reads(), 4, "one page, manifest, query index and payload");
+        query.start_timestamp_unix_nanos = None;
+        query.end_timestamp_unix_nanos = None;
+        let rows = reader.query_native(&query).expect("logs");
         assert_eq!(
             rows.iter().map(|row| row.line.as_str()).collect::<Vec<_>>(),
             ["line 0", "line 1", "line 2"]

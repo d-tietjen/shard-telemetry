@@ -105,7 +105,8 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let filter = correlation.map(|(query, signal)| GroupFilter::Correlation(query, signal));
         self.for_each_query_group_cached_until(range, cache, filter, work, deadline, |group| {
             self.query_group_layout(group, cache, work, deadline, None)?
-                .visit_blocks(|artifacts, block| visit(group, artifacts, block))
+                .visit_blocks(|artifacts, block| visit(group, artifacts, block))?;
+            Ok(true)
         })
     }
 
@@ -206,6 +207,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     }
 
     /// Visits the same candidates with an explicit cutoff for legacy control reads.
+    /// Return false after a verified group to stop before the next manifest or page.
     pub(crate) fn for_each_query_group_cached_until(
         &self,
         range: TierQueryRange,
@@ -213,7 +215,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         filter: Option<GroupFilter<'_>>,
         work: Option<crate::NativeQueryWorkLimits>,
         deadline: Option<Instant>,
-        mut visit: impl FnMut(&CatalogGroupEntry) -> TelemetryResult<()>,
+        mut visit: impl FnMut(&CatalogGroupEntry) -> TelemetryResult<bool>,
     ) -> TelemetryResult<()> {
         range.validate()?;
         // Reverse append order is a useful starting point, never proof of
@@ -243,26 +245,31 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             }) {
                 continue;
             }
+            let mut more = true;
             let matching = |group: &CatalogGroupEntry| {
-                if !range.overlaps(
-                    group.first_offset,
-                    group.last_offset,
-                    group.min_timestamp_unix_nanos,
-                    group.max_timestamp_unix_nanos,
-                    group.min_signal_identity,
-                    group.max_signal_identity,
-                ) || filter.is_some_and(|filter| {
-                    !filter.accepts(
-                        group.max_timestamp_unix_nanos,
+                if !more
+                    || !range.overlaps(
+                        group.first_offset,
                         group.last_offset,
-                        group.correlation_filter.as_ref(),
+                        group.min_timestamp_unix_nanos,
+                        group.max_timestamp_unix_nanos,
                         group.min_signal_identity,
                         group.max_signal_identity,
                     )
-                }) {
+                    || filter.is_some_and(|filter| {
+                        !filter.accepts(
+                            group.max_timestamp_unix_nanos,
+                            group.last_offset,
+                            group.correlation_filter.as_ref(),
+                            group.min_signal_identity,
+                            group.max_signal_identity,
+                        )
+                    })
+                {
                     return Ok(());
                 }
-                visit(group)
+                more = visit(group)?;
+                Ok(())
             };
             if let (Some(work), Some(deadline)) = (work, deadline)
                 && (work.control(page_ref.page_bytes).is_err()
@@ -279,6 +286,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 } else {
                     page.groups.iter().try_for_each(matching)?;
                 }
+            }
+            if !more {
+                break;
             }
         }
         Ok(())

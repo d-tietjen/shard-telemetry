@@ -1290,9 +1290,16 @@ fn active_tenant_partition_cache_invalidates_after_indexed_append() {
     stripe
         .apply_indexed_ingest_pack(partition(), LogicalOffset::new(0), 1, payload.clone())
         .expect("first indexed append installs");
+    let before = TierQueryRange::log_window(None, Some(1_000)).expect("window");
+    assert!(
+        stripe
+            .tenant_partitions("test-tenant", before)
+            .expect("before")
+            .is_empty()
+    );
     assert_eq!(
         stripe
-            .tenant_partitions("test-tenant")
+            .tenant_partitions("test-tenant", TierQueryRange::default())
             .expect("first tenant partition lookup"),
         vec![partition()]
     );
@@ -1302,9 +1309,15 @@ fn active_tenant_partition_cache_invalidates_after_indexed_append() {
         .expect("second indexed append installs");
     assert_eq!(
         stripe
-            .tenant_partitions("test-tenant")
+            .tenant_partitions("test-tenant", TierQueryRange::default())
             .expect("cached tenant partition lookup refreshes"),
         vec![partition(), second_partition]
+    );
+    assert!(
+        stripe
+            .tenant_partitions("test-tenant", before)
+            .expect("still before")
+            .is_empty()
     );
 }
 

@@ -14,6 +14,16 @@ pub(super) use payload::{
     FrameInput, IndexedScan, ProjectedRead, visit_cold_frames, visit_indexed_cold_frames,
 };
 
+pub(super) fn check_log_read(deadline: Option<std::time::Instant>) -> TelemetryResult<()> {
+    if ReadAdmission::scan_stopped() || deadline.is_some_and(|end| std::time::Instant::now() >= end)
+    {
+        return Err(TelemetryError::QueryWorkerUnavailable(
+            "bounded log query stopped or exceeded its deadline".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) struct AdmittedLogGroup<'a> {
     sequence: u64,
     tier: &'a TelemetryObjectTier<SharedTelemetryObjectStore>,
@@ -31,11 +41,12 @@ pub(super) fn for_each_admitted_log_group(
     range: TierQueryRange,
     work: NativeQueryWorkLimits,
     newest: Option<&dyn Fn(u64, u64) -> bool>,
-    mut visit: impl FnMut(AdmittedLogGroup<'_>, &str, &ObjectMetadata) -> TelemetryResult<()>,
+    mut visit: impl FnMut(AdmittedLogGroup<'_>, &str, &ObjectMetadata) -> TelemetryResult<bool>,
 ) -> TelemetryResult<()> {
     let deadline = ReadAdmission::current_deadline();
     let filter = newest.map(crate::tier::GroupFilter::Newest);
     tier.for_each_query_group_cached_until(range, cache, filter, Some(work), deadline, |group| {
+        check_log_read(deadline)?;
         let layout = tier.query_group_layout(
             group,
             cache,
@@ -587,16 +598,7 @@ impl LogStripe {
         output: &mut dyn BoundedLogOutput,
     ) -> TelemetryResult<()> {
         let deadline = ReadAdmission::current_deadline();
-        let check = || {
-            if ReadAdmission::scan_stopped()
-                || deadline.is_some_and(|end| std::time::Instant::now() >= end)
-            {
-                return Err(TelemetryError::QueryWorkerUnavailable(
-                    "bounded log query stopped or exceeded its deadline".into(),
-                ));
-            }
-            Ok(())
-        };
+        let check = || check_log_read(deadline);
         check()?;
         let mut positions_only = false;
         if let Some((order, boundary)) = output.head() {
