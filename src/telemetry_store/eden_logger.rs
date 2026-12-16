@@ -4,12 +4,15 @@ use super::*;
 use crate::eden_logger::{BATCH_FIELD, prepare, recover};
 use crate::{EdenLogAck, EdenLogRecord, EdenLoggerConfig, NativeTelemetryAppendAck};
 
+#[cfg(test)]
+mod tests;
+
 impl DurableTelemetryStore {
     pub(crate) fn append_eden_batch(
         &self,
         config: &EdenLoggerConfig,
         id: u128,
-        batch: &::eden_logger::declared::Batch,
+        batch: crate::EdenLogGroup<'_>,
     ) -> EdenLogAck {
         let partitions = match prepare(self.telemetry_router, config, id, batch) {
             Ok(partitions) => partitions,

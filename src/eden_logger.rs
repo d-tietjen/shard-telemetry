@@ -26,6 +26,80 @@ const AUDIENCE: &str = "eden.logger.audience";
 const TRACE: &str = "eden.logger.trace";
 const SPAN: &str = "eden.logger.span";
 
+/// Original severity of an imported event. This does not participate in
+/// logger filtering. An empty label or the number zero is an explicit value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdenLogSeverity<'a> {
+    /// OTLP severity number, from 0 (unspecified) through 24.
+    pub number: i32,
+    /// Exact source spelling, including case.
+    pub text: &'a str,
+}
+
+/// One entry per staged record, in the order returned by [`Batch::records`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdenLogOrigin<'a> {
+    /// Zero-based index into this group's resource and scope table.
+    pub source: u32,
+    /// Omit to use the record's usual logger severity.
+    pub severity: Option<EdenLogSeverity<'a>>,
+}
+
+/// Borrow an existing logger batch for one exporter operation. The producer
+/// owns the records, dictionary and row references until settlement, so a retry
+/// can reuse the exact input. No source table is copied on the recording path.
+#[derive(Debug, Clone, Copy)]
+pub struct EdenLogGroup<'a> {
+    batch: &'a Batch,
+    sources: &'a [Source<'a>],
+    origins: &'a [EdenLogOrigin<'a>],
+}
+
+impl<'a> EdenLogGroup<'a> {
+    /// Pair a nonempty batch staged with `Source::default()` with a source
+    /// table. Add an origin only for [`Outcome::Staged`]. An origin applies
+    /// equally to ordinary and declared rows. Reject competing source data,
+    /// missing references and unsupported severities before any append.
+    pub fn new(
+        batch: &'a Batch,
+        sources: &'a [Source<'a>],
+        origins: &'a [EdenLogOrigin<'a>],
+    ) -> Result<Self, Error> {
+        if origins.is_empty()
+            || origins.len() != batch.records().len()
+            || origins.len() > u32::MAX as usize
+            || batch.resource().len() != 0
+            || batch.scope().len() != 0
+            || !batch.resource_schema_url().is_empty()
+            || !batch.scope_name().is_empty()
+            || !batch.scope_version().is_empty()
+            || !batch.scope_schema_url().is_empty()
+            || origins.iter().any(|row| {
+                row.source as usize >= sources.len()
+                    || row.severity.is_some_and(|s| !(0..=24).contains(&s.number))
+            })
+        {
+            return Err(Error::InvalidArguments);
+        }
+        Ok(Self {
+            batch,
+            sources,
+            origins,
+        })
+    }
+}
+
+impl<'a> From<&'a Batch> for EdenLogGroup<'a> {
+    /// Keep the original single-source representation and logger levels.
+    fn from(batch: &'a Batch) -> Self {
+        Self {
+            batch,
+            sources: &[],
+            origins: &[],
+        }
+    }
+}
+
 /// Caller-managed limits in addition to the embedded engine's memory plan.
 #[derive(Debug, Clone)]
 pub struct EdenLoggerConfig {
@@ -43,6 +117,13 @@ pub struct EdenLoggerConfig {
 }
 
 impl EdenLoggerConfig {
+    fn valid(&self) -> bool {
+        !self.tenant.is_empty()
+            && self.max_batch_bytes > 0
+            && self.limits.batches > 0
+            && Self::buffer_bytes(self.limits).is_some_and(|bytes| bytes <= self.max_buffer_bytes)
+    }
+
     /// Fixed backing bytes for the logger pool and ordered submission IDs.
     /// Excludes handles, synchronization, static declarations, allocator overhead
     /// and the single worker's conversion and codec scratch space.
@@ -109,11 +190,7 @@ impl EdenLogger {
                 "cannot attach to a draining or stopped runtime",
             ));
         }
-        if config.tenant.is_empty()
-            || config.max_batch_bytes == 0
-            || EdenLoggerConfig::buffer_bytes(config.limits)
-                .is_none_or(|bytes| bytes > config.max_buffer_bytes)
-        {
+        if !config.valid() {
             return Err(LokiApiError::configuration(
                 "invalid Eden Logger tenant or buffer budget",
             ));
@@ -135,7 +212,7 @@ impl EdenLogger {
                         .expect("batch ID lock poisoned")
                         .pop_front()
                         .expect("each submitted batch has one ID");
-                    let ack = runtime.append_eden_batch(&config, id, &batch);
+                    let ack = runtime.append_eden_group(&config, id, (&batch).into());
                     settled(id, &batch, ack);
                     // Batch::drop returns the storage only after settlement.
                 }
