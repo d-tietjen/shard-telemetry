@@ -1,6 +1,8 @@
 //! Exercise the public adapter and typed reader through the same contract.
 #[path = "eden_logger/contract.rs"]
 mod contract;
+#[path = "eden_logger/severity.rs"]
+mod severity;
 
 #[test]
 fn local_catalog_recovers_logger_batches_after_restart() {

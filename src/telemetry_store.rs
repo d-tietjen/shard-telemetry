@@ -166,13 +166,13 @@ fn normalize_analytics_predicate(predicate: &LogPredicate) -> LogPredicate {
             key,
             comparison,
             value,
-        } if key.as_ref() == "otel.severity_number" => {
-            // OTLP records store their severity in the native field, while
+        } if key.as_ref() == crate::query::SEVERITY_NUMBER => {
+            // The canonical predicate covers OTLP and typed logger rows.
             // Loki pushes expose the equivalent numeric metadata field.
             LogPredicate::or(vec![
-                LogPredicate::field_numeric("otel.severity_number", *comparison, *value),
+                predicate.clone(),
                 LogPredicate::field_numeric(
-                    "attr.loki.metadata.severity_number",
+                    crate::query::LOKI_SEVERITY_NUMBER,
                     *comparison,
                     *value,
                 ),
@@ -1178,7 +1178,7 @@ fn log_field_maps(
 
 fn analytics_row_from_match(
     tenant: &Arc<str>,
-    matched: LogMatch,
+    matched: &LogMatch,
 ) -> Result<crate::analytics::AnalyticsRow, LokiApiError> {
     let (labels, metadata) = log_field_maps(&matched.record.fields);
     crate::analytics::log_row(tenant, &matched.record, labels, metadata)
@@ -1186,7 +1186,7 @@ fn analytics_row_from_match(
 
 fn analytics_row_and_entry(
     tenant: &Arc<str>,
-    matched: LogMatch,
+    matched: &LogMatch,
 ) -> Result<(AnalyticsRow, LokiEntry), LokiApiError> {
     let (labels, metadata) = log_field_maps(&matched.record.fields);
     let timestamp_unix_nanos = i64::try_from(matched.record.timestamp_unix_nanos)

@@ -243,6 +243,14 @@ pub(crate) struct PackedLogMetadata {
     rows: Vec<Option<PackedLogMetadataRow>>,
 }
 
+impl PackedLogMetadata {
+    pub(crate) fn row_table_bytes(&self) -> usize {
+        self.rows
+            .capacity()
+            .saturating_mul(size_of::<Option<PackedLogMetadataRow>>())
+    }
+}
+
 struct MetadataInterner<T> {
     values: Vec<T>,
     candidates: HashMap<u64, Vec<u32>>,

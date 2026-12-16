@@ -162,6 +162,39 @@ fn encode_timestamp_values(values: &[u64]) -> Vec<u8> {
 }
 
 #[test]
+fn severity_projection_distinguishes_an_absent_lane_from_a_malformed_row() {
+    let mut records = [record(0, "first"), record(1, "second")];
+    let plain = encode_structural_block(&records).expect("no typed lane");
+    assert!(
+        decode_structural_typed_metadata(&plain, 2)
+            .expect("empty lane")
+            .is_none()
+    );
+    records[1].severity_number = 13;
+    records[1].severity_text = Arc::from("WARN");
+    let encoded = encode_structural_block(&records).expect("typed lane");
+    let (mut packed, _) = decode_structural_typed_metadata(&encoded, 2)
+        .expect("valid metadata")
+        .expect("typed rows");
+    let decode = |metadata: &PackedLogMetadata| {
+        decode_structural_records_internal(&encoded, &[1], false, Some(metadata), None)
+    };
+    let decoded = decode(&packed).expect("projected number");
+    assert_eq!(decoded[0].severity_number, 13);
+    assert_eq!(decoded[0].severity_text.as_ref(), "WARN");
+    packed.strings.clear();
+    assert!(matches!(
+        decode(&packed),
+        Err(TelemetryError::InvalidBlockEncoding(_))
+    ));
+    packed.rows.pop();
+    assert!(matches!(
+        decode(&packed),
+        Err(TelemetryError::InvalidBlockEncoding(_))
+    ));
+}
+
+#[test]
 fn typed_metadata_dictionaries_round_trip_exact_values() {
     let mut typed = record(4, "typed body");
     typed.observed_timestamp_unix_nanos = 99;

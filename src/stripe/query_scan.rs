@@ -613,6 +613,7 @@ impl<'a, 'c> Decoder<'a, 'c> {
         };
         let templates = decode_structural_templates(structural)?;
         let mut tables = None;
+        let mut load_metadata = self.typed || self.query.predicate.needs_typed_severity();
         let mut typed = None;
         // Bound repeated template expansion independently of compressed size.
         let per_row = structural.len().saturating_add(size_of::<DurableLog>());
@@ -684,8 +685,9 @@ impl<'a, 'c> Decoder<'a, 'c> {
             if self.fields && tables.is_none() {
                 tables = Some(decode_structural_attribute_tables(structural)?);
             }
-            if self.typed && typed.is_none() {
-                typed = Some(decode_structural_typed_metadata(structural, offsets.len())?);
+            if load_metadata {
+                typed = decode_structural_typed_metadata(structural, offsets.len())?;
+                load_metadata = false;
             }
             let rows = decode_structural_records_with_cached_frame_data_and_fields(
                 structural,

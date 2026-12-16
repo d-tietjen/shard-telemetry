@@ -5,6 +5,21 @@ use crate::{
     QueryOrder, QuerySort, StructuralRecordView, TextMatchKind, TextMatcher, analyze_message,
 };
 
+pub(crate) const SEVERITY_NUMBER: &str = "otel.severity_number";
+pub(crate) const LOKI_SEVERITY_NUMBER: &str = "attr.loki.metadata.severity_number";
+
+impl LogPredicate {
+    /// A native logger row can carry its number exclusively in the typed lane.
+    pub(crate) fn needs_typed_severity(&self) -> bool {
+        match self {
+            Self::FieldNumeric { key, .. } => key.as_ref() == SEVERITY_NUMBER,
+            Self::And(parts) | Self::Or(parts) => parts.iter().any(Self::needs_typed_severity),
+            Self::Not(child) => child.needs_typed_severity(),
+            _ => false,
+        }
+    }
+}
+
 pub(crate) struct RequiredIndexConstraints<'a> {
     pub(crate) terms: Vec<&'a str>,
     pub(crate) fields: Vec<(&'a str, &'a str)>,
@@ -165,7 +180,7 @@ impl LogQuery {
             && self.end_offset.is_none()
             && self.after.is_none()
             && self.sort == QuerySort::Offset
-            && self.message_candidate_matches("").is_some()
+            && message_only_predicate_matches(&self.predicate, "").is_some()
     }
 
     /// Returns a safe exact-token conjunction that can be answered from the
@@ -356,7 +371,12 @@ fn collect_required_constraints<'a>(
             key,
             comparison,
             value,
-        } => constraints.field_numeric.push((key, *comparison, *value)),
+        } => {
+            // Structural postings omit typed-only rows even in a mixed frame.
+            if key.as_ref() != SEVERITY_NUMBER {
+                constraints.field_numeric.push((key, *comparison, *value));
+            }
+        }
         LogPredicate::And(predicates) => {
             for predicate in predicates {
                 collect_required_constraints(predicate, constraints, include_message_phrases);
@@ -493,6 +513,35 @@ fn term_and_field_conjunction(predicate: &LogPredicate) -> bool {
     }
 }
 
+pub(crate) fn numeric_field_matches<R: StructuralRecordView>(
+    record: &R,
+    key: &str,
+    comparison: NumericComparison,
+    value: i128,
+) -> bool {
+    let mut present = false;
+    for (name, observed) in fields(record) {
+        if name != key {
+            continue;
+        }
+        present = true;
+        if observed
+            .parse::<i128>()
+            .is_ok_and(|n| compare_numeric(n, comparison, value))
+        {
+            return true;
+        }
+    }
+    // Keep explicit fields authoritative. Like OTLP ingestion, omit the
+    // unspecified (zero) value when reading the typed fallback.
+    !present
+        && key == SEVERITY_NUMBER
+        && record.structural_log_metadata().is_some_and(|metadata| {
+            metadata.severity_number != 0
+                && compare_numeric(i128::from(metadata.severity_number), comparison, value)
+        })
+}
+
 fn predicate_matches<R: StructuralRecordView>(predicate: &LogPredicate, record: &R) -> bool {
     match predicate {
         LogPredicate::MatchAll => true,
@@ -540,12 +589,7 @@ fn predicate_matches<R: StructuralRecordView>(predicate: &LogPredicate, record: 
             key,
             comparison,
             value,
-        } => fields(record).any(|(observed_key, observed)| {
-            observed_key == key.as_ref()
-                && observed
-                    .parse::<i128>()
-                    .is_ok_and(|observed| compare_numeric(observed, *comparison, *value))
-        }),
+        } => numeric_field_matches(record, key, *comparison, *value),
         LogPredicate::And(predicates) => predicates
             .iter()
             .all(|predicate| predicate_matches(predicate, record)),

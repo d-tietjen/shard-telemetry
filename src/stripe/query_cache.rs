@@ -273,48 +273,52 @@ impl LogStripe {
         Ok(cached)
     }
 
-    pub(super) fn cached_typed_metadata(
+    /// Share the frame's typed lane across projections and residual predicates.
+    pub(super) fn query_typed_metadata(
         &self,
-        cached: &Arc<CachedIndexedFrame>,
+        query: &LogQuery,
+        cached: &CachedIndexedFrame,
         record_count: u32,
-    ) -> TelemetryResult<Arc<CachedTypedMetadata>> {
+        project_typed: bool,
+    ) -> TelemetryResult<Option<Arc<PackedLogMetadata>>> {
+        if !project_typed && !query.predicate.needs_typed_severity() {
+            return Ok(None);
+        }
         {
             let typed_metadata = cached
                 .typed_metadata
                 .lock()
                 .expect("indexed frame typed metadata cache lock is not poisoned");
             if let Some(typed_metadata) = typed_metadata.as_ref() {
-                return Ok(Arc::clone(typed_metadata));
+                return Ok(Some(Arc::clone(&typed_metadata.packed)));
             }
         }
         let record_count =
             usize::try_from(record_count).map_err(|_| TelemetryError::RecordTooLarge)?;
-        let (packed, raw_bytes) =
-            decode_structural_typed_metadata(&cached.structural, record_count)?;
-        let computed = Arc::new(CachedTypedMetadata {
+        let Some((packed, raw_bytes)) =
+            decode_structural_typed_metadata(&cached.structural, record_count)?
+        else {
+            return Ok(None);
+        };
+        // A missing row occupies one byte on the wire, but still consumes
+        // a full slot in the decoded table. Charge it even in sparse frames.
+        let computed = CachedTypedMetadata {
+            cache_bytes: raw_bytes
+                .saturating_mul(2)
+                .saturating_add(packed.row_table_bytes()),
             packed: Arc::new(packed),
-            // The decompressed representation bounds the serialized values;
-            // include a small allowance for Vec/Arc bookkeeping in the cache
-            // budget so a typed lane cannot consume the whole query cache.
-            cache_bytes: raw_bytes.saturating_mul(2),
-        });
+        };
         let mut typed_metadata = cached
             .typed_metadata
             .lock()
             .expect("indexed frame typed metadata cache lock is not poisoned");
-        if typed_metadata.is_none() {
-            *typed_metadata = Some(Arc::clone(&computed));
-        }
-        let result = typed_metadata
-            .as_ref()
-            .expect("typed metadata was inserted")
-            .clone();
+        let result = Arc::clone(&typed_metadata.get_or_insert(computed).packed);
         drop(typed_metadata);
         self.indexed_frame_query_cache
             .lock()
             .expect("indexed frame query cache lock is not poisoned")
             .enforce_budget();
-        Ok(result)
+        Ok(Some(result))
     }
 
     pub(super) fn cached_trace_ids(

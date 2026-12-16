@@ -16,6 +16,7 @@ use crate::{
 };
 
 mod cold_reads;
+mod severity;
 
 fn partition() -> TopicPartition {
     TopicPartition::new(TopicId::new(9), LogicalPartitionId::new(3))

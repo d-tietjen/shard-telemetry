@@ -594,6 +594,9 @@ impl LogPredicate {
     }
 
     /// Creates an integer metadata comparison.
+    ///
+    /// For `otel.severity_number`, a record without that field falls back to
+    /// its typed severity. Zero in the typed lane means unspecified.
     #[must_use]
     pub fn field_numeric(
         key: impl Into<Arc<str>>,

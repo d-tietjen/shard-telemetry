@@ -25,6 +25,13 @@ negated field equality also matches a record where the field is absent.
 Regular expressions compile when the query is constructed and invalid
 expressions return `TelemetryError::InvalidQuery`.
 
+For a numeric comparison on `otel.severity_number`, explicit fields take
+precedence. When that key is absent, the matcher compares the typed severity
+stored by raw and declared logger batches. Typed zero means unspecified.
+An explicit field containing `"0"` still matches an equality test for zero.
+Analytics scans also accept the Loki field `attr.loki.metadata.severity_number`.
+Each matching record appears once, even when it contains both representations.
+
 Queries are scoped to one `TopicPartition`. Cross-partition query language,
 aggregations, grouping, and faceting are coordinator/analytics features rather
 than record-lookup semantics and are outside this API.
@@ -149,10 +156,12 @@ message literal under OR or NOT is not required and therefore cannot prune a
 block. A regex with only conservative mandatory ASCII literal fragments uses
 the same trigram filters; alternation, groups, character classes, and unsafe
 quantifiers remain residual-only. Field existence, set, text, regex, and
-numeric predicates use the persistent field-value dictionary to select blocks
-and exact record postings before decode. Decoded candidates still pass through
-`LogQuery::select`, which applies every range, cursor, legacy constraint, and
-Boolean residual before sorting and limiting.
+numeric predicates normally use the persistent field-value dictionary to
+select blocks and exact record postings before decode. A numeric severity
+predicate can also match rows absent from those postings. The planner keeps
+other required constraints and verifies severity on the resulting candidates.
+Decoded candidates still pass through `LogQuery::select`, which applies every
+range, cursor, legacy constraint, and Boolean residual before sorting and limiting.
 The persistent planner applies an early limit only for a posting-only offset
 query with no residual or boundary check. This rule is what prevents false
 negatives for expressions such as `(error OR status >= 500) AND NOT env=dev`.
@@ -268,16 +277,19 @@ Analytical log scans also use projection pushdown. In the ordered scan path,
 when deletes and typed OTLP filters are absent, requests containing only
 timestamp, message, labels, metadata, partition, offset, ordinal, tenant, or
 signal decode the structural offsets, timestamps, messages, and normalized
-fields while leaving the typed OTLP metadata lane unparsed. Requests for body,
-severity, trace, resource, scope, or typed attribute columns use the full
-decoder. Query matching remains based on the same structural lanes in both
-cases, and the enclosing frame checksum and structural framing are still
-validated. This is a general analytical optimization: selecting fewer columns
-reduces work and allocation without changing which records qualify. For JSONL
-responses, the requested scalar and map values are written directly to the
-output stream instead of being assembled into a temporary JSON object for
-every row. JSON escaping, null handling, and requested column order remain
-unchanged while narrow scans avoid another per-row allocation pass.
+fields while leaving the typed OTLP metadata lane unparsed. A numeric severity
+filter loads the packed metadata from the same frame, even when the caller
+selects only timestamps and messages. The reader reuses the packed rows across
+the frame and reads severity directly without expanding each candidate's
+attributes or fetching another object per match. Requests for body, severity
+number, trace, resource, scope, or typed attribute columns use the full
+decoder. Both paths validate the enclosing frame checksum and structural
+framing. Selecting fewer columns reduces work and allocation without changing
+which records qualify. For JSONL responses, the requested scalar and map
+values are written directly to the output stream instead of being assembled
+into a temporary JSON object for every row. JSON escaping, null handling,
+and requested column order remain unchanged while narrow scans avoid another
+per-row allocation pass.
 
 ## Exactness and filtering
 
