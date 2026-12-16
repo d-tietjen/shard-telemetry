@@ -11,6 +11,7 @@ and protocol interfaces when called out in release notes.
 - Submit interleaved resources and scopes in one embedded logger batch.
   The optional original severity survives independently of the logger's
   filtering level for both declared messages and ordinary text.
+  [#131](https://github.com/d-tietjen/shard-telemetry/pull/131)
 
 ## [0.23.1] - Unreleased
 
