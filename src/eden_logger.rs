@@ -87,6 +87,10 @@ impl<'a> EdenLogGroup<'a> {
             origins,
         })
     }
+
+    pub(crate) fn record_count(self) -> usize {
+        self.batch.records().len()
+    }
 }
 
 impl<'a> From<&'a Batch> for EdenLogGroup<'a> {
