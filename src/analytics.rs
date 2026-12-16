@@ -45,8 +45,8 @@ pub(crate) use signal_rows::{
     projected_trace_row, span_rows,
 };
 mod filter;
-pub(crate) use filter::row_matches;
 use filter::*;
+pub(crate) use filter::{row_matches, row_matches_with_log};
 mod response;
 pub(crate) use response::analytics_stream_response;
 mod grouping;

@@ -455,6 +455,7 @@ impl LogStripe {
                         Arc::clone(&original.message),
                         original.compression_cohort,
                     );
+                    projected.severity_number = original.severity_number;
                     projected.severity_text = Arc::clone(&original.severity_text);
                     if fields {
                         projected.fields = Arc::clone(&original.fields);
@@ -509,9 +510,7 @@ impl LogStripe {
         emit: &mut dyn FnMut(LogMatch) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         let cached = self.cached_indexed_frame(frame)?;
-        let metadata = typed
-            .then(|| self.cached_typed_metadata(&cached, frame.record_count()))
-            .transpose()?;
+        let metadata = self.query_typed_metadata(query, &cached, frame.record_count(), typed)?;
         for (ordinal, relative) in cached.offsets.iter().enumerate() {
             if relative.get() >= u64::from(append.record_count) {
                 return Err(TelemetryError::InvalidBlockEncoding(
@@ -551,7 +550,7 @@ impl LogStripe {
                     || !query.exact_fields.is_empty()
                     || !message_predicate_is_message_only(&query.predicate),
                 None,
-                metadata.as_ref().map(|metadata| metadata.packed.as_ref()),
+                metadata.as_deref(),
                 false,
                 false,
             )? {

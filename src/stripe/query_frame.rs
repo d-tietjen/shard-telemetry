@@ -139,6 +139,12 @@ impl LogStripe {
     ) -> TelemetryResult<Vec<LogMatch>> {
         let limit = query.limit.expect("bounded timestamp query has a limit");
         let cached = self.cached_indexed_frame(frame)?;
+        let metadata = self.query_typed_metadata(
+            query,
+            &cached,
+            frame.record_count(),
+            include_typed_metadata,
+        )?;
         let decode_fields = include_fields || !query.exact_fields.is_empty();
         let batch_len = limit.saturating_mul(2).max(256);
         let mut matches = Vec::with_capacity(limit.min(candidates.len()));
@@ -174,7 +180,7 @@ impl LogStripe {
                 include_typed_metadata,
                 decode_fields,
                 None,
-                None,
+                metadata.as_deref(),
                 false,
                 false,
             )?);
@@ -300,10 +306,13 @@ impl LogStripe {
             return Ok(Vec::new());
         }
         let cached = self.cached_indexed_frame(frame)?;
-        let typed_metadata = include_typed_metadata
-            .then(|| self.cached_typed_metadata(&cached, frame.record_count()))
-            .transpose()?;
-        let message_filterable = query.message_candidate_matches("").is_some();
+        let typed_metadata = self.query_typed_metadata(
+            query,
+            &cached,
+            frame.record_count(),
+            include_typed_metadata,
+        )?;
+        let message_filterable = message_predicate_is_message_only(&query.predicate);
         let message_only_query = message_filterable
             && query
                 .exact_fields
@@ -361,9 +370,7 @@ impl LogStripe {
                     include_typed_metadata,
                     decode_fields,
                     None,
-                    typed_metadata
-                        .as_ref()
-                        .map(|metadata| metadata.packed.as_ref()),
+                    typed_metadata.as_deref(),
                     candidates_are_exact,
                     message_predicate_checked,
                 )?;
@@ -425,29 +432,25 @@ impl LogStripe {
                     }
                     let message_predicate_checked = filter_messages_first && message_only_query;
                     if !batch.is_empty() {
-                        matches.extend(
-                            self.decode_decompressed_frame_candidates(
-                                query,
-                                append,
-                                frame,
-                                structural,
-                                &cached.embedded_index,
-                                &cached.templates,
-                                &cached.offsets,
-                                &cached.timestamps,
-                                &cached.attribute_tables,
-                                &cached,
-                                &batch,
-                                include_typed_metadata,
-                                decode_fields,
-                                selected_messages.as_deref(),
-                                typed_metadata
-                                    .as_ref()
-                                    .map(|metadata| metadata.packed.as_ref()),
-                                candidates_are_exact,
-                                message_predicate_checked,
-                            )?,
-                        );
+                        matches.extend(self.decode_decompressed_frame_candidates(
+                            query,
+                            append,
+                            frame,
+                            structural,
+                            &cached.embedded_index,
+                            &cached.templates,
+                            &cached.offsets,
+                            &cached.timestamps,
+                            &cached.attribute_tables,
+                            &cached,
+                            &batch,
+                            include_typed_metadata,
+                            decode_fields,
+                            selected_messages.as_deref(),
+                            typed_metadata.as_deref(),
+                            candidates_are_exact,
+                            message_predicate_checked,
+                        )?);
                     }
                 }
                 sort_and_limit_matches(&mut matches, query, limit);
@@ -499,9 +502,7 @@ impl LogStripe {
                     include_typed_metadata,
                     decode_fields,
                     None,
-                    typed_metadata
-                        .as_ref()
-                        .map(|metadata| metadata.packed.as_ref()),
+                    typed_metadata.as_deref(),
                     candidates_are_exact,
                     false,
                 )?;
@@ -560,29 +561,25 @@ impl LogStripe {
                 }
                 let message_predicate_checked = filter_messages_first && message_only_query;
                 if !batch.is_empty() {
-                    matches.extend(
-                        self.decode_decompressed_frame_candidates(
-                            query,
-                            append,
-                            frame,
-                            structural,
-                            &cached.embedded_index,
-                            &cached.templates,
-                            &cached.offsets,
-                            &cached.timestamps,
-                            &cached.attribute_tables,
-                            &cached,
-                            &batch,
-                            include_typed_metadata,
-                            decode_fields,
-                            selected_messages.as_deref(),
-                            typed_metadata
-                                .as_ref()
-                                .map(|metadata| metadata.packed.as_ref()),
-                            candidates_are_exact,
-                            message_predicate_checked,
-                        )?,
-                    );
+                    matches.extend(self.decode_decompressed_frame_candidates(
+                        query,
+                        append,
+                        frame,
+                        structural,
+                        &cached.embedded_index,
+                        &cached.templates,
+                        &cached.offsets,
+                        &cached.timestamps,
+                        &cached.attribute_tables,
+                        &cached,
+                        &batch,
+                        include_typed_metadata,
+                        decode_fields,
+                        selected_messages.as_deref(),
+                        typed_metadata.as_deref(),
+                        candidates_are_exact,
+                        message_predicate_checked,
+                    )?);
                 }
                 consumed = end;
             }
@@ -611,9 +608,7 @@ impl LogStripe {
             include_typed_metadata,
             decode_all_fields,
             cached_messages.as_deref(),
-            typed_metadata
-                .as_ref()
-                .map(|metadata| metadata.packed.as_ref()),
+            typed_metadata.as_deref(),
             Some(&cached.attribute_tables),
             cached_fields.as_deref(),
         )?;

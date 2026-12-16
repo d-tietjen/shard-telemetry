@@ -30,6 +30,7 @@ impl LogStripe {
                                 Arc::clone(&record.record.message),
                                 record.record.compression_cohort,
                             );
+                            projected.severity_number = record.record.severity_number;
                             projected.severity_text = Arc::clone(&record.record.severity_text);
                             if include_fields {
                                 projected.fields = Arc::clone(&record.record.fields);
@@ -85,6 +86,7 @@ impl LogStripe {
                         Arc::clone(&record.record.message),
                         record.record.compression_cohort,
                     );
+                    projected.severity_number = record.record.severity_number;
                     projected.severity_text = Arc::clone(&record.record.severity_text);
                     if include_fields {
                         projected.fields = Arc::clone(&record.record.fields);
@@ -235,6 +237,7 @@ impl LogStripe {
             return Ok(Vec::new());
         }
         let cached = self.cached_indexed_frame(frame)?;
+        let metadata = self.query_typed_metadata(query, &cached, frame.record_count(), false)?;
         let decoded = decode_structural_records_with_cached_frame_data(
             &cached.structural,
             &candidates,
@@ -245,7 +248,7 @@ impl LogStripe {
             false,
             true,
             None,
-            None,
+            metadata.as_deref(),
             Some(&cached.attribute_tables),
         )?;
         let mut refs = Vec::with_capacity(decoded.len());
@@ -260,7 +263,9 @@ impl LogStripe {
                 record,
                 absolute_offset,
             };
-            if exact_candidates_are_exact || query.matches_index_candidate(&view) {
+            if exact_candidates_are_exact
+                || query.matches_with_append_tenant(&view, Some(&append.tenant))
+            {
                 refs.push(TelemetryRecordRef::new(
                     query.topic_partition,
                     absolute_offset,

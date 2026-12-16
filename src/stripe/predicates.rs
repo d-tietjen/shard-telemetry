@@ -105,6 +105,9 @@ pub(super) fn hot_predicate_candidates(
             }
             Some(collect_hot_posting_union(&field_postings, start, end, None))
         }
+        LogPredicate::FieldNumeric { key, .. } if key.as_ref() == crate::query::SEVERITY_NUMBER => {
+            None
+        }
         LogPredicate::FieldNumeric {
             key,
             comparison,
@@ -438,8 +441,8 @@ pub(super) fn predicate_is_indexed_conjunction(predicate: &LogPredicate) -> bool
         | LogPredicate::FieldExists(_)
         | LogPredicate::Field { .. }
         | LogPredicate::FieldIn { .. }
-        | LogPredicate::FieldRegex { .. }
-        | LogPredicate::FieldNumeric { .. } => true,
+        | LogPredicate::FieldRegex { .. } => true,
+        LogPredicate::FieldNumeric { key, .. } => key.as_ref() != crate::query::SEVERITY_NUMBER,
         LogPredicate::MessageToken {
             case_sensitivity: CaseSensitivity::Insensitive,
             ..
@@ -599,6 +602,9 @@ pub(super) fn hot_predicate_postings<'a>(
                 .filter_map(|(_, field_id)| partition.field_postings.get(*field_id))
                 .collect(),
         ),
+        LogPredicate::FieldNumeric { key, .. } if key.as_ref() == crate::query::SEVERITY_NUMBER => {
+            None
+        }
         LogPredicate::FieldNumeric {
             key,
             comparison,
@@ -792,6 +798,9 @@ pub(super) fn hot_predicate_driver_posting<'a>(
             }
             driver
         }
+        LogPredicate::FieldNumeric { key, .. } if key.as_ref() == crate::query::SEVERITY_NUMBER => {
+            None
+        }
         LogPredicate::FieldNumeric {
             key,
             comparison,
@@ -845,8 +854,8 @@ pub(super) fn hot_single_posting_predicate(predicate: &LogPredicate) -> bool {
         LogPredicate::Term(_)
         | LogPredicate::FieldExists(_)
         | LogPredicate::Field { .. }
-        | LogPredicate::FieldRegex { .. }
-        | LogPredicate::FieldNumeric { .. } => true,
+        | LogPredicate::FieldRegex { .. } => true,
+        LogPredicate::FieldNumeric { key, .. } => key.as_ref() != crate::query::SEVERITY_NUMBER,
         LogPredicate::FieldIn { values, .. } => values.len() == 1,
         _ => false,
     }
@@ -1026,8 +1035,8 @@ pub(super) fn hot_predicate_candidates_are_exact(predicate: &LogPredicate) -> bo
         | LogPredicate::FieldExists(_)
         | LogPredicate::Field { .. }
         | LogPredicate::FieldIn { .. }
-        | LogPredicate::FieldRegex { .. }
-        | LogPredicate::FieldNumeric { .. } => true,
+        | LogPredicate::FieldRegex { .. } => true,
+        LogPredicate::FieldNumeric { key, .. } => key.as_ref() != crate::query::SEVERITY_NUMBER,
         LogPredicate::And(predicates) | LogPredicate::Or(predicates) => {
             predicates.iter().all(hot_predicate_candidates_are_exact)
         }

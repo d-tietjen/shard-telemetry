@@ -298,6 +298,62 @@ fn ranked_projection_checks_exact_predicates_in_resident_and_published_frames() 
 }
 
 #[test]
+fn severity_keeps_the_same_meaning_during_residual_filtering() {
+    use crate::NumericComparison::{Equal, GreaterThanOrEqual};
+    let path = directory("severity");
+    let store = open(&path, 10, 64 * 1024);
+    let key = "otel.severity_number";
+    let mut rows = (1..=6)
+        .map(|ts| event(ts, "charge", "checkout"))
+        .collect::<Vec<_>>();
+    rows[0].severity_number = 13;
+    let add = |row: &mut crate::OtlpLogEvent, field: &str, value: &str| {
+        Arc::make_mut(&mut row.fields).push(crate::MetadataField::new(field, value));
+    };
+    add(&mut rows[1], key, "17");
+    add(&mut rows[2], "attr.loki.metadata.severity_number", "13");
+    rows[3].severity_number = 17;
+    add(&mut rows[3], key, "9");
+    add(&mut rows[4], key, "0");
+    // The last row has no severity. It must survive NOT (= 0).
+    append(&store, 0, &rows);
+    for published in [false, true] {
+        if published {
+            store.flush(Duration::from_secs(30)).expect("publish");
+        }
+        for ranked in [false, true] {
+            let mut req = request(10);
+            if !ranked {
+                req.limit = None;
+                req.order = None;
+            }
+            req.resource_attributes
+                .push(crate::MetadataField::new("service.name", "checkout"));
+            for (predicate, expected) in [
+                (
+                    LogPredicate::field_numeric(key, GreaterThanOrEqual, 13),
+                    vec![1, 2, 3],
+                ),
+                (
+                    LogPredicate::negate(LogPredicate::field_numeric(key, Equal, 0)),
+                    vec![1, 2, 3, 4, 6],
+                ),
+            ] {
+                req.predicate = predicate;
+                let mut actual: Vec<_> = scan(&store, &req)
+                    .iter()
+                    .map(|r| r.timestamp_unix_nanos)
+                    .collect();
+                actual.sort_unstable();
+                assert_eq!(actual, expected, "published={published} ranked={ranked}");
+            }
+        }
+    }
+    drop(store);
+    fs::remove_dir_all(path).expect("cleanup");
+}
+
+#[test]
 fn projected_winners_apply_residual_filters_before_the_cutoff() {
     let path = directory("residual");
     let store = open(&path, 2, 64 * 1024);

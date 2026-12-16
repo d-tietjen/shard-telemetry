@@ -16,6 +16,14 @@ and protocol interfaces when called out in release notes.
 - Opt in to redacted native frame counts and S3 client attempt measurements
   with the `native-client-observations` and `s3-client-observations` features.
 
+## [0.23.1] - Unreleased
+
+### Fixed
+
+- Numeric severity searches now include raw and declared logger records in
+  existing archives, even when the query selects only timestamps and messages.
+  [#130](https://github.com/d-tietjen/shard-telemetry/pull/130)
+
 ## [0.23.0] - Unreleased
 
 ### Added
