@@ -43,6 +43,11 @@ impl ReadAdmission {
         SCAN_STOP.with_borrow(|stop| stop.as_ref().is_some_and(|rx| rx.has_changed().is_err()))
     }
 
+    /// Inspect the current deadline without taking another permit reference.
+    pub(crate) fn current_deadline() -> Option<std::time::Instant> {
+        CURRENT_READ.with_borrow(|read| read.as_deref().map(Self::deadline))
+    }
+
     pub(crate) fn with_current<T>(
         admission: Option<&Arc<Self>>,
         operation: impl FnOnce() -> T,

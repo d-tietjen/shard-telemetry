@@ -57,13 +57,19 @@ impl LogStripe {
                     }
                     Ok(())
                 };
-                self.visit_resident_log_matches(query, true, true, work, &mut |matched| {
-                    let key = keys
-                        .iter()
-                        .map(|k| crate::analytics::durable_group_value(&matched.record, *k))
-                        .collect();
-                    add(key, 1)
-                })?;
+                self.visit_resident_log_matches(
+                    query,
+                    true,
+                    true,
+                    work,
+                    &mut |matched: LogMatch| {
+                        let key = keys
+                            .iter()
+                            .map(|k| crate::analytics::durable_group_value(&matched.record, *k))
+                            .collect();
+                        add(key, 1)
+                    },
+                )?;
                 self.visit_bounded_tier_log_records(query, work, keys, add)?;
                 continue;
             }

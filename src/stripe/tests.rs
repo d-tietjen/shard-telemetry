@@ -16,6 +16,7 @@ use crate::{
 };
 
 mod cold_reads;
+mod page_heads;
 mod severity;
 
 fn partition() -> TopicPartition {
