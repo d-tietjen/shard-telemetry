@@ -10,6 +10,7 @@ and protocol interfaces when called out in release notes.
 
 - Numeric severity searches now include raw and declared logger records in
   existing archives, even when the query selects only timestamps and messages.
+  [#130](https://github.com/d-tietjen/shard-telemetry/pull/130)
 
 ## [0.23.0] - Unreleased
 
