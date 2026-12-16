@@ -175,13 +175,28 @@ fn page_head_survives_publication_and_reopen_without_fetching_losing_payloads() 
         ROWS + 2
     );
     assert!(narrow.stats().source_bytes > 8 * candidates.source_bytes);
-    // An aggregate uses the same traversal but may not prune to a single winner.
+    // A count respects the page limit. Consumers that supply their own
+    // selection function (ranking or trace membership) must see every row.
     assert_eq!(
         reader
-            .count_query_partitions_checked(&[newest])
+            .count_query_partitions_checked(std::slice::from_ref(&newest))
             .expect("count"),
-        ROWS + 2
+        1
     );
+    let mut visited = 0;
+    reader
+        .visit_bounded_log_matches(
+            &newest,
+            false,
+            false,
+            reader.native_query_work.expect("bounded"),
+            &mut |_| {
+                visited += 1;
+                Ok(())
+            },
+        )
+        .expect("full visit");
+    assert_eq!(visited, ROWS + 2);
 }
 
 #[test]
