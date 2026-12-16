@@ -10,7 +10,7 @@ use tokio::time::{Instant, timeout_at};
 use super::*;
 use crate::eden_logger::RoutedLogs;
 use crate::native_protocol::compact::{self, Allowance};
-use crate::{NativePartitionAck, TelemetryRouter};
+use crate::{EdenLogGroup, NativePartitionAck, TelemetryRouter};
 
 mod encode;
 #[cfg(test)]
@@ -213,10 +213,29 @@ impl ShardTelemetryClient {
         batch: &Batch,
         options: &NativeLogTransferConfig,
     ) -> Result<NativeLogTransferReport, NativeLogTransferError> {
+        self.append_eden_group(id, batch.into(), options).await
+    }
+
+    /// Transfer an ordered group of ordinary and declared events with their
+    /// original resources, scopes and severities. The sender charges the source
+    /// table and row references once against `max_sender_bytes`. Only the
+    /// current partition slice is converted. Both negotiated formats carry
+    /// self-contained context, so no dictionary survives on the connection.
+    ///
+    /// Keep the group, ID, routing and limits identical on retry. A confirmed
+    /// slice remains committed if a later row exceeds the negotiated limits.
+    /// A successful transfer confirms the requested durability on the writer.
+    /// It does not wait for publication to object storage.
+    pub async fn append_eden_group(
+        &self,
+        id: u128,
+        group: EdenLogGroup<'_>,
+        options: &NativeLogTransferConfig,
+    ) -> Result<NativeLogTransferReport, NativeLogTransferError> {
         use NativeLogTransferError::{Interrupted, RowTooLarge, Setup};
 
         let setup = |message: &'static str| Setup(NativeClientError::new(message));
-        let count = batch.records().len();
+        let count = group.record_count();
         let auth = self.config.auth_token.as_ref().map_or(0, |s| s.len());
         if count == 0
             || count > u32::MAX as usize
@@ -267,7 +286,7 @@ impl ShardTelemetryClient {
             TelemetryRouter::new(peer.partitions),
             &options.tenant,
             id,
-            batch,
+            group,
             budget,
         )
         .map_err(|e| {

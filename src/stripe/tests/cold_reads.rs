@@ -98,6 +98,108 @@ fn interval(first: u64, end: u64) -> LogQuery {
 }
 
 #[test]
+fn page_head_survives_publication_and_reopen_without_fetching_losing_payloads() {
+    let fixture = Fixture::published();
+    let (mut stripe, cache) = fixture.open("new-writer");
+    let newest = interval(0, ROWS + 2)
+        .sort_by_timestamp()
+        .newest_first()
+        .with_limit(1);
+    let offset = |stripe: &LogStripe, query: &LogQuery| {
+        let rows = stripe.query_checked(query).expect("bounded query");
+        assert_eq!(rows.len(), 1);
+        rows[0].record.record_ref.offset.get()
+    };
+    let append = |stripe: &mut LogStripe, i, timestamp| {
+        let checkpoint = |n| DurableSinkCheckpoint {
+            topic_partition: partition(),
+            next_placement_sequence: PlacementSequence::new(n),
+            next_offset: LogicalOffset::new(n),
+        };
+        let pack = prepare_ingest_pack(&[OtlpLogEvent {
+            timestamp_unix_nanos: timestamp,
+            message: format!("continuation {i}").into(),
+            ..OtlpLogEvent::default()
+        }])
+        .expect("pack");
+        stripe
+            .apply_checkpointed_ingest_pack(
+                Arc::from("test"),
+                partition(),
+                LogicalOffset::new(i),
+                1,
+                pack.payload.into(),
+                None,
+                false,
+                (checkpoint(i), checkpoint(i + 1)),
+            )
+            .expect("continue");
+    };
+    append(&mut stripe, ROWS, 100 + ROWS);
+    let plan = stripe
+        .log_plan(partition(), true)
+        .expect("plan")
+        .expect("group");
+    let mut job = stripe
+        .prepare_publication(partition(), plan, usize::MAX)
+        .expect("seal");
+    // Readers still see the sealed prefix while the publisher owns its copy.
+    assert_eq!(offset(&stripe, &newest), ROWS);
+    assert_eq!(cache.stats().source_bytes, 0);
+    job.publish(|| usize::MAX).expect("publish");
+    assert_eq!(offset(&stripe, &newest), ROWS);
+    assert_eq!(cache.stats().source_bytes, 0);
+    assert_eq!(offset(&stripe, &newest.clone().with_term("isolated")), 25);
+    stripe.install_publication(job);
+    // The later append wins by offset but loses by event time.
+    append(&mut stripe, ROWS + 1, 100);
+    assert_eq!(offset(&stripe, &newest), ROWS);
+    assert_eq!(offset(&stripe, &newest.clone().sort_by_offset()), ROWS + 1);
+    stripe.flush_log_partitions().expect("publish remaining");
+    drop(stripe);
+
+    let (reader, narrow) = fixture.open("reopened");
+    assert_eq!(offset(&reader, &newest), ROWS);
+    // The catalog visits the late event first in reverse append order.
+    // The winning event needs a second fetch. All 64 earlier rows lose.
+    let candidates = narrow.stats();
+    assert_eq!(candidates.misses, 2);
+    assert!(candidates.source_bytes > 0);
+    assert_eq!(offset(&reader, &newest), ROWS);
+    assert_eq!(narrow.stats().source_bytes, candidates.source_bytes);
+    let filtered = newest.clone().with_term("isolated");
+    assert_eq!(offset(&reader, &filtered), 25);
+    let all = interval(0, ROWS + 2);
+    assert_eq!(
+        reader.query_checked(&all).expect("all").len() as u64,
+        ROWS + 2
+    );
+    assert!(narrow.stats().source_bytes > 8 * candidates.source_bytes);
+    // A count respects the page limit. Consumers that supply their own
+    // selection function (ranking or trace membership) must see every row.
+    assert_eq!(
+        reader
+            .count_query_partitions_checked(std::slice::from_ref(&newest))
+            .expect("count"),
+        1
+    );
+    let mut visited = 0;
+    reader
+        .visit_bounded_log_matches(
+            &newest,
+            false,
+            false,
+            reader.native_query_work.expect("bounded"),
+            &mut |_| {
+                visited += 1;
+                Ok(())
+            },
+        )
+        .expect("full visit");
+    assert_eq!(visited, ROWS + 2);
+}
+
+#[test]
 fn limited_projections_preserve_distinct_term_and_token_semantics_on_cache_reuse() {
     // First and last rows span three verification windows in one frame.
     let events: Vec<_> = (0..257)

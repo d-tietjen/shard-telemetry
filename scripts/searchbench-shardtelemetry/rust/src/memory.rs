@@ -7,7 +7,7 @@ use shard_telemetry::{EdenLoggerConfig, MetadataField, OtlpLogEvent, TelemetryAt
 use crate::Result;
 use crate::config::{Config, number};
 use crate::input::{MAX_PAIRS, MAX_STREAM_BATCH, MIB, Pin, Row};
-use crate::mapping::{SOURCE_INDEX_BYTES, TEMPLATE_COUNT};
+use crate::mapping::{SOURCE_INDEX_BYTES, TEMPLATE_COUNT, group::BYTES_PER_ROW};
 
 pub const SENDER_BYTES: usize = 32 * MIB;
 // Reserve the same allowance on every arm for the observer's bounded file
@@ -17,7 +17,8 @@ pub const OBSERVATION_BYTES: u64 = 512 << 10;
 pub fn producer_limits(pin: &Pin, declared: bool) -> Limits {
     Limits {
         templates: if declared { TEMPLATE_COUNT } else { 0 },
-        batches: 2,
+        // Only one source batch can be in flight. Drop returns its storage.
+        batches: 1,
         records: pin.batch_rows,
         values: MAX_PAIRS,
         bytes: pin.max_request_bytes,
@@ -53,13 +54,16 @@ impl Plan {
             + 2 * MIB
             + pin.batch_rows * size_of::<Row>()
             + 4 * MAX_PAIRS * size_of::<(String, String)>()) as u64;
-        // Charge the larger pool including its ticket queue, all handles,
-        // source and attribute views, and one sender working window.
+        // Budget the source index and worst case of one distinct context
+        // per row. Resource/scope views and event scratch together borrow
+        // at most the validated number of pairs in the neutral batch.
         let pool = EdenLoggerConfig::buffer_bytes(producer_limits(pin, true))
             .ok_or("invalid logger pool size")?;
         let logger_bytes = (pool
             + TEMPLATE_COUNT * size_of::<Registered>()
-            + 2 * MAX_PAIRS * size_of::<Attribute<'static>>()
+            + SOURCE_INDEX_BYTES
+            + pin.batch_rows * BYTES_PER_ROW
+            + MAX_PAIRS * size_of::<Attribute<'static>>()
             + SENDER_BYTES) as u64;
         // The direct and mapped controls can project owned values plus
         // indexed metadata and a serialized payload instead of a logger pool.

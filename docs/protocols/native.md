@@ -91,6 +91,13 @@ partition count and required acknowledgement level in either case. Empty
 `Describe` keeps its existing response. An error or malformed offer stops
 the transfer. Negotiate again on every replacement connection.
 
+The [native logger client](../guides/eden-logger.md#sending-a-declared-batch-to-a-remote-writer)
+can route a mixed-source batch into these same frames. Its source table indexes
+are local to the caller. The structural resource and scope dictionaries carry
+the referenced values in each slice, including on the `STB1` fallback. Each
+row retains its original batch ordinal and optional original severity. No
+prior page or connection state is required to interpret these values.
+
 Only a successful offer on that connection enables `STB2` with opcode 1.
 One request carries a single log partition and 1–8,192 records. Integers
 are little-endian. The complete batch has the following layout.

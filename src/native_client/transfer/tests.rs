@@ -4,6 +4,7 @@ use super::*;
 use crate::{DurableTelemetryStore, LokiStore, NativeServerConfig};
 
 mod fixture;
+mod mixed;
 use fixture::*;
 
 fn client(address: SocketAddr) -> ShardTelemetryClient {

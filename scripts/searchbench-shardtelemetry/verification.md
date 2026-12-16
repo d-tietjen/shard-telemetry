@@ -59,9 +59,12 @@ reader continues to expect literal bodies for the raw controls.
 ~~~
 
 The reader also requests `event_name` and `dropped_attributes_count`. Each
-registered ID fixes the severity, literals, argument positions, names, types
-and rendering. The reader restores unsigned integer bits and compares the
-rendered message byte for byte. An empty ID requires an ordinary string
+registered ID fixes the logger filtering level, literals, argument positions,
+names, types and rendering. The reader checks the level against the original
+number. Zero maps to Info for filtering and 21–24 map to Error. The row
+digest still includes the exact number and original label. The reader
+restores unsigned integer bits and compares the rendered message byte
+for byte. An empty ID requires an ordinary string
 body. Both forms require zero dropped attributes. The reader removes only
 the argument prefix, preserving source keys even if repeated or named like
 an argument. A second multiset digest checks source log attribute order
@@ -369,8 +372,8 @@ alone cannot establish billing, stored bytes or successful cold reads.
 
 With `--read-interval-ms`, the loader measures the wall time of each
 one-page query against the sender's monotonic call boundaries. These are
-`append_log_events`, declared submission through its callback receipt,
-`append_eden_batch` and the mapped OTLP send. Input, conversion, the
+`append_log_events`, the embedded or native `append_eden_group` call
+through its final receipt, and the mapped OTLP send. Input, conversion, the
 gaps between batches and final flush are outside those boundaries.
 This measures concurrent calls as seen by the loader. It cannot establish
 simultaneous execution inside the engine.

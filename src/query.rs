@@ -64,16 +64,15 @@ impl LogQuery {
     /// Compares two matching records in the query's deterministic result order.
     #[must_use]
     pub fn compare<R: StructuralRecordView>(&self, left: &R, right: &R) -> Ordering {
+        self.compare_positions(self.cursor_for(left), self.cursor_for(right))
+    }
+
+    /// Order compact frame positions by the same keys as materialized results.
+    pub(crate) fn compare_positions(&self, left: QueryCursor, right: QueryCursor) -> Ordering {
         let ordering = match self.sort {
-            QuerySort::Offset => left.structural_offset().cmp(&right.structural_offset()),
-            QuerySort::Timestamp => (
-                left.structural_timestamp_unix_nanos(),
-                left.structural_offset(),
-            )
-                .cmp(&(
-                    right.structural_timestamp_unix_nanos(),
-                    right.structural_offset(),
-                )),
+            QuerySort::Offset => left.offset.cmp(&right.offset),
+            QuerySort::Timestamp => (left.timestamp_unix_nanos, left.offset)
+                .cmp(&(right.timestamp_unix_nanos, right.offset)),
         };
         if self.order == QueryOrder::NewestFirst {
             ordering.reverse()
@@ -323,17 +322,8 @@ impl LogQuery {
         let Some(cursor) = self.after else {
             return true;
         };
-        let ordering = match self.sort {
-            QuerySort::Offset => offset.cmp(&cursor.offset),
-            QuerySort::Timestamp => {
-                (timestamp, offset).cmp(&(cursor.timestamp_unix_nanos, cursor.offset))
-            }
-        };
-        if self.order == QueryOrder::NewestFirst {
-            ordering == Ordering::Less
-        } else {
-            ordering == Ordering::Greater
-        }
+        self.compare_positions(QueryCursor::new(timestamp, offset), cursor)
+            .is_gt()
     }
 
     fn legacy_terms_match<R: StructuralRecordView>(&self, record: &R) -> bool {

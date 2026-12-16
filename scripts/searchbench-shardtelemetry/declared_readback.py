@@ -12,7 +12,7 @@ DECLARED_COLUMNS = [
     "severity_text", "message", "body_json", "resource_id", "scope_id", "resource_attributes_json",
     "scope_attributes_json", "attributes_json", "event_name", "dropped_attributes_count",
 ]
-LEVELS = {"TRACE": 1, "DEBUG": 5, "INFO": 9, "WARN": 13, "ERROR": 17}
+LEVELS = ("TRACE", "DEBUG", "INFO", "WARN", "ERROR")
 UINTS = {"value", "status", "bytes"}
 FIELDS = ("prefix", "key", "value", "tail")
 SHAPES = {
@@ -85,10 +85,10 @@ class Coverage:
         self.counts = dict.fromkeys(TEMPLATES, 0)
         self.raw = self.raw_bytes = self.declared_bytes = 0
 
-    def decode(self, level, number, message, body, attrs, identifier, dropped):
+    def decode(self, label, number, message, body, attrs, identifier, dropped):
         if (type(dropped) is not int or dropped or type(identifier) is not str
                 or type(message) is not str or type(body) is not str or type(attrs) is not str
-                or type(level) is not str or type(number) is not int or LEVELS.get(level) != number):
+                or type(label) is not str or type(number) is not int or not 0 <= number <= 24):
             raise ValueError("invalid declared logger row")
         entries = json.loads(attrs, object_pairs_hook=unique_fields)
         if type(entries) is not list:
@@ -97,6 +97,9 @@ class Coverage:
             if identifier not in TEMPLATES or len(body) > 4096:
                 raise ValueError("unknown or oversized logger declaration")
             severity, names, literals = TEMPLATES[identifier]
+            # The declaration uses a filtering level. The exact original
+            # number and spelling both remain in the verified row digest.
+            level = "INFO" if number == 0 else LEVELS[min((number - 1) // 4, 4)]
             if level != severity or len(entries) < len(names):
                 raise ValueError("wrong logger level or missing arguments")
             check_declaration(identifier, body)

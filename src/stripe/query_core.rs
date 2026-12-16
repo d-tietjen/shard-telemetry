@@ -407,7 +407,7 @@ impl LogStripe {
         emit: &mut dyn FnMut(TraceId) -> TelemetryResult<()>,
     ) -> TelemetryResult<()> {
         for query in queries {
-            self.visit_bounded_log_matches(query, true, false, work, &mut |matched| {
+            self.visit_bounded_log_matches(query, true, false, work, &mut |matched: LogMatch| {
                 if let Some(trace_id) = matched.record.trace_id {
                     emit(trace_id)?;
                 }

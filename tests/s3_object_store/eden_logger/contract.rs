@@ -1,5 +1,8 @@
 //! Only public APIs. Also usable from an independent Rust application.
 
+#[path = "mixed.rs"]
+mod mixed;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -354,7 +357,7 @@ pub fn run(directory: &Path, remote: Option<S3ObjectStoreConfig>) {
         .find(|id| router.log("demo", Some(*id), &[]) != router.log("demo", Some(reference), &[]))
         .expect("other partition");
     ordinary.trace_id = Some(other.to_string().into());
-    let (first, expected) = {
+    let (first, expected, mixed_ack) = {
         let writer = open("source", EmbeddedMemoryProfile::Writer);
         let (ack, expected) = submit(&writer, clock, &ordinary);
         assert_eq!(ack.partitions.len(), 2);
@@ -379,14 +382,16 @@ pub fn run(directory: &Path, remote: Option<S3ObjectStoreConfig>) {
             );
             cold.drain().expect("close quiet reader");
         }
+        let mixed_ack = mixed::submit(&writer, clock, other);
         writer.drain().expect("first drain");
-        (ack, expected)
+        (ack, expected, mixed_ack)
     };
     {
         let writer = open("source", EmbeddedMemoryProfile::Writer);
         let (retry, replayed) = submit(&writer, clock, &ordinary);
         assert_eq!(retry, first);
         assert_eq!(replayed, expected);
+        assert_eq!(mixed::submit(&writer, clock, other), mixed_ack);
         let (tx, rx) = mpsc::sync_channel(1);
         let mut options = config();
         options.wait_for_index = false;
@@ -453,6 +458,7 @@ pub fn run(directory: &Path, remote: Option<S3ObjectStoreConfig>) {
     }
     let reader = open("independent", EmbeddedMemoryProfile::Reader);
     assert!(reader.is_read_only());
+    mixed::verify(&reader, clock, other);
     assert!(reader.query_eden_batch("demo", 101, 4).is_err());
     assert!(
         reader

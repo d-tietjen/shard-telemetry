@@ -94,8 +94,10 @@ The planner subtracts `loader_bytes` from the host cap before opening
 the embedded runtime. It reserves the Arrow batch, neutral input and
 decoded rows, then the larger of the two conversion allowances.
 
-* `logger_bytes` covers the full declared pool, handles, borrowed attribute
-  views and a 32 MiB sender window.
+* `logger_bytes` covers one reusable batch, registration handles, the
+  source index, borrowed attribute views, one origin and up to one source
+  entry per row, plus a 32 MiB sender window. Only one submission can be
+  outstanding. The pool lease ends after its last receipt or error.
 * `projection_bytes` allows for owned events, metadata projections, the
   direct producer's source index and a serialized request. The index uses
   1,024 slots (24 KiB on a 64-bit target) and resets on every input batch.
@@ -185,16 +187,21 @@ arms and the original control. For embedded arms create only the parent
 | --- | --- | --- |
 | Original OTLP | Existing `./load` with `SEARCHBENCH_DATA_DIR="$corpus"` | Existing OTLP acceptance followed by server flush |
 | Public logger OTLP | `--arm logger-otlp` | Exact `EdenLogOtlpMapper` output in OTLP/HTTP, validated acceptance, then server flush |
-| Direct declared batches | `--arm declared` | `EdenLogger` indexed durable callback, then worker shutdown and runtime drain |
-| Negotiated native | `--arm native` | `append_eden_batch` per-slice indexed durable receipts, then server flush |
+| Direct logger batches | `--arm declared` | `EmbeddedTelemetryRuntime::append_eden_group` indexed durable receipt, then runtime drain |
+| Negotiated native | `--arm native` | `ShardTelemetryClient::append_eden_group` per-slice indexed durable receipts, then server flush |
 | Lossless control | `--arm embedded` | `append_log_events` on typed Rust events, indexed durable receipt, then runtime drain |
 
 Keep the original sender and its output intact. Use one sending worker
 when comparing source order. The legacy sender groups records by context
-within a request. The Rust integrations keep only adjacent equal contexts
-together and preserve the original iteration order. Native partition
-routing may change durable arrival order. The verifier checks multiplicity
-without assuming a global storage order.
+within a request. Each Rust arm makes one submission per input batch.
+The public OTLP mapper shares envelopes for adjacent equal contexts.
+Both logger arms borrow a table of resources and scopes and reference
+it in original row order. The same 1,024-slot index as the direct
+control checks the complete context before reuse. A hash collision
+can add a table entry. The count across batches appears under
+`transfers.source_entries`. Native partition routing can split one
+submission across frames and change durable arrival order. The verifier
+checks multiplicity without assuming a global storage order.
 
 ~~~bash
 # Run this pipeline once for the chosen Rust arm in its own run directory.
@@ -273,9 +280,10 @@ borrow slices of the body until the producer copies them into its batch.
 Only canonical decimal `u64` values can fill the numeric slots. No sign,
 exponent, leading zeros or rounding is permitted. Unrecognized messages
 remain raw. A full producer buffer or a filtered row fails the run. The
-262,144 value slots in a batch include the source, record attributes and
-declared arguments. Reduce the pinned batch size across every arm if
-these slots or the sender limit are insufficient.
+262,144 value slots in a batch include record attributes and declared
+arguments. Source fields live in the borrowed table. Reduce the pinned
+batch size across every arm if these slots or the sender limit are
+insufficient.
 
 The `template_input` receipt reports the registry (`log-body-v1`, or null
 for the raw control), registered templates, rows by template ID, raw and
@@ -293,9 +301,10 @@ original declarations, so this arm measures the stated formats only.
 ### Mapping and timing
 
 Internal batch identity, ordinal and audience fields remain separate from
-source attributes. The direct control preserves all original severities.
-The logger has five levels.
-The public OTLP mapper adds `eden.audience`, collapses duplicate record
+source attributes. The direct control and both logger arms preserve the
+original severity number and label, including zero and empty strings.
+Logger declarations use one of five filtering levels. The public OTLP
+mapper exports that level, adds `eden.audience`, collapses duplicate record
 keys and clears flags. It can convert an unpaired span ID to an attribute.
 These differences appear under `mapping.transformed_fields`. The default
 refuses a changed batch. Use `--allow-mapped` only for a diagnostic run.
@@ -303,15 +312,17 @@ A transformed run and a negotiated envelope fallback are ineligible for
 a lossless comparison. Preserve errors, warnings and unsupported rows.
 Never add missing source fields to make an arm pass.
 
-The first and last stages record opening, attachment or negotiation,
-producer shutdown and final settlement separately. The input stage includes
+The first and last stages record opening, pool release and final
+settlement separately. The input stage includes
 waiting for the producer's file hashes, Parquet decoding and backpressure.
 Producer counters overlap with delivery. Producer setup includes imports,
 source hashing, manifest checks and file metadata. Producer CPU includes
 that setup. The conversion stage covers
-mapping, staging and OTLP construction. ACK time includes the native
-client's negotiation, encoding, bounded retries and durable response,
-or the embedded worker's routing and index wait. OTLP acceptance alone
+mapping, staging and OTLP construction. Logger conversion samples
+separate staging and indexing, source views and group validation.
+ACK time includes the native client's negotiation, encoding, bounded
+retries and durable response,
+or the embedded writer's routing and index wait. OTLP acceptance alone
 does not prove durable offsets. A flush success still requires independent
 cold verification. Record the full pipeline wall time, standalone startup,
 recovery and final shutdown in addition to the loader's counters.

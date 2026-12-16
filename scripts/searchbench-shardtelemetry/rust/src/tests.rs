@@ -85,7 +85,7 @@ fn rejects_unsupported_types_ids_service_and_clock_overflow() {
 #[test]
 fn exact_mapper_output_matches_every_field_of_the_typed_control() -> Result<()> {
     let rows = [row()];
-    mapping::Mapping::default().inspect(&rows, true, false)?;
+    mapping::Mapping::default().inspect_otlp(&rows, false)?;
     let payload = mapping::otlp(&rows, 4096)?;
     let decoded = OtlpLogDecoder.decode(&payload)?;
     assert_eq!(decoded, [mapping::direct(&rows[0])?]);
@@ -180,7 +180,7 @@ fn mapping_discloses_loss_without_changing_the_source() -> Result<()> {
     sample.number = 10;
     let rows = [sample];
     let mut report = mapping::Mapping::default();
-    assert!(report.inspect(&rows, true, false).is_err());
+    assert!(report.inspect_otlp(&rows, false).is_err());
     assert_eq!(report.changed_rows, 1);
     for name in [
         "severity_number",
@@ -210,7 +210,6 @@ fn shared_declared_staging_keeps_both_clocks_flags_and_duplicate_values() -> Res
     sample.body = "count=42".into();
     sample.attributes = vec![("key".into(), "a".into()), ("key".into(), "b".into())];
     let rows = [sample];
-    mapping::Mapping::default().inspect(&rows, false, false)?;
     let limits = Limits {
         templates: 0,
         batches: 1,
@@ -219,12 +218,14 @@ fn shared_declared_staging_keeps_both_clocks_flags_and_duplicate_values() -> Res
         bytes: 4096,
     };
     let (sink, _reader) = Sink::new(limits)?;
-    let mut batch = mapping::with_source(&rows[0], |s| Ok(sink.batch(s)?))?;
+    let mut batch = sink.batch(Default::default())?;
+    let table = mapping::group::Sources::index(&rows)?;
+    let sources = table.views()?;
     let templates = mapping::Templates::new(false, limits.storage_bytes().expect("size"), |_| {
         panic!("raw control")
     })?;
     let mut counts = mapping::Coverage::default();
-    templates.stage(&rows, mapping::Output::Native(&mut batch), &mut counts)?;
+    templates.stage(&rows, &mut batch, &mut counts)?;
     let record = batch.records().next().expect("one row");
     assert_eq!(record.raw(), Some("count=42"));
     assert_eq!(record.timestamp_unix_nanos, 1_234_567_891);
@@ -232,17 +233,14 @@ fn shared_declared_staging_keeps_both_clocks_flags_and_duplicate_values() -> Res
     assert_eq!(record.trace_id, Some(rows[0].trace.as_str()));
     assert_eq!(record.span_id, Some(rows[0].span.as_str()));
     assert_eq!(record.flags, 3);
-    assert_eq!(batch.scope_schema_url(), "scope/2");
-    assert_eq!(batch.resource_schema_url(), "resource/1");
+    let _ = shard_telemetry::EdenLogGroup::new(&batch, &sources, &table.origins)?;
+    assert_eq!(sources[0].scope_schema_url, "scope/2");
+    assert_eq!(sources[0].resource_schema_url, "resource/1");
     assert_eq!(
         record.attributes().collect::<Vec<_>>(),
         [("key", Value::Text("a")), ("key", Value::Text("b"))]
     );
-    assert!(
-        templates
-            .stage(&rows, mapping::Output::Native(&mut batch), &mut counts)
-            .is_err()
-    );
+    assert!(templates.stage(&rows, &mut batch, &mut counts).is_err());
     let receipt = templates.receipt(&counts).expect("raw receipt");
     assert!(receipt["registry"].is_null());
     assert_eq!(receipt["registered_templates"], 0);
@@ -299,8 +297,7 @@ fn declared_catalog_renders_losslessly_across_levels_and_reuses_handles() -> Res
         ],
         ..row()
     });
-    mapping::Mapping::default().inspect(&rows, false, false)?;
-    templates.stage(&rows, mapping::Output::Native(&mut batch), &mut counts)?;
+    templates.stage(&rows, &mut batch, &mut counts)?;
     assert_eq!(batch.records().len(), examples.len());
     for (event, (expected, shape, _, level)) in batch.records().zip(examples) {
         let template = event.template().expect("declared");
@@ -374,7 +371,7 @@ fn unrecognized_forms_stay_raw_and_capacity_failures_are_never_silent() -> Resul
         ..row()
     });
     let mut batch = sink.batch(Default::default())?;
-    templates.stage(&rows, mapping::Output::Native(&mut batch), &mut counts)?;
+    templates.stage(&rows, &mut batch, &mut counts)?;
     assert_eq!(batch.records().len(), texts.len());
     for (event, text) in batch.records().zip(texts) {
         assert_eq!(event.raw(), Some(text));
@@ -399,11 +396,7 @@ fn unrecognized_forms_stay_raw_and_capacity_failures_are_never_silent() -> Resul
         body: text.into(),
         ..row()
     });
-    assert!(
-        templates
-            .stage(&rows, mapping::Output::Native(&mut batch), &mut counts)
-            .is_err()
-    );
+    assert!(templates.stage(&rows, &mut batch, &mut counts).is_err());
     assert_eq!(batch.records().len(), 1);
     assert_eq!(batch.records().next().expect("kept").to_string(), "id=42");
     let report = templates.receipt(&counts).expect("receipt");

@@ -98,16 +98,22 @@ pub(super) fn wide_record(bytes: &[u8]) -> Batch {
 }
 
 pub(super) fn records(count: usize, context: &str, mixed: bool) -> Batch {
-    let (sink, _reader) = Sink::new(pool_limits(count)).expect("pool");
-    let definition = sink.register(&WRITE).expect("register");
-    let mut batch = sink
-        .batch(Source {
+    records_from(
+        count,
+        Source {
             scope_name: context,
             resource: &[("service.name", Value::Text(context))],
             scope: &[("binary", Value::Bytes(&[0, 255]))],
             ..Source::default()
-        })
-        .expect("batch");
+        },
+        mixed,
+    )
+}
+
+pub(super) fn records_from(count: usize, source: Source<'_>, mixed: bool) -> Batch {
+    let (sink, _reader) = Sink::new(pool_limits(count)).expect("pool");
+    let definition = sink.register(&WRITE).expect("register");
+    let mut batch = sink.batch(source).expect("batch");
     for i in 0..count as u64 {
         let id = format!("task-{:032x}", i.wrapping_mul(0x9721_b694_7328_4cd3));
         let trace = format!("{:032X}", 1 + i % 8);

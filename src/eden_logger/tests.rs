@@ -58,6 +58,79 @@ static DATA: Template = Template {
 };
 
 #[test]
+fn mixed_group_rejects_ambiguous_invalid_and_over_budget_origins() {
+    let mut options = config();
+    let (sink, _receiver) = Sink::new(options.limits).expect("pool");
+    let mut input = sink.batch(Source::default()).expect("lease");
+    let sources = [Source {
+        scope_name: "parser",
+        ..Source::default()
+    }];
+    let mut ambiguous = sink.batch(sources[0]).expect("other lease");
+    for batch in [&mut input, &mut ambiguous] {
+        assert_eq!(
+            batch.push_raw(DATA.level, DATA.audience, Context::default(), "ok"),
+            Ok(Outcome::Staged)
+        );
+    }
+    let origin = EdenLogOrigin {
+        source: 0,
+        severity: None,
+    };
+    assert!(EdenLogGroup::new(&ambiguous, &sources, &[origin]).is_err());
+    assert!(EdenLogGroup::new(&input, &sources, &[]).is_err());
+    assert!(EdenLogGroup::new(&input, &[], &[origin]).is_err());
+    assert!(
+        EdenLogGroup::new(
+            &input,
+            &sources,
+            &[EdenLogOrigin {
+                source: 1,
+                ..origin
+            }]
+        )
+        .is_err()
+    );
+    for number in [-1, 25] {
+        let invalid = EdenLogOrigin {
+            severity: Some(EdenLogSeverity { number, text: "" }),
+            ..origin
+        };
+        assert!(EdenLogGroup::new(&input, &sources, &[invalid]).is_err());
+    }
+    let router = TelemetryRouter::new(NonZeroU16::MIN);
+    let origins = [origin];
+    let group = EdenLogGroup::new(&input, &sources, &origins).expect("group");
+    let large = "x".repeat(4096);
+    options.max_batch_bytes = large.len();
+    let long_severity = [EdenLogOrigin {
+        severity: Some(EdenLogSeverity {
+            number: 0,
+            text: &large,
+        }),
+        ..origin
+    }];
+    let long_source = [Source {
+        scope_name: &large,
+        ..Source::default()
+    }];
+    for over in [
+        EdenLogGroup::new(&input, &sources, &long_severity).expect("long severity"),
+        EdenLogGroup::new(&input, &long_source, &origins).expect("long source"),
+    ] {
+        assert!(
+            prepare(router, &options, 8, over)
+                .expect_err("budget")
+                .is_bad_request()
+        );
+    }
+    assert!(prepare(router, &options, 8, group).is_ok());
+    options.max_buffer_bytes -= 1;
+    assert!(prepare(router, &options, 8, group).is_err());
+    assert_eq!(input.records().len(), 1);
+}
+
+#[test]
 fn conversion_budget_and_typed_pages_preserve_typed_values_across_checkpoints() {
     let mut config = config();
     let (sink, _reader) = Sink::new(config.limits).expect("pool");

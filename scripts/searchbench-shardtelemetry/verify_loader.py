@@ -155,13 +155,21 @@ def request_limits(receipt, pin):
     batches = natural(receipt["submitted_batches"])
     source = natural(receipt.get("completed_source_batches"))
     rows = pin["reference"]["rows"]
-    if (not source <= batches <= rows <= source * pin["batch_rows"]
-            or (arm in {"embedded", "logger-otlp"} and source != batches)
+    # A submission may span several wire frames and durable ranges. It still
+    # covers one complete producer batch regardless of source transitions.
+    if (not source == batches <= rows <= source * pin["batch_rows"]
             or natural(receipt["ack"].get("samples")) != batches
             or transfers.get("attempted_id") is not None or receipt.get("submission_error") is not None
             or receipt.get("settlement_error") is not None):
         raise ValueError("incomplete submissions or inconsistent acknowledgements")
     ranges = natural(transfers.get("confirmed_ranges"))
+    if "source_entries" in transfers:
+        entries = natural(transfers["source_entries"])
+        if arm in {"declared", "native"}:
+            if not batches <= entries <= rows:
+                raise ValueError("inconsistent source table size")
+        elif entries:
+            raise ValueError("unexpected source table")
     if arm == "logger-otlp":
         if ranges:
             raise ValueError("OTLP does not confirm durable ranges")

@@ -230,6 +230,52 @@ class S3ClientTests(unittest.TestCase):
 
 
 class LoaderTest(unittest.TestCase):
+    def test_source_entries_are_per_batch_and_bounded_by_the_input(self):
+        for arm in ("declared", "native", "embedded", "logger-otlp"):
+            pin, receipt, *_ = artifacts(arm)
+            for value in (0, 1, 1000, 1001):
+                receipt["transfers"]["source_entries"] = value
+                expected = 1 <= value <= 1000 if arm in ("declared", "native") else value == 0
+                with self.subTest(arm=arm, value=value):
+                    if expected:
+                        verify_loader.request_limits(receipt, pin)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "source table"):
+                            verify_loader.request_limits(receipt, pin)
+
+    def test_one_submission_per_neutral_batch_even_with_interleaved_sources(self):
+        for arm in ("declared", "native"):
+            pin, receipt, *_ = artifacts(arm)
+            receipt["submitted_batches"] = 2
+            receipt["ack"]["samples"] = 2
+            receipt["transfers"]["confirmed_ranges"] = 2
+            if arm == "native":
+                receipt["transfers"]["negotiated_columns"] = 2
+            with self.subTest(arm=arm), self.assertRaisesRegex(ValueError, "submissions"):
+                verify_loader.request_limits(receipt, pin)
+
+    def test_declared_readback_preserves_source_labels_and_all_original_numbers(self):
+        body = [{"String": ""}]
+        for name, kind, tail in (("prefix", 4, " "), ("value", 2, " "), ("tail", 4, "")):
+            body.extend([{"String": name}, {"Integer": kind}, "Empty", "Empty", {"Integer": 0},
+                         {"Integer": 0}, {"String": tail}])
+        packet = json.dumps({"Array": body})
+        args = json.dumps([dict(key=key, key_strindex=0, value=value) for key, value in [
+            ("prefix", {"String": "wrote"}), ("value", {"Integer": 12}), ("tail", {"String": "logs"}),
+        ]])
+        info = "searchbench.words-uint.v1.info"
+        evidence = Coverage()
+        for number, level in enumerate(["info"] + ["trace"] * 4 + ["debug"] * 4 + ["info"] * 4
+                                       + ["warn"] * 4 + ["error"] * 8):
+            name = "searchbench.words-uint.v1." + level
+            with self.subTest(number=number):
+                label = "" if number == 0 else "mixed CASE"
+                self.assertEqual(evidence.decode(label, number, "wrote 12 logs", packet, args, name, 0), ())
+        for label, number in [("INFO", 13), ("INFO", -1), ("INFO", 25), ("INFO", True), (None, 9)]:
+            with self.subTest(label=label, number=number), self.assertRaises(ValueError):
+                evidence.decode(label, number, "wrote 12 logs", packet, args, info, 0)
+        self.assertEqual(evidence.result()["declared_rows"], 25)
+
     def test_sender_fragments_need_independent_evidence_for_each_exact_attempt(self):
         evidence, fragment = sender([payload("OTLP"), flush()])
         first, last = evidence

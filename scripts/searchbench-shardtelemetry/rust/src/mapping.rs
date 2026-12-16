@@ -3,22 +3,21 @@ use std::collections::{BTreeMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use eden_logger::declared::{
-    self, Attribute, Context, Outcome, Registered, Source, Template, Value,
-};
+use eden_logger::declared::{self, Attribute, Context, Outcome, Registered, Template, Value};
 use eden_logger::{EdenLog, LogAudience, LogContext, LogLevel};
 use eden_logger_export::EdenLogOtlpMapper;
 use fast_telemetry::otlp::pb;
 use prost::Message;
 use serde::Serialize;
 use shard_telemetry::{
-    CompressionCohortId, EdenLogBatch, MetadataField, OtlpLogEvent, ResourceContext, ScopeContext,
-    SpanId, TelemetryAttribute, TelemetryValue, TraceId,
+    CompressionCohortId, MetadataField, OtlpLogEvent, ResourceContext, ScopeContext, SpanId,
+    TelemetryAttribute, TelemetryValue, TraceId,
 };
 
 use crate::Result;
 use crate::input::{Pairs, Row, id};
 
+pub mod group;
 mod shapes;
 
 #[derive(Serialize, Default)]
@@ -41,8 +40,8 @@ fn level(number: i32) -> Result<(LogLevel, i32)> {
 }
 
 impl Mapping {
-    /// Inspect every row before sending any part of this source batch.
-    pub fn inspect(&mut self, rows: &[Row], mapper: bool, allow_mapped: bool) -> Result<()> {
+    /// Measure the public OTLP mapper’s transformations before sending a batch.
+    pub fn inspect_otlp(&mut self, rows: &[Row], allow_mapped: bool) -> Result<()> {
         for row in rows {
             let (level, number) = level(row.number)?;
             let mut changed = false;
@@ -56,27 +55,25 @@ impl Mapping {
             if row.severity != level.as_str() {
                 mark("severity_text");
             }
-            if mapper {
-                if row.flags != 0 {
-                    mark("flags_cleared");
-                }
-                if row.trace.is_empty() && !row.span.is_empty() {
-                    mark("span_id_to_attribute");
-                }
-                let mut keys = HashSet::with_capacity(row.attributes.len());
-                if row.attributes.iter().any(|(key, _)| !keys.insert(key)) {
-                    mark("duplicate_log_keys_collapsed");
-                }
-                if !row
-                    .attributes
-                    .iter()
-                    .any(|(key, value)| key == "eden.audience" && value == AUDIENCE.as_str())
-                {
-                    mark("eden.audience_added_or_overwritten");
-                }
-                if row.timestamp > i64::MAX as u64 {
-                    return Err("unsupported event timestamp for Eden Logger OTLP".into());
-                }
+            if row.flags != 0 {
+                mark("flags_cleared");
+            }
+            if row.trace.is_empty() && !row.span.is_empty() {
+                mark("span_id_to_attribute");
+            }
+            let mut keys = HashSet::with_capacity(row.attributes.len());
+            if row.attributes.iter().any(|(key, _)| !keys.insert(key)) {
+                mark("duplicate_log_keys_collapsed");
+            }
+            if !row
+                .attributes
+                .iter()
+                .any(|(key, value)| key == "eden.audience" && value == AUDIENCE.as_str())
+            {
+                mark("eden.audience_added_or_overwritten");
+            }
+            if row.timestamp > i64::MAX as u64 {
+                return Err("unsupported event timestamp for Eden Logger OTLP".into());
             }
             self.changed_rows += u64::from(changed);
         }
@@ -91,19 +88,6 @@ fn attrs(pairs: &Pairs) -> impl ExactSizeIterator<Item = Attribute<'_>> {
     pairs
         .iter()
         .map(|(key, value)| (key.as_str(), Value::Text(value)))
-}
-
-pub fn with_source<T>(row: &Row, borrow: impl FnOnce(Source<'_>) -> Result<T>) -> Result<T> {
-    let resource: Vec<_> = attrs(&row.resource).collect();
-    let scope: Vec<_> = attrs(&row.scope).collect();
-    borrow(Source {
-        resource: &resource,
-        resource_schema_url: &row.resource_url,
-        scope_name: &row.scope_name,
-        scope_version: &row.scope_version,
-        scope: &scope,
-        scope_schema_url: &row.scope_url,
-    })
 }
 
 pub const TEMPLATE_COUNT: usize = shapes::COUNT;
@@ -122,11 +106,6 @@ pub struct Coverage {
     raw_body_bytes: u64,
     argument_values: u64,
     counts: [u64; TEMPLATE_COUNT],
-}
-
-pub enum Output<'a, 'pool> {
-    Embedded(&'a mut EdenLogBatch<'pool>),
-    Native(&'a mut declared::Batch),
 }
 
 impl Templates {
@@ -152,10 +131,16 @@ impl Templates {
     pub fn stage(
         &self,
         rows: &[Row],
-        mut batch: Output<'_, '_>,
+        batch: &mut declared::Batch,
         counts: &mut Coverage,
     ) -> Result<()> {
         let mut attributes = Vec::new();
+        attributes.try_reserve_exact(
+            rows.iter()
+                .map(|row| row.attributes.len())
+                .max()
+                .unwrap_or(0),
+        )?;
         let mut args = [Value::Missing; 8];
         for row in rows {
             attributes.clear();
@@ -179,10 +164,7 @@ impl Templates {
             if let Some(index) = index {
                 let entry = &self.entries[index];
                 let values = &args[..entry.template().parameters.len()];
-                let outcome = match &mut batch {
-                    Output::Embedded(b) => b.push(entry, context, values),
-                    Output::Native(b) => b.push(entry, context, values),
-                }?;
+                let outcome = batch.push(entry, context, values)?;
                 if outcome != Outcome::Staged {
                     return Err("logger filtered a source row".into());
                 }
@@ -191,10 +173,7 @@ impl Templates {
                 counts.argument_values += values.len() as u64;
                 counts.declared_body_bytes += bytes;
             } else {
-                let outcome = match &mut batch {
-                    Output::Embedded(b) => b.push_raw(level, AUDIENCE, context, &row.body),
-                    Output::Native(b) => b.push_raw(level, AUDIENCE, context, &row.body),
-                }?;
+                let outcome = batch.push_raw(level, AUDIENCE, context, &row.body)?;
                 if outcome != Outcome::Staged {
                     return Err("logger filtered a source row".into());
                 }
@@ -292,8 +271,8 @@ fn cohort(row: &Row) -> CompressionCohortId {
     CompressionCohortId::new(hash)
 }
 
-// Entries name a completed event and the length of its shared metadata prefix.
-// The table never owns a row or survives a call to direct_batch.
+// Each slot holds a prior row index and either its metadata prefix length
+// or its logger source ID. Each conversion starts with an empty table.
 const SOURCE_SLOTS: usize = 1024;
 type SourceIndex = [Option<(usize, usize)>; SOURCE_SLOTS];
 pub const SOURCE_INDEX_BYTES: usize = size_of::<SourceIndex>();
