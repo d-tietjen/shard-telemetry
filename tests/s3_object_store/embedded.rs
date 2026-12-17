@@ -49,6 +49,28 @@ pub(super) struct Fixture {
 }
 
 impl Fixture {
+    fn open_sparse(&self, name: &str, profile: EmbeddedMemoryProfile) -> EmbeddedTelemetryRuntime {
+        let mut config = EmbeddedTelemetryConfig::bounded(
+            self.directory.join(name),
+            Duration::from_secs(3600),
+            EmbeddedEvictionPolicy::OffloadToS3(self.s3.clone()),
+        );
+        config.store.shard_count = 8;
+        config.store.tenant_partitions = 16;
+        let config =
+            EmbeddedTelemetryConfig::new(config.store).with_memory_profile(profile, 2 << 30);
+        // The disposable MinIO fixture also supplies strong listing consistency.
+        // Leave the ordinary AWS reader on its default path.
+        let store = if self.s3.endpoint.is_some() {
+            EmbeddedTelemetryRuntime::open_with_consistent_s3_listing(config)
+        } else {
+            EmbeddedTelemetryRuntime::open(config)
+        }
+        .expect("open");
+        store.mark_ready().expect("ready");
+        store
+    }
+
     fn open(&self, name: &str, profile: EmbeddedMemoryProfile) -> EmbeddedTelemetryRuntime {
         let runtime = self.open_unready(name, profile);
         runtime.mark_ready().expect("ready");
@@ -71,7 +93,7 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.directory);
-        // Listing is confined to test teardown. The reader uses only catalogs.
+        // Only test teardown enumerates individual objects for deletion.
         let mut builder = AmazonS3Builder::from_env()
             .with_bucket_name(&self.s3.bucket)
             .with_allow_http(self.s3.allow_http)
@@ -230,9 +252,117 @@ fn independent_readers_leave_expired_catalog_cleanup_to_the_writer() {
     );
 }
 
+// Keep each optional capture complete and independently reducible. The
+// observer requires a new output path at each open. Preserve prior captures
+// and fail on a name collision instead of overwriting an earlier run.
+#[cfg(feature = "s3-client-observations")]
+fn finish_sparse_capture(name: &str) {
+    let Some(path) = std::env::var_os("ST_S3_CLIENT_OBSERVATIONS") else {
+        return;
+    };
+    shard_telemetry::S3ObjectStore::finish_client_observations().expect("closed trace");
+    let mut saved = path.clone();
+    saved.push(format!(".{name}.jsonl"));
+    std::fs::hard_link(&path, saved).expect("fresh capture");
+    std::fs::remove_file(path).expect("release observation path");
+}
+
+#[test]
+#[ignore = "requires a disposable S3/MinIO prefix with listing for cleanup"]
+fn fresh_reader_skips_empty_catalog_namespaces() {
+    let fixture = Fixture {
+        directory: measure::directory(),
+        s3: super::contract_config(),
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos() as u64;
+    let events = (1..=256_u64)
+        .map(|id| OtlpLogEvent {
+            timestamp_unix_nanos: now + id,
+            message: Arc::from(format!("line {id}")),
+            trace_id: Some(TraceId::from_bytes(u128::from(id).to_be_bytes()).expect("id")),
+            ..Default::default()
+        })
+        .collect();
+    {
+        let writer = fixture.open_sparse("source", EmbeddedMemoryProfile::Writer);
+        assert!(!writer.is_read_only());
+        // The writer also checks the materialized-view directory.
+        assert_eq!(
+            writer.object_store_stats().expect("writer").head_requests,
+            8 * 16 * 3 * 2 + 1
+        );
+        let started = std::time::Instant::now();
+        let ack = writer
+            .append_log_events("demo", events, true)
+            .expect("append");
+        assert_eq!(ack.partitions.len(), 16);
+        let indexed = started.elapsed();
+        writer.drain().expect("publish");
+        eprintln!("indexed={indexed:?} settled={:?}", started.elapsed());
+    }
+    #[cfg(feature = "s3-client-observations")]
+    finish_sparse_capture("source");
+    // One owner per log partition. The other 368 namespaces are empty.
+    let mut heads = 0;
+    for name in ["a", "b", "c"] {
+        let started = std::time::Instant::now();
+        let reader = fixture.open_sparse(name, EmbeddedMemoryProfile::Reader);
+        let stats = reader.object_store_stats().expect("startup stats");
+        eprintln!("open={:?} {stats:?}", started.elapsed());
+        assert_eq!(stats.get_requests, 32, "selected roots and pointers only");
+        heads = heads.max(stats.head_requests);
+        assert!(reader.is_read_only());
+        let rows = reader
+            .query_native(&NativeQuery {
+                tenant: "demo".into(),
+                labels: Default::default(),
+                terms: vec![],
+                start_timestamp_unix_nanos: None,
+                end_timestamp_unix_nanos: None,
+                limit: 256,
+                direction: NativeQueryDirection::OldestFirst,
+            })
+            .expect("all partitions");
+        assert_eq!(rows.len(), 256);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.line, format!("line {}", i + 1));
+            assert_eq!(row.timestamp_unix_nanos, (now + i as u64 + 1) as i64);
+        }
+        reader.drain().expect("close reader");
+        let stats = reader.object_store_stats().expect("reader stats");
+        assert_eq!(
+            (
+                stats.delete_requests,
+                stats.put_requests,
+                stats.compare_and_swaps
+            ),
+            (0, 0, 0)
+        );
+        drop(reader);
+        #[cfg(feature = "s3-client-observations")]
+        finish_sparse_capture(name);
+    }
+    // The first stripe requires 32 exact probes. At most 16 directories
+    // hold objects across the entire remaining topology.
+    assert!(heads <= 64, "reader performed {heads} HEADs");
+}
+
 #[test]
 #[ignore = "requires a disposable S3/MinIO prefix with listing for cleanup"]
 fn all_three_signals_are_exact_after_background_upload_and_cold_open() {
+    verify_cold_signals(false);
+}
+
+#[test]
+#[ignore = "requires a disposable S3/MinIO prefix with listing for cleanup"]
+fn all_three_signals_recover_through_sparse_catalog_discovery() {
+    verify_cold_signals(true);
+}
+
+fn verify_cold_signals(sparse: bool) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -243,8 +373,15 @@ fn all_three_signals_are_exact_after_background_upload_and_cold_open() {
     };
     std::fs::create_dir(&fixture.directory).expect("own test directory");
     let trace_id = TraceId::from_bytes([7; 16]).expect("trace id");
+    let open = |name: &str, profile| {
+        if sparse {
+            fixture.open_sparse(name, profile)
+        } else {
+            fixture.open(name, profile)
+        }
+    };
     let (retry_spans, retry_point) = {
-        let writer = fixture.open("writer", EmbeddedMemoryProfile::Writer);
+        let writer = open("writer", EmbeddedMemoryProfile::Writer);
         assert!(!writer.is_read_only());
         let trace = ExportTraceServiceRequest {
             resource_spans: vec![ResourceSpans {
@@ -319,7 +456,10 @@ fn all_three_signals_are_exact_after_background_upload_and_cold_open() {
         (spans, point)
     };
     // No writer WAL, local journal, spill file or cache in this directory.
-    let reader = fixture.open("reader", EmbeddedMemoryProfile::Reader);
+    let reader = open("reader", EmbeddedMemoryProfile::Reader);
+    if sparse {
+        assert!(reader.object_store_stats().expect("reader").head_requests < 768);
+    }
     assert!(reader.is_read_only());
     for error in [
         reader
@@ -356,6 +496,7 @@ fn all_three_signals_are_exact_after_background_upload_and_cold_open() {
     assert_eq!(logs.len(), 8);
     for (i, row) in logs.iter().enumerate() {
         assert_eq!(row.line, format!("line {i}"));
+        assert_eq!(row.timestamp_unix_nanos, (now + i as u64) as i64);
     }
     let spans = reader
         .query_traces(&TraceQuery {

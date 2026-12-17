@@ -8,7 +8,7 @@ from pathlib import Path
 from accounting import S3_OPERATIONS, byte_upper_bound, flag, natural, records
 
 
-OPERATIONS = S3_OPERATIONS - {"COPY", "LIST", "POST"}
+OPERATIONS = S3_OPERATIONS - {"COPY", "POST"}
 FIELDS = {"kind", "index", "operation", "retry", "submitted_body_bytes",
           "polled_body_bytes", "status", "body", "outcome"}
 WITH_SELECTION = FIELDS | {"component", "response_length", "selected_bytes", "service_ack"}
@@ -28,6 +28,7 @@ def selection_stats(stats, row):
     if ((row["status"] is None and (length is not None or ack))
             or (length is not None and natural(length) < polled)
             or (op == "HEAD" and length not in (None, 0))
+            or (op == "LIST" and component != "catalog_control")
             or (selected is not None and op != "GET")):
         raise ValueError("inconsistent response measurements")
     group = stats[component]
@@ -84,7 +85,7 @@ def summarize(source, expected_sha256):
                 or (status is not None and not 100 <= natural(status) <= 999)
                 or (status is None and polled)
                 or (outcome == "ok" and body in ("none", "error"))
-                or (op in ("GET", "HEAD", "MULTIPART_ABORT") and sent)):
+                or (op in ("GET", "HEAD", "LIST", "MULTIPART_ABORT") and sent)):
             raise ValueError("inconsistent client attempt")
         if retry and not pending[op]:
             raise ValueError("unexpected client retry")

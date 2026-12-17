@@ -95,8 +95,8 @@ phases on that process, then waits for graceful shutdown and a closed
 `QNN.s3.jsonl` capture before starting the next reader. A failed start,
 unexpected exit, missing capture or observed write prevents the ledger
 from completing. Keep all 92 captures alongside the ledger. The verifier
-checks each SHA-256 and requires a successful GET and only GET or HEAD
-attempts. Each capture spans the whole process. Its counts include
+checks each SHA-256, permits only GET, HEAD and LIST attempts and requires
+at least one successful GET. Each capture spans the whole process. Its counts include
 startup, both queries and shutdown. Budget for 92 archive opens.
 
 The ledger header records `reader_binary_sha256`. Each pair's `reader`

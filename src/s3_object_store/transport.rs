@@ -75,12 +75,32 @@ pub(super) fn apply_transport_limits(
     }
 }
 
+impl CatalogDiscovery {
+    pub(super) fn enabled(self, builder: &AmazonS3Builder) -> bool {
+        // Both the generic endpoint and the service override may be supplied
+        // by the environment. Use the actual builder after all overrides.
+        match self {
+            Self::Exact => false,
+            Self::ConsistentListing => true,
+            Self::DefaultEndpoint => {
+                builder
+                    .get_config_value(&AmazonS3ConfigKey::Endpoint)
+                    .is_none()
+                    && builder
+                        .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
+                        .is_none()
+            }
+        }
+    }
+}
+
 impl S3ObjectStore {
-    pub(super) fn open_configured(
+    pub(crate) fn open_configured(
         config: S3ObjectStoreConfig,
         configured_threads: Option<usize>,
         limits: Option<S3ObjectStoreTransportLimits>,
         publication: Option<S3ObjectStorePublicationLimits>,
+        discovery: CatalogDiscovery,
     ) -> TelemetryResult<Self> {
         config.validate()?;
         let worker_threads = configured_threads.unwrap_or(DEFAULT_RUNTIME_WORKER_THREADS);
@@ -105,11 +125,13 @@ impl S3ObjectStore {
             builder = builder.with_endpoint(endpoint);
         }
         let builder = apply_transport_limits(builder, limits);
+        let fresh_catalog = discovery.enabled(&builder);
         Self::start_with_builder(
             config,
             worker_threads,
             builder,
             publication,
+            fresh_catalog,
             #[cfg(feature = "s3-client-observations")]
             std::env::var_os("ST_S3_CLIENT_OBSERVATIONS")
                 .as_deref()
@@ -124,14 +146,20 @@ impl S3ObjectStore {
         worker_threads: usize,
         builder: AmazonS3Builder,
         publication: Option<PublicationBudget>,
+        fresh_catalog: bool,
         #[cfg(feature = "s3-client-observations")] output: Option<&Path>,
     ) -> TelemetryResult<Self> {
+        let builder = if fresh_catalog {
+            builder.with_http_connector(catalog::Connector)
+        } else {
+            builder
+        };
         #[cfg(feature = "s3-client-observations")]
         let (builder, capture) = observation::configure(builder, output)?;
         let store = builder
             .build()
             .map_err(|error| cloud_error("configure", &config.bucket, error))?;
-        let store: Arc<DynObjectStore> = Arc::new(store);
+        let store = Arc::new(store);
         let (sender, mut receiver) = unbounded_channel::<CloudTask>();
         std::thread::Builder::new()
             .name("shard-telemetry-s3".into())
@@ -160,6 +188,7 @@ impl S3ObjectStore {
             #[cfg(feature = "s3-client-observations")]
             capture,
             prefix: Arc::from(config.prefix),
+            fresh_catalog,
             publication: publication.map(Arc::new),
         })
     }

@@ -100,8 +100,9 @@ catalog/
 
 `CURRENT` and `PENDING` are the only mutable control keys. Every data key is
 immutable, belongs to one transaction-specific prefix, and includes a BLAKE3
-content checksum. Readers never use object listing. They start from a known
-namespace and follow authenticated references.
+content checksum. Readers load selected roots by exact key and follow checked
+references. [Cold reader discovery](#cold-reader-discovery) can skip empty
+partition directories.
 
 A block-group manifest records:
 
@@ -430,9 +431,45 @@ the write spool is synchronized, with offload continuing in the owning worker.
 The indexed watermark must never advance beyond the selected durability mode's
 data and query index.
 
+### Cold reader discovery
+
+On a fresh local directory the bounded S3 reader first opens catalogs by
+exact key. A selected nonzero checkpoint with no local stream establishes
+that this source is detached. The reader can then skip empty namespaces in
+subsequent topics. Writer profiles, existing local streams and empty archives
+use exact probes. Discovery writes no directory and changes no acknowledgement
+or recovery boundary.
+
+Discovery is automatic on the default Amazon S3 endpoint. Custom endpoints,
+including provider environment overrides, use exact probes by default. If
+a custom endpoint guarantees strongly consistent listing, an embedded
+application may opt in for that particular runtime with
+`EmbeddedTelemetryRuntime::open_with_consistent_s3_listing(config)`.
+A stale listing can hide a committed partition, even on a successful response.
+
+For each physical shard and signal the reader makes a fresh, delimiter-scoped
+`ListObjectsV2` request under its catalog topic prefix. This relies on strongly
+consistent listing. A complete response establishes absence at the time of
+the request. A later publication becomes visible on the next open. There is
+no bucket-wide snapshot. Every occupied namespace still gets exact `CURRENT`
+and `PENDING` checks, even on a historical shard. If `CURRENT` was initially
+absent, the reader rechecks it after the pending probe to catch publication
+between the two requests.
+
+Discovery handles 8 to 128 logical partitions per signal, using a fixed
+128-bit set and one XML page at a time. Each page allows 16 common prefixes
+and at most 32 KiB of body data. The reader checks 256 KiB of available
+catalog scratch first. It verifies multi-page results with a second pass
+from the beginning, allowing up to eight pages per pass. A changed set,
+invalid page, denied listing or unsupported provider triggers exact probes.
+Smaller budgets and unsupported topologies also use exact probes. A failed
+exact read still fails startup. Cancellation stops the outstanding request.
+
+### Restart
+
 On embedded or standalone restart:
 
-1. Open known catalogs directly without listing or mutating the bucket.
+1. Discover and open known catalogs without mutating the bucket.
    A selected log root can serve reads immediately. The writer validates
    the latest `PENDING` record before mutating the archive.
 2. Check the local source against the selected checkpoints. Keep detached
@@ -558,6 +595,8 @@ At minimum, report these per shard and partition:
 - payload-cache hit bytes, miss bytes, evictions, and integrity failures;
 - object PUT, GET, range-GET, HEAD, compare-and-swap, exact-delete, transferred
   bytes, and failure counts;
+- startup LIST calls and, when S3 client recording is enabled, their retries
+  and response body bytes;
 - query pages and groups pruned before index fetch;
 - index bytes fetched and blocks range-read per query;
 - checksum, decompression, and reconstruction failures; and

@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use futures_util::TryStreamExt;
+use object_store::aws::AmazonS3;
 use object_store::path::Path as ObjectPath;
 use object_store::{
     Attribute, AttributeValue, Attributes, DynObjectStore, Error as CloudError, ObjectStore,
@@ -49,6 +50,16 @@ macro_rules! provider {
     };
 }
 
+mod catalog;
+
+/// Caller knowledge about the consistency of this reader's effective S3 endpoint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CatalogDiscovery {
+    Exact,
+    DefaultEndpoint,
+    ConsistentListing,
+}
+
 const BLAKE3_METADATA_KEY: &str = "shard-telemetry-blake3";
 const MULTIPART_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 const MULTIPART_CONCURRENCY: usize = 4;
@@ -57,7 +68,7 @@ const DEFAULT_RUNTIME_WORKER_THREADS: usize = 4;
 const MAX_RUNTIME_WORKER_THREADS: usize = 64;
 
 type CloudTaskFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
-type CloudTask = Box<dyn FnOnce(Arc<DynObjectStore>) -> CloudTaskFuture + Send + 'static>;
+type CloudTask = Box<dyn FnOnce(Arc<AmazonS3>) -> CloudTaskFuture + Send + 'static>;
 type CloudOperationFuture<T> = Pin<Box<dyn Future<Output = TelemetryResult<T>> + Send>>;
 
 /// Production S3 and S3-compatible object-store configuration.
@@ -165,6 +176,7 @@ pub struct S3ObjectStore {
     #[cfg(feature = "s3-client-observations")]
     capture: Option<Arc<observation::Capture>>,
     prefix: Arc<str>,
+    pub(crate) fresh_catalog: bool,
     publication: Option<Arc<PublicationBudget>>,
 }
 
@@ -192,7 +204,13 @@ impl S3ObjectStore {
         config: S3ObjectStoreConfig,
         configured_threads: Option<usize>,
     ) -> TelemetryResult<Self> {
-        Self::open_configured(config, configured_threads, None, None)
+        Self::open_configured(
+            config,
+            configured_threads,
+            None,
+            None,
+            CatalogDiscovery::Exact,
+        )
     }
 
     /// Builds an S3 client with explicit HTTP request and provider retry limits.
@@ -207,7 +225,13 @@ impl S3ObjectStore {
         configured_threads: Option<usize>,
         limits: S3ObjectStoreTransportLimits,
     ) -> TelemetryResult<Self> {
-        Self::open_configured(config, configured_threads, Some(limits), None)
+        Self::open_configured(
+            config,
+            configured_threads,
+            Some(limits),
+            None,
+            CatalogDiscovery::Exact,
+        )
     }
 
     /// Builds an adapter that reserves capacity for PUT and multipart requests
@@ -228,6 +252,7 @@ impl S3ObjectStore {
             configured_threads,
             transport_limits,
             Some(publication_limits),
+            CatalogDiscovery::Exact,
         )
     }
 
@@ -254,14 +279,14 @@ impl S3ObjectStore {
 
     fn execute<T: Send + 'static>(
         &self,
-        operation: impl FnOnce(Arc<DynObjectStore>) -> CloudOperationFuture<T> + Send + 'static,
+        operation: impl FnOnce(Arc<AmazonS3>) -> CloudOperationFuture<T> + Send + 'static,
     ) -> TelemetryResult<T> {
         self.dispatch(operation, None)
     }
 
     fn execute_read<T: Send + 'static>(
         &self,
-        operation: impl FnOnce(Arc<DynObjectStore>) -> CloudOperationFuture<T> + Send + 'static,
+        operation: impl FnOnce(Arc<AmazonS3>) -> CloudOperationFuture<T> + Send + 'static,
     ) -> TelemetryResult<T> {
         let Some(mut stop) = ReadAdmission::scan_stop() else {
             return self.dispatch(operation, ReadAdmission::current());
@@ -337,7 +362,7 @@ impl S3ObjectStore {
 
     fn dispatch<T: Send + 'static>(
         &self,
-        operation: impl FnOnce(Arc<DynObjectStore>) -> CloudOperationFuture<T> + Send + 'static,
+        operation: impl FnOnce(Arc<AmazonS3>) -> CloudOperationFuture<T> + Send + 'static,
         read: Option<Arc<ReadAdmission>>,
     ) -> TelemetryResult<T> {
         let deadline = read.as_deref().map(ReadAdmission::deadline);

@@ -46,13 +46,15 @@ def payload(protocol, **options):
     return dict(row, **options)
 
 
-def inventory(observations, minimum=0, arm="declared", rows=1_000_000, fragment=None):
+def inventory(observations, minimum=0, arm="declared", rows=1_000_000, fragment=None, list_rate=None):
     rates = {
         "minimum_object_bytes": minimum, "bytes_per_unit": 1000,
         "per_1000": {"GET": "0.001", "PUT": "0.002", "HEAD": "0.001",
                      "MULTIPART_PART": "0.002", "MULTIPART_COMPLETE": "0.001"},
         "per_transfer_unit": "2", "per_storage_unit_month": "1",
     }
+    if list_rate is not None:
+        rates["per_1000"]["LIST"] = list_rate
     return accounting.fold(lines(observations + [{
         "kind": "end", "run": "fixture", "source_id": "a" * 64, "complete": True,
         "records": len(observations), "scope_sha256": "b" * 64, "arm": arm, "receipt_sha256": "f" * 64,
@@ -177,6 +179,28 @@ def client_summary(raw):
 
 
 class S3ClientTests(unittest.TestCase):
+    def test_catalog_pages_are_metered_separately_from_selected_gets(self):
+        first = dict(GET_PREFIX, operation="LIST", component="catalog_control", service_ack=True,
+                     status=503, selected_bytes=None, response_length=3)
+        retry = dict(first, index=2, retry=True, status=200, body="complete", outcome="ok")
+        second = dict(retry, index=3, retry=False)
+        report = client_summary(lines([first, retry, second, dict(CLIENT_END, records=3)]).getvalue())
+        listings = report["client_attempts"]["LIST"]
+        self.assertEqual([listings[k] for k in ("operations", "attempts", "retries", "polled_body_bytes")],
+                         [2, 3, 1, 9])
+        self.assertEqual(report["selection"]["catalog_control"]["polled_body_bytes"], 9)
+        self.assertNotIn("selected_bytes", report["selection"]["catalog_control"])
+        for invalid in (dict(first, component="payload"), dict(first, selected_bytes=1)):
+            with self.assertRaises(ValueError):
+                client_summary(lines([invalid, retry, CLIENT_END]).getvalue())
+        usage = [attempt(operation="LIST", component="catalog_control"), attempt(), upload(),
+                 {"kind": "object", "component": "payload", "bytes": 7}]
+        with self.assertRaises(ValueError):
+            inventory(usage)
+        billed = inventory(usage, list_rate="0.005")
+        self.assertEqual(billed["cold_verification_gets"], 1)
+        self.assertEqual(billed["usd_per_million_rows"]["requests"], "0.000008")
+
     def test_planner_bytes_exclude_gaps_and_unconfirmed_bodies(self):
         first = dict(GET_REMAINDER, index=1, retry=False, component="payload", service_ack=True,
                      selected_bytes=4, response_length=6)
@@ -225,7 +249,7 @@ class S3ClientTests(unittest.TestCase):
         self.assertFalse(report["physical_comparison_complete"])
 
     def test_bodyless_operations_reject_submitted_bytes(self):
-        for operation in ("GET", "HEAD", "MULTIPART_ABORT"):
+        for operation in ("GET", "HEAD", "LIST", "MULTIPART_ABORT"):
             row = dict(GET_REMAINDER, index=1, retry=False, operation=operation, submitted_body_bytes=1)
             with self.subTest(operation=operation), self.assertRaisesRegex(ValueError, "inconsistent"):
                 client_summary(lines([row, dict(CLIENT_END, records=1)]).getvalue())

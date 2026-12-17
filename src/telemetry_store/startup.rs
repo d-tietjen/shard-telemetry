@@ -193,8 +193,7 @@ impl DurableTelemetryStore {
             limits,
             s3_publication_limits,
             None,
-            true,
-            true,
+            StoreStartup::STANDALONE,
         )
     }
 
@@ -215,8 +214,7 @@ impl DurableTelemetryStore {
             limits,
             s3_publication_limits,
             Some(catalog_recovery_bytes),
-            true,
-            true,
+            StoreStartup::STANDALONE,
         )
     }
 
@@ -226,8 +224,7 @@ impl DurableTelemetryStore {
         limits: DurableTelemetryLimits,
         s3_publication_limits: Option<crate::S3ObjectStorePublicationLimits>,
         catalog_recovery_bytes: Option<usize>,
-        warm_on_publish: bool,
-        start_refresh: bool,
+        startup: StoreStartup,
     ) -> Result<Self, LokiApiError> {
         config.validate()?;
         if catalog_recovery_bytes == Some(0)
@@ -393,11 +390,25 @@ impl DurableTelemetryStore {
                     )
                     .min((config.tenant_partitions as usize).saturating_mul(3));
                 let transfers = publication.max_upload_bytes / 2;
-                let mut store = S3ObjectStore::open_with_publication_limits(
+                // Keep the writer profile and existing sources on exact keys.
+                // The directory lease is already held. A missing WAL directory
+                // alone is insufficient: startup also needs a selected nonzero
+                // remote checkpoint before it can prove this is a cold reader.
+                let fresh_catalog = startup.warm_on_publish
+                    && catalog_recovery_bytes.is_some()
+                    && (S3ObjectStore::MIN_DISCOVERY_PARTITIONS..=u128::BITS)
+                        .contains(&config.tenant_partitions)
+                    && matches!(engine_config.data_dir.try_exists(), Ok(false));
+                let mut store = S3ObjectStore::open_configured(
                     s3,
                     limits.object_store_threads,
                     None,
-                    publication,
+                    Some(publication),
+                    if fresh_catalog {
+                        startup.discovery
+                    } else {
+                        crate::s3_object_store::CatalogDiscovery::Exact
+                    },
                 )
                 .map_err(|error| LokiApiError::internal(error.to_string()))?;
                 store
@@ -421,7 +432,7 @@ impl DurableTelemetryStore {
                     tier: object_tier_config,
                     control_cache: limits.control_cache,
                     payload_cache: limits.payload_cache,
-                    warm_local_cache_on_publish: archive_object_tier && warm_on_publish,
+                    warm_local_cache_on_publish: archive_object_tier && startup.warm_on_publish,
                 })
             })
             .transpose()
@@ -555,7 +566,7 @@ impl DurableTelemetryStore {
             }),
         };
         store.load_materialized_views()?;
-        if start_refresh {
+        if startup.start_refresh {
             store.resume_refreshes()?;
         }
         Ok(store)

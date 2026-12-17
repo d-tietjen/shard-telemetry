@@ -146,6 +146,9 @@ with HTTPServer(('127.0.0.1', int(os.environ['ST_HTTP_PORT'])), Ready) as server
 
     def test_foreground_reader_uses_an_empty_root_and_closes_capture_on_exit(self):
         env = self.reader_environment()
+        row, end = map(json.loads, env["RECORDS"].splitlines())
+        env["RECORDS"] = "".join(json.dumps(record) + "\n" for record in (
+            dict(row, operation="LIST"), dict(row, index=2), dict(end, records=2)))
         output = self.root / "pairs"
         output.mkdir()
         self.data.mkdir()
@@ -167,6 +170,7 @@ with HTTPServer(('127.0.0.1', int(os.environ['ST_HTTP_PORT'])), Ready) as server
                 ({"MODE": "writer"}, RuntimeError),
                 ({"RECORDS": env["RECORDS"].splitlines()[0] + "\n"}, ValueError),
                 ({"RECORDS": env["RECORDS"].replace("GET", "HEAD")}, ValueError),
+                ({"RECORDS": env["RECORDS"].replace("GET", "LIST")}, ValueError),
                 ({"RECORDS": env["RECORDS"].replace("GET", "PUT")}, ValueError)), 1):
             with self.subTest(q=q), patch.dict(os.environ, {**env, **options}, clear=True):
                 with self.assertRaises(error), fresh_reader(q, self.root, 5):

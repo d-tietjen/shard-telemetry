@@ -4,6 +4,16 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.26.5] - Unreleased
+
+### Changed
+
+- Fresh S3 readers can skip empty catalog partitions using bounded
+  [catalog discovery](docs/architecture/tiered-storage.md#cold-reader-discovery).
+  Custom endpoints use exact keys by default. Embedded callers can opt in
+  when the provider guarantees consistent listing. The SearchBench adapter
+  records listing pages separately from object reads.
+
 ## [0.26.4] - Unreleased
 
 ### Fixed

@@ -102,12 +102,38 @@ Keep the capture outside retained data and account for its overhead separately.
 python3 -B s3_client.py writer.jsonl --sha256 "$WRITER_CAPTURE_SHA256"
 ~~~
 
+For a separate startup regression, configure the S3 contract test with
+`SHARD_TELEMETRY_S3_TEST_BUCKET`, `SHARD_TELEMETRY_S3_TEST_REGION` and
+a disposable `SHARD_TELEMETRY_S3_TEST_PREFIX`. Set
+`SHARD_TELEMETRY_S3_TEST_ENDPOINT` for a local S3-compatible endpoint.
+Run only this test with a new observation path on a filesystem supporting
+hard links. It writes 256 synthetic logs over 8 shards and 16 partitions,
+drains the writer and checks all rows on three independent readers.
+
+~~~bash
+ST_S3_CLIENT_OBSERVATIONS="$PWD/open" cargo test --manifest-path ../../Cargo.toml \
+  --locked --all-features --test s3_object_store -- --ignored --nocapture \
+  embedded::fresh_reader_skips_empty_catalog_namespaces
+for trace in open.source.jsonl open.a.jsonl open.b.jsonl open.c.jsonl; do
+  python3 -B s3_client.py "$trace" --sha256 "$(sha256sum "$trace" | cut -d' ' -f1)"
+done
+~~~
+
+The source capture contains writer startup and publication. Each reader
+capture starts with catalog controls and roots. The first catalog page
+GET starts verification. Report these phases separately. The printed
+open time ends when the reader is ready, before the query.
+
 Each `s3_client` row represents one call from `object_store` to its
 reqwest HTTP service. The client keeps the normal transport settings and
 uses its regular credential provider on an unobserved connector. Express
 sessions are unsupported while recording. Only explicit object operations
 are scoped. Each multipart start, part, completion, abort and conditional
 fallback is a distinct operation. A resumed GET counts as a retry.
+Fresh readers can also issue `LIST` for catalog discovery. Each page and
+verification pass counts separately, including retries and reply bytes.
+Charge these calls to reader recovery at the supplied LIST rate. They do
+not count as payload GETs. A fresh reader still needs a successful GET.
 `status` is the HTTP response code or null before a response. The outcome
 is `retried`, `ok`, `error` or `cancelled` at the scoped call boundary.
 An HTTP 200 can still lead to a retry. Metadata-only GETs may leave the
@@ -125,6 +151,7 @@ body unread.
   record count. It streams records of at most 512 bytes and groups sizes
   by the same power-of-two upper bounds as physical accounting.
 * `component` is a fixed label inferred from the final object name.
+  Catalog listings use `catalog_control` and leave `selected_bytes` null.
   Unrecognized shapes receive `unknown`. Reconcile labels against
   the complete [version inventory](#measure-retained-files-and-object-versions).
   `service_ack` records whether a request ID header was present. Its
@@ -254,7 +281,7 @@ Use the applicable minimum billable object size, including zero when
 appropriate. Split observations by class when prices or object floors differ.
 
 ~~~json
-{"minimum_object_bytes":131072,"bytes_per_unit":1000000000,"per_1000":{"GET":"0.001","HEAD":"0.001","PUT":"0.002"},"per_transfer_unit":"0.2","per_storage_unit_month":"0.3"}
+{"minimum_object_bytes":131072,"bytes_per_unit":1000000000,"per_1000":{"GET":"0.001","HEAD":"0.001","LIST":"0.005","PUT":"0.002"},"per_transfer_unit":"0.2","per_storage_unit_month":"0.3"}
 ~~~
 
 ~~~bash

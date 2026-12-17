@@ -1,4 +1,4 @@
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 
@@ -21,6 +21,9 @@ pub(crate) struct CatalogStartup {
     publication_budget: Option<Arc<CatalogPublicationBudget>>,
     max_published_page_bytes: Option<u64>,
     requests: AtomicUsize,
+    list_requests: AtomicUsize,
+    remote_checkpoint: AtomicBool,
+    listing_unavailable: AtomicBool,
     active: AtomicUsize,
     peak: AtomicUsize,
 }
@@ -49,6 +52,9 @@ impl CatalogStartup {
             publication_budget: None,
             max_published_page_bytes: None,
             requests: AtomicUsize::new(0),
+            list_requests: AtomicUsize::new(0),
+            remote_checkpoint: AtomicBool::new(false),
+            listing_unavailable: AtomicBool::new(false),
             active: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
         })
@@ -87,10 +93,51 @@ impl CatalogStartup {
     pub(crate) fn report(&self) {
         // Serialized recovery can issue additional requests outside the probe pool.
         eprintln!(
-            "catalog startup probes: requests={} peak_in_flight={}",
-            self.requests.load(Ordering::Relaxed),
+            "catalog startup probes: requests={} peak_in_flight={} lists={}",
+            self.requests.load(Ordering::Relaxed) + self.list_requests.load(Ordering::Relaxed),
             self.peak.load(Ordering::Relaxed),
+            self.list_requests.load(Ordering::Relaxed),
         );
+    }
+
+    fn discover(
+        &self,
+        shard_id: ShardId,
+        partitions: &[TopicPartition],
+        max_control_bytes: u64,
+    ) -> TelemetryResult<Option<u128>> {
+        let (Some(store), Some(recovery), Some(&first)) = (
+            self.store.fresh_catalog_reader(),
+            &self.recovery,
+            partitions.first(),
+        ) else {
+            return Ok(None);
+        };
+        if !self.remote_checkpoint.load(Ordering::Relaxed)
+            || self.listing_unavailable.load(Ordering::Relaxed)
+            || max_control_bytes.min(self.max_published_page_bytes.unwrap_or(u64::MAX))
+                < crate::S3ObjectStore::DISCOVERY_PAGE_BYTES
+            || partitions.len() < crate::S3ObjectStore::MIN_DISCOVERY_PARTITIONS as usize
+            || partitions
+                .iter()
+                .any(|p| p.topic_id != first.topic_id || p.partition_id.get() >= u128::BITS)
+            || recovery
+                .check(crate::S3ObjectStore::DISCOVERY_SCRATCH, "catalog listing")
+                .is_err()
+        {
+            return Ok(None);
+        }
+        let namespace = catalog_namespace(shard_id, first);
+        let Some((topic, _)) = namespace.rsplit_once('/') else {
+            return Ok(None);
+        };
+        let (requests, mask) = store.catalog_partitions(topic)?;
+        self.list_requests.fetch_add(requests, Ordering::Relaxed);
+        if mask.is_none() {
+            // Avoid repeating a failed discovery on every remaining topic.
+            self.listing_unavailable.store(true, Ordering::Relaxed);
+        }
+        Ok(mask)
     }
 
     pub(crate) fn open<'a>(
@@ -100,19 +147,29 @@ impl CatalogStartup {
         config: ObjectTierConfig,
     ) -> TelemetryResult<impl Iterator<Item = TelemetryResult<OpenedCatalog>> + 'a> {
         config.validate()?;
+        let discovered = self.discover(shard_id, partitions, config.max_control_object_bytes)?;
         // Source attachment comes later. Validate one root and transaction at
         // a time, leaving all object-store mutations to the admitted writer.
         Ok(partitions
             .chunks(MAX_STARTUP_PROBES)
             .flat_map(move |chunk| {
-                let probe = |partition| {
+                let probe = |partition: TopicPartition| {
                     let namespace = catalog_namespace(shard_id, partition);
-                    let head = CatalogHead::read(&namespace, |key| self.head(key))?;
+                    let head = match discovered {
+                        Some(mask) if mask & (1u128 << partition.partition_id.get()) == 0 => {
+                            CatalogHead::Unpublished { pending: None }
+                        }
+                        Some(_) => CatalogHead::read_discovered(&namespace, |key| self.head(key))?,
+                        None => CatalogHead::read(&namespace, |key| self.head(key))?,
+                    };
                     Ok::<_, TelemetryError>((partition, namespace, head))
                 };
                 match &self.pool {
-                    Some(pool) => pool.install(|| chunk.par_iter().copied().map(probe).collect()),
-                    None => chunk.iter().copied().map(probe).collect::<Vec<_>>(),
+                    // No network operations to dispatch in a completely empty topic.
+                    Some(pool) if discovered != Some(0) => {
+                        pool.install(|| chunk.par_iter().copied().map(probe).collect())
+                    }
+                    _ => chunk.iter().copied().map(probe).collect::<Vec<_>>(),
                 }
             })
             .map(move |probe| {
@@ -155,6 +212,9 @@ impl CatalogStartup {
                     )?);
                 }
                 tier.max_published_page_bytes = self.max_published_page_bytes;
+                if tier.durable_checkpoint().is_some_and(|c| c.next_offset > 0) {
+                    self.remote_checkpoint.store(true, Ordering::Relaxed);
+                }
                 Ok((partition, tier))
             }))
     }
@@ -265,6 +325,22 @@ enum PendingAction<'a> {
 }
 
 impl CatalogHead {
+    fn read_discovered(
+        namespace: &str,
+        head: impl Fn(&str) -> TelemetryResult<Option<ObjectMetadata>>,
+    ) -> TelemetryResult<Self> {
+        let observed = Self::read(namespace, &head)?;
+        // The prefix could have contained only PENDING when listed. If a
+        // writer selects CURRENT and removes PENDING between the probes,
+        // do not report this known namespace as empty.
+        if matches!(observed, Self::Unpublished { .. })
+            && let Some(current) = head(&format!("{namespace}/CURRENT"))?
+        {
+            return Ok(Self::Published(current));
+        }
+        Ok(observed)
+    }
+
     fn read(
         namespace: &str,
         head: impl Fn(&str) -> TelemetryResult<Option<ObjectMetadata>>,
