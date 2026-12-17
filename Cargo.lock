@@ -929,9 +929,9 @@ dependencies = [
 
 [[package]]
 name = "dial9"
-version = "0.5.9"
+version = "0.5.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b5d5ed2b0785a3788afc7565be038e53089c955f0f012e5e1e63f8d80f8a7ff"
+checksum = "63d4816b7e2be7f4ed21abfb7e5424f88d94cac31d6badb14a8934682e68bc81"
 dependencies = [
  "bon",
  "dial9-core",
@@ -946,9 +946,9 @@ dependencies = [
 
 [[package]]
 name = "dial9-core"
-version = "0.5.8"
+version = "0.5.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2720b2e864bca76a6b3caa68967928cd83924351f4b8d60ae099859ebfe5326"
+checksum = "19dc46f4f4cf24d46f09e77ac7b443529becd21ba6111fcf32c84936d6c87ff9"
 dependencies = [
  "ahash",
  "arc-swap",
@@ -970,9 +970,9 @@ dependencies = [
 
 [[package]]
 name = "dial9-macro"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62849dc597250155fc8ac624a0d61472337d0d9544572ebc0d19ff49380fd747"
+checksum = "4aab2911fa7ee37af263a8231e0e7f3c3e87e855e4bd81a6e363072abbc0e8c0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -981,9 +981,9 @@ dependencies = [
 
 [[package]]
 name = "dial9-metrique"
-version = "0.5.8"
+version = "0.5.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0eff5c03ecc1fcee9ee4c679e3d0bb9a16e3dbe13991cce0d5847a87b4b7f4f"
+checksum = "da3b1c4e99420a8b7e6f8beb614d719d4fee0a54264095eafab7a4debb5dbbf7"
 dependencies = [
  "dial9-core",
  "dial9-trace-format",
@@ -995,9 +995,9 @@ dependencies = [
 
 [[package]]
 name = "dial9-perf-self-profile"
-version = "0.5.8"
+version = "0.5.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b3a589fd7912a8ac14dceaa920f2770bd45c529558d0d47abd8642222f9039a"
+checksum = "1ad583ee4f31051f7271512c51e4d97ed9809dfe768923f7f2a8c300eed57d52"
 dependencies = [
  "blazesym",
  "bon",
@@ -1014,9 +1014,9 @@ dependencies = [
 
 [[package]]
 name = "dial9-tokio-telemetry"
-version = "0.5.9"
+version = "0.5.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "213dcdf50622faa4cba7608dfcbc164aeb68cafc726e8fa0c7b65a47de3f095e"
+checksum = "948a065e6be2176a64fae4d8876b1bc39328dab47bbf1751808b234453d11dd3"
 dependencies = [
  "bon",
  "bytes",
@@ -1039,9 +1039,9 @@ dependencies = [
 
 [[package]]
 name = "dial9-trace-format"
-version = "0.5.5"
+version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "822acfcd8e2762d09ffd6a59558e10634c0deb9349d778a2a10cede55f130752"
+checksum = "ace3239ded631a05095c5bcb23fa08278e361e958245c9da9c010951987c0bab"
 dependencies = [
  "ahash",
  "dial9-trace-format-derive",
@@ -1051,9 +1051,9 @@ dependencies = [
 
 [[package]]
 name = "dial9-trace-format-derive"
-version = "0.5.5"
+version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f5913693dcc54611b1102003769aa29cd9bd0874c4deb1d6c8b2736ca20cd9b9"
+checksum = "2ef5c194745e990ba58617848ecbc0ff6831555d5e709dedaa4fd680e03b1757"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
