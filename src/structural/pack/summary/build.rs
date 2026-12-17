@@ -279,9 +279,8 @@ impl Packer {
             let (literals, slots) = definition(definitions, &mut at)?;
             *shape = Shape {
                 literals,
-                slots,
+                slots: slots as u8,
                 flags: DIGITS | TOKEN,
-                words: &[],
             };
         }
         require_consumed(definitions, at)?;

@@ -102,9 +102,8 @@ struct Cell<'a> {
 #[derive(Clone, Copy, Default)]
 struct Shape<'a> {
     literals: &'a [u8],
-    slots: usize,
+    slots: u8,
     flags: u8,
-    words: &'a [u8],
 }
 
 pub(crate) fn is_mixed(bytes: &[u8]) -> bool {
@@ -141,7 +140,7 @@ impl<'a> Summary<'a> {
         index: &EmbeddedFrameIndex,
         shapes: &mut [Shape<'a>; LAYOUTS],
         cells: &mut [Cell<'a>; LAYOUTS],
-    ) -> TelemetryResult<(usize, usize, bool)> {
+    ) -> TelemetryResult<(usize, usize, bool, &'a [u8])> {
         let data = self.bytes;
         if data.len() > MAX_SUMMARY || index.record_count as usize > MAX_ROWS {
             return Err(invalid());
@@ -174,18 +173,16 @@ impl<'a> Summary<'a> {
             };
             *shape = Shape {
                 literals,
-                slots,
+                slots: slots as u8,
                 flags: tag & !SHARED,
-                words: &[],
             };
         }
         let layouts = count + usize::from(mixed);
-        if mixed {
-            let filter = words::read(data, &mut at)?;
-            for shape in &mut shapes[..layouts] {
-                shape.words = filter;
-            }
-        }
+        let filter = if mixed {
+            words::read(data, &mut at)?
+        } else {
+            &[]
+        };
         // The packed IDs, including the raw sentinel, determine coverage.
         // A total alone cannot prove that two layouts weren't interchanged.
         let mut remaining = [0u32; LAYOUTS];
@@ -205,7 +202,7 @@ impl<'a> Summary<'a> {
                 cell.layout = id as u8;
                 cell.rows = remaining[id];
             }
-            return Ok((layouts, layouts, false));
+            return Ok((layouts, layouts, false, filter));
         }
         if !(1..=CELLS).contains(&n) {
             return Err(invalid());
@@ -228,7 +225,7 @@ impl<'a> Summary<'a> {
         if remaining[..layouts].iter().any(|&left| left != 0) || at != data.len() {
             return Err(invalid());
         }
-        Ok((layouts, n, true))
+        Ok((layouts, n, true, filter))
     }
 
     pub(crate) fn validate(self, index: &EmbeddedFrameIndex) -> TelemetryResult<()> {
@@ -253,14 +250,14 @@ impl<'a> Summary<'a> {
         let keys = aggregate.unwrap_or_default();
         let mut shapes = [Shape::default(); LAYOUTS];
         let mut cells = [Cell::default(); LAYOUTS];
-        let (count, n, dimensions) = self.parse(index, &mut shapes, &mut cells)?;
+        let (count, n, dimensions, filter) = self.parse(index, &mut shapes, &mut cells)?;
         let aggregate = aggregate.is_some()
             && (dimensions || keys.iter().all(|k| *k == AnalyticsGroupKey::Minute))
             && (!keys.contains(&AnalyticsGroupKey::Minute)
                 || times.0 / NANOS_PER_MINUTE == times.1 / NANOS_PER_MINUTE);
         let mut answers = [None; LAYOUTS];
         for (answer, shape) in answers.iter_mut().zip(&shapes[..count]) {
-            *answer = shape.matches(query)?;
+            *answer = shape.matches(query, filter)?;
         }
         let mut mask = 0u64;
         for cell in &mut cells[..n] {

@@ -4,12 +4,17 @@ use crate::{CaseSensitivity, LogPredicate};
 #[test]
 fn summary_fixed_space_fits_the_reserved_plans() {
     const {
+        assert!(MAX_SLOTS <= u8::MAX as usize);
+        // Include both edit rows used by the longest inline fuzzy match.
+        const FUZZY: usize = 2 * (crate::query::STACK_FUZZY_TERM_BYTES + 1) * size_of::<usize>();
         assert!(
             LAYOUTS
                 * (size_of::<Shape<'_>>()
                     + size_of::<Cell<'_>>()
                     + size_of::<u32>()
                     + size_of::<Option<bool>>())
+                + size_of::<&[u8]>()
+                + FUZZY
                 <= READ_BYTES
         )
     };
@@ -186,19 +191,41 @@ fn folding_residual_word_filters_never_rejects_a_real_token() {
     let words = [
         "ERROR", "job", "reTrY", "Timeout", "other", "trace", "worker", "ready",
     ];
-    for size in [2, 17, 18, 34, 66, 130] {
-        let mut filter = words::Words::new();
-        filter.add(b"error:job,retry/TIMEOUT").expect("raw");
-        filter.add(b"other.trace-worker/ready").expect("slot");
-        let mut data = [0; 130];
-        let mut out = Output {
-            bytes: &mut data[..size],
-            cursor: 0,
-        };
-        filter.write(&mut out).expect("write");
-        let bits = words::read(&data, &mut 0).expect("read");
-        for word in words.into_iter().chain(["id7", "a_b", "Ä", ""]) {
-            assert!(!words::excludes(bits, word), "{word} at {size}");
+    // A dense set forces the output allowance to choose every size.
+    // The sparse case also covers folding based on occupancy alone.
+    let dense = (0u8..128)
+        .map(|i| format!("{}{}", char::from(b'a' + i / 26), char::from(b'a' + i % 26)))
+        .collect::<Vec<_>>();
+    for extra in [&[][..], dense.as_slice()] {
+        for (size, expected) in [(2, 0), (17, 0), (18, 16), (34, 32), (66, 64), (130, 128)] {
+            let mut filter = words::Words::new();
+            filter.add(b"error:job,retry/TIMEOUT").expect("raw");
+            filter.add(b"other.trace-worker/ready").expect("slot");
+            for w in extra {
+                filter.add(w.as_bytes()).expect("dense");
+            }
+            let mut data = [0; 130];
+            let mut out = Output {
+                bytes: &mut data[..size],
+                cursor: 0,
+            };
+            filter.write(&mut out).expect("write");
+            let bits = words::read(&data, &mut 0).expect("read");
+            assert_eq!(
+                bits.len(),
+                if extra.is_empty() {
+                    expected.min(16)
+                } else {
+                    expected
+                }
+            );
+            for word in words
+                .into_iter()
+                .chain(["id7", "a_b", "Ä", ""])
+                .chain(extra.iter().map(String::as_str))
+            {
+                assert!(!words::excludes(bits, word), "{word} at {size}");
+            }
         }
     }
 }
@@ -215,11 +242,10 @@ fn resolve(fragments: &[&str], predicate: &LogPredicate, flags: u8) -> Option<bo
     }
     Shape {
         literals: &bytes,
-        slots: fragments.len() - 1,
+        slots: (fragments.len() - 1) as u8,
         flags,
-        words: &[],
     }
-    .predicate(predicate)
+    .predicate(predicate, &[])
     .expect("decision")
 }
 
