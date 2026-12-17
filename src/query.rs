@@ -874,6 +874,9 @@ pub(crate) fn message_has_fuzzy_token(message: &str, value: &str, max_distance: 
     matched
 }
 
+/// Longest fuzzy term that fits in the summary reader's fixed edit rows.
+pub(crate) const STACK_FUZZY_TERM_BYTES: usize = 128;
+
 pub(crate) fn bounded_levenshtein(left: &str, right: &str, max_distance: usize) -> bool {
     let left = left.as_bytes();
     let right = right.as_bytes();
@@ -882,9 +885,9 @@ pub(crate) fn bounded_levenshtein(left: &str, right: &str, max_distance: usize) 
     }
     // Small fuzzy terms occur once per template token on the aggregate
     // path. Keep both edit rows on the stack under its fixed allowance.
-    if right.len() <= 128 {
-        let mut previous = [0; 129];
-        let mut current = [0; 129];
+    if right.len() <= STACK_FUZZY_TERM_BYTES {
+        let mut previous = [0; STACK_FUZZY_TERM_BYTES + 1];
+        let mut current = [0; STACK_FUZZY_TERM_BYTES + 1];
         for (i, n) in previous.iter_mut().enumerate().take(right.len() + 1) {
             *n = i;
         }

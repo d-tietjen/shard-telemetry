@@ -1,6 +1,6 @@
 //! Construct cells directly from the structural lanes already in publication
-//! scratch. Only the three compact grouping dimensions are inspected. A raw
-//! row or a full table leaves the frame on the ordinary read path.
+//! scratch. In a mixed frame the layout proofs can stand on their own if
+//! the optional table of service, severity and scope values does not fit.
 use super::super::page::metadata::{array, item, text, tuple};
 use super::*;
 use rmp::decode::read_int;
@@ -204,6 +204,49 @@ fn put_dimension(out: &mut Output<'_>, value: Option<&str>) -> TelemetryResult<(
     }
 }
 
+fn write_cells(
+    out: &mut Output<'_>,
+    index: &EmbeddedFrameIndex,
+    tables: &[u8],
+    lane: &[u8],
+    typed: Option<&[u8]>,
+) -> TelemetryResult<()> {
+    let mut fields = Fields::open(tables, lane)?;
+    let mut metadata = Typed::open(typed.ok_or_else(invalid)?, index.record_count as usize)?;
+    let mut cells = [Cell::default(); CELLS];
+    let mut n = 0;
+    for ordinal in 0..index.record_count {
+        let mut dims = metadata.next()?;
+        fields.apply(&mut dims)?;
+        let layout = packed_id(&index.layout_ids, ordinal) as u8;
+        if let Some(cell) = cells[..n]
+            .iter_mut()
+            .find(|c| c.layout == layout && c.dims == dims)
+        {
+            cell.rows += 1;
+        } else {
+            *cells.get_mut(n).ok_or_else(invalid)? = Cell {
+                layout,
+                dims,
+                rows: 1,
+            };
+            n += 1;
+        }
+    }
+    if !metadata.input.is_empty() {
+        return Err(invalid());
+    }
+    out.append(&[n as u8])?;
+    for cell in &cells[..n] {
+        out.append(&[cell.layout])?;
+        out.varint(u64::from(cell.rows))?;
+        put_dimension(out, cell.dims.service)?;
+        put_dimension(out, cell.dims.severity)?;
+        put_dimension(out, cell.dims.scope)?;
+    }
+    Ok(())
+}
+
 impl Packer {
     pub(crate) fn write_summary(
         &self,
@@ -219,17 +262,16 @@ impl Packer {
         let tables = read_section(source, &mut pos)?;
         let lane = read_section(source, &mut pos)?;
         let typed = if read_section(source, &mut pos)?.is_empty() {
-            &[][..]
+            Some(&[][..])
         } else {
             self.pages
                 .as_deref()
                 .and_then(page::Builder::summary_metadata)
-                .ok_or_else(invalid)?
         };
         let mut at = 0;
         let count = read_usize(definitions, &mut at)?;
         validate_body_layout(index, count, rows)?;
-        if !(1..=LAYOUTS).contains(&count) || rows > MAX_ROWS {
+        if !(1..LAYOUTS).contains(&count) || rows > MAX_ROWS {
             return Err(invalid());
         }
         let mut shapes = [Shape::default(); LAYOUTS];
@@ -237,57 +279,42 @@ impl Packer {
             let (literals, slots) = definition(definitions, &mut at)?;
             *shape = Shape {
                 literals,
-                slots,
+                slots: slots as u8,
                 flags: DIGITS | TOKEN,
             };
         }
         require_consumed(definitions, at)?;
-        let mut fields = Fields::open(tables, lane)?;
-        let mut metadata = Typed::open(typed, rows)?;
-        let mut cells = [Cell::default(); CELLS];
-        let mut n = 0;
+        let mut mixed = false;
+        let mut words = words::Words::new();
         let mut cursor = 0;
         for ordinal in 0..rows {
-            let layout = body_template_id(index, ordinal, count)?.ok_or_else(invalid)?;
+            let Some(layout) = body_template_id(index, ordinal, count)? else {
+                mixed = true;
+                words.add(read_bytes(bodies, &mut cursor)?)?;
+                continue;
+            };
             let shape = &mut shapes[layout];
             for _ in 0..shape.slots {
                 let raw = read_bytes(bodies, &mut cursor)?;
                 if raw.is_empty() || !raw.iter().all(u8::is_ascii_digit) {
                     shape.flags &= !DIGITS;
                 }
-                if shape.flags & TOKEN != 0
-                    && (!raw.iter().any(u8::is_ascii_digit)
-                        || !raw.iter().all(u8::is_ascii_alphanumeric))
+                if !raw.iter().any(u8::is_ascii_digit) || !raw.iter().all(u8::is_ascii_alphanumeric)
                 {
                     shape.flags &= !TOKEN;
+                    words.add(raw)?;
                 }
-            }
-            let mut dims = metadata.next()?;
-            fields.apply(&mut dims)?;
-            let layout = layout as u8;
-            if let Some(cell) = cells[..n]
-                .iter_mut()
-                .find(|c| c.layout == layout && c.dims == dims)
-            {
-                cell.rows += 1;
-            } else {
-                *cells.get_mut(n).ok_or_else(invalid)? = Cell {
-                    layout,
-                    dims,
-                    rows: 1,
-                };
-                n += 1;
             }
         }
         require_consumed(bodies, cursor)?;
-        if !metadata.input.is_empty() {
+        if !mixed && count > LEGACY_TEMPLATES {
             return Err(invalid());
         }
         let mut out = Output {
             bytes: destination,
             cursor: 0,
         };
-        out.append(&[count as u8])?;
+        out.append(&[count as u8 | if mixed { MIXED } else { 0 }])?;
         for shape in &shapes[..count] {
             let tag = membership_hash(shape.literals) as u32;
             let shared = self.templates.entries.iter().position(|e| {
@@ -301,13 +328,18 @@ impl Packer {
                 out.append(shape.literals)?;
             }
         }
-        out.append(&[n as u8])?;
-        for cell in &cells[..n] {
-            out.append(&[cell.layout])?;
-            out.varint(u64::from(cell.rows))?;
-            put_dimension(&mut out, cell.dims.service)?;
-            put_dimension(&mut out, cell.dims.severity)?;
-            put_dimension(&mut out, cell.dims.scope)?;
+        if mixed {
+            words.write(&mut out)?;
+        }
+        let start = out.cursor;
+        if let Err(error) = write_cells(&mut out, index, tables, lane, typed) {
+            if !mixed {
+                return Err(error);
+            }
+            // Omit all dimensions together. Absence of a table does not
+            // mean that fields were null or that a service is absent.
+            out.cursor = start;
+            counts::write(&mut out, index, &shapes[..count], bodies)?;
         }
         Ok(out.cursor)
     }

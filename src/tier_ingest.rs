@@ -22,6 +22,7 @@ const PACK_INDEX_MAGIC: &[u8; 8] = b"SLTQIX2\0";
 const PAGE_INDEX_MAGIC: &[u8; 8] = b"SLTQIX3\0";
 
 const SUMMARY_INDEX_MAGIC: &[u8; 8] = b"SLTQIX4\0";
+const MIXED_INDEX_MAGIC: &[u8; 8] = b"SLTQIX5\0";
 const SUMMARY_FLAG: u32 = 1 << 30;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,7 @@ enum Layout {
     Templates,
     Pages,
     Summaries,
+    Mixed,
 }
 
 impl Layout {
@@ -39,10 +41,15 @@ impl Layout {
             Some(bytes) if bytes == PACK_INDEX_MAGIC => Ok(Self::Templates),
             Some(bytes) if bytes == PAGE_INDEX_MAGIC => Ok(Self::Pages),
             Some(bytes) if bytes == SUMMARY_INDEX_MAGIC => Ok(Self::Summaries),
+            Some(bytes) if bytes == MIXED_INDEX_MAGIC => Ok(Self::Mixed),
             _ => Err(TelemetryError::CorruptTier(
                 "ingest query-index header is invalid".into(),
             )),
         }
+    }
+
+    fn has_summaries(self) -> bool {
+        matches!(self, Self::Summaries | Self::Mixed)
     }
 }
 
@@ -67,7 +74,11 @@ fn index_length(length: u32, summaries: bool) -> (usize, bool) {
     ((length & !mask) as usize, tagged)
 }
 
-fn split_field(field: &[u8], tagged: bool) -> TelemetryResult<(&[u8], Option<&[u8]>)> {
+fn split_field(
+    field: &[u8],
+    tagged: bool,
+    layout: Layout,
+) -> TelemetryResult<(&[u8], Option<&[u8]>)> {
     if !tagged {
         return Ok((field, None));
     }
@@ -78,6 +89,9 @@ fn split_field(field: &[u8], tagged: bool) -> TelemetryResult<(&[u8], Option<&[u
         return Err(invalid());
     }
     let (index, summary) = body.split_at(body.len() - bytes);
+    if layout != Layout::Mixed && summary::is_mixed(summary) {
+        return Err(invalid());
+    }
     Ok((index, Some(summary)))
 }
 
@@ -324,6 +338,7 @@ fn write_group(
                     .min((scratch / 4).saturating_sub(summary::BUILD_BYTES) / 4)
             });
     let mut summarized = false;
+    let mut mixed = false;
     let (budget, mut packer) = match (grouping, layout) {
         (Some((work, scratch)), Layout::Pages | Layout::Summaries) => {
             let reserved = if remaining_summary == 0 {
@@ -446,7 +461,7 @@ fn write_group(
             } else {
                 frame.structural_bytes
             };
-            // A complete summary goes into this frame's existing index field.
+            // Keep proofs and the packed layout IDs in the same index field.
             // One-off events keep their old representation.
             let summary = if eligible && frame.record_count() >= 64 && remaining_summary > 2 {
                 let limit = storage
@@ -459,6 +474,7 @@ fn write_group(
                 {
                     remaining_summary -= n + 2;
                     summarized = true;
+                    mixed |= summary::is_mixed(&storage[..n]);
                     *retry_pages = true;
                     &storage[..n]
                 } else {
@@ -548,7 +564,9 @@ fn write_group(
             PACK_INDEX_MAGIC
         }
     };
-    let magic = if summarized {
+    let magic = if mixed {
+        MIXED_INDEX_MAGIC
+    } else if summarized {
         SUMMARY_INDEX_MAGIC
     } else {
         magic
@@ -655,7 +673,8 @@ pub(crate) fn decode_tier_ingest_group_with_work_limits(
 ) -> TelemetryResult<Vec<DecodedTierIngestAppend>> {
     let (raw, layout) = decode_index_bytes(encoded, work)?;
     let uncompressed_bytes = raw.len();
-    let summaries = layout == Layout::Summaries;
+    let outer = layout;
+    let summaries = layout.has_summaries();
     let mut cursor = usize::from(summaries);
     let layout = if summaries {
         inner_layout(raw[0])?
@@ -717,7 +736,7 @@ pub(crate) fn decode_tier_ingest_group_with_work_limits(
             )?;
             let (length, tagged) = index_length(length, summaries);
             let (index_bytes, summary) =
-                split_field(read_extent(&raw, &mut cursor, length)?, tagged)?;
+                split_field(read_extent(&raw, &mut cursor, length)?, tagged, outer)?;
             let index = decode_embedded_frame_index_section(
                 index_bytes,
                 usize::try_from(frame_record_count).map_err(|_| TelemetryError::RecordTooLarge)?,

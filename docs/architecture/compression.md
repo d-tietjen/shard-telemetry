@@ -255,19 +255,23 @@ For example, in `accepted request [42] at edge` the word `accepted` is
 fixed. If all request numbers consist of decimal digits, a search for
 `rejected` cannot match that slot. Searching for `42` or a phrase that
 can cross a slot requires a payload check. Negating an uncertain match
-leaves it uncertain. The reader adds counts only after resolving every
-cell in a frame. A mixed or partial frame uses the ordinary reader.
+leaves it uncertain. If a raw message in the same frame might contain
+`accepted`, the reader counts the proven layout and checks the raw rows
+separately. The packed layout IDs keep those two sets disjoint.
 
 Native grouped queries can use severity, scope and minute keys. With
 retention enabled, the analytics API uses this shortcut for message counts
 and minute groups after applying the cutoff. It still projects rows when
 typed attributes, metadata overrides or deletion rules need a second check.
 
-The writer considers frames of at least 64 rows and limits each table to
-32 templates, 48 cells and 2 KiB. The table and its length cost at most
-two additional uncompressed bytes per row. All tables together use at
-most 1/64 of publication scratch and 1/16 of the control limit. A raw
-row, repeated service key or insufficient space skips the optimization.
+The writer considers frames of at least 64 rows. It allows 32 templates
+for an all-template summary or 63 plus one raw layout for a mixed summary.
+Both have a 48-cell limit and a 2 KiB ceiling. The table, filter and length
+together cost at most two additional uncompressed bytes per row. All tables
+together use at most 1/64 of publication scratch and 1/16 of the control
+limit. When a mixed frame has a repeated service key or its dimensions
+exceed the allowance, the reader can still count layouts from the packed
+IDs. Service filters and typed group keys then require row checks.
 Regrouped or typed pages must still pass the combined storage comparison.
 Unchanged frames can spend this bounded index space to avoid payload reads.
 
@@ -278,6 +282,39 @@ two-byte little-endian length. Bit 31 still identifies a packed payload.
 The same checksummed object carries the index, so no extra object, lookup
 or retirement operation is needed. See the
 [upgrade sequence](../guides/embedded-runtime.md#upgrading-readers-and-writers).
+
+`SLTQIX5` uses the same dictionary and frame boundaries. A pack with a
+mixed summary can also contain older summaries and unsummarized frames.
+The high bit of the summary's template count marks the mixed form. After
+the template definitions comes a one-byte filter length, then zero or
+16, 32, 64 or 128 filter bytes. A zero cell count means that dimensions
+were omitted. An untagged nonzero count requires the exact frequencies
+of the packed IDs, including the raw layout at the end of the dictionary.
+
+The filter records whole alphabetic ASCII tokens from raw bodies and
+variable slots. The writer folds case and uses two bit positions per
+token. An absent bit can rule out a word within those fragments. A
+possible match still needs verification.
+
+When the dimensions do not fit, a mixed frame can spend the remaining
+space on whole-word counts. The writer scans literals and slots in
+message order without joining them into a string. It counts a word once
+per row even across adjacent slots or repeated occurrences. The 4 KiB
+working table holds the first word in each of 256 buckets. Collisions
+leave the original word in place. Only words of one to twelve ASCII
+letters qualify. Longer words and tokens containing digits, underscores
+or non-ASCII bytes are skipped in full.
+
+The high bit of the cell count marks this alternative. The low bits give
+the number of entries, up to sixteen. A 32-byte bitmap marks every
+occupied bucket, including single occurrences and words omitted for
+space. A clear bit proves absence. Each entry in bucket order carries a
+one-byte length, the lowercase word and a little-endian 16-bit row count.
+The reader requires an exact word match for a positive count. If the
+bucket is occupied but the word is missing, the reader checks the
+layouts and remaining rows. This table shares the same two-byte-per-row
+allowance. A frame that exceeds the index budget can still be published
+and searched without a summary.
 
 ### Skipping payload reads
 
@@ -297,14 +334,14 @@ offset range and continuation cursor to the cached positions.
 When the tenant comes from the append header, all three paths use that
 value for tenant selection even if the row omits it.
 
-When a frame has an aggregate table, a four-byte mask identifies the
-templates that still need evaluation. The reader compares this mask with
+When a frame has an aggregate table, an eight-byte mask identifies the
+layouts that still need evaluation. The reader compares this mask with
 the packed template IDs before expanding messages. A frame with no possible
 matches can be skipped even inside a partial time window. The reader
 checks remaining rows against the original query and preserves the order
 of records across interleaved cohorts. Missing summaries, unsupported
-conditions and ambiguous variables still permit exact reads. No new files,
-fields or writer settings are required.
+conditions and ambiguous variables still permit exact reads. No extra
+objects or writer settings are required.
 
 For a pack with one frame, the writer knows the full cost of the typed
 dictionary before discarding the template layout. If that dictionary

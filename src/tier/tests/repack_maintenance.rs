@@ -34,6 +34,14 @@ fn open(store: &FaultingStore) -> Tier {
 /// Produce the current page format with the normal writer, a small reorder
 /// limit and a fragmented tail. The reader has a larger reorder allowance.
 fn prepare(tier: &Tier, dir: &Path) -> (TierGroupSource, Vec<DecodedStructuralRecord>) {
+    prepare_pages(tier, dir, false)
+}
+
+fn prepare_pages(
+    tier: &Tier,
+    dir: &Path,
+    mixed: bool,
+) -> (TierGroupSource, Vec<DecodedStructuralRecord>) {
     let cohort = CompressionCohortId::new(8);
     let mut appends = Vec::new();
     let mut expected = Vec::new();
@@ -59,6 +67,9 @@ fn prepare(tier: &Tier, dir: &Path) -> (TierGroupSource, Vec<DecodedStructuralRe
                     cohort,
                 );
                 if n > 1 {
+                    if mixed && offset == 73 {
+                        row.message = "raw interruption at edge".into();
+                    }
                     let code: Arc<str> =
                         format!("{:016x}", offset.wrapping_mul(0x3b9a_589c_5f33_c8b3)).into();
                     row.fields = Arc::new(vec![MetadataField::new(
@@ -200,6 +211,14 @@ fn next_group(tier: &Tier, dir: &Path) -> TierGroupSource {
 }
 
 fn verify(tier: &Tier, expected: &[DecodedStructuralRecord]) -> CatalogGroupEntry {
+    verify_pages(tier, expected, b"SLTQIX4\0")
+}
+
+fn verify_pages(
+    tier: &Tier,
+    expected: &[DecodedStructuralRecord],
+    magic: &[u8; 8],
+) -> CatalogGroupEntry {
     let entry = tier.latest_group().expect("load page").expect("one group");
     let manifest = tier.load_group(&entry).expect("manifest");
     let read = |kind| {
@@ -209,7 +228,7 @@ fn verify(tier: &Tier, expected: &[DecodedStructuralRecord]) -> CatalogGroupEntr
     let index = read(TierArtifactKind::QueryIndex);
     let payload = Bytes::from(read(TierArtifactKind::PayloadPack));
     assert!(
-        index.starts_with(b"SLTQIX4\0"),
+        index.starts_with(magic),
         "expected a summary index, got {:?}",
         &index[..8]
     );
@@ -288,6 +307,45 @@ fn trial(tier: &mut Tier, dir: &Path, entry: &CatalogGroupEntry) -> crate::LogRe
         after.delete_requests - before.delete_requests,
     );
     stats
+}
+
+#[test]
+fn mixed_summaries_survive_streaming_repack_and_restart() {
+    use crate::tier_ingest::decode_tier_ingest_group_with_work_limits;
+    let dir = TestDirectory::new("repack-mixed");
+    let store = FaultingStore::open(&dir.path.join("objects"));
+    let mut tier = open(&store);
+    let (source, expected) = prepare_pages(&tier, &dir.path, true);
+    let mut index = fs::read(dir.path.join("source.index")).expect("index");
+    assert!(index.starts_with(b"SLTQIX5\0"));
+    let decode = |bytes: &[u8]| {
+        decode_tier_ingest_group_with_work_limits(bytes, &source.blocks, Some(work()))
+    };
+    decode(&index).expect("all frames");
+    let mut reader =
+        TierIngestIndexReader::open(std::io::Cursor::new(&index), index.len() as u64, work())
+            .expect("stream");
+    for block in &source.blocks {
+        let item = reader.read_frame(block).expect("frame");
+        if block.block_id <= 1 {
+            item.summary
+                .expect("both summary kinds")
+                .validate(&item.frame.index)
+                .expect("proof");
+        }
+    }
+    reader.finish().expect("end");
+    index[6] = b'4';
+    assert!(decode(&index).is_err());
+    let mut reader = TierIngestIndexReader::cached(&index, work(), false).expect("old header");
+    assert!(reader.read_frame(&source.blocks[0]).is_err());
+    tier.publish_group(source).expect("publish");
+    let entry = verify_pages(&tier, &expected, b"SLTQIX5\0");
+    let outcome = trial(&mut tier, &dir.path, &entry);
+    assert_eq!(outcome.published, 1);
+    assert!(outcome.group_bytes_saved > 0);
+    let replacement = verify_pages(&open(&store), &expected, b"SLTQIX5\0");
+    assert!(replacement.block_count < entry.block_count);
 }
 
 #[test]

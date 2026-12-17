@@ -4,6 +4,17 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.27.0] - Unreleased
+
+### Added
+
+- Counts and grouped log queries can use [template summaries](docs/architecture/compression.md#exact-log-aggregates)
+  when an immutable frame also contains raw messages. Only unresolved
+  layouts need exact row checks. A fully resolved frame needs no payload read.
+- [Upgrade readers and recovery hosts first](docs/guides/embedded-runtime.md#upgrading-readers-and-writers).
+  Mixed summaries use the new `SLTQIX5` query index. Existing archives can
+  still be read without a rewrite.
+
 ## [0.26.5] - Unreleased
 
 ### Changed
