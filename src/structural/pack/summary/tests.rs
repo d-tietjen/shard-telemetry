@@ -22,6 +22,10 @@ fn summary_fixed_space_fits_the_reserved_plans() {
 }
 
 fn mixed_frame() -> (IndexedIngestFrame, Vec<u8>, LogQuery) {
+    mixed_services(false)
+}
+
+fn mixed_services(distinct: bool) -> (IndexedIngestFrame, Vec<u8>, LogQuery) {
     use crate::{CompressionCohortId, LOGS_TOPIC_ID};
     use shard_stream_core::{LogicalPartitionId, ShardId, TopicPartition};
     let partition = TopicPartition::new(LOGS_TOPIC_ID, LogicalPartitionId::new(0));
@@ -33,14 +37,19 @@ fn mixed_frame() -> (IndexedIngestFrame, Vec<u8>, LogQuery) {
                 _ if i % 2 == 0 => format!("completed job [{i}]"),
                 _ => format!("queued job [{i}]"),
             };
-            DurableLog::new(
+            let row = DurableLog::new(
                 ShardId::new(0),
                 partition,
                 LogicalOffset::new(i),
                 127 - i,
                 message,
                 cohort,
-            )
+            );
+            if distinct {
+                row.with_field(SERVICE, format!("s{i}"))
+            } else {
+                row
+            }
         })
         .collect();
     let block = encode_indexed_structural_records(&rows).expect("structural");
@@ -57,6 +66,72 @@ fn mixed_frame() -> (IndexedIngestFrame, Vec<u8>, LogQuery) {
         templates: None,
     };
     (frame, block.structural, LogQuery::new(partition))
+}
+
+#[test]
+fn mixed_word_counts_require_a_visible_frame_and_an_exact_filter() {
+    let (frame, source, q) = mixed_services(true);
+    let mut data = [0; 254];
+    let n = Packer::default()
+        .write_summary(&frame, &source, &mut data)
+        .expect("summary");
+    let mut at = 1;
+    for _ in 0..2 {
+        at += 1;
+        definition(&data, &mut at).expect("inline");
+    }
+    words::read(&data, &mut at).expect("filter");
+    assert!(data[at] > counts::TAG);
+    let query = q.clone().with_predicate(LogPredicate::message_token(
+        "CoMpLeTeD",
+        CaseSensitivity::Insensitive,
+    ));
+    let check = |query: &LogQuery, keys: Option<&[AnalyticsGroupKey]>, high| {
+        let mut hits = 0;
+        let mask = Summary::new(&data[..n], None)
+            .select(&frame.index, query, keys, (0, high), |_, _, rows| {
+                hits += rows;
+                Ok(())
+            })
+            .expect("valid");
+        (hits, mask)
+    };
+    assert_eq!(check(&query, Some(&[]), 127), (65, LayoutMask::NONE));
+    let minute = Some(&[AnalyticsGroupKey::Minute][..]);
+    assert_eq!(check(&query, minute, 127), (65, LayoutMask::NONE));
+    for (hits, mask) in [
+        check(&query, None, 127),
+        check(&query, minute, NANOS_PER_MINUTE),
+        check(&query, Some(&[AnalyticsGroupKey::ScopeName]), 127),
+        check(&query.clone().with_field(SERVICE, "s73"), Some(&[]), 127),
+    ] {
+        assert_eq!(hits, 0);
+        assert!(mask.includes(&frame.index, 73));
+    }
+    assert!(
+        counts::needle(&q.with_predicate(LogPredicate::message_token(
+            "completed",
+            CaseSensitivity::Sensitive
+        )))
+        .is_none()
+    );
+    assert!(counts::needle(&query.clone().with_term("after")).is_none());
+    for cut in 0..n {
+        assert!(
+            Summary::new(&data[..cut], None)
+                .validate(&frame.index)
+                .is_err()
+        );
+    }
+    let mut corrupt = data;
+    corrupt[n - 2..n].copy_from_slice(&129u16.to_le_bytes());
+    assert!(
+        Summary::new(&corrupt[..n], None)
+            .select(&frame.index, &query, Some(&[]), (0, 127), |_, _, _| panic!(
+                "unvalidated count"
+            ))
+            .is_err()
+    );
 }
 
 #[test]

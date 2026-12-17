@@ -5,6 +5,7 @@ use super::*;
 use crate::{AnalyticsGroupKey, LogQuery};
 
 mod build;
+mod counts;
 mod predicate;
 #[cfg(test)]
 mod tests;
@@ -118,6 +119,14 @@ pub(crate) struct Summary<'a> {
     dictionary: Option<&'a Templates>,
 }
 
+struct Coverage<'a> {
+    layouts: usize,
+    cells: usize,
+    dimensions: bool,
+    filter: &'a [u8],
+    word_rows: Option<u32>,
+}
+
 fn dimension<'a>(data: &'a [u8], at: &mut usize) -> TelemetryResult<Option<&'a str>> {
     let len = read_usize(data, at)?;
     if len == 0 {
@@ -140,7 +149,8 @@ impl<'a> Summary<'a> {
         index: &EmbeddedFrameIndex,
         shapes: &mut [Shape<'a>; LAYOUTS],
         cells: &mut [Cell<'a>; LAYOUTS],
-    ) -> TelemetryResult<(usize, usize, bool, &'a [u8])> {
+        needle: Option<&[u8]>,
+    ) -> TelemetryResult<Coverage<'a>> {
         let data = self.bytes;
         if data.len() > MAX_SUMMARY || index.record_count as usize > MAX_ROWS {
             return Err(invalid());
@@ -193,17 +203,35 @@ impl<'a> Summary<'a> {
         if mixed && (remaining[count] == 0 || remaining[count] == index.record_count) {
             return Err(invalid());
         }
-        let n = read_byte(data, &mut at)? as usize;
-        if mixed && n == 0 {
+        let tag = read_byte(data, &mut at)?;
+        if mixed && (tag == 0 || tag & counts::TAG != 0) {
             // The dimension table did not fit. Counts by layout are still
             // exact, including minute groups contained within one minute.
+            let word_rows = if tag == 0 {
+                None
+            } else {
+                counts::read(
+                    data,
+                    &mut at,
+                    usize::from(tag & !counts::TAG),
+                    index.record_count,
+                    needle,
+                )?
+            };
             require_consumed(data, at)?;
             for (id, cell) in cells[..layouts].iter_mut().enumerate() {
                 cell.layout = id as u8;
                 cell.rows = remaining[id];
             }
-            return Ok((layouts, layouts, false, filter));
+            return Ok(Coverage {
+                layouts,
+                cells: layouts,
+                dimensions: false,
+                filter,
+                word_rows,
+            });
         }
+        let n = usize::from(tag);
         if !(1..=CELLS).contains(&n) {
             return Err(invalid());
         }
@@ -225,7 +253,13 @@ impl<'a> Summary<'a> {
         if remaining[..layouts].iter().any(|&left| left != 0) || at != data.len() {
             return Err(invalid());
         }
-        Ok((layouts, n, true, filter))
+        Ok(Coverage {
+            layouts,
+            cells: n,
+            dimensions: true,
+            filter,
+            word_rows: None,
+        })
     }
 
     pub(crate) fn validate(self, index: &EmbeddedFrameIndex) -> TelemetryResult<()> {
@@ -233,6 +267,7 @@ impl<'a> Summary<'a> {
             index,
             &mut [Shape::default(); LAYOUTS],
             &mut [Cell::default(); LAYOUTS],
+            None,
         )?;
         Ok(())
     }
@@ -250,11 +285,25 @@ impl<'a> Summary<'a> {
         let keys = aggregate.unwrap_or_default();
         let mut shapes = [Shape::default(); LAYOUTS];
         let mut cells = [Cell::default(); LAYOUTS];
-        let (count, n, dimensions, filter) = self.parse(index, &mut shapes, &mut cells)?;
+        let Coverage {
+            layouts: count,
+            cells: n,
+            dimensions,
+            filter,
+            word_rows,
+        } = self.parse(index, &mut shapes, &mut cells, counts::needle(query))?;
         let aggregate = aggregate.is_some()
             && (dimensions || keys.iter().all(|k| *k == AnalyticsGroupKey::Minute))
             && (!keys.contains(&AnalyticsGroupKey::Minute)
                 || times.0 / NANOS_PER_MINUTE == times.1 / NANOS_PER_MINUTE);
+        // Only a full, visible count or a complete minute can consume a
+        // whole-frame frequency. Partial windows and cursors retain ordinals.
+        if aggregate && let Some(hits) = word_rows {
+            if hits > 0 {
+                emit(Dimensions::default(), times.0, u64::from(hits))?;
+            }
+            return Ok(LayoutMask::NONE);
+        }
         let mut answers = [None; LAYOUTS];
         for (answer, shape) in answers.iter_mut().zip(&shapes[..count]) {
             *answer = shape.matches(query, filter)?;

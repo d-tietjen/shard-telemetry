@@ -288,15 +288,33 @@ mixed summary can also contain older summaries and unsummarized frames.
 The high bit of the summary's template count marks the mixed form. After
 the template definitions comes a one-byte filter length, then zero or
 16, 32, 64 or 128 filter bytes. A zero cell count means that dimensions
-were omitted. Otherwise the cell counts must cover the exact frequencies
+were omitted. An untagged nonzero count requires the exact frequencies
 of the packed IDs, including the raw layout at the end of the dictionary.
 
 The filter records whole alphabetic ASCII tokens from raw bodies and
 variable slots. The writer folds case and uses two bit positions per
-token. An absent bit can rule out a word. A possible match still needs
-verification. Tokens spanning literal and variable boundaries, numbers,
-and non-ASCII words keep their ordinary checks. A frame that exceeds the
-index budget can always be published and searched without a summary.
+token. An absent bit can rule out a word within those fragments. A
+possible match still needs verification.
+
+When the dimensions do not fit, a mixed frame can spend the remaining
+space on whole-word counts. The writer scans literals and slots in
+message order without joining them into a string. It counts a word once
+per row even across adjacent slots or repeated occurrences. The 4 KiB
+working table holds the first word in each of 256 buckets. Collisions
+leave the original word in place. Only words of one to twelve ASCII
+letters qualify. Longer words and tokens containing digits, underscores
+or non-ASCII bytes are skipped in full.
+
+The high bit of the cell count marks this alternative. The low bits give
+the number of entries, up to sixteen. A 32-byte bitmap marks every
+occupied bucket, including single occurrences and words omitted for
+space. A clear bit proves absence. Each entry in bucket order carries a
+one-byte length, the lowercase word and a little-endian 16-bit row count.
+The reader requires an exact word match for a positive count. If the
+bucket is occupied but the word is missing, the reader checks the
+layouts and remaining rows. This table shares the same two-byte-per-row
+allowance. A frame that exceeds the index budget can still be published
+and searched without a summary.
 
 ### Skipping payload reads
 

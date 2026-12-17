@@ -339,7 +339,7 @@ impl Packer {
             // Omit all dimensions together. Absence of a table does not
             // mean that fields were null or that a service is absent.
             out.cursor = start;
-            out.append(&[0])?;
+            counts::write(&mut out, index, &shapes[..count], bodies)?;
         }
         Ok(out.cursor)
     }
