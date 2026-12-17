@@ -258,6 +258,14 @@ scan has already returned and excludes events written after it opened.
 
 ### Upgrading readers and writers
 
+Install 0.27.0 or later on readers, recovery hosts and repacking workers
+before enabling 0.27.0 writers or repacking existing groups. A writer or
+repacker can publish [mixed log summaries](../architecture/compression.md#exact-log-aggregates)
+in a `SLTQIX5` index. Older readers will reject that index. Updated readers
+can use all five index versions together. No migration is required. After
+the first mixed index is published, keep a compatible reader during a
+rollback or restore a separate snapshot and reconcile subsequent writes.
+
 Install 0.11.0 or later on readers and recovery hosts before starting a
 0.11.0 writer. The writer can add [exact log aggregates](../architecture/compression.md#exact-log-aggregates)
 to a `SLTQIX4` index. This reader also opens earlier indexes without a

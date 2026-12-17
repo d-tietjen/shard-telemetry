@@ -252,6 +252,135 @@ fn cold_aggregate_partial_filters_and_raw_fallback_match_materialized_rows() {
 }
 
 #[test]
+fn mixed_cold_frames_match_an_unfiltered_scan_and_preserve_cursors() {
+    use CaseSensitivity::Insensitive;
+    let mut config =
+        fixture("mixed-aggregates").with_memory_profile(EmbeddedMemoryProfile::Writer, 256 << 20);
+    config.object_tier.target_group_payload_bytes = 1 << 20;
+    let time = (now() / 60_000_000_000 - 1) * 60_000_000_000;
+    let writer = open(&config);
+    let mut partition = None;
+    for batch in 0..2 {
+        // The second submission arrives late. Repeated text, repeated
+        // timestamps and distinct offsets must survive the summary path.
+        let rows = (0..256)
+            .map(|i| {
+                let mut input = row(time + (1 - batch) * 64 + (255 - i) / 4, i % 8);
+                if i == 73 {
+                    input.message = "accepted after reset".into();
+                }
+                input
+            })
+            .collect();
+        let ack = writer
+            .append_log_events("local", rows, true)
+            .expect("append");
+        partition = Some(ack.partitions[0].topic_partition);
+        writer.flush(Duration::from_secs(20)).expect("seal");
+    }
+    drop(writer);
+    let q =
+        LogQuery::new(partition.expect("partition")).with_field("resource.loki.tenant", "local");
+    let token = |s: &'static str| LogPredicate::message_token(s, Insensitive);
+    let keys = [
+        AnalyticsGroupKey::Minute,
+        AnalyticsGroupKey::SeverityText,
+        AnalyticsGroupKey::ScopeName,
+    ];
+    let reader = open(&config);
+    let stats = || {
+        reader
+            .service
+            .object_tier_cache_stats()
+            .expect("cache")
+            .payload
+    };
+    let cold = stats();
+    assert_eq!(public_totals(&reader, "request"), (510, 510));
+    assert_eq!(stats().source_bytes, cold.source_bytes);
+    assert_eq!(public_totals(&reader, "accepted"), (258, 258));
+    assert!(stats().source_bytes > cold.source_bytes);
+    drop(reader);
+    let reader = open(&config);
+    // Force materialization with no text, time or field pruning, then
+    // compare every query against the ordinary per-record predicate.
+    let all = reader.service.query_all(&q).expect("all");
+    assert_eq!(all.len(), 512);
+    let accepted = q.clone().with_predicate(token("accepted"));
+    for query in [
+        accepted.clone(),
+        accepted.clone().with_timestamp_range(time + 31, time + 100),
+        accepted
+            .clone()
+            .with_offset_range(LogicalOffset::new(73), LogicalOffset::new(319)),
+        accepted
+            .clone()
+            .sort_by_timestamp()
+            .after(crate::QueryCursor::new(time + 20, LogicalOffset::new(7))),
+        q.clone()
+            .with_predicate(LogPredicate::negate(token("accepted"))),
+        q.clone()
+            .with_predicate(LogPredicate::or(vec![token("accepted"), token("1")])),
+        q.clone().with_predicate(LogPredicate::message_phrase(
+            ["accepted", "after"],
+            0,
+            Insensitive,
+        )),
+        q.clone().with_predicate(token("reset")),
+        q.clone().with_field("resource.service.name", "router"),
+        q.clone().with_field("resource.service.name", "other"),
+    ] {
+        let mut expected = all
+            .iter()
+            .filter(|r| query.matches_with_append_tenant(&r.record, Some("local")))
+            .collect::<Vec<_>>();
+        expected.sort_unstable_by(|a, b| query.compare(&a.record, &b.record));
+        let mut groups = BTreeMap::new();
+        for hit in &expected {
+            let key = keys
+                .iter()
+                .map(|&k| crate::analytics::durable_group_value(&hit.record, k))
+                .collect::<Vec<_>>();
+            *groups.entry(key).or_insert(0u64) += 1;
+        }
+        let queries = std::slice::from_ref(&query);
+        assert_eq!(
+            reader.service.count_queries(queries).expect("count"),
+            expected.len() as u64,
+            "{query:?}"
+        );
+        assert_eq!(
+            reader
+                .service
+                .group_queries(queries, &keys)
+                .expect("groups"),
+            groups,
+            "{query:?}"
+        );
+        let mut page = query.clone().with_limit(37);
+        let mut seen = Vec::new();
+        loop {
+            let hits = reader.service.query_all(&page).expect("page");
+            let Some(last) = hits.last() else { break };
+            assert!(hits.len() <= 37);
+            page = page.after(query.cursor_for(&last.record));
+            seen.extend(hits.iter().map(|h| h.record.record_ref));
+            assert!(seen.len() <= expected.len());
+        }
+        assert_eq!(
+            seen,
+            expected
+                .iter()
+                .map(|h| h.record.record_ref)
+                .collect::<Vec<_>>(),
+            "{query:?}"
+        );
+    }
+    drop(reader);
+    fs::remove_dir_all(config.store.data_directory).expect("remove owned fixture");
+}
+
+#[test]
 fn expired_and_pending_rows_are_visible_only_inside_the_frozen_window() {
     let mut config = fixture("aggregate-visibility")
         .with_memory_profile(EmbeddedMemoryProfile::Writer, 256 << 20);

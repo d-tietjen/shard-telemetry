@@ -42,13 +42,26 @@ impl Shape<'_> {
                 Ok(result)
             }
             Not(child) => Ok(self.predicate(child)?.map(|v| !v)),
+            // The raw sentinel has no fixed text. Only a negative whole
+            // token test proves anything about an arbitrary raw message.
+            MessageToken { value, .. } if self.literals.is_empty() => {
+                Ok(words::excludes(self.words, value).then_some(false))
+            }
+            MessagePhrase { terms, .. } if self.literals.is_empty() => Ok(terms
+                .iter()
+                .any(|v| words::excludes(self.words, v))
+                .then_some(false)),
+            _ if self.literals.is_empty() => Ok(None),
             Term(term) => self.term(term),
             MessageFuzzy { value, .. } if value.len() > 128 => Ok(None),
             Message(matcher) if !matcher.value.is_ascii() => Ok(None),
             _ if self.slots == 0 => self.literals(false, true, |s, _, _| {
                 message_only_predicate_matches(predicate, s)
             }),
-            MessageToken { value, .. } => self.literal_token(predicate, self.excludes(value)),
+            MessageToken { value, .. } => self.literal_token(
+                predicate,
+                self.excludes(value) || words::excludes(self.words, value),
+            ),
             MessageTokenPrefix { value, .. } => self.literal_token(
                 predicate,
                 self.flags & DIGITS != 0 && value.bytes().any(|b| !b.is_ascii_digit()),
@@ -93,7 +106,7 @@ impl Shape<'_> {
     }
 
     fn term(self, term: &str) -> TelemetryResult<Option<bool>> {
-        if !term.is_ascii() {
+        if self.literals.is_empty() || !term.is_ascii() {
             return Ok(None);
         }
         self.literals(true, self.excludes(term), |s, _, _| {

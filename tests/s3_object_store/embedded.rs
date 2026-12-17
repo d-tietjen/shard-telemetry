@@ -528,6 +528,16 @@ fn verify_cold_signals(sparse: bool) {
 #[test]
 #[ignore = "requires a disposable S3/MinIO prefix with listing for cleanup"]
 fn s3_template_aggregates_do_not_need_a_payload_window() {
+    check_template_aggregates(false);
+}
+
+#[test]
+#[ignore = "requires a disposable S3/MinIO prefix with listing for cleanup"]
+fn s3_mixed_aggregates_only_require_payload_for_unresolved_layouts() {
+    check_template_aggregates(true);
+}
+
+fn check_template_aggregates(mixed: bool) {
     use shard_telemetry::{
         AnalyticsColumn, AnalyticsGroupKey, AnalyticsScanRequest, AnalyticsWireFormat,
     };
@@ -577,7 +587,11 @@ fn s3_template_aggregates_do_not_need_a_payload_window() {
         let rows = (0..256)
             .map(|i| OtlpLogEvent {
                 timestamp_unix_nanos: start + 255 - i,
-                message: format!("completed job [{i}] at edge").into(),
+                message: if mixed && i == 73 {
+                    "completed after reset".into()
+                } else {
+                    format!("completed job [{i}] at edge").into()
+                },
                 severity_text: "INFO".into(),
                 ..Default::default()
             })
@@ -600,7 +614,8 @@ fn s3_template_aggregates_do_not_need_a_payload_window() {
             Ok(())
         })
         .expect("summary count");
-    assert_eq!(matches, 256);
+    let jobs = if mixed { 255 } else { 256 };
+    assert_eq!(matches, jobs);
     req.cardinality_only = false;
     req.group_by = vec![AnalyticsGroupKey::Minute];
     req.wire_format = AnalyticsWireFormat::JsonLines;
@@ -612,17 +627,19 @@ fn s3_template_aggregates_do_not_need_a_payload_window() {
         })
         .expect("summary groups");
     assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].count, 256);
+    assert_eq!(groups[0].count, jobs);
     assert_eq!(groups[0].keys, vec![Some(Arc::from(minute.to_string()))]);
     // A complete frame can be ruled out for a projected subset, even
     // though the partial interval prevents emitting a summary count.
     let mut subset = AnalyticsScanRequest::new("demo");
     subset.columns = vec![AnalyticsColumn::Offset, AnalyticsColumn::Message];
     subset.start_timestamp_unix_nanos = Some(start + 100);
-    subset.predicate = shard_telemetry::LogPredicate::message_token_prefix(
-        "unrelated",
-        shard_telemetry::CaseSensitivity::Insensitive,
-    );
+    let case = shard_telemetry::CaseSensitivity::Insensitive;
+    subset.predicate = if mixed {
+        shard_telemetry::LogPredicate::message_token("unrelated", case)
+    } else {
+        shard_telemetry::LogPredicate::message_token_prefix("unrelated", case)
+    };
     reader
         .scan_analytics(&subset, &mut |rows| {
             assert!(rows.is_empty());
@@ -663,4 +680,18 @@ fn s3_template_aggregates_do_not_need_a_payload_window() {
         .expect("residual group");
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].count, 1);
+    if mixed {
+        // The raw interrupt also contains this word. Combine its exact
+        // result with the template count once, even after reopening.
+        req.case_insensitive_message_tokens = vec!["completed".into()];
+        groups.clear();
+        reader
+            .scan_analytics_grouped(&req, &mut |rows| {
+                groups.extend_from_slice(rows);
+                Ok(())
+            })
+            .expect("count across layouts");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].count, 256);
+    }
 }

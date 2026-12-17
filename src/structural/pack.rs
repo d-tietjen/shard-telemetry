@@ -378,7 +378,16 @@ impl Packer {
             return Ok(Some(&pages.compressed));
         }
         if slots {
-            self.saved += frame.compressed.len() - best;
+            let saved = frame.compressed.len() - best;
+            // A sole frame cannot amortize its dictionary over later
+            // frames. Keep the original body and inline its summary
+            // instead of discarding both at the final pack size check.
+            if single_frame && saved <= self.templates.bytes.len() + 4 {
+                self.templates.entries.truncate(mark.0);
+                self.templates.bytes.truncate(mark.1);
+                return Ok(None);
+            }
+            self.saved += saved;
             return Ok(Some(&self.compressed));
         }
         Ok(None)

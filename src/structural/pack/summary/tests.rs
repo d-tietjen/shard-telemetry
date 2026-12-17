@@ -3,8 +3,204 @@ use crate::{CaseSensitivity, LogPredicate};
 
 #[test]
 fn summary_fixed_space_fits_the_reserved_plans() {
-    const { assert!(size_of::<[Shape<'_>; LAYOUTS]>() + size_of::<[Cell<'_>; CELLS]>() <= READ_BYTES) };
+    const {
+        assert!(
+            LAYOUTS
+                * (size_of::<Shape<'_>>()
+                    + size_of::<Cell<'_>>()
+                    + size_of::<u32>()
+                    + size_of::<Option<bool>>())
+                <= READ_BYTES
+        )
+    };
     const { assert!(READ_BYTES + MAX_SUMMARY <= BUILD_BYTES) };
+}
+
+fn mixed_frame() -> (IndexedIngestFrame, Vec<u8>, LogQuery) {
+    use crate::{CompressionCohortId, LOGS_TOPIC_ID};
+    use shard_stream_core::{LogicalPartitionId, ShardId, TopicPartition};
+    let partition = TopicPartition::new(LOGS_TOPIC_ID, LogicalPartitionId::new(0));
+    let cohort = CompressionCohortId::new(1);
+    let rows: Vec<_> = (0..128)
+        .map(|i| {
+            let message = match i {
+                73 => "completed after reset".to_owned(),
+                _ if i % 2 == 0 => format!("completed job [{i}]"),
+                _ => format!("queued job [{i}]"),
+            };
+            DurableLog::new(
+                ShardId::new(0),
+                partition,
+                LogicalOffset::new(i),
+                127 - i,
+                message,
+                cohort,
+            )
+        })
+        .collect();
+    let block = encode_indexed_structural_records(&rows).expect("structural");
+    let frame = IndexedIngestFrame {
+        frame_id: 1,
+        cohort,
+        structural_bytes: block.structural.len(),
+        min_timestamp_unix_nanos: 0,
+        max_timestamp_unix_nanos: 127,
+        compressed: crate::ingest_pack::compress_structural(&block.structural)
+            .expect("encoded")
+            .into(),
+        index: Arc::new(block.index),
+        templates: None,
+    };
+    (frame, block.structural, LogQuery::new(partition))
+}
+
+#[test]
+fn mixed_layout_selection_never_decodes_a_counted_row_twice() {
+    let (frame, source, q) = mixed_frame();
+    let mut bytes = [0; 254];
+    let n = Packer::default()
+        .write_summary(&frame, &source, &mut bytes)
+        .expect("summary");
+    assert!(is_mixed(&bytes[..n]));
+    let summary = Summary::new(&bytes[..n], None);
+    let token = |s: &'static str| LogPredicate::message_token(s, CaseSensitivity::Insensitive);
+    let check = |predicate, keys: Option<&[AnalyticsGroupKey]>, times| {
+        let mut proven = 0;
+        let mask = summary
+            .select(
+                &frame.index,
+                &q.clone().with_predicate(predicate),
+                keys,
+                times,
+                |_, _, rows| {
+                    proven += rows;
+                    Ok(())
+                },
+            )
+            .expect("proof");
+        let residual = (0..128)
+            .filter(|&row| mask.includes(&frame.index, row))
+            .collect::<Vec<_>>();
+        (proven, residual)
+    };
+    let times = (0, 127);
+    assert_eq!(check(token("completed"), Some(&[]), times), (64, vec![73]));
+    assert_eq!(
+        check(LogPredicate::negate(token("completed")), Some(&[]), times),
+        (63, vec![73])
+    );
+    let odd: Vec<_> = (1..128).step_by(2).collect();
+    assert_eq!(
+        check(
+            LogPredicate::or(vec![token("completed"), token("13")]),
+            Some(&[]),
+            times
+        ),
+        (64, odd)
+    );
+    let projected = check(token("completed"), None, times);
+    assert_eq!(projected.0, 0);
+    assert_eq!(projected.1.len(), 65);
+    assert!(projected.1.contains(&73));
+    let minute = Some([AnalyticsGroupKey::Minute].as_slice());
+    assert_eq!(
+        check(token("completed"), minute, (0, NANOS_PER_MINUTE)),
+        projected
+    );
+    assert_eq!(check(token("job"), minute, times), (127, vec![]));
+}
+
+#[test]
+fn mixed_layout_rejects_bad_extents_and_inconsistent_counts_before_emitting() {
+    let (frame, source, q) = mixed_frame();
+    let mut bytes = [0; 254];
+    let n = Packer::default()
+        .write_summary(&frame, &source, &mut bytes)
+        .expect("summary");
+    let reject = |bytes: &[u8]| {
+        assert!(
+            Summary::new(bytes, None)
+                .select(&frame.index, &q, Some(&[]), (0, 127), |_, _, _| panic!(
+                    "partial answer"
+                ))
+                .is_err()
+        );
+    };
+    for i in 0..n {
+        reject(&bytes[..i]);
+    }
+    let mut at = 1;
+    for _ in 0..2 {
+        at += 1;
+        definition(&bytes, &mut at).expect("inline");
+    }
+    let mut bad = bytes;
+    bad[at] = 17;
+    reject(&bad[..n]);
+    words::read(&bytes, &mut at).expect("filter");
+    assert_eq!(bytes[at], 3);
+    // Preserve the total but attribute one layout's rows to another.
+    bad = bytes;
+    bad[at + 1] = bytes[at + 6];
+    reject(&bad[..n]);
+    bad = bytes;
+    bad[0] &= !MIXED;
+    reject(&bad[..n]);
+    // Keep only the layout proof if there is no room for dimensions.
+    let size = Packer::default()
+        .write_summary(&frame, &source, &mut bytes[..at + 1])
+        .expect("layout only");
+    assert_eq!(size, at + 1);
+    assert_eq!(bytes[at], 0);
+    let s = Summary::new(&bytes[..size], None);
+    for (query, keys) in [
+        (q.clone(), vec![AnalyticsGroupKey::SeverityText]),
+        (q.clone().with_field(SERVICE, "edge"), vec![]),
+    ] {
+        assert_eq!(
+            s.select(
+                &frame.index,
+                &query,
+                Some(&keys),
+                (0, 127),
+                |_, _, _| panic!("missing dimensions")
+            )
+            .expect("fallback"),
+            LayoutMask::ALL
+        );
+    }
+    let mut rows = 0;
+    assert_eq!(
+        s.select(&frame.index, &q, Some(&[]), (0, 127), |_, _, n| {
+            rows += n;
+            Ok(())
+        })
+        .expect("count"),
+        LayoutMask::NONE
+    );
+    assert_eq!(rows, 128);
+}
+
+#[test]
+fn folding_residual_word_filters_never_rejects_a_real_token() {
+    let words = [
+        "ERROR", "job", "reTrY", "Timeout", "other", "trace", "worker", "ready",
+    ];
+    for size in [2, 17, 18, 34, 66, 130] {
+        let mut filter = words::Words::new();
+        filter.add(b"error:job,retry/TIMEOUT").expect("raw");
+        filter.add(b"other.trace-worker/ready").expect("slot");
+        let mut data = [0; 130];
+        let mut out = Output {
+            bytes: &mut data[..size],
+            cursor: 0,
+        };
+        filter.write(&mut out).expect("write");
+        let bits = words::read(&data, &mut 0).expect("read");
+        for word in words.into_iter().chain(["id7", "a_b", "Ä", ""]) {
+            assert!(!words::excludes(bits, word), "{word} at {size}");
+        }
+    }
 }
 
 fn decision(fragments: &[&str], predicate: &LogPredicate) -> Option<bool> {
@@ -21,6 +217,7 @@ fn resolve(fragments: &[&str], predicate: &LogPredicate, flags: u8) -> Option<bo
         literals: &bytes,
         slots: fragments.len() - 1,
         flags,
+        words: &[],
     }
     .predicate(predicate)
     .expect("decision")

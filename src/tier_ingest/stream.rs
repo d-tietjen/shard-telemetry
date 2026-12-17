@@ -34,7 +34,7 @@ enum Source<R: BufRead> {
 pub(crate) struct TierIngestIndexReader<R: BufRead> {
     decoder: Source<R>,
     dictionary: Option<Arc<Templates>>,
-    summaries: bool,
+    layout: Layout,
     streamed_field: Vec<u8>,
     decoder_bytes: usize,
     work: NativeQueryWorkLimits,
@@ -154,7 +154,7 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             decoder,
             decoder_bytes,
             dictionary: None,
-            summaries: layout == Layout::Summaries,
+            layout,
             streamed_field: Vec::new(),
             work,
             decoded_remaining: decoded_bytes,
@@ -164,7 +164,7 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             next_payload_offset: 0,
             failed: false,
         };
-        let layout = if reader.summaries {
+        let layout = if layout.has_summaries() {
             let mut tag = [0];
             reader.read_exact(&mut tag)?;
             inner_layout(tag[0])?
@@ -229,7 +229,7 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         let payload_offset = self.read_u64()?;
         let payload_bytes = self.read_u64()?;
         let length = self.read_u32()?;
-        let (index_bytes, tagged) = index_length(length, self.summaries);
+        let (index_bytes, tagged) = index_length(length, self.layout.has_summaries());
         let append = self
             .append
             .as_ref()
@@ -321,7 +321,7 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         } else {
             &self.streamed_field[..]
         };
-        let (bytes, summary) = split_field(field, tagged)?;
+        let (bytes, summary) = split_field(field, tagged, self.layout)?;
         let index = decode_embedded_frame_index_section(bytes, rows)?;
         let summary = summary.map(|raw| summary::Summary::new(raw, self.dictionary.as_deref()));
 

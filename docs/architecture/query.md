@@ -419,10 +419,17 @@ catalog, manifest and query index. A fully resolved request reads zero
 payload bytes, including on a cold cache. Records awaiting publication
 are checked individually until their immutable group becomes visible.
 
-The fast path requires full offset and timestamp coverage. A cursor,
-a partial frame or an unresolved predicate uses the ordinary candidate
-decoder. A minute group also needs the timestamps in the frame to fall
-within one minute. The public analytics API applies the retention cutoff
+The reader can combine proven layout counts with exact matches from the
+remaining layouts. An uncertain cell sends its entire layout through the
+ordinary candidate decoder. The reader never adds a count for that layout
+as well. A payload checksum covers one complete frame. When any candidates
+remain, the reader can skip reconstructing proven rows but still needs
+the frame's compressed bytes. Nearby ranges may share one request.
+
+Positive counts require full offset and timestamp coverage. With a cursor
+or partial window, only proofs of absence can skip rows. A minute group
+also needs the timestamps in the frame to fall within one minute.
+The public analytics API applies the retention cutoff
 to message counts and minute groups. Logical deletes and filters that
 need typed row values keep their existing row checks. An arbitrary
 resource attribute can differ from a normalized search field.

@@ -116,12 +116,12 @@ fn query_indexes(directory: &Path) -> Vec<(u8, (usize, usize))> {
         if file.read_exact(&mut header).is_ok()
             && matches!(
                 &header[..8],
-                b"SLTQIX1\0" | b"SLTQIX2\0" | b"SLTQIX3\0" | b"SLTQIX4\0"
+                b"SLTQIX1\0" | b"SLTQIX2\0" | b"SLTQIX3\0" | b"SLTQIX4\0" | b"SLTQIX5\0"
             )
         {
             // Summary indexes wrap the same payload dictionary kinds.
             // Keep checking the physical layout selected by the writer.
-            let kind = if header[6] == b'4' {
+            let kind = if matches!(header[6], b'4' | b'5') {
                 let mut kind = [0u8];
                 zstd::Decoder::new(file.try_clone().expect("read header"))
                     .expect("zstd")
