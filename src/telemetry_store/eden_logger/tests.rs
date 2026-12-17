@@ -19,11 +19,23 @@ impl TelemetryAppendGate for BusyPartition {
 
 #[test]
 fn mixed_retry_resumes_after_the_confirmed_partition() {
+    check_mixed_retry(false);
+}
+
+#[test]
+fn mixed_retry_preserves_the_indexed_prefix_across_restart() {
+    check_mixed_retry(true);
+}
+
+fn check_mixed_retry(restart: bool) {
     let now = unix_nanos_now();
-    let dir = std::env::temp_dir().join(format!("mixed-retry-{}-{now}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "mixed-retry-{}-{now}-{restart}",
+        std::process::id()
+    ));
     let mut cfg = EmbeddedTelemetryConfig::bounded_local(&dir, Duration::from_secs(3600)).store;
     cfg.tenant_partitions = 2;
-    let mut db = DurableTelemetryStore::open(cfg).expect("store");
+    let mut db = DurableTelemetryStore::open(cfg.clone()).expect("store");
     let limits = Limits {
         templates: 0,
         records: 16,
@@ -78,7 +90,16 @@ fn mixed_retry_resumes_after_the_confirmed_partition() {
     );
     let prefix = db.query_eden_batch("demo", 7, 16).expect("partial");
     assert!(!prefix.is_empty() && prefix.len() < origins.len());
-    Arc::get_mut(&mut db.state).expect("sole owner").append_gate = None;
+    if restart {
+        drop(db);
+        db = DurableTelemetryStore::open(cfg).expect("reopen after a partial append");
+        let recovered = db
+            .query_eden_batch("demo", 7, 16)
+            .expect("recovered prefix");
+        assert_eq!(recovered, prefix);
+    } else {
+        Arc::get_mut(&mut db.state).expect("sole owner").append_gate = None;
+    }
     let EdenLogAck::Indexed(retried) = db.append_eden_batch(&options, 7, input) else {
         panic!("identical retry must finish");
     };

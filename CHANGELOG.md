@@ -4,6 +4,16 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.26.3] - Unreleased
+
+### Changed
+
+- Indexed writes now wake the ShardStream 0.4.4 worker that owns their
+  partition. An available checkpoint can complete before the background
+  batching timer expires. Asynchronous writes retain their batching window
+  and retries retain their backoff. WAL durability, index visibility and
+  S3 publication remain separate. Storage formats and public APIs are unchanged.
+
 ## [0.26.2] - 2026-12-17
 
 Upgrading from 0.9.5 also brings the previously unreleased changes listed
