@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.26.4] - Unreleased
+
+### Fixed
+
+- The upstream offload integration test now checks both log and metric
+  checkpoints after delivery and restart. It also checks that retransmitting
+  a previously selected metric leaves one durable sample.
+
 ## [0.26.3] - Unreleased
 
 ### Changed
