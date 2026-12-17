@@ -13,8 +13,9 @@ use tokio::net::TcpListener;
 
 use super::*;
 use crate::{
-    DurableTelemetryConfig, LokiEntry, LokiStore, METRICS_TOPIC_ID, MetricQuery,
-    NativeClientConfig, NativeServerConfig, OtlpTelemetryDecoder, StripeConfig, serve_native,
+    DurableTelemetryConfig, LokiEntry, LokiStore, METRICS_TOPIC_ID, MetricQuery, MetricValue,
+    NativeClientConfig, NativeServerConfig, NumberValue, OtlpTelemetryDecoder, StripeConfig,
+    serve_native,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -215,16 +216,13 @@ async fn upstream_offload_persists_progress_only_after_native_acknowledgement() 
     assert_eq!(recovered_selected.skipped_batches, 0);
     assert_eq!(recovered_selected.checkpoint_writes, 0);
 
+    let config_all = UpstreamOffloadConfig::new(
+        source_directory.join("upstream-offload-v1.json"),
+        "test-node-a",
+    );
     let offloader = Arc::new(
-        UpstreamOffloader::open(
-            Arc::clone(&source),
-            Arc::clone(&client),
-            UpstreamOffloadConfig::new(
-                source_directory.join("upstream-offload-v1.json"),
-                "test-node-a",
-            ),
-        )
-        .expect("offloader"),
+        UpstreamOffloader::open(Arc::clone(&source), Arc::clone(&client), config_all.clone())
+            .expect("offloader"),
     );
     let (offload_stop, offload_stopped) = tokio::sync::oneshot::channel();
     let loop_offloader = Arc::clone(&offloader);
@@ -240,14 +238,33 @@ async fn upstream_offload_persists_progress_only_after_native_acknowledgement() 
             )
             .await
     });
+    // Both partitions can finish before the first poll. A single checkpoint
+    // is transient and need not even belong to the log partition.
+    let log_partition =
+        TopicPartition::new(TelemetrySignal::Logs.topic_id(), LogicalPartitionId::new(0));
+    let metric_partition = TopicPartition::new(METRICS_TOPIC_ID, LogicalPartitionId::new(0));
+    let expected_checkpoints = [
+        OffloadCheckpoint {
+            topic_partition: log_partition,
+            next_offset: LogicalOffset::new(1),
+        },
+        OffloadCheckpoint {
+            topic_partition: metric_partition,
+            next_offset: LogicalOffset::new(2),
+        },
+    ];
+    let assert_complete = |worker: &UpstreamOffloader| {
+        let actual = worker.checkpoints().expect("checkpoints");
+        assert_eq!(actual.len(), expected_checkpoints.len());
+        for checkpoint in expected_checkpoints {
+            assert!(
+                actual.contains(&checkpoint),
+                "missing {checkpoint:?} in {actual:?}"
+            );
+        }
+    };
     tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if LokiStore::entries(destination.as_ref(), "tenant-a").expect("destination query")
-                == vec![expected.clone()]
-                && offloader.checkpoints().expect("checkpoints").len() == 1
-            {
-                break;
-            }
+        while offloader.checkpoints().expect("checkpoints").len() < expected_checkpoints.len() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -259,11 +276,51 @@ async fn upstream_offload_persists_progress_only_after_native_acknowledgement() 
         .expect("offload loop joins")
         .expect("offload loop succeeds");
     assert_eq!(report.failed_rounds, 0);
+    assert_complete(&offloader);
+    drop(offloader);
+
+    let reopened = UpstreamOffloader::open(Arc::clone(&source), Arc::clone(&client), config_all)
+        .expect("reopen both checkpoints");
+    assert_complete(&reopened);
+    let replay = reopened.offload_once().await.expect("resume at both tails");
+    assert_eq!(replay.offloaded_batches, 0);
+    assert_eq!(replay.advanced_offsets, 0);
+    assert_eq!(replay.checkpoint_writes, 0);
+    drop(reopened);
+
     assert_eq!(
         LokiStore::entries(destination.as_ref(), "tenant-a").expect("destination query"),
         vec![expected.clone()]
     );
-    assert_eq!(offloader.checkpoints().expect("checkpoints").len(), 1);
+    let mut metrics = destination
+        .query_metrics(&MetricQuery {
+            tenant: Arc::from("tenant-a"),
+            limit: 10,
+            ..MetricQuery::default()
+        })
+        .expect("both metric series");
+    metrics.sort_by_key(|point| point.timestamp_unix_nanos);
+    assert_eq!(metrics.len(), 2);
+    for (point, (name, timestamp, value)) in metrics.iter().zip([
+        ("node_cpu_seconds_total", 200, 7),
+        ("eden_local_only", 201, 3),
+    ]) {
+        assert_eq!(point.identity.name.as_ref(), name);
+        assert_eq!(point.timestamp_unix_nanos, timestamp);
+        assert_eq!(point.value, MetricValue::Gauge(NumberValue::Integer(value)));
+    }
+    // A same-timestamp duplicate can be hidden by metric query resolution.
+    // The selected transfer and full transfer must share one durable sample.
+    assert!(
+        destination
+            .fetch_telemetry_batches(
+                metric_partition,
+                LogicalOffset::new(2),
+                DEFAULT_MAX_FETCH_BYTES
+            )
+            .expect("metric WAL tail")
+            .is_empty()
+    );
 
     // Both sources start at the same local WAL offset and emit the exact
     // same envelope. Their distinct stable source IDs must prevent the
@@ -293,9 +350,8 @@ async fn upstream_offload_persists_progress_only_after_native_acknowledgement() 
     assert_eq!(second_report.offloaded_records, 1);
     assert_eq!(
         LokiStore::entries(destination.as_ref(), "tenant-a")
-            .expect("both sources reach destination")
-            .len(),
-        2
+            .expect("both sources reach destination"),
+        vec![expected.clone(), expected]
     );
 
     stop.send(()).expect("stop");
