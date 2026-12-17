@@ -144,22 +144,26 @@ pub(crate) struct LogScan {
 }
 
 impl LogScan {
-    pub(crate) fn open(
-        partition: TopicPartition,
-        shard: ShardId,
-        limits: Option<NativeQueryWorkLimits>,
-        pull: impl Fn(ScanRequest) -> TelemetryResult<ScanWindow> + Send + 'static,
-    ) -> TelemetryResult<Self> {
+    pub(super) fn work_limits(limits: Option<NativeQueryWorkLimits>) -> NativeQueryWorkLimits {
         // Legacy stores have no configured query quota. Keep the historical
         // format bounds while still streaming their rows in finite batches.
-        let work = limits.unwrap_or(NativeQueryWorkLimits {
+        limits.unwrap_or(NativeQueryWorkLimits {
             max_encoded_block_bytes: usize::MAX,
             max_decoded_sidecar_bytes: usize::MAX,
             max_decoded_records: usize::MAX,
             max_control_object_bytes: MAX_TIER_QUERY_INDEX_READ_BYTES as usize,
             max_winner_records: usize::MAX,
             max_winner_bytes: usize::MAX,
-        });
+        })
+    }
+
+    pub(crate) fn open(
+        partition: TopicPartition,
+        shard: ShardId,
+        limits: Option<NativeQueryWorkLimits>,
+        pull: impl Fn(ScanRequest) -> TelemetryResult<ScanWindow> + Send + 'static,
+    ) -> TelemetryResult<Self> {
+        let work = Self::work_limits(limits);
         Ok(Self {
             window: pull(ScanRequest::Open(partition))?,
             pull: Box::new(pull),

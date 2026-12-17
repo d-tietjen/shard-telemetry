@@ -638,9 +638,9 @@ fn native_log_pages_discover_lazily_and_recheck_capacity_after_cold_reopen() {
     );
     verify(&store);
 
-    // This unrelated tenant's frame is outside the requested time window.
-    // Tenant discovery reads it even though the match traversal would skip
-    // it, demonstrating admission before producing a native response page.
+    // An oversized frame outside the page window must not block the query.
+    // An overlapping lookup must still enforce admission, even if the
+    // tenant is absent and no payload would be read.
     let rows = (0..3)
         .map(|_| event(time + 2_000_000_000, trace, TelemetryValue::Integer(42)))
         .collect();
@@ -651,12 +651,19 @@ fn native_log_pages_discover_lazily_and_recheck_capacity_after_cold_reopen() {
         .flush(Duration::from_secs(30))
         .expect("new independent cold group");
     let assert_refusal = |store: &DurableTelemetryStore| {
+        let page = store
+            .query_native_page(&request)
+            .expect("disjoint oversized frame");
+        assert_eq!(page.entries[0].line, expected[0].1);
+        let mut overlap = request.clone();
+        overlap.query.start_timestamp_unix_nanos = Some(time + 2_000_000_000);
+        overlap.query.end_timestamp_unix_nanos = Some(time + 2_000_000_001);
         let before = store
             .service
             .object_tier_cache_stats()
             .expect("cache stats");
         let error = store
-            .query_native_page(&request)
+            .query_native_page(&overlap)
             .expect_err("discovery refuses new work");
         assert!(
             error.to_string().contains("decoded block rows: 3 > 2"),

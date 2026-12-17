@@ -392,12 +392,8 @@ fn read(
         ReadMode::Indexed(selection) => (Some(selection), None, &mut scratch),
     };
     let indexed = selection.is_some();
-    let range = TierQueryRange {
-        first_offset: query.start_offset.map(LogicalOffset::get),
-        last_offset: query.end_offset.map(LogicalOffset::get),
-        min_timestamp_unix_nanos: query.start_timestamp_unix_nanos,
-        max_timestamp_unix_nanos: query.end_timestamp_unix_nanos,
-        signal_identity: None,
+    let Some(range) = TierQueryRange::for_log_query(query) else {
+        return Ok(());
     };
     // A leased scan pins offsets to its published watermark even when the
     // caller asked for the full partition. Keep its existing chunk reuse.
@@ -415,7 +411,7 @@ fn read(
             .is_none_or(|start| pages.first().is_some_and(|page| start <= page.first_offset))
         && range
             .last_offset
-            .is_none_or(|end| pages.last().is_some_and(|page| end > page.last_offset))
+            .is_none_or(|end| pages.last().is_some_and(|page| end >= page.last_offset))
         && range.min_timestamp_unix_nanos.is_none()
         && range.max_timestamp_unix_nanos.is_none()
         && query.limit.is_none()
@@ -567,7 +563,7 @@ fn read(
         {
             scan.record(tier, sequence, meta.bytes, selected_bytes);
         }
-        Ok(())
+        Ok(true)
     })
 }
 

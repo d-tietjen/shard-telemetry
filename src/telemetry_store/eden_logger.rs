@@ -100,15 +100,16 @@ impl DurableTelemetryStore {
             .filter(|_| max_records != 0)
             .ok_or_else(|| LokiApiError::bad_request("invalid Eden Logger result limit"))?;
         let key: Arc<str> = format!("{id:032x}").into();
+        let start = self.retained_query_start(None);
         let queries = self
-            .tenant_partitions(tenant)?
+            .log_partitions_in(tenant, start, None)?
             .into_iter()
             .map(|partition| {
                 let mut query = LogQuery::new(partition)
                     .with_limit(limit)
                     .with_field(TENANT_FIELD, tenant)
                     .with_field(BATCH_FIELD, Arc::clone(&key));
-                query.start_timestamp_unix_nanos = self.retained_query_start(None);
+                query.start_timestamp_unix_nanos = start;
                 query
             })
             .collect::<Vec<_>>();

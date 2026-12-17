@@ -27,7 +27,7 @@ impl Request {
         let queries = partitions.map(LogQuery::new);
         match self {
             Self::Discover => service
-                .active_log_partitions("logs".into())
+                .active_log_partitions("logs".into(), TierQueryRange::default())
                 .map(|p| p.len() as u64),
             Self::Total => service.count_log_records("logs".into(), partitions.to_vec()),
             Self::Filtered => service.count_queries(&queries),

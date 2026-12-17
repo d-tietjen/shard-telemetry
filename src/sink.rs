@@ -775,6 +775,8 @@ enum SinkCommand {
     },
     ActiveLogPartitions {
         tenant: Arc<str>,
+        range: TierQueryRange,
+        stop: Option<tokio::sync::watch::Receiver<()>>,
         response: SyncSender<(ShardId, TelemetryResult<Vec<TopicPartition>>)>,
     },
     QueryTraces {

@@ -77,7 +77,7 @@ fn oversized_legacy_page_visits_only_selected_groups_in_original_order() {
         Some(Instant::now() + Duration::from_secs(20)),
         |group| {
             groups.push(group.group_sequence);
-            Ok(())
+            Ok(true)
         },
     )
     .expect("visit a legacy V1 page larger than the full control workspace");
@@ -109,7 +109,7 @@ fn over_budget_legacy_page_validates_late_entries_before_visiting_any_group() {
         Some(Instant::now() + Duration::from_secs(20)),
         |_| {
             called = true;
-            Ok(())
+            Ok(true)
         },
     );
     assert!(matches!(result, Err(TelemetryError::CorruptTier(_))));

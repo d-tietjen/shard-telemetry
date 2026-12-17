@@ -728,11 +728,18 @@ pub(super) fn run_sink_worker(
                     stripe.logs.count_tenant_records(&tenant, &partitions),
                 ));
             }
-            SinkCommand::ActiveLogPartitions { tenant, response } => {
-                let _ = response.send((
-                    stripe.stream_shard_id,
-                    stripe.logs.tenant_partitions(&tenant),
-                ));
+            SinkCommand::ActiveLogPartitions {
+                tenant,
+                range,
+                stop,
+                response,
+            } => {
+                let mut discover = || stripe.logs.tenant_partitions(&tenant, range);
+                let result = match stop {
+                    Some(stop) => ReadAdmission::with_scan_stop(stop, discover),
+                    None => discover(),
+                };
+                let _ = response.send((stripe.stream_shard_id, result));
             }
             SinkCommand::QueryTraces { query, response } => {
                 let _ = response.send(query_trace_stripe(&stripe, &query));

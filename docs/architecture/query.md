@@ -261,10 +261,19 @@ storage. A frame that is already resident can therefore answer another query
 without a payload range read or decompression. A second bounded cache keeps
 exact message and field postings keyed by frame ID, allowing candidate scans to
 skip frames whose postings are known to be empty even after the structural
-frame cache evicts them. Active tenant partition resolution is cached per
-stripe and invalidated when ingestion changes the visible partition set, so
-requests do not repeatedly decode every tier query index just to find the
-same partitions.
+frame cache evicts them.
+
+Log partition discovery first checks the tenant's hot postings and visible
+compressed frames. For published data it uses the same time window as the
+scan. The catalog uses inclusive extrema, so a group starting at the
+exclusive end of a log query stays closed. Discovery verifies each candidate
+index until it finds an overlapping frame for the tenant. The scan still
+checks individual rows, including late arrivals and repeated timestamps.
+Exact counts visit all matching data.
+
+Readers with native work limits admit each selected control object and
+keep no tenant directory. Other readers cache only whole-tenant partition
+lists and invalidate them when ingestion changes the visible partition set.
 
 For a query with no legacy terms, offset bounds, or cursor, whose Boolean
 predicate is an AND of safe ASCII exact message tokens, the frame cache also

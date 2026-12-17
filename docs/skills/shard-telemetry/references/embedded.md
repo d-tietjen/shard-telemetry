@@ -1,4 +1,4 @@
-# Embedded Rust with ShardTelemetry 0.26.1
+# Embedded Rust with ShardTelemetry 0.26.2
 
 The [example](embedded-example.rs) writes a log, an integer gauge and a span
 to a new local directory. It closes the writer, reopens the same directory
@@ -27,7 +27,7 @@ The two directories contain disposable example data.
 
 The [standalone Cargo manifest](embedded-Cargo.toml.example) targets the
 registry package. First check that crates.io has both
-[shard-telemetry 0.26.1](https://crates.io/crates/shard-telemetry) and
+[shard-telemetry 0.26.2](https://crates.io/crates/shard-telemetry) and
 [shard-stream-core 0.4.3](https://crates.io/crates/shard-stream-core).
 Until both are available, use the source commands above.
 

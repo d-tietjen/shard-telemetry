@@ -4,6 +4,19 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.26.2] - 2026-12-17
+
+Upgrading from 0.9.5 also brings the previously unreleased changes listed
+under 0.9.6 through 0.26.1. Writers now stay ready when an in-flight append
+delays source reclamation [#136](https://github.com/d-tietjen/shard-telemetry/pull/136).
+
+### Fixed
+
+- Narrow log queries now skip unrelated catalog pages and groups during
+  partition discovery. A cold reader can find a tenant without counting its
+  entire archive. Log counts and storage formats are unchanged.
+  [#135](https://github.com/d-tietjen/shard-telemetry/pull/135)
+
 ## [0.26.1] - Unreleased
 
 ### Fixed

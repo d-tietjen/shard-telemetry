@@ -2,6 +2,13 @@ use super::*;
 use crate::NativeQueryWorkLimits;
 use crate::query_work::QueryWorkBudget;
 
+impl PartitionIndex {
+    fn tenant_posting(&self, tenant: &str) -> Option<&HotPostingList> {
+        let id = self.field_ids.get("resource.loki.tenant")?.get(tenant)?;
+        self.field_postings.get(*id)
+    }
+}
+
 impl LogStripe {
     /// Counts matching records without constructing `LogMatch` values.
     ///
@@ -149,16 +156,10 @@ impl LogStripe {
         predicate_query
             .exact_fields
             .retain(|field| field.key.as_ref() != "resource.loki.tenant");
-        let tier_groups = tier.candidate_groups_cached(
-            TierQueryRange {
-                first_offset: query.start_offset.map(LogicalOffset::get),
-                last_offset: query.end_offset.map(LogicalOffset::get),
-                min_timestamp_unix_nanos: query.start_timestamp_unix_nanos,
-                max_timestamp_unix_nanos: query.end_timestamp_unix_nanos,
-                signal_identity: None,
-            },
-            &state.control_cache,
-        )?;
+        let Some(range) = TierQueryRange::for_log_query(query) else {
+            return Ok(());
+        };
+        let tier_groups = tier.candidate_groups_cached(range, &state.control_cache)?;
         for group in tier_groups {
             let manifest = tier.load_group_cached(&group, &state.control_cache)?;
             let query_artifact = manifest
@@ -1017,11 +1018,7 @@ impl LogStripe {
         let mut total = 0_u64;
         for topic_partition in partitions {
             if let Some(partition) = self.partitions.get(topic_partition)
-                && let Some(posting) = partition
-                    .field_ids
-                    .get("resource.loki.tenant")
-                    .and_then(|values| values.get(tenant))
-                    .and_then(|field_id| partition.field_postings.get(*field_id))
+                && let Some(posting) = partition.tenant_posting(tenant)
             {
                 total = total
                     .checked_add(
@@ -1046,20 +1043,18 @@ impl LogStripe {
         Ok(total)
     }
 
-    /// Returns only logical partitions that currently contain this tenant.
-    ///
-    /// The directory is reconstructed from hot postings, compressed-frame
-    /// append metadata, and object-tier catalogs, so callers do not need to
-    /// enumerate every configured logical partition after restart or offload.
-    /// A native work policy bypasses retained directories and admits each cold
-    /// control object before decoding; capacity failures remain query errors.
+    /// Find partitions with a tenant frame that may overlap the window.
+    /// Frame extrema are coarse. Only the subsequent row scan or aggregate
+    /// can decide exact matches. Never cache a window as a tenant directory.
     pub(crate) fn tenant_partitions(
         &mut self,
         tenant: &str,
+        range: TierQueryRange,
     ) -> TelemetryResult<Vec<TopicPartition>> {
-        if self.native_query_work.is_none()
-            && let Some(partitions) = self.active_partition_cache.get(tenant)
-        {
+        let deadline = crate::production::ReadAdmission::current_deadline();
+        super::query_bounded::check_log_read(deadline)?;
+        let cacheable = self.native_query_work.is_none() && range == TierQueryRange::default();
+        if cacheable && let Some(partitions) = self.active_partition_cache.get(tenant) {
             return Ok(partitions.clone());
         }
         let mut candidates = self.partitions.keys().copied().collect::<Vec<_>>();
@@ -1072,15 +1067,77 @@ impl LogStripe {
 
         let mut matches = Vec::with_capacity(candidates.len());
         for partition in candidates {
-            if self.count_tenant_records(tenant, std::slice::from_ref(&partition))? > 0 {
+            if self.has_tenant_frame(partition, tenant, range)? {
                 matches.push(partition);
             }
+            super::query_bounded::check_log_read(deadline)?;
         }
-        if self.native_query_work.is_none() {
+        if cacheable {
             self.active_partition_cache
                 .insert(Arc::from(tenant), matches.clone());
         }
         Ok(matches)
+    }
+
+    fn has_tenant_frame(
+        &self,
+        partition: TopicPartition,
+        tenant: &str,
+        range: TierQueryRange,
+    ) -> TelemetryResult<bool> {
+        if let Some(hot) = self.partitions.get(&partition)
+            && let Some(posting) = hot.tenant_posting(tenant)
+            && posting.runs.iter().any(|run| {
+                (run.first..=run.last).any(|ordinal| {
+                    let time = hot.records[ordinal as usize].record.timestamp_unix_nanos;
+                    range.overlaps_time(time, time)
+                })
+            })
+        {
+            return Ok(true);
+        }
+        // The sealed prefix stays visible until its catalog is installed.
+        if let Some(index) = self.indexed_frame_partitions.get(&partition)
+            && index.visible().any(|append| {
+                append.tenant.as_ref() == tenant
+                    && append.frames.iter().any(|frame| {
+                        range.overlaps_time(
+                            frame.min_timestamp_unix_nanos,
+                            frame.max_timestamp_unix_nanos,
+                        )
+                    })
+            })
+        {
+            return Ok(true);
+        }
+        let Some(state) = &self.tier else {
+            return Ok(false);
+        };
+        let Some(tier) = state.tiers.get(&partition) else {
+            return Ok(false);
+        };
+        let mut found = false;
+        super::query_bounded::for_each_admitted_log_group(
+            tier,
+            &state.control_cache,
+            range,
+            LogScan::work_limits(self.native_query_work),
+            None,
+            |group, _, _| {
+                // Finish validating the selected index, including frames after
+                // a match, before skipping the remaining groups.
+                group.frames(|append, frame, _, _| {
+                    found |= append.tenant.as_ref() == tenant
+                        && range.overlaps_time(
+                            frame.min_timestamp_unix_nanos,
+                            frame.max_timestamp_unix_nanos,
+                        );
+                    Ok(())
+                })?;
+                Ok(!found)
+            },
+        )?;
+        Ok(found)
     }
 
     pub(super) fn read_tier_ingest_group_cached(
@@ -1155,7 +1212,8 @@ impl LogStripe {
                                 .ok_or(TelemetryError::RecordTooLarge)?;
                         }
                         Ok(())
-                    })
+                    })?;
+                    Ok(true)
                 },
             )?;
             return Ok(total);
@@ -1216,16 +1274,10 @@ impl LogStripe {
         let Some(tier) = state.tiers.get(&query.topic_partition) else {
             return Ok(0);
         };
-        let groups = tier.candidate_groups_cached(
-            TierQueryRange {
-                first_offset: query.start_offset.map(LogicalOffset::get),
-                last_offset: query.end_offset.map(LogicalOffset::get),
-                min_timestamp_unix_nanos: query.start_timestamp_unix_nanos,
-                max_timestamp_unix_nanos: query.end_timestamp_unix_nanos,
-                signal_identity: None,
-            },
-            &state.control_cache,
-        )?;
+        let Some(range) = TierQueryRange::for_log_query(query) else {
+            return Ok(0);
+        };
+        let groups = tier.candidate_groups_cached(range, &state.control_cache)?;
         let mut total = 0_u64;
         for group in groups {
             let manifest = tier.load_group_cached(&group, &state.control_cache)?;
