@@ -96,7 +96,8 @@ pub struct SinkObjectTierConfig {
     pub control_cache_directory: PathBuf,
     /// Local SSD directory reserved for compressed payload ranges.
     pub payload_cache_directory: PathBuf,
-    /// Logical partitions whose catalogs must be opened without object listing.
+    /// Logical partitions to open. Writers use exact keys. A detached S3
+    /// reader can skip empty partitions with bounded topic discovery.
     pub partitions: Vec<TopicPartition>,
     /// Immutable group and catalog bounds.
     pub tier: ObjectTierConfig,

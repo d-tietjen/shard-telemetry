@@ -56,7 +56,7 @@ def verify_capture(capture, expected):
     """Require a complete read-only client trace, including startup and shutdown."""
     with capture.open("rb") as source:
         stats = s3_client.summarize(source, expected)["client_attempts"]
-    if set(stats) - {"GET", "HEAD"} or not stats.get("GET", {}).get("ok"):
+    if set(stats) - {"GET", "HEAD", "LIST"} or not stats.get("GET", {}).get("ok"):
         raise ValueError("expected a successful S3 read and no writer operations")
 
 

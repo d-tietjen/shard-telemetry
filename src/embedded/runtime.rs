@@ -1,4 +1,5 @@
 use super::*;
+use crate::s3_object_store::CatalogDiscovery;
 
 mod materialized;
 mod projections;
@@ -39,6 +40,25 @@ impl EmbeddedTelemetryRuntime {
     /// Opens and recovers the local durable store. The data directory remains
     /// exclusively owned until this runtime and all store clones are dropped.
     pub fn open(config: EmbeddedTelemetryConfig) -> Result<Self, LokiApiError> {
+        Self::open_inner(config, CatalogDiscovery::DefaultEndpoint)
+    }
+
+    /// Opens a runtime whose S3 endpoint guarantees strongly consistent listings.
+    ///
+    /// Use this only when the endpoint makes every completed publication visible
+    /// to subsequent list requests. A stale listing can hide committed data.
+    /// The ordinary [open](Self::open) uses exact probes for custom endpoints.
+    /// Writers and existing local streams keep their normal recovery path.
+    pub fn open_with_consistent_s3_listing(
+        config: EmbeddedTelemetryConfig,
+    ) -> Result<Self, LokiApiError> {
+        Self::open_inner(config, CatalogDiscovery::ConsistentListing)
+    }
+
+    fn open_inner(
+        config: EmbeddedTelemetryConfig,
+        discovery: CatalogDiscovery,
+    ) -> Result<Self, LokiApiError> {
         config.validate()?;
         let s3_publication_limits = config.s3_publication_limits()?;
         let data_directory = config.store.data_directory.clone();
@@ -61,8 +81,11 @@ impl EmbeddedTelemetryRuntime {
             config.local_limits,
             s3_publication_limits,
             (catalog != 0).then(|| usize_from_u64(catalog)),
-            config.memory_profile != EmbeddedMemoryProfile::Writer,
-            false,
+            crate::telemetry_store::StoreStartup {
+                warm_on_publish: config.memory_profile != EmbeddedMemoryProfile::Writer,
+                start_refresh: false,
+                discovery,
+            },
         )?;
         let runtime = Self {
             store: Arc::new(store),

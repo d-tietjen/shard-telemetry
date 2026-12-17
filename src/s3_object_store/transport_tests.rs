@@ -159,8 +159,12 @@ fn explicit_transport_preserves_other_real_builder_options_and_legacy_none_path(
     );
 }
 
+#[path = "catalog_tests.rs"]
+mod catalog_tests;
+
 #[derive(Clone, Copy)]
 enum Behavior {
+    Catalog(catalog_tests::Fixture),
     #[cfg(feature = "s3-client-observations")]
     Resume,
     ScanRange,
@@ -181,6 +185,7 @@ struct Request {
 
 struct Endpoint {
     url: String,
+    fresh_catalog: bool,
     stopped: Arc<AtomicBool>,
     requests: Arc<Mutex<Vec<Request>>>,
     received: Receiver<()>,
@@ -217,10 +222,19 @@ impl Endpoint {
                 let request = read_request(&mut stream)?;
                 {
                     let mut log = captured.lock().map_err(|e| e.to_string())?;
-                    if log.len() >= 16 {
+                    let cap = if matches!(behavior, Behavior::Catalog(_)) {
+                        96
+                    } else {
+                        16
+                    };
+                    if log.len() >= cap {
                         return Err("fixture request cap exceeded".into());
                     }
                     log.push(request.clone());
+                    if let Behavior::Catalog(fixture) = behavior {
+                        fixture.reply(&mut stream, &request, &log)?;
+                        continue;
+                    }
                 }
                 notice.send(()).map_err(|e| e.to_string())?;
                 #[cfg(feature = "s3-client-observations")]
@@ -369,6 +383,7 @@ impl Endpoint {
         });
         Self {
             url,
+            fresh_catalog: matches!(behavior, Behavior::Catalog(_)),
             stopped,
             requests,
             received,
@@ -429,6 +444,7 @@ impl Endpoint {
             1,
             builder,
             publication,
+            self.fresh_catalog,
             #[cfg(feature = "s3-client-observations")]
             output,
         )
@@ -662,6 +678,19 @@ fn dense_scan_streams_ranges_into_the_same_allocation_and_rejects_shifted_data()
 
 #[test]
 fn dropping_a_scan_stops_a_pending_s3_response_before_the_query_deadline() {
+    check_dropped_read(|store| store.read_span("pack", 0..256, Vec::new()).map(drop));
+}
+
+#[test]
+fn dropping_a_catalog_listing_does_not_start_exact_probe_fallback() {
+    check_dropped_read(|store| {
+        store
+            .catalog_partitions("catalog/shard-7/topic-1")
+            .map(drop)
+    });
+}
+
+fn check_dropped_read(read: fn(&S3ObjectStore) -> TelemetryResult<()>) {
     let endpoint = Endpoint::new(Behavior::Stall);
     let store = endpoint.store(limits());
     let runtime = read_runtime(Duration::from_secs(5));
@@ -669,7 +698,7 @@ fn dropping_a_scan_stops_a_pending_s3_response_before_the_query_deadline() {
     let (cancel, stop) = tokio::sync::watch::channel(());
     let worker = thread::spawn(move || {
         ReadAdmission::with_current(Some(&admission), || {
-            ReadAdmission::with_scan_stop(stop, || store.read_span("pack", 0..256, Vec::new()))
+            ReadAdmission::with_scan_stop(stop, || read(&store))
         })
     });
     endpoint

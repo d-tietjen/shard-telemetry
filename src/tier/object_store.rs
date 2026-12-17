@@ -64,7 +64,9 @@ struct ObjectStoreCounters {
     failures: AtomicU64,
 }
 
-/// Process-local object-tier operation counters shared by all stripe owners.
+/// Process-local exact-key operation counters shared by all stripe owners.
+/// S3 discovery pages are reported separately in the catalog startup summary
+/// and by the optional S3 client observation feature.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ObjectStoreStats {
     /// Immutable byte and file put attempts.
@@ -85,7 +87,7 @@ pub struct ObjectStoreStats {
     pub compare_and_swaps: u64,
     /// Exact-key idempotent deletion attempts.
     pub delete_requests: u64,
-    /// Failed object-store operations of any kind.
+    /// Failed exact-key operations of any kind.
     pub failures: u64,
 }
 
@@ -127,6 +129,10 @@ impl SharedTelemetryObjectStore {
             s3: Some(store),
             counters: Arc::new(ObjectStoreCounters::default()),
         }
+    }
+
+    pub(super) fn fresh_catalog_reader(&self) -> Option<&crate::S3ObjectStore> {
+        self.s3.as_deref().filter(|store| store.fresh_catalog)
     }
 
     pub(in crate::tier) fn read_span(

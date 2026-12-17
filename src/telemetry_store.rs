@@ -77,6 +77,21 @@ mod startup;
 #[cfg(test)]
 mod tests;
 
+/// Keep writer cache and refresh behavior independent of reader discovery.
+pub(crate) struct StoreStartup {
+    pub(crate) warm_on_publish: bool,
+    pub(crate) start_refresh: bool,
+    pub(crate) discovery: crate::s3_object_store::CatalogDiscovery,
+}
+
+impl StoreStartup {
+    const STANDALONE: Self = Self {
+        warm_on_publish: true,
+        start_refresh: true,
+        discovery: crate::s3_object_store::CatalogDiscovery::DefaultEndpoint,
+    };
+}
+
 const LOKI_TOPIC_ID: TopicId = crate::LOGS_TOPIC_ID;
 const LABEL_PREFIX: &str = "resource.loki.label.";
 const METADATA_PREFIX: &str = "attr.loki.metadata.";

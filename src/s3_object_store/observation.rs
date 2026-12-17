@@ -26,6 +26,7 @@ use super::*;
 pub(super) enum Operation {
     Get,
     Head,
+    List,
     Put,
     Delete,
     MultipartStart,
@@ -351,11 +352,16 @@ impl HttpService for Client {
             return self.inner.execute(request).await;
         }
         update(|a| {
-            a.component = Component::from_path(request.uri().path());
+            a.component = if matches!(a.operation, Operation::List) {
+                Component::CatalogControl
+            } else {
+                Component::from_path(request.uri().path())
+            };
             if matches!(a.operation, Operation::Get) {
                 a.selected_bytes = RECORDING.try_with(|n| *n).ok().flatten();
             }
         });
+        let catalog_page = request.extensions().get::<catalog::Page>().is_some();
         let response = self.inner.execute(request).await?;
         let (parts, body) = response.into_parts();
         update(|a| {
@@ -376,10 +382,12 @@ impl HttpService for Client {
                 "incomplete"
             };
         });
-        Ok(HttpResponse::from_parts(
-            parts,
-            HttpResponseBody::new(Counted(body)),
-        ))
+        let response = HttpResponse::from_parts(parts, HttpResponseBody::new(Counted(body)));
+        if catalog_page {
+            catalog::bounded_page(response).await
+        } else {
+            Ok(response)
+        }
     }
 }
 
