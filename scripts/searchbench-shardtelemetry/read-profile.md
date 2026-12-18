@@ -10,8 +10,15 @@ cargo build --locked --release --features eden-logger,s3-read-observations \
 ```
 
 Use a fresh, memory-bounded read-only server for each [query pair](pairs.md).
-Set both `ST_S3_CLIENT_OBSERVATIONS` and `ST_S3_READ_OBSERVATIONS` to **different
-new files** in a private directory. Set these on the reader process only.
+With `collect_pairs.py --fresh-readers`, export `SEARCHBENCH_READ_PROFILE=1`.
+Leave the two file names to the collector. It writes `Q01.s3.jsonl`,
+`Q01.reads.jsonl` and, after shutdown, `Q01.profile.json` for the first
+pair, and similarly for later pairs. The initial full readback is separate.
+Keep the two capture digests in the report with your run evidence.
+
+For a standalone diagnostic on one first request and at most one repeat,
+set `ST_S3_CLIENT_OBSERVATIONS` and `ST_S3_READ_OBSERVATIONS` on the reader
+process to **different new files** in a private directory.
 Wait for normal shutdown. Each file must end with a count matching the
 number of client attempts. A failed write makes the observations incomplete.
 An observation failure cannot trigger another storage operation.
@@ -28,6 +35,23 @@ The observer uses fixed counters per synchronous owner and an additional
 64 KiB buffered file per enabled store. Capture files grow with attempts
 and completed work scopes. Provide disk headroom for the run. No object
 paths, request arguments or payloads are recorded.
+
+## Verify a capture offline
+
+From this directory, supply the recorded digests for the same pair.
+
+```sh
+python3 -B read_profile.py Q01.s3.jsonl Q01.reads.jsonl \
+  --client-sha256 "$CLIENT_SHA256" --trace-sha256 "$TRACE_SHA256"
+```
+
+The reducer checks both complete streams, their digests, timing order and
+the shared attempt sequence. It accepts at most 100,000 attempts per pair.
+Percentiles use nearest ranks over observed GET milestones. Counts for
+logical reads exclude retries. Each attempted transfer contributes to actual
+bytes, including incomplete bodies. Requested payload bytes and gap bytes
+are known only for complete, unambiguous GETs. Unresolved transfers have
+their own counter. A valid trace never turns a timeout into a passing answer.
 
 ## Interpreting measurements
 

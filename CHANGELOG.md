@@ -8,7 +8,7 @@ and protocol interfaces when called out in release notes.
 
 ### Added
 
-- Optional [S3 reader observations](scripts/searchbench-shardtelemetry/read-profile.md)
+- Optional [S3 reader observations](https://github.com/d-tietjen/shard-telemetry/blob/main/scripts/searchbench-shardtelemetry/read-profile.md)
   separate startup, individual scans, abandoned work and shutdown. Each request
   can report transport timing, frame selection and Linux worker CPU without
   recording object names or query contents. The storage format is unchanged.

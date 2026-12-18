@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import time
 
 import s3_client
-from stream import digest
+from stream import digest, line
 
 
 START = Path(__file__).resolve().with_name("start")
@@ -69,12 +69,20 @@ def fresh_reader(q, output, timeout):
     if not 1 <= flush <= MAX_FLUSH_SECONDS:
         raise ValueError("invalid reader flush timeout")
     capture = output.resolve() / f"Q{q:02d}.s3.jsonl"
-    if capture.exists():
+    profile = os.environ.get("SEARCHBENCH_READ_PROFILE", "0")
+    if profile not in ("0", "1") or "ST_S3_READ_OBSERVATIONS" in os.environ:
+        raise ValueError("let the fresh reader manage trace paths with SEARCHBENCH_READ_PROFILE")
+    profile_pair = profile == "1" and q != 0
+    trace = capture.with_name(f"Q{q:02d}.reads.jsonl")
+    summary = capture.with_name(f"Q{q:02d}.profile.json")
+    if capture.exists() or (profile_pair and (trace.exists() or summary.exists())):
         raise FileExistsError("expected a new reader capture")
     with TemporaryDirectory(dir=output) as work:
         log = Path(work) / "server.log"
         env = dict(os.environ, ST_ENGINE_DATA_DIR=work, ST_S3_CLIENT_OBSERVATIONS=str(capture),
                    ST_BINARY=str(Path(os.environ["ST_BINARY"]).resolve(strict=True)))
+        if profile_pair:
+            env["ST_S3_READ_OBSERVATIONS"] = str(trace)
         with log.open("xb") as stream:
             completed = False
             start = time.monotonic_ns()
@@ -91,3 +99,9 @@ def fresh_reader(q, output, timeout):
             receipt["shutdown_ns"] = time.monotonic_ns() - closing_at
     receipt["s3_sha256"] = digest(capture)
     verify_capture(capture, receipt["s3_sha256"])
+    if profile_pair:
+        import read_profile
+        with capture.open("rb") as client, trace.open("rb") as timings:
+            report = read_profile.summarize(client, timings, receipt["s3_sha256"], digest(trace))
+        with summary.open("xb") as out:
+            out.write(line(report))
