@@ -196,8 +196,36 @@ pub(super) fn build_loki_router(
 
 pub(super) async fn production_gate(
     State(state): State<ApiState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    #[cfg(feature = "s3-read-observations")]
+    if request.uri().path() == "/shardtelemetry/api/v1/clickhouse/scan"
+        && let Some(runtime) = &state.production
+        && let Some(observer) = runtime.lifecycle().reader.get()
+        && let Some(query) = observer.begin()
+    {
+        let mut pending = crate::read_profile::Response(Some(Arc::clone(&query)));
+        let response = gate_request(state, request, next, Some(&query)).await;
+        pending.0.take();
+        query.status(response.status().as_u16());
+        return response;
+    }
+    gate_request(
+        state,
+        request,
+        next,
+        #[cfg(feature = "s3-read-observations")]
+        None,
+    )
+    .await
+}
+
+async fn gate_request(
+    state: ApiState,
     mut request: Request,
     next: Next,
+    #[cfg(feature = "s3-read-observations")] profile: Option<&Arc<crate::read_profile::Query>>,
 ) -> Response {
     let Some(runtime) = state.production.as_ref() else {
         return next.run(request).await;
@@ -280,6 +308,10 @@ pub(super) async fn production_gate(
                 "query concurrency limit exceeded"
             };
             return LokiApiError::too_many_requests(message).into_response();
+        }
+        #[cfg(feature = "s3-read-observations")]
+        if let (Some(admission), Some(query)) = (&admission, profile) {
+            let _ = admission.profile.set(Arc::clone(query));
         }
         runtime.record_query();
         (query_permit, admission)

@@ -654,6 +654,10 @@ async fn run(
     }
     .merge(prometheus_router(prometheus_service))
     .merge(tempo_router(tempo_service));
+    #[cfg(feature = "s3-read-observations")]
+    if store.is_read_only() && production.is_some() {
+        lifecycle.observe_s3_reads();
+    }
     lifecycle.mark_ready();
     let (shutdown, _) = tokio::sync::broadcast::channel::<()>(1);
     let signal = shutdown.clone();

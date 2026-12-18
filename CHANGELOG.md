@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.28.0] - Unreleased
+
+### Added
+
+- Optional [S3 reader observations](scripts/searchbench-shardtelemetry/read-profile.md)
+  separate startup, individual scans, abandoned work and shutdown. Each request
+  can report transport timing, frame selection and Linux worker CPU without
+  recording object names or query contents. The storage format is unchanged.
+
 ## [0.27.0] - Unreleased
 
 ### Added

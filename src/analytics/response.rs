@@ -82,8 +82,18 @@ pub(super) fn deadline_body(
     let activity = Arc::new(());
     let response_activity = Arc::downgrade(&activity);
     let pending_response = response_activity.clone();
+    #[cfg(feature = "s3-read-observations")]
+    let mut response = crate::read_profile::Response(admission.profile.get().cloned());
+    #[cfg(feature = "s3-read-observations")]
+    let query = admission.profile.get().map(Arc::downgrade);
     let task = tokio::spawn(async move {
         tokio::time::sleep_until(deadline).await;
+        #[cfg(feature = "s3-read-observations")]
+        if pending_response.upgrade().is_some()
+            && let Some(query) = query.and_then(|w| w.upgrade())
+        {
+            query.abandon("deadline");
+        }
         // A socket blocked flushing a frame might never poll the body again.
         // An old worker's lease alone does not keep the response active.
         if let Some(connection) = connection
@@ -116,11 +126,21 @@ pub(super) fn deadline_body(
             Some(receiver) => {
                 let result = receiver.poll_recv(cx);
                 if matches!(result, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
+                    #[cfg(feature = "s3-read-observations")]
+                    if let Some(query) = response.0.take()
+                        && matches!(result, Poll::Ready(Some(Err(_))))
+                    {
+                        query.abandon("error");
+                    }
                     activity.take();
                 }
                 result
             }
             None => {
+                #[cfg(feature = "s3-read-observations")]
+                if let Some(query) = response.0.take() {
+                    query.abandon("deadline");
+                }
                 activity.take();
                 Poll::Ready(Some(Err(io::Error::new(
                     io::ErrorKind::TimedOut,

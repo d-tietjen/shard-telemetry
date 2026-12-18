@@ -74,6 +74,8 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         encoded_bytes: u64,
         work: NativeQueryWorkLimits,
     ) -> TelemetryResult<Self> {
+        #[cfg(feature = "s3-read-observations")]
+        let _cpu = crate::read_profile::Stage::Index.start();
         let maximum = zstd::zstd_safe::compress_bound(MAX_QUERY_INDEX_BYTES)
             .saturating_add(QUERY_INDEX_HEADER_BYTES);
         if encoded_bytes <= QUERY_INDEX_HEADER_BYTES as u64 || encoded_bytes > maximum as u64 {
@@ -192,6 +194,8 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         &mut self,
         block: &TierBlockEntry,
     ) -> TelemetryResult<LegacyTierIngestFrame<'_>> {
+        #[cfg(feature = "s3-read-observations")]
+        let _cpu = crate::read_profile::Stage::Index.start();
         self.read_inner(block, false)
     }
 
@@ -359,6 +363,8 @@ impl<R: BufRead> TierIngestIndexReader<R> {
 
     /// Checks that both streams finished at their exact declared boundaries.
     pub(crate) fn finish(self) -> TelemetryResult<()> {
+        #[cfg(feature = "s3-read-observations")]
+        let _cpu = crate::read_profile::Stage::Index.start();
         if self.failed
             || self.appends_remaining != 0
             || self
@@ -515,6 +521,8 @@ impl<'a> TierIngestIndexReader<&'a [u8]> {
         allow_stream: bool,
     ) -> TelemetryResult<Self> {
         let open = || {
+            #[cfg(feature = "s3-read-observations")]
+            let _cpu = crate::read_profile::Stage::Index.start();
             let (raw, packed) = decode_index_bytes(encoded, Some(work))?;
             let len = raw.len();
             TierIngestIndexReader::start(Source::Decoded(Cursor::new(raw)), len, len, packed, work)

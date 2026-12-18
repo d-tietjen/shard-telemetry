@@ -11,12 +11,16 @@ thread_local! {
     static SCAN_STOP: RefCell<Option<watch::Receiver<()>>> = const { RefCell::new(None) };
 }
 
-struct RestoreRead(Option<Arc<ReadAdmission>>);
+struct RestoreRead {
+    previous: Option<Arc<ReadAdmission>>,
+    #[cfg(feature = "s3-read-observations")]
+    _profile: crate::read_profile::Scope,
+}
 
 impl Drop for RestoreRead {
     fn drop(&mut self) {
         CURRENT_READ.with(|current| {
-            current.replace(self.0.take());
+            current.replace(self.previous.take());
         });
     }
 }
@@ -58,7 +62,11 @@ impl ReadAdmission {
 
     pub(crate) fn enter(admission: Option<&Arc<Self>>) -> impl Drop {
         let previous = CURRENT_READ.with(|current| current.replace(admission.cloned()));
-        RestoreRead(previous)
+        RestoreRead {
+            previous,
+            #[cfg(feature = "s3-read-observations")]
+            _profile: crate::read_profile::enter(admission.and_then(|a| a.profile.get())),
+        }
     }
 
     pub(crate) fn current() -> Option<Arc<Self>> {
@@ -86,6 +94,8 @@ mod tests {
                 .expect("memory permit"),
             deadline: std::time::Instant::now(),
             response_deadline_task: Default::default(),
+            #[cfg(feature = "s3-read-observations")]
+            profile: Default::default(),
         });
         assert!(ReadAdmission::current().is_none());
         ReadAdmission::with_current(Some(&admission), || {

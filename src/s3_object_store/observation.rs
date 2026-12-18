@@ -21,6 +21,9 @@ use object_store::client::{
 
 use super::*;
 
+#[cfg(feature = "s3-read-observations")]
+pub(crate) mod profile;
+
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub(super) enum Operation {
@@ -68,6 +71,9 @@ impl Component {
 
 #[derive(Serialize)]
 struct Attempt {
+    #[cfg(feature = "s3-read-observations")]
+    #[serde(skip)]
+    timing: Option<profile::Timing>,
     kind: &'static str,
     index: u64,
     operation: Operation,
@@ -84,6 +90,8 @@ struct Attempt {
 }
 
 struct Output {
+    #[cfg(feature = "s3-read-observations")]
+    reads: Option<BufWriter<File>>,
     writer: BufWriter<File>,
     records: u64,
     closed: SyncSender<()>,
@@ -97,8 +105,47 @@ impl Output {
             .ok_or_else(|| std::io::Error::other("attempt limit"))?;
         serde_json::to_writer(&mut self.writer, &attempt)?;
         self.writer.write_all(b"\n")?;
+        #[cfg(feature = "s3-read-observations")]
+        if let Some(reads) = &mut self.reads {
+            #[derive(Serialize)]
+            struct Row<'a> {
+                kind: &'static str,
+                index: u64,
+                #[serde(flatten)]
+                timing: &'a profile::Timing,
+            }
+            let timing = attempt
+                .timing
+                .as_ref()
+                .ok_or_else(|| std::io::Error::other("missing attempt time"))?;
+            profile::write(
+                reads,
+                &Row {
+                    kind: "attempt",
+                    index: attempt.index,
+                    timing,
+                },
+            )?;
+        }
         self.records = attempt.index;
         Ok(())
+    }
+
+    fn finish(&mut self) -> std::io::Result<()> {
+        #[cfg(feature = "s3-read-observations")]
+        if let Some(reads) = &mut self.reads {
+            profile::write(
+                reads,
+                &serde_json::json!({"kind":"end","records":self.records}),
+            )?;
+            reads.flush()?;
+        }
+        writeln!(
+            self.writer,
+            "{{\"kind\":\"s3_client_end\",\"records\":{}}}",
+            self.records
+        )?;
+        self.writer.flush()
     }
 }
 
@@ -155,11 +202,15 @@ impl S3ObjectStore {
     }
 }
 
-pub(super) struct Capture(Mutex<Option<Output>>);
+pub(super) struct Capture {
+    output: Mutex<Option<Output>>,
+    #[cfg(feature = "s3-read-observations")]
+    profile: Option<profile::Profile>,
+}
 
 impl Capture {
     fn record(&self, attempt: Attempt) {
-        if let Ok(mut slot) = self.0.lock()
+        if let Ok(mut slot) = self.output.lock()
             && let Some(out) = slot.as_mut()
             && out.record(attempt).is_err()
         {
@@ -172,15 +223,9 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        if let Ok(Some(out)) = self.0.get_mut()
+        if let Ok(Some(out)) = self.output.get_mut()
             && out.records != 0
-            && writeln!(
-                out.writer,
-                "{{\"kind\":\"s3_client_end\",\"records\":{}}}",
-                out.records
-            )
-            .and_then(|()| out.writer.flush())
-            .is_ok()
+            && out.finish().is_ok()
         {
             let _ = out.closed.send(());
         }
@@ -190,7 +235,14 @@ impl Drop for Capture {
 pub(super) fn configure(
     builder: AmazonS3Builder,
     path: Option<&Path>,
+    #[cfg(feature = "s3-read-observations")] read_path: Option<&Path>,
 ) -> TelemetryResult<(AmazonS3Builder, Option<Arc<Capture>>)> {
+    #[cfg(feature = "s3-read-observations")]
+    if read_path.is_some() && path.is_none() {
+        return Err(TelemetryError::InvalidConfiguration(
+            "S3 read observations need a client ledger".into(),
+        ));
+    }
     let Some(path) = path else {
         return Ok((builder, None));
     };
@@ -216,13 +268,32 @@ pub(super) fn configure(
     let file = options.open(path).map_err(|_| {
         TelemetryError::InvalidConfiguration("expected a fresh S3 client observation file".into())
     })?;
+    #[cfg(feature = "s3-read-observations")]
+    let reads = read_path
+        .map(|path| {
+            options
+                .open(path)
+                .map(|f| BufWriter::with_capacity(64 << 10, f))
+        })
+        .transpose()
+        .map_err(|_| {
+            TelemetryError::InvalidConfiguration("expected a fresh S3 read observation file".into())
+        })?;
     let (closed, completion) = sync_channel(1);
     CLOSING.set(Some(completion));
-    let capture = Arc::new(Capture(Mutex::new(Some(Output {
-        writer: BufWriter::with_capacity(64 << 10, file),
-        records: 0,
-        closed,
-    }))));
+    let capture = Arc::new(Capture {
+        #[cfg(feature = "s3-read-observations")]
+        profile: reads.as_ref().map(|_| profile::Profile::new()),
+        output: Mutex::new(Some(Output {
+            #[cfg(feature = "s3-read-observations")]
+            reads,
+            writer: BufWriter::with_capacity(64 << 10, file),
+            records: 0,
+            closed,
+        })),
+    });
+    #[cfg(feature = "s3-read-observations")]
+    profile::register(&capture);
     let builder = builder
         .with_credentials(Arc::clone(plain.credentials()))
         .with_http_connector(Connector(Arc::downgrade(&capture)));
@@ -238,9 +309,13 @@ impl Request {
     fn begin(&mut self, capture: Arc<Capture>, submitted_body_bytes: usize) {
         let retry = self.pending.is_some();
         self.finish("retried");
+        #[cfg(feature = "s3-read-observations")]
+        let timing = profile::Timing::begin(&capture, self.operation);
         self.pending = Some((
             capture,
             Attempt {
+                #[cfg(feature = "s3-read-observations")]
+                timing,
                 kind: "s3_client",
                 index: 0,
                 operation: self.operation,
@@ -261,6 +336,10 @@ impl Request {
     fn finish(&mut self, outcome: &'static str) {
         if let Some((capture, mut attempt)) = self.pending.take() {
             attempt.outcome = outcome;
+            #[cfg(feature = "s3-read-observations")]
+            if let Some(timing) = attempt.timing.as_mut() {
+                timing.finish(&capture);
+            }
             capture.record(attempt);
         }
     }
@@ -281,9 +360,16 @@ tokio::task_local! {
 pub(super) async fn dispatch<F: Future>(
     enabled: bool,
     selected: Option<u64>,
+    #[cfg(feature = "s3-read-observations")] dispatch: Option<profile::Dispatch>,
     operation: F,
 ) -> F::Output {
     if enabled {
+        #[cfg(feature = "s3-read-observations")]
+        if let Some(dispatch) = dispatch {
+            return profile::DISPATCH
+                .scope(dispatch.running(), RECORDING.scope(selected, operation))
+                .await;
+        }
         RECORDING.scope(selected, operation).await
     } else {
         operation.await
@@ -346,12 +432,12 @@ impl HttpService for Client {
             .is_err()
         {
             // An unscoped data request cannot be classified safely.
-            if let Ok(mut out) = capture.0.lock() {
+            if let Ok(mut out) = capture.output.lock() {
                 *out = None;
             }
             return self.inner.execute(request).await;
         }
-        update(|a| {
+        update(|a, _capture| {
             a.component = if matches!(a.operation, Operation::List) {
                 Component::CatalogControl
             } else {
@@ -364,7 +450,11 @@ impl HttpService for Client {
         let catalog_page = request.extensions().get::<catalog::Page>().is_some();
         let response = self.inner.execute(request).await?;
         let (parts, body) = response.into_parts();
-        update(|a| {
+        update(|a, _capture| {
+            #[cfg(feature = "s3-read-observations")]
+            if let Some(timing) = &mut a.timing {
+                timing.headers(_capture, parts.version, body.is_end_stream());
+            }
             a.status = Some(parts.status.as_u16());
             a.service_ack = parts.headers.contains_key("x-amz-request-id");
             // A HEAD Content-Length describes the object, not a response body.
@@ -391,10 +481,10 @@ impl HttpService for Client {
     }
 }
 
-fn update(f: impl FnOnce(&mut Attempt)) {
+fn update(f: impl FnOnce(&mut Attempt, &Capture)) {
     let _ = REQUEST.try_with(|r| {
-        if let Some((_, attempt)) = &mut r.borrow_mut().pending {
-            f(attempt);
+        if let Some((capture, attempt)) = &mut r.borrow_mut().pending {
+            f(attempt, capture);
         }
     });
 }
@@ -411,17 +501,31 @@ impl Body for Counted {
     ) -> Poll<Option<Result<Frame<Bytes>, HttpError>>> {
         let frame = Pin::new(&mut self.0).poll_frame(cx);
         if let Poll::Ready(result) = &frame {
-            update(|a| match result {
+            update(|a, _capture| match result {
                 Some(Ok(frame)) => {
                     if let Some(data) = frame.data_ref() {
                         a.polled_body_bytes += data.len() as u64;
+                    }
+                    #[cfg(feature = "s3-read-observations")]
+                    if let Some(timing) = &mut a.timing {
+                        timing.body(
+                            _capture,
+                            frame.data_ref().map_or(0, Bytes::len),
+                            self.0.is_end_stream(),
+                        );
                     }
                     if self.0.is_end_stream() {
                         a.body = "complete";
                     }
                 }
                 Some(Err(_)) => a.body = "error",
-                None => a.body = "complete",
+                None => {
+                    #[cfg(feature = "s3-read-observations")]
+                    if let Some(timing) = &mut a.timing {
+                        timing.body(_capture, 0, true);
+                    }
+                    a.body = "complete";
+                }
             });
         }
         frame
@@ -458,7 +562,13 @@ mod tests {
             let builder = AmazonS3Builder::new()
                 .with_bucket_name("fixture")
                 .with_skip_signature(true);
-            let (_, capture) = configure(builder, Some(&path)).expect("fresh capture");
+            let (_, capture) = configure(
+                builder,
+                Some(&path),
+                #[cfg(feature = "s3-read-observations")]
+                None,
+            )
+            .expect("fresh capture");
             let capture = capture.expect("enabled");
             let mut request = Request {
                 operation: Operation::Head,
@@ -470,7 +580,7 @@ mod tests {
             let owner = std::thread::spawn(move || {
                 if !complete {
                     // The recorder failed after a buffered attempt.
-                    *capture.0.lock().expect("output") = None;
+                    *capture.output.lock().expect("output") = None;
                 }
                 drop(capture);
             });
@@ -493,17 +603,47 @@ mod tests {
         let builder = AmazonS3Builder::new()
             .with_bucket_name("fixture")
             .with_skip_signature(true);
-        assert!(configure(builder.clone().with_s3_express(true), Some(&path)).is_err());
         assert!(
-            configure(builder.clone(), None)
-                .expect("disabled")
-                .1
-                .is_none()
+            configure(
+                builder.clone().with_s3_express(true),
+                Some(&path),
+                #[cfg(feature = "s3-read-observations")]
+                None
+            )
+            .is_err()
         );
-        let (_, capture) = configure(builder.clone(), Some(&path)).expect("fresh capture");
+        assert!(
+            configure(
+                builder.clone(),
+                None,
+                #[cfg(feature = "s3-read-observations")]
+                None
+            )
+            .expect("disabled")
+            .1
+            .is_none()
+        );
+        let (_, capture) = configure(
+            builder.clone(),
+            Some(&path),
+            #[cfg(feature = "s3-read-observations")]
+            None,
+        )
+        .expect("fresh capture");
         let capture = capture.expect("enabled");
-        assert!(configure(builder, Some(&path)).is_err());
+        assert!(
+            configure(
+                builder,
+                Some(&path),
+                #[cfg(feature = "s3-read-observations")]
+                None
+            )
+            .is_err()
+        );
+        #[cfg(not(feature = "s3-read-observations"))]
         assert!(size_of::<Request>() <= 128);
+        #[cfg(feature = "s3-read-observations")]
+        assert!(size_of::<Request>() <= 256);
         let mut request = Request {
             operation: Operation::Put,
             pending: None,
@@ -513,7 +653,7 @@ mod tests {
         }
         drop(request);
         {
-            let slot = capture.0.lock().expect("lock");
+            let slot = capture.output.lock().expect("lock");
             let out = slot.as_ref().expect("recording");
             assert_eq!(out.records, 4096);
             assert_eq!(out.writer.capacity(), 64 << 10);

@@ -1,6 +1,6 @@
 [package]
 name = "shard-telemetry"
-version = "0.27.0"
+version = "0.28.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Signal-native, object-tiered observability storage for shard-stream"
@@ -41,6 +41,7 @@ eden-logger = ["dep:eden_logger"]
 fast-telemetry = ["dep:fast-telemetry"]
 native-client-observations = []
 s3-client-observations = ["dep:http-body"]
+s3-read-observations = ["s3-client-observations", "rustix/time"]
 
 [dependencies]
 arrow-array = "60.0"

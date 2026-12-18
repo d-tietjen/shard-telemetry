@@ -50,6 +50,8 @@ mod remote_write;
 mod resident;
 mod rollup;
 mod s3_object_store;
+#[cfg(feature = "s3-read-observations")]
+pub(crate) use s3_object_store::read_profile;
 mod signal_ingest;
 mod sink;
 mod sink_journal;

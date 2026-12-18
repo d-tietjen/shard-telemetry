@@ -174,3 +174,100 @@ fn multipart_failure_is_a_distinct_part_and_abort() {
     assert_eq!(rows[3]["outcome"], "ok");
     assert!(rows.iter().all(|r| r["retry"] == false));
 }
+
+#[cfg(feature = "s3-read-observations")]
+#[test]
+fn abandoned_read_owns_resumed_gets_until_settlement() {
+    let endpoint = Endpoint::new(Behavior::Resume);
+    let ledger = FixtureFile::new();
+    let phases = FixtureFile::new();
+    for file in [&ledger, &phases] {
+        std::fs::remove_file(&file.0).expect("fresh capture");
+    }
+    let store = endpoint.open_recorded(
+        S3ObjectStoreTransportLimits {
+            max_retries: 1,
+            ..limits()
+        },
+        None,
+        Some(&ledger.0),
+        Some(&phases.0),
+    );
+    let runtime = read_runtime(Duration::from_secs(5));
+    runtime.lifecycle().observe_s3_reads();
+    let recorder = runtime.lifecycle().reader.get().expect("attached reader");
+    let first = recorder.begin().expect("request");
+    let lease = runtime.try_budgeted_read().expect("memory");
+    lease.profile.set(Arc::clone(&first)).expect("attach");
+    first.status(200);
+    drop(crate::read_profile::Response(Some(first)));
+    let repeat = recorder.begin().expect("repeat");
+    assert!(runtime.try_budgeted_read().is_none());
+    repeat.status(429);
+    drop(repeat);
+    // The original worker continues independently of the refused request.
+    let owner = thread::spawn(move || {
+        ReadAdmission::with_current(Some(&lease), || {
+            assert_eq!(store.get("private", 64).expect("resume"), b"abcdefghi");
+        });
+        (store, lease)
+    });
+    let (store, lease) = owner.join().expect("worker");
+    drop(lease);
+    assert!(runtime.try_budgeted_read().is_some());
+    runtime.lifecycle().begin_draining();
+    runtime.lifecycle().request_shutdown();
+    drop(store);
+    S3ObjectStore::finish_client_observations().expect("both trailers");
+    let raw = std::fs::read_to_string(&phases.0).expect("trace");
+    for secret in [
+        "private",
+        "bucket",
+        "localhost",
+        "127.0.0.1",
+        "immutable",
+        "abcdefghi",
+    ] {
+        assert!(!raw.contains(secret));
+    }
+    let events = raw
+        .lines()
+        .map(|row| serde_json::from_str::<Value>(row).expect("event"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        events.last(),
+        Some(&serde_json::json!({"kind":"end","records":2}))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "status" && e["id"] == 2 && e["status"] == 429)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "abandoned" && e["id"] == 1 && e["reason"] == "disconnect")
+    );
+    assert_eq!(events.iter().filter(|e| e["kind"] == "settled").count(), 2);
+    let attempts: Vec<_> = events.iter().filter(|e| e["kind"] == "attempt").collect();
+    assert_eq!(attempts.len(), 2);
+    for (idx, row) in attempts.iter().enumerate() {
+        assert_eq!(row["id"], 1);
+        assert_eq!(row["index"], idx + 1);
+        assert_eq!(row["active_gets"], 1);
+        assert_eq!(row["http"], "1.1");
+        assert_eq!(row["abandoned_bytes"], [3, 6][idx]);
+        let times = [
+            "queued_ns",
+            "running_ns",
+            "issue_ns",
+            "headers_ns",
+            "first_ns",
+            "end_ns",
+        ]
+        .map(|k| row[k].as_u64().expect("timing"));
+        assert!(times.is_sorted());
+    }
+    assert!(attempts[0]["body_end_ns"].is_null());
+    assert!(attempts[1]["body_end_ns"].is_u64());
+}
