@@ -1,11 +1,11 @@
 use std::fmt;
 use std::future::Future;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 mod read_scope;
 
@@ -420,6 +420,10 @@ pub(crate) struct ReadAdmission {
     _bytes: OwnedSemaphorePermit,
     deadline: Instant,
     response_deadline_task: OnceLock<tokio::task::AbortHandle>,
+    // The same lease reaches detached stripes, range decoders and the S3 runtime.
+    // Signalling them never releases their permits.
+    cancelled: AtomicBool,
+    cancellation: Notify,
     #[cfg(feature = "s3-read-observations")]
     pub(crate) profile: OnceLock<Arc<crate::read_profile::Query>>,
 }
@@ -656,6 +660,8 @@ impl ProductionRuntime {
             _bytes: bytes,
             deadline,
             response_deadline_task: OnceLock::new(),
+            cancelled: AtomicBool::new(false),
+            cancellation: Notify::new(),
             #[cfg(feature = "s3-read-observations")]
             profile: OnceLock::new(),
         }))

@@ -62,6 +62,41 @@ fn bounded_analytics_runtime(query_timeout: Duration) -> ProductionRuntime {
 }
 
 #[tokio::test]
+async fn abandoned_read_stops_workers_but_keeps_a_delivered_frame_charged() {
+    let runtime = bounded_analytics_runtime(Duration::from_secs(30));
+    let admission = runtime.try_budgeted_read().expect("read admission");
+    let (sender, receiver) = mpsc::channel(1);
+    let (body, activity) = super::response::deadline_body(receiver, &admission, None);
+    let producer = Arc::clone(&admission);
+    tokio::task::spawn_blocking(move || {
+        ReadAdmission::with_current(Some(&producer), || {
+            let mut writer = ChannelWriter::new(sender, 4, Some(activity));
+            writer.write_all(b"data").expect("first frame");
+        });
+    })
+    .await
+    .expect("producer");
+    let mut stream = body.into_data_stream();
+    let bytes = stream.next().await.expect("body frame").expect("data");
+    assert!(!admission.is_cancelled());
+    drop(stream);
+    // A socket can hold onto the last frame after the response has gone.
+    ReadAdmission::with_current(Some(&admission), || {
+        let (_alive, local) = tokio::sync::watch::channel(());
+        ReadAdmission::with_scan_stop(local, || assert!(ReadAdmission::scan_stopped()));
+    });
+    assert!(!ReadAdmission::scan_stopped());
+    drop(admission);
+    assert_eq!(bytes.as_ref(), b"data");
+    assert!(runtime.try_budgeted_read().is_none());
+    assert!(runtime.try_ingest(1).is_some());
+    drop(bytes);
+    let next = runtime.try_budgeted_read().expect("released once");
+    assert!(!next.is_cancelled());
+    assert!(runtime.try_budgeted_read().is_none());
+}
+
+#[tokio::test]
 async fn unpolled_analytics_body_releases_worker_and_read_budget_at_deadline() {
     let runtime = bounded_analytics_runtime(Duration::from_millis(250));
     let admission = runtime.try_budgeted_read().expect("read admission");
@@ -116,6 +151,7 @@ async fn settled_analytics_response_does_not_expire_its_connection() {
     )
     .await;
     assert!(!connection.is_expired());
+    assert!(!admission.is_cancelled());
     assert!(runtime.try_budgeted_read().is_none());
 }
 

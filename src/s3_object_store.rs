@@ -298,9 +298,7 @@ impl S3ObjectStore {
                 Box::pin(async move {
                     tokio::select! {
                         biased;
-                        _ = stop.changed() => Err(TelemetryError::QueryWorkerUnavailable(
-                            "scan consumer stopped".into(),
-                        )),
+                        _ = stop.changed() => Err(read_cancelled()),
                         result = operation(store) => result,
                     }
                 })
@@ -371,6 +369,9 @@ impl S3ObjectStore {
         if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
             return Err(read_deadline_error());
         }
+        if read.as_deref().is_some_and(ReadAdmission::is_cancelled) {
+            return Err(read_cancelled());
+        }
         let (response, receiver) = sync_channel(1);
         #[cfg(feature = "s3-client-observations")]
         let capture = self.capture.clone();
@@ -383,9 +384,6 @@ impl S3ObjectStore {
         self.sender
             .send(Box::new(move |store| {
                 Box::pin(async move {
-                    // The synchronous caller may time out before the transport
-                    // runs. Retain admission until the queued work settles.
-                    let _read = read;
                     #[cfg(feature = "s3-client-observations")]
                     let operation = |store| {
                         observation::dispatch(
@@ -396,20 +394,26 @@ impl S3ObjectStore {
                             async move { operation(store).await },
                         )
                     };
-                    let result = match deadline {
-                        Some(deadline) if deadline <= Instant::now() => Err(read_deadline_error()),
-                        Some(deadline) => {
-                            tokio::time::timeout_at(deadline.into(), operation(store))
-                                .await
-                                .map_err(|_| read_deadline_error())
-                                .and_then(std::convert::identity)
-                        }
+                    let result = match read.as_deref() {
+                        Some(lease) if lease.deadline() <= Instant::now() => Err(read_deadline_error()),
+                        Some(lease) => tokio::select! {
+                            // A queued read can already have lost its caller. Check
+                            // before polling the provider, including resumed ranges.
+                            biased;
+                            _ = lease.cancelled() => Err(read_cancelled()),
+                            outcome = tokio::time::timeout_at(lease.deadline().into(), operation(store)) => {
+                                outcome.map_err(|_| read_deadline_error()).and_then(std::convert::identity)
+                            }
+                        },
                         None => operation(store).await,
                     };
                     // A settled caller may immediately close the last store handle.
                     #[cfg(feature = "s3-client-observations")]
                     drop(capture);
                     let _ = response.send(result);
+                    // A timed-out synchronous caller may already have left.
+                    // Keep the lease until the provider and its buffers settle.
+                    drop(read);
                 })
             }))
             .map_err(|_| TelemetryError::ObjectStore("S3 runtime is unavailable".into()))?;
@@ -435,6 +439,10 @@ impl S3ObjectStore {
 // bytes when a small response is a view into a larger network buffer.
 fn exact_response(bytes: Bytes) -> Vec<u8> {
     Vec::from(bytes).into_boxed_slice().into_vec()
+}
+
+fn read_cancelled() -> TelemetryError {
+    TelemetryError::QueryWorkerUnavailable("scan consumer stopped".into())
 }
 
 fn read_deadline_error() -> TelemetryError {

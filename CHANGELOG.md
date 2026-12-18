@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.28.1] - Unreleased
+
+### Fixed
+
+- [Bounded analytical scans](docs/architecture/query.md#disconnected-readers)
+  stop pending S3 reads when the client disconnects. Read capacity remains
+  charged until the workers and response buffers have settled.
+  [#141](https://github.com/d-tietjen/shard-telemetry/pull/141)
+
 ## [0.28.0] - Unreleased
 
 ### Added

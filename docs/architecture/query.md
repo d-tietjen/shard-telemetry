@@ -58,6 +58,20 @@ budget. Multiple compression cohorts in one append may require a bounded
 sort by source offset. If a single row or the reorder buffer exceeds the
 configured allowance, the scan returns an error.
 
+### Disconnected readers
+
+A memory-bounded HTTP analytics scan shares its read permit with stripe
+workers, S3 requests and output frames. When the HTTP body is dropped before
+completion or its deadline expires, workers stop at the next cancellation
+check. Pending S3 reads wake immediately and drop their local request futures.
+The object store may still finish a request it already received.
+
+A worker finishing a decode and a frame still held by the socket keep their
+share of the permit. Once the last owner lets go, the next request can use
+that capacity. A concurrent request can still receive HTTP 429 while a slot
+or its memory remains in use. Cancellation leaves the writer and other
+queries running. The server does not silently retry a timed-out query.
+
 ### Limited analytical log pages
 
 A limited unordered or newest-first request opens each partition once. Each

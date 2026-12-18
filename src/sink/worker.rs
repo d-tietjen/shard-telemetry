@@ -126,61 +126,63 @@ impl OwnerCommand {
         }
     }
 
-    fn read_expired(&self) -> bool {
-        self.read_admission
-            .as_ref()
-            .is_some_and(|admission| Instant::now() >= admission.deadline())
+    fn read_rejection(&self) -> Option<&'static str> {
+        let admission = self.read_admission.as_ref()?;
+        let message = if Instant::now() >= admission.deadline() {
+            "stripe read deadline exceeded"
+        } else if admission.is_cancelled() {
+            "scan consumer stopped"
+        } else {
+            return None;
+        };
+        Some(message)
     }
 
-    fn reject_expired_read(self, shard_id: ShardId) {
-        fn expired<T>() -> TelemetryResult<T> {
-            Err(TelemetryError::QueryWorkerUnavailable(
-                "stripe read deadline exceeded".into(),
-            ))
-        }
+    fn reject_read(self, shard_id: ShardId, reason: &'static str) {
+        let error = TelemetryError::QueryWorkerUnavailable(reason.into());
         match self.command {
             SinkCommand::Query { response, .. }
             | SinkCommand::QueryProjected { response, .. }
             | SinkCommand::QueryProjectedSingle { response, .. } => {
-                let _ = response.send((shard_id, expired()));
+                let _ = response.send((shard_id, Err(error)));
             }
             SinkCommand::ScanLogs { response, .. } => {
-                let _ = response.send(expired());
+                let _ = response.send(Err(error));
             }
             SinkCommand::QueryProjectedEach { response, .. } => {
-                let _ = response.send((shard_id, expired()));
+                let _ = response.send((shard_id, Err(error)));
             }
             SinkCommand::QueryMessagesTopK { response, .. } => {
-                let _ = response.send((shard_id, expired()));
+                let _ = response.send((shard_id, Err(error)));
             }
             SinkCommand::QueryTraceIds { response, .. } => {
-                let _ = response.send((shard_id, expired()));
+                let _ = response.send((shard_id, Err(error)));
             }
             SinkCommand::CountQueries { response, .. }
             | SinkCommand::CountLogs { response, .. } => {
-                let _ = response.send((shard_id, expired()));
+                let _ = response.send((shard_id, Err(error)));
             }
             SinkCommand::GroupQueries { response, .. } => {
-                let _ = response.send((shard_id, expired()));
+                let _ = response.send((shard_id, Err(error)));
             }
             SinkCommand::ActiveLogPartitions { response, .. } => {
-                let _ = response.send((shard_id, expired()));
+                let _ = response.send((shard_id, Err(error)));
             }
             SinkCommand::QueryTraces { response, .. } => {
-                let _ = response.send(expired());
+                let _ = response.send(Err(error));
             }
             SinkCommand::QueryTraceProjected { response, .. } => {
-                let _ = response.send(expired());
+                let _ = response.send(Err(error));
             }
             SinkCommand::QueryMetrics { response, .. }
             | SinkCommand::QueryMetricTimestamps { response, .. } => {
-                let _ = response.send(expired());
+                let _ = response.send(Err(error));
             }
             SinkCommand::Correlate { response, .. } => {
-                let _ = response.send(expired());
+                let _ = response.send(Err(error));
             }
             SinkCommand::RetainedPayloadBytes { response } => {
-                let _ = response.send(expired());
+                let _ = response.send(Err(error));
             }
             SinkCommand::Apply(_)
             | SinkCommand::ExchangeLogTier { .. }
@@ -330,8 +332,13 @@ impl ReservedCommands {
             return Err(RecvTimeoutError::Timeout);
         }
         // The owner finishes its active command before selecting another one.
-        // Settle expired reads even if the write queue remains busy.
-        if state.read.as_ref().is_some_and(OwnerCommand::read_expired) {
+        // Settle expired or cancelled reads even if the write queue stays busy.
+        if state
+            .read
+            .as_ref()
+            .and_then(OwnerCommand::read_rejection)
+            .is_some()
+        {
             return state.read.take().ok_or(closed);
         }
         if let Some(index) = selected {
@@ -543,8 +550,8 @@ pub(super) fn run_sink_worker(
                 break;
             }
         };
-        if pending.read_expired() {
-            pending.reject_expired_read(stripe.stream_shard_id);
+        if let Some(error) = pending.read_rejection() {
+            pending.reject_read(stripe.stream_shard_id, error);
             continue;
         }
         let _read_scope = pending
@@ -1000,6 +1007,36 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_owner_read_settles_before_releasing_its_budget() {
+        let runtime = bounded_read_runtime(Duration::from_secs(30));
+        let admission = runtime.try_budgeted_read().expect("read memory");
+        let (sender, receiver) = sink_command_channel(1, true);
+        let (response, reply) = sync_channel(1);
+        ReadAdmission::with_current(Some(&admission), || {
+            sender
+                .send(SinkCommand::RetainedPayloadBytes { response })
+                .expect("queued");
+        });
+        sender.send(flush()).expect("queue a write");
+        admission.cancel();
+        drop(admission);
+        assert!(runtime.try_budgeted_read().is_none());
+
+        let queued = receiver.recv().expect("pending read");
+        let reason = queued.read_rejection().expect("caller has gone");
+        queued.reject_read(ShardId::new(0), reason);
+        assert!(matches!(
+            reply.recv().expect("owner replied"),
+            Err(TelemetryError::QueryWorkerUnavailable(message)) if message == "scan consumer stopped"
+        ));
+        assert!(runtime.try_budgeted_read().is_some());
+        assert!(matches!(
+            next_command(&receiver),
+            Some(SinkCommand::Flush { .. })
+        ));
+    }
+
+    #[test]
     fn bounded_owner_settles_expired_reads_with_writes_pending() {
         let runtime = bounded_read_runtime(Duration::from_nanos(1));
         let admission = runtime.try_budgeted_read().expect("read memory");
@@ -1019,8 +1056,8 @@ mod tests {
         drop(admission);
 
         let expired = receiver.recv().expect("settle the expired read");
-        assert!(expired.read_expired());
-        expired.reject_expired_read(ShardId::new(0));
+        let error = expired.read_rejection().expect("expired read");
+        expired.reject_read(ShardId::new(0), error);
         assert!(matches!(
             reply.recv().expect("read response"),
             Err(TelemetryError::QueryWorkerUnavailable(message)) if message == "stripe read deadline exceeded"
