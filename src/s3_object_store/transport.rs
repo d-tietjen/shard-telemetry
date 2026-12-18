@@ -136,6 +136,10 @@ impl S3ObjectStore {
             std::env::var_os("ST_S3_CLIENT_OBSERVATIONS")
                 .as_deref()
                 .map(Path::new),
+            #[cfg(feature = "s3-read-observations")]
+            std::env::var_os("ST_S3_READ_OBSERVATIONS")
+                .as_deref()
+                .map(Path::new),
         )
     }
 
@@ -148,6 +152,7 @@ impl S3ObjectStore {
         publication: Option<PublicationBudget>,
         fresh_catalog: bool,
         #[cfg(feature = "s3-client-observations")] output: Option<&Path>,
+        #[cfg(feature = "s3-read-observations")] reads: Option<&Path>,
     ) -> TelemetryResult<Self> {
         let builder = if fresh_catalog {
             builder.with_http_connector(catalog::Connector)
@@ -155,7 +160,12 @@ impl S3ObjectStore {
             builder
         };
         #[cfg(feature = "s3-client-observations")]
-        let (builder, capture) = observation::configure(builder, output)?;
+        let (builder, capture) = observation::configure(
+            builder,
+            output,
+            #[cfg(feature = "s3-read-observations")]
+            reads,
+        )?;
         let store = builder
             .build()
             .map_err(|error| cloud_error("configure", &config.bucket, error))?;

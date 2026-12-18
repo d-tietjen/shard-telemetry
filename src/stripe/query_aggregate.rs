@@ -1475,6 +1475,8 @@ impl LogStripe {
                 let cached = self.cached_indexed_frame(&frame)?;
                 let metadata =
                     self.query_typed_metadata(query, &cached, frame.record_count(), typed)?;
+                #[cfg(feature = "s3-read-observations")]
+                let _exact = crate::read_profile::Stage::Exact.start();
                 for ordinal in candidates {
                     for record in decode_structural_records_with_cached_frame_data(
                         &cached.structural,
@@ -1500,10 +1502,15 @@ impl LogStripe {
                             .checked_add(record.offset.get())
                             .map(LogicalOffset::new)
                             .ok_or(TelemetryError::OffsetExhausted(query.topic_partition))?;
-                        if predicate_query.matches(&AbsoluteDecodedRecordView {
+                        #[cfg(feature = "s3-read-observations")]
+                        let predicate_clock = crate::read_profile::Stage::Predicate.start();
+                        let matched = predicate_query.matches(&AbsoluteDecodedRecordView {
                             record: &record,
                             absolute_offset,
-                        }) {
+                        });
+                        #[cfg(feature = "s3-read-observations")]
+                        drop(predicate_clock);
+                        if matched {
                             let key = keys
                                 .iter()
                                 .map(|key| crate::analytics::decoded_group_value(&record, *key))

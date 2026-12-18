@@ -414,6 +414,23 @@ impl Endpoint {
         publication: Option<S3ObjectStorePublicationLimits>,
         #[cfg(feature = "s3-client-observations")] output: Option<&Path>,
     ) -> S3ObjectStore {
+        self.open_recorded(
+            limits,
+            publication,
+            #[cfg(feature = "s3-client-observations")]
+            output,
+            #[cfg(feature = "s3-read-observations")]
+            None,
+        )
+    }
+
+    fn open_recorded(
+        &self,
+        limits: S3ObjectStoreTransportLimits,
+        publication: Option<S3ObjectStorePublicationLimits>,
+        #[cfg(feature = "s3-client-observations")] output: Option<&Path>,
+        #[cfg(feature = "s3-read-observations")] reads: Option<&Path>,
+    ) -> S3ObjectStore {
         let mut config = config();
         config.endpoint = Some(self.url.clone());
         config.allow_http = true;
@@ -447,6 +464,8 @@ impl Endpoint {
             self.fresh_catalog,
             #[cfg(feature = "s3-client-observations")]
             output,
+            #[cfg(feature = "s3-read-observations")]
+            reads,
         )
         .expect("real provider runtime")
     }

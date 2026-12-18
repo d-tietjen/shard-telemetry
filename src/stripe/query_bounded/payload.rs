@@ -101,11 +101,15 @@ impl Selected {
     }
 
     fn deliver(self, bytes: Bytes, visit: &mut Visitor<'_>) -> TelemetryResult<()> {
+        #[cfg(feature = "s3-read-observations")]
+        let checksum_clock = crate::read_profile::Stage::Checksum.start();
         if blake3::hash(&bytes).to_hex().as_str() != self.cold.payload_checksum {
             return Err(TelemetryError::CorruptTier(
                 "tiered frame payload checksum failed".into(),
             ));
         }
+        #[cfg(feature = "s3-read-observations")]
+        drop(checksum_clock);
         let frame = self.cold.with_payload(bytes);
         visit(
             &self.append,
@@ -460,6 +464,10 @@ fn read(
                 return Ok(());
             }
             work.rows(cold.record_count as usize)?;
+            #[cfg(feature = "s3-read-observations")]
+            let selection_clock = crate::read_profile::Stage::Selection.start();
+            #[cfg(feature = "s3-read-observations")]
+            let mut eligible = false;
             let layouts = if filtered && !cold.index.might_match(query) {
                 LayoutMask::NONE
             } else if let Some(summary) = summary
@@ -482,6 +490,10 @@ fn read(
                     }
                     _ => None,
                 };
+                #[cfg(feature = "s3-read-observations")]
+                {
+                    eligible = aggregate.is_some();
+                }
                 summary.select(
                     &cold.index,
                     query,
@@ -500,6 +512,11 @@ fn read(
             } else {
                 LayoutMask::ALL
             };
+            #[cfg(feature = "s3-read-observations")]
+            {
+                drop(selection_clock);
+                crate::read_profile::frame(&cold, summary.is_some(), eligible, layouts);
+            }
             if layouts == LayoutMask::NONE {
                 // A skipped final frame still releases any earlier matches
                 // waiting for this append's durable offset order.
@@ -510,6 +527,8 @@ fn read(
                 return Ok(());
             }
             let ordinals = if indexed {
+                #[cfg(feature = "s3-read-observations")]
+                let _cpu = crate::read_profile::Stage::Selection.start();
                 let mut candidates = indexed_frame_candidates_for_append(
                     query,
                     &cold.index,
@@ -535,6 +554,8 @@ fn read(
                 .checked_add(cold.payload_bytes)
                 .ok_or(TelemetryError::RecordTooLarge)?;
             let range = cold.payload_offset..end;
+            #[cfg(feature = "s3-read-observations")]
+            crate::read_profile::selected(cold.payload_bytes, ordinals.len());
             if observer.is_some() {
                 selected_bytes = selected_bytes.saturating_add(cold.payload_bytes);
                 selected_frames += 1;

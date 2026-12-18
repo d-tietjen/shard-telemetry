@@ -54,6 +54,8 @@ pub struct ServiceLifecycle {
     state: AtomicU8,
     failure: RwLock<Option<Arc<str>>>,
     shutdown: watch::Sender<bool>,
+    #[cfg(feature = "s3-read-observations")]
+    pub(crate) reader: OnceLock<crate::read_profile::Observer>,
 }
 
 impl fmt::Debug for ServiceLifecycle {
@@ -81,6 +83,8 @@ impl ServiceLifecycle {
             state: AtomicU8::new(ServiceState::Starting as u8),
             failure: RwLock::new(None),
             shutdown,
+            #[cfg(feature = "s3-read-observations")]
+            reader: OnceLock::new(),
         }
     }
 
@@ -88,6 +92,16 @@ impl ServiceLifecycle {
     #[must_use]
     pub fn state(&self) -> ServiceState {
         ServiceState::from_raw(self.state.load(Ordering::Acquire))
+    }
+
+    /// Attach the opening thread's optional S3 trace to this server before readiness.
+    /// The link is weak and cannot keep a closed store or a worker alive.
+    #[cfg(feature = "s3-read-observations")]
+    pub fn observe_s3_reads(&self) {
+        if let Some(source) = crate::read_profile::Observer::bind() {
+            source.mark("ready");
+            let _ = self.reader.set(source);
+        }
     }
 
     /// Marks successful durable recovery and enables ingestion.
@@ -120,6 +134,10 @@ impl ServiceLifecycle {
                 )
                 .is_ok()
             {
+                #[cfg(feature = "s3-read-observations")]
+                if let Some(reader) = self.reader.get() {
+                    reader.mark("draining");
+                }
                 return;
             }
         }
@@ -127,6 +145,10 @@ impl ServiceLifecycle {
 
     /// Requests process shutdown after transitioning out of readiness.
     pub fn request_shutdown(&self) {
+        #[cfg(feature = "s3-read-observations")]
+        if let Some(reader) = self.reader.get() {
+            reader.mark("shutdown");
+        }
         if self.state() != ServiceState::Failed {
             self.state
                 .store(ServiceState::Stopping as u8, Ordering::Release);
@@ -398,6 +420,8 @@ pub(crate) struct ReadAdmission {
     _bytes: OwnedSemaphorePermit,
     deadline: Instant,
     response_deadline_task: OnceLock<tokio::task::AbortHandle>,
+    #[cfg(feature = "s3-read-observations")]
+    pub(crate) profile: OnceLock<Arc<crate::read_profile::Query>>,
 }
 
 impl Drop for ReadAdmission {
@@ -632,6 +656,8 @@ impl ProductionRuntime {
             _bytes: bytes,
             deadline,
             response_deadline_task: OnceLock::new(),
+            #[cfg(feature = "s3-read-observations")]
+            profile: OnceLock::new(),
         }))
     }
 

@@ -7,6 +7,9 @@ Use [the same adapter and server settings](README.md) for each arm. This
 collector replaces the manual ledger step in
 [Preserve each query result](verification.md#preserve-each-query-result).
 
+To diagnose waits on a fresh reader, see [S3 read profiling](read-profile.md).
+The separate trace and report leave the original pair ledger unchanged.
+
 ## Prepare independent answers
 
 Before the timed run, obtain the reference outputs independently on the
@@ -143,4 +146,4 @@ Keep comparison reports separate. Use the identical reference manifest
 and plan for every arm at a given scale.
 
 Run the offline literal checks from this directory with
-`python3 -B -m unittest -v test_loader.py test_pairs.py test_server.py`.
+`python3 -B -m unittest -v test_loader.py test_pairs.py test_read_profile.py test_server.py`.

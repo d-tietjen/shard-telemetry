@@ -670,6 +670,8 @@ pub(crate) fn decompress_scan_frame(
     frame: &IndexedIngestFrame,
     structural: &mut Vec<u8>,
 ) -> TelemetryResult<()> {
+    #[cfg(feature = "s3-read-observations")]
+    let _cpu = crate::read_profile::Stage::Decompression.start();
     structural.clear();
     structural
         .try_reserve_exact(frame.structural_bytes)
@@ -679,6 +681,8 @@ pub(crate) fn decompress_scan_frame(
             .decompress_to_buffer(&frame.compressed, &mut *structural)
             .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))
     })?;
+    #[cfg(feature = "s3-read-observations")]
+    crate::read_profile::encoding(structural);
     if frame.templates.is_some() {
         crate::structural::pack::restore(frame, structural)?;
     }

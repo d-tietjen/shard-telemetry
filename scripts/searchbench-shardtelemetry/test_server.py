@@ -125,6 +125,8 @@ class Ready(BaseHTTPRequestHandler):
 
 def finish(*_):
     Path(os.environ['ST_S3_CLIENT_OBSERVATIONS']).write_text(os.environ['RECORDS'])
+    if 'ST_S3_READ_OBSERVATIONS' in os.environ:
+        Path(os.environ['ST_S3_READ_OBSERVATIONS']).write_text(os.environ['TRACE'])
     sys.exit(0)
 
 assert not Path(sys.argv[sys.argv.index('--data-directory') + 1]).exists()
@@ -163,6 +165,29 @@ with HTTPServer(('127.0.0.1', int(os.environ['ST_HTTP_PORT'])), Ready) as server
             self.assertFalse(any(file.is_dir() for file in output.iterdir()))
         self.assertTrue(self.data.is_dir())
         self.assertFalse((self.root / "pid").exists())
+
+    def test_optional_profiles_use_distinct_files_without_changing_pair_receipts(self):
+        from test_read_profile import encoded, pair
+
+        ledger, trace = pair()
+        env = dict(self.reader_environment(), SEARCHBENCH_READ_PROFILE="1",
+                   RECORDS=encoded(ledger).decode(), TRACE=encoded(trace).decode())
+        with patch.dict(os.environ, env, clear=True):
+            for q in (0, 1, 2):
+                with fresh_reader(q, self.root, 5) as receipt:
+                    self.assertFalse((self.root / f"Q{q:02d}.profile.json").exists())
+                self.assertEqual(set(receipt), {"ready_ns", "shutdown_ns", "s3_sha256"})
+                if q:
+                    report = json.loads((self.root / f"Q{q:02d}.profile.json").read_bytes())
+                    self.assertEqual(report["client_sha256"], receipt["s3_sha256"])
+                    self.assertEqual(report["trace_sha256"], digest(self.root / f"Q{q:02d}.reads.jsonl"))
+            self.assertFalse((self.root / "Q00.reads.jsonl").exists())
+            with patch.dict(os.environ, ST_S3_READ_OBSERVATIONS="collision"):
+                with self.assertRaises(ValueError), fresh_reader(3, self.root, 5):
+                    self.fail("trace file names must be managed by the fresh reader")
+            (self.root / "Q04.reads.jsonl").touch()
+            with self.assertRaises(FileExistsError), fresh_reader(4, self.root, 5):
+                self.fail("existing trace cannot be replaced")
 
     def test_fresh_reader_rejects_writable_and_incomplete_runs(self):
         env = self.reader_environment()
