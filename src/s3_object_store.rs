@@ -4,7 +4,6 @@ mod observation;
 pub(crate) use observation::profile as read_profile;
 #[cfg(feature = "s3-client-observations")]
 pub(crate) use observation::with_selection;
-mod prefetch;
 use prefetch::Submitted;
 pub(crate) use prefetch::{PendingSpan, SpanTiming, Transfer};
 mod transport;
@@ -56,6 +55,7 @@ macro_rules! provider {
 }
 
 mod catalog;
+mod prefetch;
 
 /// Caller knowledge about the consistency of this reader's effective S3 endpoint.
 #[derive(Clone, Copy, PartialEq, Eq)]
