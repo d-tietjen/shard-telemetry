@@ -11,6 +11,7 @@ and protocol interfaces when called out in release notes.
 - [Bounded analytical scans](docs/architecture/query.md#disconnected-readers)
   stop pending S3 reads when the client disconnects. Read capacity remains
   charged until the workers and response buffers have settled.
+  [#141](https://github.com/d-tietjen/shard-telemetry/pull/141)
 
 ## [0.28.0] - Unreleased
 

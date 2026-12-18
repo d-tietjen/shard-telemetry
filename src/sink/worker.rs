@@ -126,7 +126,7 @@ impl OwnerCommand {
         }
     }
 
-    fn read_rejection(&self) -> Option<TelemetryError> {
+    fn read_rejection(&self) -> Option<&'static str> {
         let admission = self.read_admission.as_ref()?;
         let message = if Instant::now() >= admission.deadline() {
             "stripe read deadline exceeded"
@@ -135,10 +135,11 @@ impl OwnerCommand {
         } else {
             return None;
         };
-        Some(TelemetryError::QueryWorkerUnavailable(message.into()))
+        Some(message)
     }
 
-    fn reject_read(self, shard_id: ShardId, error: TelemetryError) {
+    fn reject_read(self, shard_id: ShardId, reason: &'static str) {
+        let error = TelemetryError::QueryWorkerUnavailable(reason.into());
         match self.command {
             SinkCommand::Query { response, .. }
             | SinkCommand::QueryProjected { response, .. }
@@ -331,8 +332,13 @@ impl ReservedCommands {
             return Err(RecvTimeoutError::Timeout);
         }
         // The owner finishes its active command before selecting another one.
-        // Settle expired reads even if the write queue remains busy.
-        if state.read.as_ref().is_some_and(OwnerCommand::read_expired) {
+        // Settle expired or cancelled reads even if the write queue stays busy.
+        if state
+            .read
+            .as_ref()
+            .and_then(OwnerCommand::read_rejection)
+            .is_some()
+        {
             return state.read.take().ok_or(closed);
         }
         if let Some(index) = selected {
@@ -1011,6 +1017,7 @@ mod tests {
                 .send(SinkCommand::RetainedPayloadBytes { response })
                 .expect("queued");
         });
+        sender.send(flush()).expect("queue a write");
         admission.cancel();
         drop(admission);
         assert!(runtime.try_budgeted_read().is_none());
@@ -1023,6 +1030,10 @@ mod tests {
             Err(TelemetryError::QueryWorkerUnavailable(message)) if message == "scan consumer stopped"
         ));
         assert!(runtime.try_budgeted_read().is_some());
+        assert!(matches!(
+            next_command(&receiver),
+            Some(SinkCommand::Flush { .. })
+        ));
     }
 
     #[test]
