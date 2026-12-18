@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use tokio::sync::watch;
 
 use super::ReadAdmission;
@@ -43,8 +44,30 @@ impl ReadAdmission {
         SCAN_STOP.with_borrow(Clone::clone)
     }
 
+    /// Notify all pending transports. A local scan can also stop independently
+    /// (for example, when a ranked reader no longer needs its other workers).
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.cancellation.notify_waiters();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        // Notify::notify_waiters covers futures created before the signal,
+        // even before their first poll. Check the latched state afterwards.
+        let wake = self.cancellation.notified();
+        if !self.is_cancelled() {
+            wake.await;
+        }
+    }
+
     pub(crate) fn scan_stopped() -> bool {
-        SCAN_STOP.with_borrow(|stop| stop.as_ref().is_some_and(|rx| rx.has_changed().is_err()))
+        CURRENT_READ.with_borrow(|read| read.as_deref().is_some_and(Self::is_cancelled))
+            || SCAN_STOP
+                .with_borrow(|stop| stop.as_ref().is_some_and(|rx| rx.has_changed().is_err()))
     }
 
     /// Inspect the current deadline without taking another permit reference.
@@ -94,6 +117,8 @@ mod tests {
                 .expect("memory permit"),
             deadline: std::time::Instant::now(),
             response_deadline_task: Default::default(),
+            cancelled: Default::default(),
+            cancellation: Default::default(),
             #[cfg(feature = "s3-read-observations")]
             profile: Default::default(),
         });

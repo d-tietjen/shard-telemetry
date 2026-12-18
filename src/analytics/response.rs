@@ -61,8 +61,23 @@ pub(crate) fn analytics_stream_response(
 
 pub(super) type StreamItem = Result<Bytes, io::Error>;
 
+// Only the receiving end can abandon an analytics request. Response frames
+// already handed to HTTP can outlive it and must keep their own byte leases.
+struct PendingBody {
+    channel: mpsc::Receiver<StreamItem>,
+    read: std::sync::Weak<ReadAdmission>,
+}
+
+impl Drop for PendingBody {
+    fn drop(&mut self) {
+        if let Some(read) = self.read.upgrade() {
+            read.cancel();
+        }
+    }
+}
+
 struct DeadlineReceiver {
-    receiver: std::sync::Mutex<Option<mpsc::Receiver<StreamItem>>>,
+    receiver: std::sync::Mutex<Option<PendingBody>>,
     waker: futures_util::task::AtomicWaker,
 }
 
@@ -74,7 +89,10 @@ pub(super) fn deadline_body(
     use std::task::Poll;
 
     let receiver = Arc::new(DeadlineReceiver {
-        receiver: std::sync::Mutex::new(Some(receiver)),
+        receiver: std::sync::Mutex::new(Some(PendingBody {
+            channel: receiver,
+            read: Arc::downgrade(admission),
+        })),
         waker: futures_util::task::AtomicWaker::new(),
     });
     let deadline = tokio::time::Instant::from(admission.deadline());
@@ -124,7 +142,11 @@ pub(super) fn deadline_body(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.as_mut() {
             Some(receiver) => {
-                let result = receiver.poll_recv(cx);
+                let result = receiver.channel.poll_recv(cx);
+                if matches!(result, Poll::Ready(None)) {
+                    // Normal EOF. Do not cancel a successful query.
+                    receiver.read = std::sync::Weak::new();
+                }
                 if matches!(result, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
                     #[cfg(feature = "s3-read-observations")]
                     if let Some(query) = response.0.take()
@@ -132,6 +154,7 @@ pub(super) fn deadline_body(
                     {
                         query.abandon("error");
                     }
+                    guard.take();
                     activity.take();
                 }
                 result

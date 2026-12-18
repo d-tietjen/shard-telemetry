@@ -177,6 +177,7 @@ impl<'a> Window<'a> {
         payloads: &mut Payloads<'_, SharedTelemetryObjectStore>,
         visit: &mut Visitor<'_>,
     ) -> TelemetryResult<()> {
+        check_log_read(self.deadline)?;
         // The index is streamed in storage order. Sort just this admitted
         // window of descriptors and recheck the cutoff before each fetch.
         // Frames can interleave, so use the entire append's last offset.
@@ -215,14 +216,7 @@ impl<'a> Window<'a> {
             None
         };
         for (i, frame) in self.frames.drain(..).enumerate() {
-            if self
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-            {
-                return Err(TelemetryError::QueryWorkerUnavailable(
-                    "cold log read deadline exceeded".into(),
-                ));
-            }
+            check_log_read(self.deadline)?;
             let bytes = if let Some(competitive) = self.newest {
                 if !competitive(
                     frame.cold.max_timestamp_unix_nanos,
@@ -433,14 +427,7 @@ fn read(
         let mut selected_frames = 0usize;
         let mut payloads = payload_cache.payloads(tier.object_store(), key, meta);
         group.frames(|append, cold, last, summary| {
-            if window
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-            {
-                return Err(TelemetryError::QueryWorkerUnavailable(
-                    "cold log read deadline exceeded".into(),
-                ));
-            }
+            check_log_read(window.deadline)?;
             if newest.is_some_and(|competitive| {
                 !competitive(cold.max_timestamp_unix_nanos, append.last_offset.get())
             }) {

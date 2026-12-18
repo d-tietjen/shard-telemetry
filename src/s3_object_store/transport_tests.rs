@@ -738,6 +738,51 @@ fn check_dropped_read(read: fn(&S3ObjectStore) -> TelemetryResult<()>) {
     assert_eq!(endpoint.snapshot().len(), 1);
 }
 
+#[test]
+fn abandoned_read_interrupts_pending_s3_and_refuses_the_next_get() {
+    let endpoint = Endpoint::new(Behavior::Stall);
+    let store = endpoint.store(S3ObjectStoreTransportLimits {
+        request_timeout_ms: 10_000,
+        ..limits()
+    });
+    let runtime = read_runtime(Duration::from_secs(30));
+    let admission = runtime.try_budgeted_read().expect("query");
+    let worker = Arc::clone(&admission);
+    let (ready, result) = channel();
+    let caller = thread::spawn(move || {
+        // A parallel decoder also has its own, still live, stop channel.
+        let (_alive, local) = tokio::sync::watch::channel(());
+        ReadAdmission::with_current(Some(&worker), || {
+            ReadAdmission::with_scan_stop(local, || {
+                ready
+                    .send(store.read_span("pack", 0..256, Vec::new()))
+                    .expect("span");
+                ready.send(store.get_range("pack", 256..512)).expect("next");
+            });
+        });
+    });
+    endpoint
+        .received
+        .recv_timeout(Duration::from_secs(2))
+        .expect("stalled GET");
+    assert!(runtime.try_budgeted_read().is_none());
+    admission.cancel();
+    for _ in 0..2 {
+        assert!(matches!(
+            result.recv_timeout(Duration::from_secs(1)).expect("prompt stop"),
+            Err(TelemetryError::QueryWorkerUnavailable(message)) if message == "scan consumer stopped"
+        ));
+    }
+    caller.join().expect("worker settled");
+    assert_eq!(endpoint.snapshot().len(), 1);
+    drop(admission);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while runtime.try_budgeted_read().is_none() {
+        assert!(Instant::now() < deadline, "transport retained admission");
+        thread::yield_now();
+    }
+}
+
 fn read_runtime(query_timeout: Duration) -> ProductionRuntime {
     let lifecycle = Arc::new(ServiceLifecycle::new());
     lifecycle.mark_ready();
