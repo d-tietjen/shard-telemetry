@@ -4,6 +4,9 @@ mod observation;
 pub(crate) use observation::profile as read_profile;
 #[cfg(feature = "s3-client-observations")]
 pub(crate) use observation::with_selection;
+mod prefetch;
+use prefetch::Submitted;
+pub(crate) use prefetch::{PendingSpan, SpanTiming, Transfer};
 mod transport;
 mod transport_publication;
 
@@ -290,10 +293,17 @@ impl S3ObjectStore {
         &self,
         operation: impl FnOnce(Arc<AmazonS3>) -> CloudOperationFuture<T> + Send + 'static,
     ) -> TelemetryResult<T> {
+        self.submit_read(operation)?.finish()
+    }
+
+    fn submit_read<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(Arc<AmazonS3>) -> CloudOperationFuture<T> + Send + 'static,
+    ) -> TelemetryResult<Submitted<T>> {
         let Some(mut stop) = ReadAdmission::scan_stop() else {
-            return self.dispatch(operation, ReadAdmission::current());
+            return self.submit(operation, ReadAdmission::current());
         };
-        self.dispatch(
+        self.submit(
             move |store| {
                 Box::pin(async move {
                     tokio::select! {
@@ -307,64 +317,19 @@ impl S3ObjectStore {
         )
     }
 
-    /// Stream a dense range into the scan's buffer. Check the returned
-    /// extent before reading any body and never grow past the requested end.
-    pub(crate) fn read_span(
-        &self,
-        key: &str,
-        range: Range<u64>,
-        mut buffer: Vec<u8>,
-    ) -> TelemetryResult<Vec<u8>> {
-        let len = range
-            .end
-            .checked_sub(range.start)
-            .and_then(|len| usize::try_from(len).ok())
-            .ok_or(TelemetryError::RecordTooLarge)?;
-        let path = self.object_path(key)?;
-        let key = key.to_owned();
-        self.execute_read(move |store| {
-            Box::pin(provider!(Get, async move {
-                let options = object_store::GetOptions::new().with_range(Some(range.clone()));
-                let result = store
-                    .get_opts(&path, options)
-                    .await
-                    .map_err(|error| cloud_error("read range", &key, error))?;
-                let invalid = || {
-                    TelemetryError::ObjectStore(
-                        "S3 response does not match the requested scan extent".into(),
-                    )
-                };
-                if result.range != range {
-                    return Err(invalid());
-                }
-                buffer.clear();
-                buffer
-                    .try_reserve_exact(len)
-                    .map_err(|_| TelemetryError::RecordTooLarge)?;
-                let mut stream = result.into_stream();
-                while let Some(bytes) = stream
-                    .try_next()
-                    .await
-                    .map_err(|error| cloud_error("read range body", &key, error))?
-                {
-                    if bytes.len() > len - buffer.len() {
-                        return Err(invalid());
-                    }
-                    buffer.extend_from_slice(&bytes);
-                }
-                if buffer.len() != len {
-                    return Err(invalid());
-                }
-                Ok(buffer)
-            }))
-        })
-    }
-
     fn dispatch<T: Send + 'static>(
         &self,
         operation: impl FnOnce(Arc<AmazonS3>) -> CloudOperationFuture<T> + Send + 'static,
         read: Option<Arc<ReadAdmission>>,
     ) -> TelemetryResult<T> {
+        self.submit(operation, read)?.finish()
+    }
+
+    fn submit<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(Arc<AmazonS3>) -> CloudOperationFuture<T> + Send + 'static,
+        read: Option<Arc<ReadAdmission>>,
+    ) -> TelemetryResult<Submitted<T>> {
         let deadline = read.as_deref().map(ReadAdmission::deadline);
         if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
             return Err(read_deadline_error());
@@ -417,21 +382,11 @@ impl S3ObjectStore {
                 })
             }))
             .map_err(|_| TelemetryError::ObjectStore("S3 runtime is unavailable".into()))?;
-        let result = match deadline {
-            Some(deadline) => receiver
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|error| match error {
-                    RecvTimeoutError::Timeout => read_deadline_error(),
-                    RecvTimeoutError::Disconnected => abandoned_operation(),
-                })?,
-            None => receiver.recv().map_err(|_| abandoned_operation())?,
-        };
-        match result {
-            Err(TelemetryError::ObjectStoreUnavailable(message)) if self.publication.is_none() => {
-                Err(TelemetryError::ObjectStore(message))
-            }
-            result => result,
-        }
+        Ok(Submitted {
+            receiver,
+            deadline,
+            publication: self.publication.is_some(),
+        })
     }
 }
 

@@ -2,7 +2,7 @@ use super::*;
 
 mod ranges;
 mod warming;
-pub(crate) use ranges::Payloads;
+pub(crate) use ranges::{Payloads, Prefetched};
 
 // Ordered bounds support both containment and the next resident interval.
 // Reopening with another chunk size can never reinterpret an old offset.

@@ -74,3 +74,19 @@ Frame coverage concerns in-scope descriptors the reader visited. A partially
 resolved frame can require all its compressed bytes. Encoding counts apply
 only to data actually decompressed. This observer never fetches skipped
 frames. An abandoned scan describes its visited prefix only.
+
+## Comparing range plans
+
+Build with `s3-read-observations`. Set `ST_S3_READ_PLAN` before starting
+a new reader for each trial. The default `adaptive` uses measured response
+times. The `gap-1m` control joins gaps through 1 MiB within the same
+window and uses the same prefetch depth. The `legacy` control uses the
+previous serial range selection with the current decoder. A previous
+release binary is needed to compare decoder costs. The ordinary build
+always uses the adaptive plan.
+
+Use a fresh cache for each first request and repeat it on the same process.
+Hold the archive, queries, concurrency, service deadlines and memory limits
+constant. Compare exact answers before quoting times. Include payload and
+control GETs, bridged bytes, maximum request depth and worker CPU. Keep
+timeouts and refused queries in the results.

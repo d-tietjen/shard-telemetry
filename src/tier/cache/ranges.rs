@@ -240,7 +240,80 @@ pub(crate) struct Payloads<'a, S> {
     order: Order,
 }
 
+/// Identifies the immutable extent using the version bound at dispatch. Only
+/// the synchronous owner installs it, in order, after the GET has settled.
+pub(crate) struct Prefetched {
+    pending: crate::tier::object_store::PendingRange,
+    object: [u8; 32],
+    range: Range<u64>,
+    chunk: u64,
+    deadline: Option<Instant>,
+}
+
+impl Prefetched {
+    pub(crate) fn finish(
+        self,
+        cache: &SsdObjectCache,
+    ) -> TelemetryResult<(Bytes, crate::s3_object_store::SpanTiming)> {
+        let response = self.pending.finish()?;
+        let bytes = Bytes::from(response.bytes);
+        cache.install_run(
+            self.object,
+            &self.range,
+            self.chunk,
+            self.deadline,
+            &bytes,
+            true,
+        )?;
+        Ok((bytes, response.timing))
+    }
+}
+
 impl Payloads<'_, SharedTelemetryObjectStore> {
+    fn cold_span(&self, plan: &Plan<'_>, range: &Range<u64>) -> TelemetryResult<Option<[u8; 32]>> {
+        if range.is_empty() {
+            return Ok(None);
+        }
+        let object = object_id(self.key, &self.metadata.version_token);
+        let first = plan.extent(0, range.start);
+        if self.cache.nearby(object, &first)?.is_none()
+            && self.cache.join_misses(object, plan, 0, first)? == *range
+        {
+            return Ok(Some(object));
+        }
+        Ok(None)
+    }
+
+    /// Queue a single complete miss. Mixed hits retain the ordinary cache
+    /// cursor, including its bounds on scatter reads and corrupt-entry retries.
+    pub(crate) fn prefetch(
+        &self,
+        range: Range<u64>,
+        buffer: &mut Vec<u8>,
+        #[cfg(feature = "s3-client-observations")] selected: &[Range<u64>],
+    ) -> TelemetryResult<Option<Prefetched>> {
+        let plan = Plan::new(
+            self.cache.config,
+            self.metadata.bytes,
+            std::slice::from_ref(&range),
+            Access::Independent,
+        )?;
+        let Some(object) = self.cold_span(&plan, &range)? else {
+            return Ok(None);
+        };
+        let mut start = || self.store.prefetch_range(self.key, range.clone(), buffer);
+        #[cfg(feature = "s3-client-observations")]
+        let mut start = || crate::s3_object_store::with_selection(&range, selected, &mut start);
+        let pending = start()?;
+        Ok(pending.map(|pending| Prefetched {
+            pending,
+            object,
+            chunk: plan.chunk,
+            deadline: plan.deadline,
+            range,
+        }))
+    }
+
     /// A contiguous cold miss can use the caller's allocation from the
     /// previous window. Keep ordinary scatter semantics around cache hits.
     pub(crate) fn span(
@@ -255,22 +328,17 @@ impl Payloads<'_, SharedTelemetryObjectStore> {
             std::slice::from_ref(&range),
             Access::Independent,
         )?;
-        if let Some(buffer) = buffer {
-            let object = object_id(self.key, &self.metadata.version_token);
-            let first = plan.extent(0, range.start);
-            if !range.is_empty()
-                && self.cache.nearby(object, &first)?.is_none()
-                && self.cache.join_misses(object, &plan, 0, first)? == range
-            {
-                let read = || self.store.read_span(self.key, range.clone(), buffer);
-                #[cfg(feature = "s3-client-observations")]
-                let read = || crate::s3_object_store::with_selection(&range, selected, read);
-                let received = read()?;
-                let bytes = Bytes::from(received);
-                self.cache
-                    .install_run(object, &range, plan.chunk, plan.deadline, &bytes, true)?;
-                return Ok(bytes);
-            }
+        if let Some(buffer) = buffer
+            && let Some(object) = self.cold_span(&plan, &range)?
+        {
+            let read = || self.store.read_span(self.key, range.clone(), buffer);
+            #[cfg(feature = "s3-client-observations")]
+            let read = || crate::s3_object_store::with_selection(&range, selected, read);
+            let received = read()?;
+            let bytes = Bytes::from(received);
+            self.cache
+                .install_run(object, &range, plan.chunk, plan.deadline, &bytes, true)?;
+            return Ok(bytes);
         }
         // Even a split fetch must retain the original frame boundaries.
         #[cfg(feature = "s3-client-observations")]

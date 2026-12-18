@@ -1457,6 +1457,14 @@ impl LogStripe {
         predicate_query
             .exact_fields
             .retain(|field| field.key.as_ref() != "resource.loki.tenant");
+        // Confirm a message-only count using the same predicate and position
+        // checks without materializing a record or restarting its seek lane
+        // for each ordinal. Typed filters and grouped rows retain their path.
+        let messages_only = keys.is_empty()
+            && predicate_query.exact_fields.is_empty()
+            && message_predicate_is_message_only(&predicate_query.predicate);
+        let mut body = Vec::new();
+        let deadline = crate::production::ReadAdmission::current_deadline();
         super::query_bounded::visit_indexed_cold_frames(
             tier,
             &state.control_cache,
@@ -1464,7 +1472,7 @@ impl LogStripe {
             query,
             work,
             super::query_bounded::IndexedScan::Aggregate(keys),
-            |append, input, candidates| {
+            |append, input, mut candidates| {
                 let frame = match input {
                     FrameInput::Payload(frame) => frame,
                     FrameInput::Aggregate(dims, time, rows) => {
@@ -1477,6 +1485,54 @@ impl LogStripe {
                     self.query_typed_metadata(query, &cached, frame.record_count(), typed)?;
                 #[cfg(feature = "s3-read-observations")]
                 let _exact = crate::read_profile::Stage::Exact.start();
+                if messages_only {
+                    normalize_structural_candidate_ordinals(&mut candidates);
+                    let mut count = 0u64;
+                    crate::structural::visit_cached_messages(
+                        &cached.structural,
+                        &candidates,
+                        &cached.embedded_index,
+                        &cached.templates,
+                        &mut body,
+                        |ordinal, message| {
+                            super::query_bounded::check_log_read(deadline)?;
+                            let (Some(offset), Some(timestamp)) =
+                                (cached.offsets.get(ordinal), cached.timestamps.get(ordinal))
+                            else {
+                                return Err(TelemetryError::InvalidBlockEncoding(
+                                    "missing count position",
+                                ));
+                            };
+                            if offset.get() >= u64::from(append.record_count) {
+                                return Err(TelemetryError::InvalidBlockEncoding(
+                                    "compressed ingest record ordinal is out of range",
+                                ));
+                            }
+                            let absolute = append
+                                .first_offset
+                                .get()
+                                .checked_add(offset.get())
+                                .map(LogicalOffset::new)
+                                .ok_or(TelemetryError::OffsetExhausted(query.topic_partition))?;
+                            #[cfg(feature = "s3-read-observations")]
+                            let _clock = crate::read_profile::Stage::Predicate.start();
+                            if predicate_query.matches_position(absolute, *timestamp)
+                                && predicate_query.message_candidate_matches(message).ok_or(
+                                    TelemetryError::InvalidBlockEncoding(
+                                        "unexpected field predicate in message count",
+                                    ),
+                                )?
+                            {
+                                count += 1;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    if count != 0 {
+                        visit(Vec::new(), count)?;
+                    }
+                    return Ok(());
+                }
                 for ordinal in candidates {
                     for record in decode_structural_records_with_cached_frame_data(
                         &cached.structural,

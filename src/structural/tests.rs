@@ -902,3 +902,65 @@ fn malformed_structural_block_rejects_unbounded_record_count() {
         .expect_err("truncated block cannot allocate from its record count");
     assert_eq!(error, TelemetryError::InvalidBlockEncoding("record count"));
 }
+
+#[test]
+fn borrowed_message_scan_matches_decoded_rows_across_checkpoints() {
+    let records = (0..601)
+        .map(|i| match i % 4 {
+            0 => record(i, "service restarted"),
+            1 => record(
+                i,
+                &format!("request {} from 192.168.1.{}", i + 1000, i % 255),
+            ),
+            2 => record(i, ""),
+            _ => record(i, &format!("déjà vu: failed to match '{i}' 🪵")),
+        })
+        .collect::<Vec<_>>();
+    let wire = encode_structural_block(&records).expect("encode");
+    let index = decode_embedded_frame_index(&wire).expect("index");
+    let templates = decode_structural_templates(&wire).expect("templates");
+    let full = decode_structural_block(&wire).expect("full decode");
+    let selected = [0, 1, 2, 3, 254, 255, 256, 257, 511, 512, 513, 599, 600];
+    let mut buffer = Vec::new();
+    let mut next = 0;
+    visit_cached_messages(
+        &wire,
+        &selected,
+        &index,
+        &templates,
+        &mut buffer,
+        |ordinal, message| {
+            assert_eq!(ordinal, selected[next] as usize);
+            assert_eq!(message, full[ordinal].message.as_ref());
+            next += 1;
+            Ok(())
+        },
+    )
+    .expect("visit");
+    assert_eq!(next, selected.len());
+    assert!(buffer.capacity() <= wire.len());
+    for invalid in [&[1, 1][..], &[5, 2], &[601]] {
+        assert!(
+            visit_cached_messages(
+                &wire,
+                invalid,
+                &index,
+                &templates,
+                &mut buffer,
+                |_, _| panic!("invalid ordinal reached visitor")
+            )
+            .is_err()
+        );
+    }
+    assert!(
+        visit_cached_messages(
+            &wire[..wire.len() - 1],
+            &selected,
+            &index,
+            &templates,
+            &mut buffer,
+            |_, _| panic!("truncated frame reached visitor")
+        )
+        .is_err()
+    );
+}
