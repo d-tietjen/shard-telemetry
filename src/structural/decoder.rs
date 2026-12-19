@@ -417,6 +417,64 @@ pub(super) fn decode_structural_messages_internal(
     cached_embedded_index: Option<&EmbeddedFrameIndex>,
     cached_templates: Option<&[Vec<Vec<u8>>]>,
 ) -> TelemetryResult<Vec<Arc<str>>> {
+    with_message_lane(
+        encoded,
+        record_ordinals,
+        cached_embedded_index,
+        cached_templates,
+        decode_selected_bodies,
+    )
+}
+
+/// Stream verified candidates from one seekable lane. Raw bodies and constant
+/// literals are borrowed. Dynamic bodies share one reconstruction buffer.
+pub(crate) fn visit_cached_messages(
+    encoded: &[u8],
+    ordinals: &[u32],
+    index: &EmbeddedFrameIndex,
+    templates: &[Vec<Vec<u8>>],
+    buffer: &mut Vec<u8>,
+    mut visit: impl FnMut(usize, &str) -> TelemetryResult<()>,
+) -> TelemetryResult<()> {
+    with_message_lane(
+        encoded,
+        ordinals,
+        Some(index),
+        Some(templates),
+        |bodies, templates, index, count, selected| {
+            visit_selected_bodies(
+                bodies,
+                templates,
+                index,
+                count,
+                selected,
+                BodyBuffer {
+                    bytes: buffer,
+                    limit: encoded.len(),
+                },
+                |ordinal, _, bytes| {
+                    let message = std::str::from_utf8(bytes)
+                        .map_err(|_| TelemetryError::InvalidBlockEncoding("invalid UTF-8 text"))?;
+                    visit(ordinal, message)
+                },
+            )
+        },
+    )
+}
+
+fn with_message_lane<T>(
+    encoded: &[u8],
+    record_ordinals: &[u32],
+    cached_embedded_index: Option<&EmbeddedFrameIndex>,
+    cached_templates: Option<&[Vec<Vec<u8>>]>,
+    decode: impl FnOnce(
+        &[u8],
+        &[Vec<Vec<u8>>],
+        &EmbeddedFrameIndex,
+        usize,
+        &[u32],
+    ) -> TelemetryResult<T>,
+) -> TelemetryResult<T> {
     if encoded.get(..STRUCTURAL_BLOCK_MAGIC.len()) != Some(STRUCTURAL_BLOCK_MAGIC) {
         return Err(TelemetryError::InvalidBlockEncoding(
             "missing structural block magic",
@@ -457,7 +515,7 @@ pub(super) fn decode_structural_messages_internal(
         Some(templates) => Cow::Borrowed(templates),
         None => Cow::Owned(decode_templates(templates_section)?),
     };
-    decode_selected_bodies(
+    decode(
         bodies_section,
         &templates,
         &embedded_index,
@@ -1322,21 +1380,83 @@ pub(super) fn decode_selected_bodies(
     record_count: usize,
     selected: &[u32],
 ) -> TelemetryResult<Vec<Arc<str>>> {
+    let mut exact_templates = vec![None::<Arc<str>>; templates.len()];
+    let mut messages = Vec::with_capacity(selected.len());
+    let mut buffer = Vec::new();
+    visit_selected_bodies(
+        encoded,
+        templates,
+        index,
+        record_count,
+        selected,
+        BodyBuffer {
+            bytes: &mut buffer,
+            limit: usize::MAX,
+        },
+        |_, constant, bytes| {
+            let decode = || {
+                std::str::from_utf8(bytes)
+                    .map(Arc::<str>::from)
+                    .map_err(|_| TelemetryError::InvalidBlockEncoding("invalid UTF-8 text"))
+            };
+            let message = if let Some(id) = constant {
+                if let Some(message) = &exact_templates[id] {
+                    Arc::clone(message)
+                } else {
+                    let message = decode()?;
+                    exact_templates[id] = Some(Arc::clone(&message));
+                    message
+                }
+            } else {
+                decode()?
+            };
+            messages.push(message);
+            Ok(())
+        },
+    )?;
+    Ok(messages)
+}
+
+// The selected literals and parameter bytes are disjoint pieces of one
+// decoded frame. Never let Vec growth double a bounded scan's allowance.
+struct BodyBuffer<'a> {
+    bytes: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+impl BodyBuffer<'_> {
+    fn append(&mut self, part: &[u8]) -> TelemetryResult<()> {
+        let wanted = self
+            .bytes
+            .len()
+            .checked_add(part.len())
+            .filter(|&n| n <= self.limit)
+            .ok_or(TelemetryError::RecordTooLarge)?;
+        if wanted > self.bytes.capacity() {
+            let next = wanted
+                .max(self.bytes.capacity().saturating_mul(2))
+                .min(self.limit);
+            self.bytes
+                .try_reserve_exact(next - self.bytes.len())
+                .map_err(|_| TelemetryError::RecordTooLarge)?;
+        }
+        self.bytes.extend_from_slice(part);
+        Ok(())
+    }
+}
+
+fn visit_selected_bodies(
+    encoded: &[u8],
+    templates: &[Vec<Vec<u8>>],
+    index: &EmbeddedFrameIndex,
+    record_count: usize,
+    selected: &[u32],
+    mut buffer: BodyBuffer<'_>,
+    mut visit: impl FnMut(usize, Option<usize>, &[u8]) -> TelemetryResult<()>,
+) -> TelemetryResult<()> {
     validate_body_layout(index, templates.len(), record_count)?;
     let lane = decode_seekable_record_lane(encoded, record_count)?;
-    let template_fixed_bytes = templates
-        .iter()
-        .map(|literals| {
-            literals.iter().try_fold(0usize, |total, literal| {
-                total
-                    .checked_add(literal.len())
-                    .ok_or(TelemetryError::RecordTooLarge)
-            })
-        })
-        .collect::<TelemetryResult<Vec<_>>>()?;
-    let mut exact_templates = vec![None::<Arc<str>>; templates.len()];
     let mut selected_index = 0usize;
-    let mut messages = Vec::with_capacity(selected.len());
     while selected_index < selected.len() {
         let first_ordinal = usize::try_from(selected[selected_index]).map_err(|_| {
             TelemetryError::InvalidBlockEncoding("record ordinal does not fit usize")
@@ -1367,7 +1487,7 @@ pub(super) fn decode_selected_bodies(
                 None => {
                     let bytes = read_bytes(checkpoint_payload, &mut cursor)?;
                     if retain {
-                        messages.push(decode_text(bytes.to_vec())?);
+                        visit(record_ordinal, None, bytes)?;
                     }
                 }
                 Some(template_id) => {
@@ -1381,26 +1501,15 @@ pub(super) fn decode_selected_bodies(
                         ))?;
                     if retain {
                         if literals.len() == 1 {
-                            let message = if let Some(message) = &exact_templates[template_id] {
-                                Arc::clone(message)
-                            } else {
-                                let message = decode_text(first.clone())?;
-                                exact_templates[template_id] = Some(Arc::clone(&message));
-                                message
-                            };
-                            messages.push(message);
+                            visit(record_ordinal, Some(template_id), first)?;
                         } else {
-                            let mut reconstructed =
-                                Vec::with_capacity(template_fixed_bytes[template_id]);
-                            reconstructed.extend_from_slice(first);
+                            buffer.bytes.clear();
+                            buffer.append(first)?;
                             for literal in &literals[1..] {
-                                reconstructed.extend_from_slice(read_bytes(
-                                    checkpoint_payload,
-                                    &mut cursor,
-                                )?);
-                                reconstructed.extend_from_slice(literal);
+                                buffer.append(read_bytes(checkpoint_payload, &mut cursor)?)?;
+                                buffer.append(literal)?;
                             }
-                            messages.push(decode_text(reconstructed)?);
+                            visit(record_ordinal, None, buffer.bytes)?;
                         }
                     } else {
                         for _ in &literals[1..] {
@@ -1418,7 +1527,7 @@ pub(super) fn decode_selected_bodies(
         }
         selected_index = group_end;
     }
-    Ok(messages)
+    Ok(())
 }
 
 pub(super) fn validate_body_layout(

@@ -101,7 +101,58 @@ pub struct SharedTelemetryObjectStore {
     counters: Arc<ObjectStoreCounters>,
 }
 
+// Keep accounting attached to the operation even if the scan fails while
+// another payload is on its way. Dropping a pending range cancels that GET.
+pub(super) struct PendingRange {
+    task: Option<crate::s3_object_store::PendingSpan>,
+    counters: Arc<ObjectStoreCounters>,
+}
+
+impl PendingRange {
+    pub(super) fn finish(mut self) -> TelemetryResult<crate::s3_object_store::Transfer> {
+        let result = self.task.take().expect("owned pending range").finish();
+        match &result {
+            Ok(response) => self
+                .counters
+                .range_bytes
+                .fetch_add(response.bytes.len() as u64, Ordering::Relaxed),
+            Err(_) => self.counters.failures.fetch_add(1, Ordering::Relaxed),
+        };
+        result
+    }
+}
+
+impl Drop for PendingRange {
+    fn drop(&mut self) {
+        if self.task.is_some() {
+            self.counters.failures.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 impl SharedTelemetryObjectStore {
+    pub(crate) fn can_prefetch(&self) -> bool {
+        self.s3.is_some()
+    }
+
+    pub(super) fn prefetch_range(
+        &self,
+        key: &str,
+        range: Range<u64>,
+        buffer: &mut Vec<u8>,
+    ) -> TelemetryResult<Option<PendingRange>> {
+        let Some(s3) = &self.s3 else {
+            return Ok(None);
+        };
+        self.counters.range_requests.fetch_add(1, Ordering::Relaxed);
+        let pending = s3.prefetch_span(key, range, std::mem::take(buffer));
+        self.record_failure(&pending);
+        Ok(Some(PendingRange {
+            task: Some(pending?),
+            counters: Arc::clone(&self.counters),
+        }))
+    }
+
     pub(crate) fn observe_repacks(&self, queue: &Arc<repack::Queue>) {
         let slot = self.counters.repack.get_or_init(Mutex::default);
         *slot.lock().unwrap_or_else(|err| err.into_inner()) = Arc::downgrade(queue);

@@ -272,6 +272,49 @@ fn sparse_hits_survive_a_change_of_query_shape_and_skip_cached_islands() {
 }
 
 #[test]
+fn gapped_count_spans_reuse_cached_frames_when_the_plan_changes() {
+    let dir = TestDirectory::new("regrouped-count");
+    let original: Vec<u8> = (0..=255).collect();
+    let (source, meta) = store(&dir, &original);
+    let path = dir.path.join("cache");
+    let open = || SsdObjectCache::open(&path, config(128, 256)).expect("cache");
+    let cache = open();
+    let selected = [0..40, 56..90, 110..150, 160..192];
+    for i in [0, 2, 3] {
+        cache
+            .read_range_with_metadata(&source, "payload", &meta, selected[i].clone())
+            .expect("previous scan");
+    }
+    drop(cache);
+    let cache = open();
+    let mut cursor = cache.payloads(&source, "payload", &meta);
+    for missing in [34, 0] {
+        let before = source.stats();
+        assert!(
+            cursor
+                .prefetch(
+                    0..192,
+                    &mut Vec::new(),
+                    #[cfg(feature = "s3-client-observations")]
+                    &selected,
+                )
+                .expect("mixed span")
+                .is_none()
+        );
+        for (i, r) in selected.iter().enumerate() {
+            let bytes = cursor.take(&selected, i).expect("selected frame");
+            assert_eq!(bytes.as_ref(), &original[r.start as usize..r.end as usize]);
+        }
+        let after = source.stats();
+        assert_eq!(
+            after.range_requests - before.range_requests,
+            u64::from(missing > 0)
+        );
+        assert_eq!(after.range_bytes - before.range_bytes, missing);
+    }
+}
+
+#[test]
 fn cached_suffix_does_not_subsidize_a_gap_or_split_a_dense_prefix() {
     let dir = TestDirectory::new("cache-joined-prefix");
     let original: Vec<u8> = (0..128).collect();
@@ -293,6 +336,44 @@ fn cached_suffix_does_not_subsidize_a_gap_or_split_a_dense_prefix() {
     let after = source.stats();
     assert_eq!(after.range_requests - before.range_requests, 3);
     assert_eq!(after.range_bytes - before.range_bytes, 26);
+}
+
+#[test]
+fn reopened_demand_cache_refetches_only_missing_and_incomplete_chunks() {
+    let dir = TestDirectory::new("demand-cache-restart");
+    let original: Vec<u8> = (0..48).collect();
+    let (source, meta) = store(&dir, &original);
+    let path = dir.path.join("cache");
+    let scan = || {
+        let cache = SsdObjectCache::open(&path, config(16, 128)).expect("open");
+        assert_eq!(
+            cache
+                .read_range_with_metadata(&source, "payload", &meta, 0..48)
+                .expect("read"),
+            original
+        );
+    };
+    scan();
+    assert_eq!(source.stats().range_bytes, 48);
+    let mut files = fs::read_dir(&path)
+        .expect("cache directory")
+        .map(|entry| entry.expect("chunk").path())
+        .collect::<Vec<_>>();
+    files.sort();
+    assert_eq!(files.len(), 3);
+
+    // A crash can lose a rename or leave a file with only its header.
+    fs::remove_file(&files[0]).expect("remove first chunk");
+    File::options()
+        .write(true)
+        .open(&files[1])
+        .expect("open second chunk")
+        .set_len(CACHE_HEADER_BYTES as u64)
+        .expect("truncate second chunk");
+    scan();
+    assert_eq!(source.stats().range_bytes, 48 + 32);
+    scan();
+    assert_eq!(source.stats().range_bytes, 48 + 32);
 }
 
 #[test]

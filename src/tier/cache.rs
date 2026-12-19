@@ -2,7 +2,13 @@ use super::*;
 
 mod ranges;
 mod warming;
-pub(crate) use ranges::Payloads;
+pub(crate) use ranges::{Payloads, Prefetched};
+
+pub(super) enum Fill {
+    Demand,
+    Import,
+    Warm,
+}
 
 // Ordered bounds support both containment and the next resident interval.
 // Reopening with another chunk size can never reinterpret an old offset.
@@ -496,23 +502,19 @@ impl SsdObjectCache {
         }))
     }
 
-    fn install_chunk(
-        &self,
-        cache_key: &CacheKey,
-        bytes: &[u8],
-        optional: bool,
-    ) -> TelemetryResult<()> {
+    fn install_chunk(&self, cache_key: &CacheKey, bytes: &[u8], fill: Fill) -> TelemetryResult<()> {
         let framed_bytes = u64::try_from(bytes.len())
             .unwrap_or(u64::MAX)
             .saturating_add(CACHE_HEADER_BYTES as u64);
         if framed_bytes > self.config.max_bytes {
             return Ok(());
         }
+        let optional = matches!(fill, Fill::Warm);
         if optional && !self.has_space(framed_bytes) {
             return Ok(());
         }
         let path = self.root.join(cache_key.filename());
-        write_cache_chunk_atomically(&path, *cache_key, bytes)?;
+        write_cache_chunk_atomically(&path, *cache_key, bytes, fill)?;
         let mut state = self
             .state
             .lock()

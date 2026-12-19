@@ -696,6 +696,78 @@ fn dense_scan_streams_ranges_into_the_same_allocation_and_rejects_shifted_data()
 }
 
 #[test]
+fn prefetched_ranges_preserve_cache_identity_and_validate_response_bounds() {
+    let endpoint = Endpoint::new(Behavior::ScanRange);
+    let store = crate::SharedTelemetryObjectStore::for_s3(endpoint.store(limits()));
+    let directory = FixtureFile::new().0.with_extension("cache");
+    let cache =
+        crate::SsdObjectCache::open(&directory, crate::SsdCacheConfig::default()).expect("cache");
+    let meta = ObjectMetadata {
+        bytes: 131072,
+        version_token: "immutable".into(),
+        content_digest: String::new(),
+    };
+    let mut buffer = Vec::with_capacity(131072);
+    let pointer = buffer.as_ptr();
+    let queue = |key: &str, range: Range<u64>, buffer: &mut Vec<u8>| {
+        cache
+            .payloads(&store, key, &meta)
+            .prefetch(
+                range.clone(),
+                buffer,
+                #[cfg(feature = "s3-client-observations")]
+                std::slice::from_ref(&range),
+            )
+            .expect("prefetch")
+    };
+    let first = queue("first", 16..65552, &mut buffer).expect("cold miss");
+    assert_eq!(buffer.capacity(), 0);
+    let second = queue("shifted", 0..65536, &mut buffer).expect("different object");
+    let (bytes, timing) = first.finish(&cache).expect("extent");
+    assert_eq!(bytes.as_ptr(), pointer);
+    assert!(timing.start <= timing.headers && timing.headers <= timing.end);
+    assert_eq!(bytes.len(), 65536);
+    assert!(bytes.iter().all(|&b| b == 9));
+    assert!(second.finish(&cache).is_err());
+    assert!(queue("first", 16..65552, &mut buffer).is_none());
+    assert!(queue("first", 0..65552, &mut buffer).is_none());
+    assert_eq!(cache.stats().memory_used_bytes, 65536);
+    assert_eq!(store.stats().range_requests, 2);
+    assert_eq!(store.stats().range_bytes, 65536);
+    assert_eq!(store.stats().failures, 1);
+    drop(cache);
+    std::fs::remove_dir_all(directory).expect("cleanup");
+}
+
+#[test]
+fn dropping_a_prefetch_ticket_stops_the_get_and_releases_its_lease() {
+    let endpoint = Endpoint::new(Behavior::Stall);
+    let store = endpoint.store(S3ObjectStoreTransportLimits {
+        request_timeout_ms: 10_000,
+        ..limits()
+    });
+    let runtime = read_runtime(Duration::from_secs(30));
+    let admission = runtime.try_budgeted_read().expect("reserve read");
+    let ticket = ReadAdmission::with_current(Some(&admission), || {
+        store.prefetch_span("pack", 0..256, Vec::new())
+    })
+    .expect("submit");
+    drop(admission);
+    endpoint
+        .received
+        .recv_timeout(Duration::from_secs(2))
+        .expect("started");
+    assert!(runtime.try_budgeted_read().is_none());
+    drop(ticket);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while runtime.try_budgeted_read().is_none() {
+        assert!(Instant::now() < deadline, "GET still owns the lease");
+        thread::yield_now();
+    }
+    assert_eq!(endpoint.snapshot().len(), 1);
+}
+
+#[test]
 fn dropping_a_scan_stops_a_pending_s3_response_before_the_query_deadline() {
     check_dropped_read(|store| store.read_span("pack", 0..256, Vec::new()).map(drop));
 }
