@@ -133,6 +133,7 @@ struct Window<'a> {
     ranges: Vec<Range<u64>>,
     slots: usize,
     budget: usize,
+    serial_budget: usize,
     used: usize,
     runs: usize,
     holes: u64,
@@ -165,7 +166,8 @@ impl<'a> Window<'a> {
         const SLOT: usize =
             size_of::<Selected>() + size_of::<Range<u64>>() + size_of::<CachedObjectRange>();
         let scan = scan && room >= 16 << 20;
-        let mut budget = (room / 2).min(if scan { 40 << 20 } else { 8 << 20 });
+        let serial_budget = (room / 2).min(if scan { 40 << 20 } else { 8 << 20 });
+        let mut budget = serial_budget;
         let mut descriptors = room / 4;
         let deadline = admission.as_ref().map(|a| a.deadline());
         let pipeline = (scan && policy != Policy::Serial).then(|| {
@@ -186,6 +188,7 @@ impl<'a> Window<'a> {
             ranges: Vec::new(),
             slots: (descriptors / SLOT).min(if scan { 4096 } else { 512 }),
             budget,
+            serial_budget,
             used: 0,
             runs: 0,
             holes: 0,
@@ -204,12 +207,17 @@ impl<'a> Window<'a> {
             return Ok(());
         }
         if let Some(pipeline) = &mut self.pipeline {
-            pipeline.submit(&mut self.frames, &self.ranges, self.buffer, payloads, visit)?;
-            self.used = 0;
             self.runs = 0;
             self.holes = 0;
-            self.ranges.clear();
-            return Ok(());
+            if self.used <= self.budget {
+                pipeline.submit(&mut self.frames, &self.ranges, self.buffer, payloads, visit)?;
+                self.used = 0;
+                self.ranges.clear();
+                return Ok(());
+            }
+            // This run grew into the space for the previous GET after it settled.
+            debug_assert!(self.used <= self.serial_budget);
+            debug_assert!(self.ranges.windows(2).all(|w| w[0].end == w[1].start));
         }
         // The index is streamed in storage order. Sort just this admitted
         // window of descriptors and recheck the cutoff before each fetch.
@@ -318,6 +326,13 @@ impl<'a> Window<'a> {
                 "invalid payload frame order".into(),
             ));
         }
+        // A contiguous run can use both slots. Once it does, a gap must
+        // start a new window, even when the gap itself would be cheap.
+        let ceiling = if gap == 0 && self.holes == 0 {
+            self.serial_budget
+        } else {
+            self.budget
+        };
         if self.frames.len() == self.slots
             || (self.scan
                 && self.ranges.first().is_some_and(|first| {
@@ -327,7 +342,7 @@ impl<'a> Window<'a> {
             || (ahead
                 && gap != 0
                 && (self.runs == plan::RUNS || self.holes.saturating_add(gap) > plan::HOLES))
-            || charge.saturating_add(bridge) > self.budget - self.used
+            || self.used.saturating_add(charge).saturating_add(bridge) > ceiling
         {
             self.flush(payloads, visit)?;
         } else {
@@ -336,7 +351,10 @@ impl<'a> Window<'a> {
                 self.holes += gap;
             }
         }
-        if self.slots < 2 || charge > self.budget {
+        if self.slots < 2
+            || charge > self.serial_budget
+            || (ahead && range.end - range.start > MAX_SCAN_SPAN as u64)
+        {
             self.finish(visit)?;
             if self.newest.is_some_and(|competitive| {
                 !competitive(
@@ -348,6 +366,9 @@ impl<'a> Window<'a> {
             }
             *self.buffer = Vec::new();
             return frame.deliver(payloads.single(range)?, visit);
+        }
+        if self.used <= self.budget && charge > self.budget - self.used {
+            self.finish(visit)?;
         }
         if self.frames.len() == self.frames.capacity() {
             let reserve = self.frames.len().max(4).min(self.slots - self.frames.len());

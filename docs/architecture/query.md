@@ -471,7 +471,9 @@ per gap and 4 MiB in total. The default planner requires at least 64 KiB
 of selected frames for a gapped request and at least one third of its
 bytes to be useful. It compares alternative cuts using the stripe's recent
 time to headers, body transfer rate and request overlap. A small budget
-reduces the window or keeps reads serial.
+reduces the window or keeps reads serial. When splitting the budget for
+lookahead would divide a contiguous range, the reader drains the previous
+GET and uses both slots for one larger read.
 
 Each selected frame retains its own checksum. The decoder visits exact
 message candidates in order, checks their timestamps, durable offsets
