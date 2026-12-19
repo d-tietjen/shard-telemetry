@@ -76,7 +76,7 @@ impl<'a> Pipeline<'a> {
         frames: &mut Vec<Selected>,
         ranges: &[Range<u64>],
         buffer: &mut Vec<u8>,
-        payloads: &Payloads<'_, SharedTelemetryObjectStore>,
+        payloads: &mut Payloads<'_, SharedTelemetryObjectStore>,
         visit: &mut Visitor<'_>,
     ) -> TelemetryResult<()> {
         debug_assert_eq!(ranges.len(), frames.len());
@@ -104,6 +104,14 @@ impl<'a> Pipeline<'a> {
                     .map_err(|_| TelemetryError::RecordTooLarge)?;
                 self.frames.extend(current);
                 self.pending = Some((base, request));
+            } else if selected.windows(2).any(|w| w[0].end != w[1].start) {
+                // The cold plan can change between scans. A resident frame
+                // must not force a GET for the hole before the next hit.
+                // Batch the original ranges so only real misses are joined.
+                for (i, frame) in current.enumerate() {
+                    check_log_read(self.deadline)?;
+                    frame.deliver(payloads.take(selected, i)?, visit)?;
+                }
             } else {
                 let bytes = payloads.span(
                     span,

@@ -8,6 +8,10 @@ pub(super) const RUNS: usize = 128;
 pub(super) const HOLES: u64 = 4 << 20;
 pub(super) const GAP: u64 = 2 << 20;
 const MIB: u64 = 1 << 20;
+// Header latency on the small ranges in the calibration stayed nearly
+// flat through 256 KiB. Measure the slope above that point. Charging only
+// the suffix above 2 MiB made each additional cut erase too much latency.
+const HEADER_KNEE: u64 = MIB / 4;
 
 #[derive(Clone, Copy, Default)]
 struct Cut {
@@ -35,13 +39,14 @@ impl Iterator for Plan {
 }
 
 /// Per-scan measurements stay on the stripe. The initial costs approximate
-/// 25 ms to headers, 6 ms/MiB to transfer and slower headers beyond 2 MiB.
+/// 25 ms to headers, 6 ms/MiB to transfer and 8 ms/MiB of extra header
+/// latency above the small-request range.
 /// Complete cold misses replace those estimates. Never sample cache hits or
 /// the time a ready response waited for the previous frame to decode.
 pub(super) struct Model {
     wait: u64,
     transfer: u64,
-    large: u64,
+    header_slope: u64,
     overlap: u64,
     finished: Option<Instant>,
 }
@@ -51,7 +56,7 @@ impl Default for Model {
         Self {
             wait: 25_000,
             transfer: 6_000,
-            large: 12_000,
+            header_slope: 8_000,
             overlap: 0,
             finished: None,
         }
@@ -64,11 +69,14 @@ impl Model {
             (old * 7 + sample.min(10_000_000)) / 8
         }
         let wait = timing.headers.duration_since(timing.start).as_micros() as u64;
-        if bytes <= 2 * MIB {
+        if bytes <= MIB {
             self.wait = smooth(self.wait, wait);
-        } else if bytes >= 3 * MIB {
+        } else if bytes >= 2 * MIB {
             let extra = wait.saturating_sub(self.wait);
-            self.large = smooth(self.large, extra.saturating_mul(MIB) / (bytes - 2 * MIB));
+            self.header_slope = smooth(
+                self.header_slope,
+                extra.saturating_mul(MIB) / (bytes - HEADER_KNEE),
+            );
         }
         if bytes >= MIB / 8 {
             let body = timing.end.duration_since(timing.headers).as_micros() as u64;
@@ -84,7 +92,8 @@ impl Model {
 
     fn micros(&self, bytes: u64) -> u64 {
         let start = self.wait * 1024 / (1024 + self.overlap);
-        start + (bytes * self.transfer + bytes.saturating_sub(2 * MIB) * self.large) / MIB
+        let headers = bytes.saturating_sub(HEADER_KNEE) * self.header_slope;
+        start + (bytes * self.transfer + headers) / MIB
     }
 
     /// Backwards shortest path over runs. Each candidate and its suffix
@@ -156,6 +165,37 @@ mod tests {
         assert!(model.overlap > 900);
         assert_eq!(model.plan(&ranges, false).collect::<Vec<_>>(), [0..1, 1..2]);
         assert_eq!(model.plan(&ranges, true).count(), 1);
+    }
+
+    #[test]
+    fn gapped_count_spans_pay_for_headers_on_both_sides_of_a_split() {
+        let mut model = Model::default();
+        let origin = Instant::now();
+        // Two concurrent reads. The larger body takes 33 ms longer to
+        // start. Splitting it does not give either half free headers.
+        for cycle in 0..48 {
+            let small = origin + Duration::from_millis(cycle * 100);
+            let large = small + Duration::from_millis(12);
+            for (start, bytes, headers, end) in
+                [(small, 32 << 10, 25, 26), (large, MIB * 9 / 2, 58, 83)]
+            {
+                model.observe(
+                    bytes,
+                    crate::s3_object_store::SpanTiming {
+                        start,
+                        headers: start + Duration::from_millis(headers),
+                        end: start + Duration::from_millis(end),
+                    },
+                );
+            }
+        }
+        let short_gap = [0..2 * MIB, 2 * MIB + (64 << 10)..MIB * 9 / 2];
+        assert!(model.plan(&short_gap, false).eq(std::iter::once(0..2)));
+        let wide_gap = [0..2 * MIB, MIB * 7 / 2..MIB * 11 / 2];
+        assert_eq!(
+            model.plan(&wide_gap, false).collect::<Vec<_>>(),
+            [0..1, 1..2]
+        );
     }
 
     #[test]

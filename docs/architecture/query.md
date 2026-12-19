@@ -464,13 +464,20 @@ has at most two payload reads outstanding. Cached intervals still split
 misses. A disconnect, deadline or decode error stops the lookahead. Limited
 queries keep their existing order and stopping rules.
 
+On a repeat query the planner may group frames differently. If any part of
+a gapped span is already cached, the reader asks the cache for the selected
+frames in order. It can join adjacent misses, but it never needs a GET just
+to fill a hole between two hits.
+
 A window stays inside one visible part of one pack. It spans at most 8 MiB
 and 128 runs of consecutive frames. The reader charges descriptors and the
 intervening bytes before combining any ranges. It can bridge up to 2 MiB
 per gap and 4 MiB in total. The default planner requires at least 64 KiB
 of selected frames for a gapped request and at least one third of its
 bytes to be useful. It compares alternative cuts using the stripe's recent
-time to headers, body transfer rate and request overlap. A small budget
+time to headers, body transfer rate and request overlap. Each new GET
+pays a startup cost, even if two requests can overlap. Large transfers
+also update the extra time to headers per MiB above 256 KiB. A small budget
 reduces the window or keeps reads serial. When splitting the budget for
 lookahead would divide a contiguous range, the reader drains the previous
 GET and uses both slots for one larger read.
