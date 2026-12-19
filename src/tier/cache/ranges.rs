@@ -781,7 +781,7 @@ impl SsdObjectCache {
             let end = (start - start % chunk).saturating_add(chunk).min(run.end);
             let cache_key = CacheKey { object, start, end };
             let bounds = (start - run.start) as usize..(end - run.start) as usize;
-            self.install_chunk(&cache_key, &bytes[bounds.clone()], false)?;
+            self.install_chunk(&cache_key, &bytes[bounds.clone()], Fill::Demand)?;
             if recycle && bounds.len() == bytes.len() {
                 // The scan retains its allocation. Never let a short final
                 // window pin a larger backing buffer in the memory cache.

@@ -14,6 +14,12 @@ and protocol interfaces when called out in release notes.
   Message-only counts reuse one reconstruction buffer. Existing archives
   and the order of returned rows are unchanged.
 
+### Changed
+
+- Cold reads publish [SSD cache entries](docs/architecture/tiered-storage.md#ssd-tier)
+  without waiting for a file and directory sync per chunk. After a crash the
+  reader may fetch those ranges again. Durable writes are unchanged.
+
 ## [0.28.1] - Unreleased
 
 ### Fixed

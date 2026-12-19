@@ -296,6 +296,44 @@ fn cached_suffix_does_not_subsidize_a_gap_or_split_a_dense_prefix() {
 }
 
 #[test]
+fn reopened_demand_cache_refetches_only_missing_and_incomplete_chunks() {
+    let dir = TestDirectory::new("demand-cache-restart");
+    let original: Vec<u8> = (0..48).collect();
+    let (source, meta) = store(&dir, &original);
+    let path = dir.path.join("cache");
+    let scan = || {
+        let cache = SsdObjectCache::open(&path, config(16, 128)).expect("open");
+        assert_eq!(
+            cache
+                .read_range_with_metadata(&source, "payload", &meta, 0..48)
+                .expect("read"),
+            original
+        );
+    };
+    scan();
+    assert_eq!(source.stats().range_bytes, 48);
+    let mut files = fs::read_dir(&path)
+        .expect("cache directory")
+        .map(|entry| entry.expect("chunk").path())
+        .collect::<Vec<_>>();
+    files.sort();
+    assert_eq!(files.len(), 3);
+
+    // A crash can lose a rename or leave a file with only its header.
+    fs::remove_file(&files[0]).expect("remove first chunk");
+    File::options()
+        .write(true)
+        .open(&files[1])
+        .expect("open second chunk")
+        .set_len(CACHE_HEADER_BYTES as u64)
+        .expect("truncate second chunk");
+    scan();
+    assert_eq!(source.stats().range_bytes, 48 + 32);
+    scan();
+    assert_eq!(source.stats().range_bytes, 48 + 32);
+}
+
+#[test]
 fn cache_rejects_wrong_length_or_swapped_files_and_prevents_stale_offsets() {
     let dir = TestDirectory::new("cache-integrity");
     let original: Vec<u8> = (0..=255).collect();

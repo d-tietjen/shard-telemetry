@@ -338,6 +338,13 @@ header binds the payload to this identity. Invalid files are discarded and
 fetched on demand. Older cache keys count against the SSD budget until
 eviction but cannot satisfy reads. The durable catalog format is unchanged.
 
+On a demand miss the reader writes a temporary file and atomically renames
+it into the cache. It skips the file and directory syncs because the range
+already exists in an immutable object. After a crash, a missing or incomplete
+chunk costs another range read. Intact neighbors remain reusable. Explicit
+imports and publisher warming still sync their files. This change leaves
+WAL, object and catalog durability unchanged.
+
 To bound bookkeeping for small ranges, the directory retains one entry per
 2 KiB of configured raw RAM capacity, with a minimum of 64 slots and a
 maximum of 262,144. The separate SSD byte limit includes framing. RAM
@@ -383,12 +390,14 @@ islands split the request into the missing extents.
 
 An isolated match reads only its frame. A frame that fits the individual
 limits but exceeds the window budget follows the same single-frame path.
-A ranked selection with at least three gaps can join them when at least a
-third of the bytes are selected. Counts require the larger window, at
-least 64 KiB of selected bytes and at least half the span selected. Each
-gap is at most 64 KiB and the mean gap is at most 16 KiB. Skipped bytes
-consume the same allowance as selected bytes. Tenant and time exclusions
-close a dense window. Other selections use the sparse range reader.
+Unlimited S3 counts can use the [adaptive range planner](query.md#planning-s3-counts).
+On the serial path a ranked selection with at least three gaps can join
+them when at least a third of the bytes are selected. Serial counts require
+the larger window, at least 64 KiB of selected bytes and at least half
+the span selected. Each gap is at most 64 KiB and the mean gap is at most
+16 KiB. Skipped bytes consume the same allowance as selected bytes. Tenant
+and time exclusions close a dense window. Other selections use the sparse
+range reader.
 
 Unordered projections without a row limit or residual filters first
 freeze every partition's published generation and high watermark.

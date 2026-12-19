@@ -25,7 +25,7 @@ impl SsdObjectCache {
             file.read_exact(bytes)
                 .map_err(|error| storage_io("read SSD-cache admission source", error))?;
             let key = CacheKey::new(object, &(offset..offset + len));
-            self.install_chunk(&key, bytes, false)?;
+            self.install_chunk(&key, bytes, Fill::Import)?;
             offset += len;
         }
         Ok(())
@@ -66,7 +66,7 @@ impl SsdObjectCache {
             }
             let end = offset + chunk.len() as u64;
             let cache_key = CacheKey::new(object, &(offset..end));
-            self.install_chunk(&cache_key, chunk, true)?;
+            self.install_chunk(&cache_key, chunk, Fill::Warm)?;
             offset = end;
         }
         Ok(())
