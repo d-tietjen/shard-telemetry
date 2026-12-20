@@ -1,3 +1,6 @@
+#[cfg(feature = "declared-log-packs")]
+mod declared_pack;
+
 use super::*;
 use crate::ingest_pack::{decode_indexed_ingest_frames, decompress_indexed_ingest_frame};
 use crate::structural::pack::{Packer, Templates};

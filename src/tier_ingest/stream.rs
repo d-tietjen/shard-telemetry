@@ -169,7 +169,7 @@ impl<R: BufRead> TierIngestIndexReader<R> {
         let layout = if layout.has_summaries() {
             let mut tag = [0];
             reader.read_exact(&mut tag)?;
-            inner_layout(tag[0])?
+            layout.embedded(tag[0])?
         } else {
             layout
         };
@@ -177,10 +177,12 @@ impl<R: BufRead> TierIngestIndexReader<R> {
             let length = reader.read_u32()? as usize;
             reader.decoder_bytes += Templates::dictionary_charge(length, layout == Layout::Pages)?;
             work.control(reader.decoder_bytes as u64)?;
-            reader.dictionary = Some(Templates::read_dictionary(
-                reader.read_field(length)?,
-                layout == Layout::Pages,
-            )?);
+            let raw = reader.read_field(length)?;
+            reader.dictionary = Some(if reader.layout == Layout::Declared {
+                Templates::declared_dictionary(&raw)?
+            } else {
+                Templates::read_dictionary(raw, layout == Layout::Pages)?
+            });
         }
         let append_count = reader.read_u32()? as usize;
         if append_count == 0 || append_count > reader.decoded_remaining / MIN_APPEND_BYTES {

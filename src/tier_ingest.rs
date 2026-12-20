@@ -23,6 +23,7 @@ const PAGE_INDEX_MAGIC: &[u8; 8] = b"SLTQIX3\0";
 
 const SUMMARY_INDEX_MAGIC: &[u8; 8] = b"SLTQIX4\0";
 const MIXED_INDEX_MAGIC: &[u8; 8] = b"SLTQIX5\0";
+const DECLARED_INDEX_MAGIC: &[u8; 8] = b"SLTQIX6\0";
 const SUMMARY_FLAG: u32 = 1 << 30;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,7 @@ enum Layout {
     Pages,
     Summaries,
     Mixed,
+    Declared,
 }
 
 impl Layout {
@@ -42,6 +44,7 @@ impl Layout {
             Some(bytes) if bytes == PAGE_INDEX_MAGIC => Ok(Self::Pages),
             Some(bytes) if bytes == SUMMARY_INDEX_MAGIC => Ok(Self::Summaries),
             Some(bytes) if bytes == MIXED_INDEX_MAGIC => Ok(Self::Mixed),
+            Some(bytes) if bytes == DECLARED_INDEX_MAGIC => Ok(Self::Declared),
             _ => Err(TelemetryError::CorruptTier(
                 "ingest query-index header is invalid".into(),
             )),
@@ -49,7 +52,16 @@ impl Layout {
     }
 
     fn has_summaries(self) -> bool {
-        matches!(self, Self::Summaries | Self::Mixed)
+        matches!(self, Self::Summaries | Self::Mixed | Self::Declared)
+    }
+
+    fn embedded(self, tag: u8) -> TelemetryResult<Self> {
+        if self == Self::Declared && tag != 3 {
+            return Err(TelemetryError::CorruptTier(
+                "declared index requires a page dictionary".into(),
+            ));
+        }
+        inner_layout(tag)
     }
 }
 
@@ -89,7 +101,7 @@ fn split_field(
         return Err(invalid());
     }
     let (index, summary) = body.split_at(body.len() - bytes);
-    if layout != Layout::Mixed && summary::is_mixed(summary) {
+    if !matches!(layout, Layout::Mixed | Layout::Declared) && summary::is_mixed(summary) {
         return Err(invalid());
     }
     Ok((index, Some(summary)))
@@ -232,22 +244,82 @@ pub(crate) fn write_tier_ingest_group(
     }
     create_parent(payload_path)?;
     create_parent(query_index_path)?;
+    let output = Some((payload_path, query_index_path));
+    let candidate = best_group(
+        appends,
+        output,
+        grouping,
+        hint,
+        cfg!(feature = "declared-log-packs"),
+    )?;
+    if !candidate.declared {
+        return Ok(candidate.blocks);
+    }
+
+    // Re-run the incumbent selection without opening either spool. Its scratch
+    // replaces the candidate's released buffers. Only one descriptor vector
+    // is live. All of this precedes publication, so no extra object requests.
+    let prior = best_group(appends, None, grouping, hint, false)?;
+    if candidate.beats(&prior) {
+        return Ok(candidate.blocks);
+    }
+    drop(candidate);
+    Ok(best_group(appends, output, grouping, hint, false)?.blocks)
+}
+
+type Spool<'a> = Option<(&'a Path, &'a Path)>;
+
+struct Group {
+    blocks: Vec<TierBlockEntry>,
+    object_bytes: u64,
+    total: u64,
+    declared: bool,
+}
+
+impl Group {
+    fn beats(&self, prior: &Group) -> bool {
+        // Leave room for the artifact-length varints and retain the older
+        // format on ties. Never trade a larger object for fewer descriptors.
+        self.object_bytes <= prior.object_bytes && self.total.saturating_add(16) < prior.total
+    }
+}
+
+#[derive(Default)]
+struct Attempt {
+    allow_declarations: bool,
+    declared: bool,
+    retry_pages: bool,
+}
+
+fn best_group(
+    appends: &[IndexedFrameAppend],
+    output: Spool<'_>,
+    grouping: Option<(crate::NativeQueryWorkLimits, usize)>,
+    hint: Option<LayoutHint>,
+    allow_declarations: bool,
+) -> TelemetryResult<Group> {
+    let mut attempt = Attempt {
+        allow_declarations,
+        ..Attempt::default()
+    };
     if grouping.is_some() && appends.iter().all(|a| a.tenant == appends[0].tenant) {
-        let mut retry_pages = false;
         for layout in [Layout::Summaries, Layout::Pages, Layout::Templates] {
-            if layout == Layout::Pages && !retry_pages {
+            if layout == Layout::Pages && !attempt.retry_pages {
                 continue;
             }
-            if let Some(blocks) = write_group(
-                appends,
-                payload_path,
-                query_index_path,
-                grouping,
-                layout,
-                hint,
-                &mut retry_pages,
-            )? {
-                return Ok(blocks);
+            if let Some(group) = write_group(appends, output, grouping, layout, hint, &mut attempt)?
+            {
+                return Ok(group);
+            }
+            // A full dictionary or oversized index must not deprive the
+            // incumbent of the same attempt, including its search summaries.
+            if attempt.declared {
+                attempt = Attempt::default();
+                if let Some(group) =
+                    write_group(appends, output, grouping, layout, hint, &mut attempt)?
+                {
+                    return Ok(group);
+                }
             }
         }
     }
@@ -255,12 +327,11 @@ pub(crate) fn write_tier_ingest_group(
     // The fallback must preserve every original append boundary.
     write_group(
         appends,
-        payload_path,
-        query_index_path,
+        output,
         None,
         Layout::Plain,
         None,
-        &mut false,
+        &mut Attempt::default(),
     )?
     .ok_or(TelemetryError::RecordTooLarge)
 }
@@ -319,13 +390,12 @@ fn frame_header(
 
 fn write_group(
     appends: &[IndexedFrameAppend],
-    payload_path: &Path,
-    query_index_path: &Path,
+    output: Spool<'_>,
     grouping: Option<(crate::NativeQueryWorkLimits, usize)>,
     layout: Layout,
     hint: Option<LayoutHint>,
-    retry_pages: &mut bool,
-) -> TelemetryResult<Option<Vec<TierBlockEntry>>> {
+    attempt: &mut Attempt,
+) -> TelemetryResult<Option<Group>> {
     // Reserve fixed planning space and the added index capacity before
     // packing. Preserve the combined-size test on regrouped and typed pages.
     // On unchanged frames, permit a small explicit index cost for search.
@@ -354,6 +424,9 @@ fn write_group(
         (Some((work, scratch)), Layout::Templates) => (scratch / 4, Packer::new(scratch / 4, work)),
         _ => (0, Packer::default()),
     };
+    if attempt.allow_declarations {
+        packer.enable_declarations();
+    }
     // One immutable frame can go straight to the file. Coalesce small
     // frames without reserving a full buffer for a sparse group.
     let single_frame = appends.len() == 1 && appends[0].frames.len() == 1;
@@ -369,10 +442,13 @@ fn write_group(
         }
         bytes.min(64 * 1024)
     };
-    let mut payload = std::io::BufWriter::with_capacity(
-        buffer,
-        open_truncated(payload_path, "create ingest payload pack")?,
-    );
+    let mut payload = match output {
+        Some((path, _)) => Some(std::io::BufWriter::with_capacity(
+            buffer,
+            open_truncated(path, "create ingest payload pack")?,
+        )),
+        None => None,
+    };
     let mut raw_index = Vec::new();
     let mut blocks = Vec::new();
     if let Some(previous) = hint {
@@ -381,7 +457,9 @@ fn write_group(
         let n = previous
             .blocks
             .min(appends.iter().map(|a| a.frames.len()).sum());
-        let _ = blocks.try_reserve_exact(n);
+        if output.is_some() {
+            let _ = blocks.try_reserve_exact(n);
+        }
         let _ = raw_index.try_reserve_exact(n.saturating_mul(64));
         packer.prime(
             previous
@@ -451,10 +529,14 @@ fn write_group(
             let encoded_len = bytes.len();
             let payload_bytes =
                 u64::try_from(encoded_len).map_err(|_| TelemetryError::RecordTooLarge)?;
-            let payload_checksum = checksum_bytes(bytes);
-            payload
-                .write_all(bytes)
-                .map_err(|error| storage_io("write ingest payload pack", error))?;
+            let payload_checksum = if let Some(writer) = &mut payload {
+                writer
+                    .write_all(bytes)
+                    .map_err(|error| storage_io("write ingest payload pack", error))?;
+                Some(checksum_bytes(bytes))
+            } else {
+                None
+            };
             let packed = compact.is_some();
             let structural_bytes = if packed {
                 packer.expanded_bytes()
@@ -475,7 +557,7 @@ fn write_group(
                     remaining_summary -= n + 2;
                     summarized = true;
                     mixed |= summary::is_mixed(&storage[..n]);
-                    *retry_pages = true;
+                    attempt.retry_pages = true;
                     &storage[..n]
                 } else {
                     &[]
@@ -493,45 +575,48 @@ fn write_group(
                 summary,
             )?;
             cost.add(append, frame, structural_bytes, payload_bytes);
-            blocks.push(TierBlockEntry {
-                block_id: frame.frame_id,
-                source_compression_cohort: frame.cohort.get(),
-                placement_id: frame.cohort.get(),
-                dictionary_id: None,
-                compression_codec: "zstd".into(),
-                compression_level: 1,
-                first_offset: append.first_offset.get(),
-                last_offset: append.last_offset.get(),
-                record_count: frame.record_count(),
-                source_bytes: u64::try_from(structural_bytes)
-                    .map_err(|_| TelemetryError::RecordTooLarge)?,
-                structural_bytes: u64::try_from(structural_bytes)
-                    .map_err(|_| TelemetryError::RecordTooLarge)?,
-                stored_bytes: payload_bytes,
-                min_timestamp_unix_nanos: frame.min_timestamp_unix_nanos,
-                max_timestamp_unix_nanos: frame.max_timestamp_unix_nanos,
-                compression_temperature: 0,
-                compression_shape_hash: frame.cohort.get(),
-                compression_temperature_variance_q8: 0,
-                max_compression_temperature_deviation: 0,
-                payload_offset,
-                payload_bytes,
-                payload_checksum,
-                min_signal_identity: None,
-                max_signal_identity: None,
-                correlation_filter: None,
-            });
+            if let Some(payload_checksum) = payload_checksum {
+                blocks.push(TierBlockEntry {
+                    block_id: frame.frame_id,
+                    source_compression_cohort: frame.cohort.get(),
+                    placement_id: frame.cohort.get(),
+                    dictionary_id: None,
+                    compression_codec: "zstd".into(),
+                    compression_level: 1,
+                    first_offset: append.first_offset.get(),
+                    last_offset: append.last_offset.get(),
+                    record_count: frame.record_count(),
+                    source_bytes: u64::try_from(structural_bytes)
+                        .map_err(|_| TelemetryError::RecordTooLarge)?,
+                    structural_bytes: u64::try_from(structural_bytes)
+                        .map_err(|_| TelemetryError::RecordTooLarge)?,
+                    stored_bytes: payload_bytes,
+                    min_timestamp_unix_nanos: frame.min_timestamp_unix_nanos,
+                    max_timestamp_unix_nanos: frame.max_timestamp_unix_nanos,
+                    compression_temperature: 0,
+                    compression_shape_hash: frame.cohort.get(),
+                    compression_temperature_variance_q8: 0,
+                    max_compression_temperature_deviation: 0,
+                    payload_offset,
+                    payload_bytes,
+                    payload_checksum,
+                    min_signal_identity: None,
+                    max_signal_identity: None,
+                    correlation_filter: None,
+                });
+            }
             payload_offset = payload_offset
                 .checked_add(payload_bytes)
                 .ok_or(TelemetryError::RecordTooLarge)?;
         }
     }
     raw_index[..4].copy_from_slice(&stored.to_le_bytes());
+    attempt.declared = packer.has_declarations();
     if !packer.finish()? {
         return Ok(None);
     }
     let dictionary = packer.dictionary();
-    let prefix = usize::from(summarized);
+    let prefix = usize::from(summarized || attempt.declared);
     let magic = if dictionary.is_empty() {
         if summarized {
             raw_index.insert(0, 1);
@@ -553,7 +638,7 @@ fn write_group(
             .map_err(|_| TelemetryError::RecordTooLarge)?;
         raw_index.resize(original + extra, 0);
         raw_index.copy_within(..original, extra);
-        if summarized {
+        if prefix != 0 {
             raw_index[0] = if packer.has_pages() { 3 } else { 2 };
         }
         raw_index[prefix..prefix + 4].copy_from_slice(&(dictionary.len() as u32).to_le_bytes());
@@ -564,7 +649,9 @@ fn write_group(
             PACK_INDEX_MAGIC
         }
     };
-    let magic = if mixed {
+    let magic = if attempt.declared {
+        DECLARED_INDEX_MAGIC
+    } else if mixed {
         MIXED_INDEX_MAGIC
     } else if summarized {
         SUMMARY_INDEX_MAGIC
@@ -598,6 +685,16 @@ fn write_group(
     {
         return Ok(None);
     }
+    let index_bytes = compressed_index.len() + QUERY_INDEX_HEADER_BYTES;
+    let group = Group {
+        blocks,
+        object_bytes: payload_offset.saturating_add(index_bytes as u64),
+        total: cost.with_index(index_bytes),
+        declared: attempt.declared,
+    };
+    let (Some((payload_path, query_index_path)), Some(mut payload)) = (output, payload) else {
+        return Ok(Some(group));
+    };
     payload
         .flush()
         .map_err(|error| storage_io("flush ingest payload pack", error))?;
@@ -616,7 +713,7 @@ fn write_group(
     if payload_path.parent() != query_index_path.parent() {
         sync_parent(query_index_path)?;
     }
-    Ok(Some(blocks))
+    Ok(Some(group))
 }
 
 pub(crate) fn decode_tier_ingest_group(
@@ -677,7 +774,7 @@ pub(crate) fn decode_tier_ingest_group_with_work_limits(
     let summaries = layout.has_summaries();
     let mut cursor = usize::from(summaries);
     let layout = if summaries {
-        inner_layout(raw[0])?
+        layout.embedded(raw[0])?
     } else {
         layout
     };
@@ -687,10 +784,11 @@ pub(crate) fn decode_tier_ingest_group_with_work_limits(
         if let Some(work) = work {
             work.control(uncompressed_bytes.saturating_add(charge) as u64)?;
         }
-        Some(Templates::read_dictionary(
-            bytes.to_vec(),
-            layout == Layout::Pages,
-        )?)
+        Some(if outer == Layout::Declared {
+            Templates::declared_dictionary(bytes)?
+        } else {
+            Templates::read_dictionary(bytes.to_vec(), layout == Layout::Pages)?
+        })
     } else {
         None
     };

@@ -242,6 +242,48 @@ There is no dictionary lookup, peer coordination or new object to retire.
 The reader rebuilds the ordinary structural sections within its work limit,
 then uses the existing range, ordering and typed query paths.
 
+### Declared log pages
+
+Starting with 0.30.0, every build reads `SLTQIX6` indexes. Upgrade readers,
+including maintenance and recovery tools, before building a publisher with
+`declared-log-packs`. The feature is off by default. Disabling it stops new
+writes of this format. Existing packs still need a compatible reader until
+they expire or a compatible tool rewrites them. Cargo combines dependency
+features, so check the resolved features of each publishing binary.
+
+For a declaration such as `status={}.` with one unsigned argument named
+`code`, the pack holds the literal sequence once. A descriptor stores the
+local literal ID, the argument type and rendering rules, and a reference
+to the name. Changing a unit, missing-value spelling or rendering rule
+creates a distinct descriptor, even if the literals match. The event name
+has its own symbol. All references end at the pack boundary.
+
+An `SLP4` frame maps its original local layouts and body definitions to
+these entries. It reuses the row's typed attribute-set reference to find
+each ordered argument. For example, the value 200 lives in the integer
+column. A reader renders it as `200` between `status=` and `.` and
+reconstructs the seek checkpoints in the original order. A constant
+column needs one value and a checked count. The existing layout records
+where that value appears. Missing arguments retain their declared
+spelling and their typed empty value. Undeclared rows keep their own
+body bytes.
+
+The publishing worker verifies the exact slot spelling before omitting
+it. A mismatch, unsupported schema or exhausted table keeps the older
+encoding available. The table shares the existing 512-entry, 128 KiB
+context budget. A frame can reference at most 64 local layouts and 64
+body definitions. The descriptor uses one byte per literal ID, a flag
+byte per parameter and an optional width byte. Symbol and descriptor
+references use unsigned variable-length integers.
+
+When a candidate uses declarations, the worker also measures the previous
+writer's choice in the released scratch space. It compares the compressed
+payload, query index, framing and variable manifest fields. Only the winner
+is uploaded. There is no new object, dictionary request or producer work.
+This option changes neither WAL records nor negotiated native transfer
+pages. Older payload formats may occur alongside `SLP4` in one pack.
+Search summaries use the existing proof rules.
+
 ### Exact log aggregates
 
 A bounded publisher can add a small frequency table to the existing log

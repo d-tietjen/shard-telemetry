@@ -379,14 +379,22 @@ pub(super) fn transpose(
     limit: usize,
     columns: &mut Columns,
     aliases: &mut Aliases,
+    offset: usize,
 ) -> TelemetryResult<()> {
     if raw.is_empty() {
         return Ok(());
     }
     let mut reader = Typed::new(raw);
-    tuple(&mut reader.input, 6)?;
-    for _ in 0..array(&mut reader.input)? {
-        item(&mut reader.input)?;
+    if offset == 0 {
+        tuple(&mut reader.input, 6)?;
+        for _ in 0..array(&mut reader.input)? {
+            item(&mut reader.input)?;
+        }
+    } else {
+        // The declaration supplied the typed header. Retain absolute
+        // source offsets for field aliases into the reconstructed lane.
+        reader.input = raw.get(offset..).ok_or_else(invalid)?;
+        reader.mark = offset;
     }
     for _ in 0..array(&mut reader.input)? {
         reader.attributes(Some(columns), Some(aliases))?;
@@ -397,7 +405,8 @@ pub(super) fn transpose(
             let start = reader.at();
             reader.context(scope, None, Some(aliases))?;
             let data = &raw[start..reader.at()];
-            if let Some(id) = contexts.intern(data, scope, limit)? {
+            let kind = if scope { Part::Scope } else { Part::Resource };
+            if let Some(id) = contexts.intern(data, kind, limit)? {
                 columns.context(id)?;
             } else {
                 context_columns(data, scope, columns)?;
@@ -406,8 +415,16 @@ pub(super) fn transpose(
         }
     }
     for _ in 0..array(&mut reader.input)? {
+        let start = reader.at();
         let value = text(&mut reader.input)?;
         aliases.remember(value, reader.at() - value.len(), value.len(), false);
+        if offset != 0
+            && let Some(id) = contexts.intern(&raw[start..reader.at()], Part::Symbol, limit)?
+        {
+            columns.literal(&raw[reader.mark..start])?;
+            columns.context(id)?;
+            reader.mark = reader.at();
+        }
     }
     if array(&mut reader.input)? != rows {
         return Err(invalid());

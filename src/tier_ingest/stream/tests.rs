@@ -362,15 +362,15 @@ fn shared_templates_mix_legacy_frames_and_bound_both_readers() {
     }
     let prior = write_group(
         &appends,
-        &payload,
-        &ix,
+        Some((&payload, &ix)),
         Some((work(), 4 << 20)),
         Layout::Pages,
         None,
-        &mut false,
+        &mut Attempt::default(),
     )
     .expect("prior template layout")
-    .expect("shared templates");
+    .expect("shared templates")
+    .blocks;
     let v2 = fs::read(&ix).expect("prior template index");
     assert!(v2.starts_with(PACK_INDEX_MAGIC));
     let prior_payload = fs::read(&payload).expect("prior payload");
@@ -586,15 +586,15 @@ fn page_index_mixes_frame_versions_and_ignores_stale_sizing_hints() {
     let grouping = Some((work(), 8 << 20));
     let prior = write_group(
         &appends,
-        &payload,
-        &ix,
+        Some((&payload, &ix)),
         grouping,
         Layout::Pages,
         None,
-        &mut false,
+        &mut Attempt::default(),
     )
     .expect("prior page layout")
-    .expect("typed pages");
+    .expect("typed pages")
+    .blocks;
     let v3 = fs::read(&ix).expect("prior page index");
     assert!(v3.starts_with(PAGE_INDEX_MAGIC));
     read_all(&v3, &prior).expect("legacy page stream");
