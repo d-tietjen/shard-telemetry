@@ -11,6 +11,7 @@ const ALIAS: usize = 2;
 const FIRST_COLUMN: usize = 3;
 const MAX_COLUMNS: usize = 256;
 const MAX_CODES: usize = 256;
+const DENSE_ROWS: usize = FIRST_COLUMN + MAX_COLUMNS;
 
 const DIRECT: u8 = 0;
 const DICTIONARY: u8 = 1;
@@ -19,6 +20,11 @@ const SIGNED: u8 = 3;
 const HEX: u8 = 4;
 const UUID: u8 = 5;
 const NATIVE: u8 = 6;
+const CONSTANT: u8 = 7;
+// Canonical decimal ordinals. A gap can span records sent to other partitions.
+const DELTA: u8 = 8;
+// Reserved in MessagePack, hence distinct from every literal attribute prefix.
+const SHARED_NAME: u8 = 0xc1;
 const TEXT_MODES: u8 = (1 << UNSIGNED) | (1 << SIGNED) | (1 << HEX) | (1 << UUID);
 
 // Intersect cheap necessary conditions while the cell is already in hand.
@@ -83,6 +89,10 @@ pub(super) const FIXED: usize = MAX_COLUMNS * size_of::<Column>()
     + MAX_CODES * (size_of::<Option<(&[u8], u8)>>() + size_of::<u16>())
     + MAX_COLUMNS * size_of::<Option<ColumnReader<'static>>>();
 
+// Projection uses the same scratch budget in a separate phase from
+// dictionary trials and column expansion. The writer's arena stays live.
+const _: () = assert!(declared::SCRATCH <= FIXED - MAX_COLUMNS * size_of::<Column>());
+
 impl Columns {
     pub(super) fn reset(&mut self, limit: usize) {
         self.columns.clear();
@@ -98,6 +108,20 @@ impl Columns {
             append_bytes(&mut self.layout, raw)?;
         }
         Ok(())
+    }
+
+    /// One invariant row with a hole for the consecutive attribute-set ID.
+    pub(super) fn dense_rows(
+        &mut self,
+        rows: usize,
+        head: &[u8],
+        tail: &[u8],
+    ) -> TelemetryResult<()> {
+        self.reserve_layout(20 + head.len() + tail.len())?;
+        write_varint(DENSE_ROWS as u64, &mut self.layout);
+        write_varint(rows as u64, &mut self.layout);
+        append_bytes(&mut self.layout, head)?;
+        append_bytes(&mut self.layout, tail)
     }
 
     pub(super) fn context(&mut self, id: usize) -> TelemetryResult<()> {
@@ -178,6 +202,14 @@ impl Columns {
     }
 
     pub(super) fn encode(&mut self, out: &mut Vec<u8>) -> TelemetryResult<()> {
+        self.encode_typed(out, None)
+    }
+
+    pub(super) fn encode_typed(
+        &mut self,
+        out: &mut Vec<u8>,
+        symbols: Option<&Contexts>,
+    ) -> TelemetryResult<()> {
         let needed = out.len() + self.layout.len() + 16;
         reserve_table(out, needed, self.limit)?;
         append_bytes(out, &self.layout)?;
@@ -187,13 +219,38 @@ impl Columns {
             let next = out.len() + prefix.len() + 16;
             reserve_table(out, next, self.limit)?;
             out.push(column.kind as u8);
-            append_bytes(out, prefix)?;
+            if let Some(symbols) = symbols
+                && let Some((id, suffix)) = shared_name(prefix, symbols)?
+            {
+                write_varint((1 + varint_length(id as u64) + suffix.len()) as u64, out);
+                out.push(SHARED_NAME);
+                write_varint(id as u64, out);
+                out.extend_from_slice(suffix);
+            } else {
+                append_bytes(out, prefix)?;
+            }
             let start = out.len();
             let values = || Values {
                 arena: &self.arena,
                 pos: column.first,
                 n: column.count,
             };
+            // A constant carries one exact value and a checked repetition
+            // count. The existing layout supplies the positions, including
+            // absent arguments. Never emit this mode on an older page.
+            if symbols.is_some() && column.count > 1 {
+                let mut all = values();
+                let first = all.next().ok_or_else(invalid)?;
+                if all.all(|v| v == first) {
+                    let n = 1 + varint_length(column.count as u64) + first.len();
+                    reserve_table(out, start + 4 + n, self.limit)?;
+                    write_varint(n as u64, out);
+                    out.push(CONSTANT);
+                    write_varint(column.count as u64, out);
+                    out.extend_from_slice(first);
+                    continue;
+                }
+            }
             let mut best = None;
             // Compare compressed streams, including their tag, lengths,
             // dictionaries, codebooks and all escapes. Small columns that
@@ -203,6 +260,9 @@ impl Columns {
             } else {
                 match column.kind {
                     Kind::Item => &[DIRECT, DICTIONARY],
+                    Kind::Field if symbols.is_some() && column.modes & (1 << UNSIGNED) != 0 => {
+                        &[DIRECT, DICTIONARY, UNSIGNED, SIGNED, HEX, UUID, DELTA]
+                    }
                     Kind::Text | Kind::Field => &[DIRECT, DICTIONARY, UNSIGNED, SIGNED, HEX, UUID],
                     Kind::Integer | Kind::Bits | Kind::Binary => &[DIRECT, DICTIONARY, NATIVE],
                 }
@@ -249,6 +309,21 @@ impl Columns {
     }
 }
 
+fn shared_name<'a>(
+    prefix: &'a [u8],
+    symbols: &Contexts,
+) -> TelemetryResult<Option<(usize, &'a [u8])>> {
+    let Some(full) = prefix.strip_prefix(&[0x93]) else {
+        return Ok(None);
+    };
+    let mut rest = full;
+    metadata::text(&mut rest)?;
+    let name = &full[..full.len() - rest.len()];
+    Ok(symbols
+        .find(name, Part::Symbol, membership_hash(name) as u32)
+        .map(|id| (id, rest)))
+}
+
 fn encoded_cost(candidate: &[u8], scratch: &mut Vec<u8>) -> TelemetryResult<usize> {
     compress_structural_into(candidate, scratch)?;
     Ok(scratch.len() + varint_length(candidate.len() as u64))
@@ -283,6 +358,20 @@ fn write_values(
 ) -> TelemetryResult<bool> {
     if mode == DICTIONARY {
         return dictionary(values, out, bytes);
+    }
+    if mode == DELTA {
+        let mut previous = 0;
+        for value in values {
+            let Some((word, false)) = slots::number(value) else {
+                return Ok(false);
+            };
+            if word > u64::from(u32::MAX) || word < previous {
+                return Ok(false);
+            }
+            write_varint(word - previous, out);
+            previous = word;
+        }
+        return Ok(true);
     }
     for value in values {
         match mode {
@@ -409,13 +498,14 @@ struct ColumnReader<'a> {
     kind: Kind,
     prefix: &'a [u8],
     mode: u8,
+    name: Option<u16>,
     values: &'a [u8],
     directory: &'a [u8],
     pos: usize,
 }
 
 impl<'a> ColumnReader<'a> {
-    fn open(data: &'a [u8], at: &mut usize) -> TelemetryResult<Self> {
+    fn open(data: &'a [u8], at: &mut usize, declared: bool) -> TelemetryResult<Self> {
         let kind = match read_byte(data, at)? {
             0 => Kind::Item,
             1 => Kind::Text,
@@ -425,12 +515,29 @@ impl<'a> ColumnReader<'a> {
             5 => Kind::Binary,
             _ => return Err(invalid()),
         };
-        let prefix = read_bytes(data, at)?;
+        let mut prefix = read_bytes(data, at)?;
+        let name = if declared && prefix.first() == Some(&SHARED_NAME) {
+            let mut end = 1;
+            let id = read_usize(prefix, &mut end)?;
+            prefix = &prefix[end..];
+            Some(u16::try_from(id).map_err(|_| invalid())?)
+        } else {
+            None
+        };
         let (&mode, mut values) = read_bytes(data, at)?.split_first().ok_or_else(invalid)?;
         let mut directory: &[u8] = &[];
         let mut pos = 0;
         match mode {
             DIRECT => (),
+            DELTA if declared && kind == Kind::Field => (),
+            CONSTANT if declared => {
+                let mut end = 0;
+                pos = read_usize(values, &mut end)?;
+                if !(2..=MAX_FRAME).contains(&pos) {
+                    return Err(invalid());
+                }
+                values = &values[end..];
+            }
             DICTIONARY => {
                 let (&last, body) = values.split_last().ok_or_else(invalid)?;
                 let end = body
@@ -452,6 +559,7 @@ impl<'a> ColumnReader<'a> {
         Ok(Self {
             kind,
             prefix,
+            name,
             mode,
             values,
             directory,
@@ -459,12 +567,28 @@ impl<'a> ColumnReader<'a> {
         })
     }
 
-    fn restore(&mut self, out: &mut Output<'_>) -> TelemetryResult<()> {
+    fn restore(
+        &mut self,
+        out: &mut Output<'_>,
+        contexts: Option<&Contexts>,
+    ) -> TelemetryResult<()> {
+        if let Some(id) = self.name {
+            out.append(&[0x93])?;
+            out.append(
+                contexts
+                    .ok_or_else(invalid)?
+                    .part(id as usize, Part::Symbol)?,
+            )?;
+        }
         out.append(self.prefix)?;
         let mut buf = [0u8; 128];
         let data = self.values;
         let value = match self.mode {
             DIRECT => read_bytes(data, &mut self.pos)?,
+            CONSTANT => {
+                self.pos = self.pos.checked_sub(1).ok_or_else(invalid)?;
+                data
+            }
             NATIVE => {
                 // Match the MessagePack producer's canonical integer and
                 // byte-array representation, including exact floating bits.
@@ -498,8 +622,19 @@ impl<'a> ColumnReader<'a> {
                 let mut pos = u16::from_le_bytes([offset[0], offset[1]]) as usize;
                 read_bytes(data, &mut pos)?
             }
-            UNSIGNED | SIGNED => {
-                let word = read_varint(data, &mut self.pos)?;
+            UNSIGNED | SIGNED | DELTA => {
+                let word = if self.mode == DELTA {
+                    // Slice off each consumed gap and reuse the cursor to hold
+                    // the prior u32. No extra storage per open column.
+                    let mut consumed = 0;
+                    let gap = read_varint(data, &mut consumed)?;
+                    let next = (self.pos as u64).checked_add(gap).ok_or_else(invalid)?;
+                    self.pos = u32::try_from(next).map_err(|_| invalid())? as usize;
+                    self.values = &data[consumed..];
+                    next
+                } else {
+                    read_varint(data, &mut self.pos)?
+                };
                 let (mut n, negative) = if self.mode == SIGNED {
                     let signed = slots::unzigzag(word);
                     (signed.unsigned_abs(), signed < 0)
@@ -570,6 +705,36 @@ pub(super) fn restore(
     typed: Option<&[u8]>,
     bytes: &mut [u8],
 ) -> TelemetryResult<()> {
+    expand(data, at, contexts, typed, bytes, false)
+}
+
+pub(super) fn restore_fields(
+    data: &[u8],
+    at: &mut usize,
+    typed: &[u8],
+    bytes: &mut [u8],
+    declared: bool,
+) -> TelemetryResult<()> {
+    expand(data, at, None, Some(typed), bytes, declared)
+}
+
+pub(super) fn restore_declared(
+    data: &[u8],
+    at: &mut usize,
+    contexts: &Contexts,
+    bytes: &mut [u8],
+) -> TelemetryResult<()> {
+    expand(data, at, Some(contexts), None, bytes, true)
+}
+
+fn expand(
+    data: &[u8],
+    at: &mut usize,
+    contexts: Option<&Contexts>,
+    typed: Option<&[u8]>,
+    bytes: &mut [u8],
+    declared: bool,
+) -> TelemetryResult<()> {
     let layout = read_bytes(data, at)?;
     let n = read_usize(data, at)?;
     if n > MAX_COLUMNS {
@@ -578,7 +743,7 @@ pub(super) fn restore(
     let mut slots = [const { None }; MAX_COLUMNS];
     let columns = &mut slots[..n];
     for slot in columns.iter_mut() {
-        *slot = Some(ColumnReader::open(data, at)?);
+        *slot = Some(ColumnReader::open(data, at, declared)?);
     }
     let mut out = Output { bytes, cursor: 0 };
     let mut cursor = 0;
@@ -587,21 +752,39 @@ pub(super) fn restore(
             LITERAL => out.append(read_bytes(layout, &mut cursor)?)?,
             CONTEXT => {
                 let id = read_usize(layout, &mut cursor)?;
-                out.append(contexts.and_then(|dict| dict.get(id)).ok_or_else(invalid)?)?;
+                let entries = contexts.ok_or_else(invalid)?;
+                let kind = entries.entries.get(id).ok_or_else(invalid)?.kind;
+                if kind == Part::Schema || (!declared && kind == Part::Symbol) {
+                    return Err(invalid());
+                }
+                out.append(entries.get(id).ok_or_else(invalid)?)?;
             }
             ALIAS => {
                 let start = read_usize(layout, &mut cursor)?;
                 let len = read_usize(layout, &mut cursor)?;
                 metadata::restore_alias(typed.ok_or_else(invalid)?, start, len, &mut out)?;
             }
+            DENSE_ROWS if declared && typed.is_none() => {
+                let rows = read_usize(layout, &mut cursor)?;
+                let head = read_bytes(layout, &mut cursor)?;
+                let tail = read_bytes(layout, &mut cursor)?;
+                require_consumed(layout, cursor)?;
+                metadata::restore_rows(rows, head, tail, &mut out)?;
+            }
             id => columns
                 .get_mut(id - FIRST_COLUMN)
                 .and_then(Option::as_mut)
                 .ok_or_else(invalid)?
-                .restore(&mut out)?,
+                .restore(&mut out, contexts)?,
         }
     }
-    if out.cursor != out.bytes.len() || columns.iter().flatten().any(|c| c.pos != c.values.len()) {
+    if out.cursor != out.bytes.len()
+        || columns.iter().flatten().any(|c| match c.mode {
+            DELTA => !c.values.is_empty(),
+            CONSTANT => c.pos != 0,
+            _ => c.pos != c.values.len(),
+        })
+    {
         return Err(invalid());
     }
     Ok(())

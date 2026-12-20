@@ -27,6 +27,7 @@ struct Work {
     unresolved_bytes: u64,
     slp2: u64,
     slp3: u64,
+    slp4: u64,
     other: u64,
 }
 
@@ -171,6 +172,7 @@ pub(crate) fn encoding(wire: &[u8]) {
     update(|w| match wire.get(..4) {
         Some(b"SLP2") => w.slp2 += 1,
         Some(b"SLP3") => w.slp3 += 1,
+        Some(b"SLP4") => w.slp4 += 1,
         _ => w.other += 1,
     });
 }

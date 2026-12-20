@@ -215,6 +215,17 @@ follow the [runtime drain and recovery procedure](embedded-runtime.md#what-a-suc
 Retry failed publication through the writer with its original directory.
 Keep the receipt and the original batch identity when checking delivery.
 
+## Packing declared logs for object storage
+
+With 0.30.0 or later, upgrade every reader first. Then enable both
+`eden-logger` and `declared-log-packs` on the embedded publisher to try
+[declared log pages](../architecture/compression.md#declared-log-pages).
+Continue using the same declarations, batch limits and submission calls.
+The storage worker can omit duplicate rendered arguments after checking
+their spelling. It keeps the previous representation when the candidate
+does not save space. Readers require no extra feature to decode a pack.
+Use `eden-logger` for the typed batch API.
+
 ## Sending a declared batch to a remote writer
 
 When a separate writer is needed, use the same `eden-logger` feature and

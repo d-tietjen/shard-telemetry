@@ -4,6 +4,20 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.30.0] - Unreleased
+
+### Added
+
+- [Declared log pages](docs/architecture/compression.md#declared-log-pages)
+  can share typed arguments with exact message reconstruction. Bounded
+  publishers can opt in with `declared-log-packs`. The writer compares
+  complete pack costs before publishing and retains the previous encoding
+  on ties.
+
+Upgrade all object readers before enabling the writer. Earlier versions
+cannot open an index tagged `SLTQIX6`. The WAL and native transfer protocol
+are unchanged.
+
 ## [0.29.0] - Unreleased
 
 ### Added

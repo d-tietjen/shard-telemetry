@@ -1,6 +1,6 @@
 //! Pack-local templates, resource and scope dictionaries and typed columns.
 //! The WAL keeps its self-contained STLG representation. No object outside
-//! the selected pack is needed to interpret an SLP2 or SLP3 page.
+//! the selected pack is needed to interpret an SLP2, SLP3 or SLP4 page.
 
 use super::*;
 use crate::ingest_pack::IndexedIngestFrame;
@@ -19,6 +19,9 @@ const MAX_LOCAL: usize = 64;
 const MAX_SLOTS: usize = 64;
 pub(crate) const MAX_ROWS: usize = 8192;
 pub(crate) const MAX_FRAME: usize = 512 * 1024;
+// Only a declared page may expand a bounded structural frame and
+// separately bounded typed lane into the same destination.
+const MAX_DECLARED_EXPANSION: usize = 2 * MAX_FRAME;
 
 fn typed_size(len: usize) -> usize {
     if len == 0 { 0 } else { len + 4 }
@@ -46,7 +49,16 @@ pub(crate) fn validate_expansion(
     rows: u32,
     work: Option<crate::NativeQueryWorkLimits>,
 ) -> TelemetryResult<()> {
-    if bytes == 0 || bytes > MAX_FRAME || rows == 0 || rows as usize > MAX_ROWS {
+    check_expansion(bytes, rows, work, MAX_FRAME)
+}
+
+fn check_expansion(
+    bytes: usize,
+    rows: u32,
+    work: Option<crate::NativeQueryWorkLimits>,
+    limit: usize,
+) -> TelemetryResult<()> {
+    if bytes == 0 || bytes > limit || rows == 0 || rows as usize > MAX_ROWS {
         return Err(invalid());
     }
     if work.is_some_and(|w| 2 * bytes + FIXED_BYTES > w.max_decoded_sidecar_bytes) {
@@ -106,6 +118,21 @@ fn reserve_table<T>(table: &mut Vec<T>, needed: usize, bound: usize) -> Telemetr
 }
 
 impl Templates {
+    /// Return the length-prefixed literal strings after their count.
+    fn layout(&self, id: u8) -> TelemetryResult<(&[u8], usize)> {
+        let entry = self.entries.get(id as usize).ok_or_else(invalid)?;
+        let raw = &self.bytes[entry.start as usize..entry.end as usize];
+        let mut at = 0;
+        if read_usize(raw, &mut at)? != entry.slots as usize + 1 {
+            return Err(invalid());
+        }
+        Ok((&raw[at..], entry.slots as usize))
+    }
+
+    pub(crate) fn declared_dictionary(bytes: &[u8]) -> TelemetryResult<Arc<Self>> {
+        page::parse(bytes, true)
+    }
+
     // Bound both the byte extent and its entry directory before any growth.
     pub(crate) fn charge(length: usize) -> TelemetryResult<usize> {
         if !(1..=MAX_BYTES).contains(&length) {
@@ -127,7 +154,7 @@ impl Templates {
 
     pub(crate) fn read_dictionary(bytes: Vec<u8>, pages: bool) -> TelemetryResult<Arc<Self>> {
         if pages {
-            page::parse(&bytes)
+            page::parse(&bytes, false)
         } else {
             Self::parse(bytes)
         }
@@ -146,6 +173,14 @@ impl Templates {
             }
             limits
         });
+        if bytes > MAX_FRAME
+            && self
+                .contexts
+                .as_deref()
+                .is_some_and(page::Contexts::has_declarations)
+        {
+            return check_expansion(bytes, rows, work, MAX_DECLARED_EXPANSION);
+        }
         validate_expansion(bytes, rows, work)
     }
 
@@ -275,6 +310,17 @@ impl Packer {
         self.expanded
     }
 
+    /// Object publication opts in separately from the native transfer codec.
+    pub(crate) fn enable_declarations(&mut self) {
+        if let Some(pages) = &mut self.pages {
+            pages.try_declared = true;
+        }
+    }
+
+    pub(crate) fn has_declarations(&self) -> bool {
+        self.pages.as_ref().is_some_and(|p| p.declared)
+    }
+
     pub(crate) fn has_pages(&self) -> bool {
         self.pages.as_deref().is_some_and(page::Builder::used)
     }
@@ -304,11 +350,14 @@ impl Packer {
     }
 
     pub(crate) fn profitable(&self) -> bool {
-        self.saved > self.dictionary().len() + 4
-            && self
-                .pages
-                .as_ref()
-                .is_none_or(|p| !p.used() || p.profitable(self.templates.bytes.len()))
+        // SLP4 compares the actual compressed index and manifest to the
+        // incumbent pack before publication, including all dictionary costs.
+        self.has_declarations()
+            || self.saved > self.dictionary().len() + 4
+                && self
+                    .pages
+                    .as_ref()
+                    .is_none_or(|p| !p.used() || p.profitable(self.templates.bytes.len()))
     }
 
     pub(crate) fn eligible(&self, frame: &IndexedIngestFrame) -> bool {
@@ -354,6 +403,17 @@ impl Packer {
     ) -> TelemetryResult<Option<&[u8]>> {
         let mark = (self.templates.entries.len(), self.templates.bytes.len());
         self.expanded = frame.structural_bytes;
+        if let Some(pages) = &mut self.pages {
+            pages.begin_frame();
+            if pages.try_declared
+                && let Some(expanded) =
+                    pages.pack_declared(frame, structural, &mut self.templates, self.limit)?
+            {
+                self.expanded = expanded;
+                self.saved += frame.compressed.len() - pages.compressed.len();
+                return Ok(Some(&self.pages.as_deref().ok_or_else(invalid)?.compressed));
+            }
+        }
         let slots = if self.slots_eligible(frame) && self.transpose(structural, &frame.index)? {
             crate::ingest_pack::compress_structural_into(&self.encoded, &mut self.compressed)?;
             self.compressed.len() < frame.compressed.len()
@@ -491,7 +551,7 @@ struct Output<'a> {
 
 impl Output<'_> {
     fn append(&mut self, bytes: &[u8]) -> TelemetryResult<()> {
-        let end = self.cursor + bytes.len();
+        let end = self.cursor.checked_add(bytes.len()).ok_or_else(invalid)?;
         self.bytes
             .get_mut(self.cursor..end)
             .ok_or_else(invalid)?
@@ -516,7 +576,7 @@ impl Output<'_> {
 /// Restore only the template and body sections for the existing selective
 /// reader. The untouched metadata, identifiers and embedded index move once.
 pub(crate) fn restore(frame: &IndexedIngestFrame, data: &mut Vec<u8>) -> TelemetryResult<()> {
-    if data.starts_with(page::MAGIC) {
+    if page::is_page(data) {
         return page::restore(frame, data);
     }
     restore_slots(frame, data)

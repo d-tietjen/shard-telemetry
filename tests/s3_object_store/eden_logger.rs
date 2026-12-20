@@ -1,6 +1,9 @@
 //! Exercise the public adapter and typed reader through the same contract.
 #[path = "eden_logger/contract.rs"]
 mod contract;
+#[cfg(feature = "fast-telemetry")]
+#[path = "eden_logger/correlation.rs"]
+mod correlation;
 #[path = "eden_logger/severity.rs"]
 mod severity;
 

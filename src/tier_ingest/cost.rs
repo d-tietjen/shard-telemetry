@@ -46,6 +46,10 @@ impl Cost {
         self.previous_first = first;
     }
 
+    pub(super) fn with_index(&self, bytes: usize) -> u64 {
+        self.bytes.saturating_add(bytes as u64)
+    }
+
     pub(super) fn smaller_than_input(
         &self,
         appends: &[IndexedFrameAppend],

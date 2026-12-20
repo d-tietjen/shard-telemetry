@@ -116,7 +116,12 @@ fn query_indexes(directory: &Path) -> Vec<(u8, (usize, usize))> {
         if file.read_exact(&mut header).is_ok()
             && matches!(
                 &header[..8],
-                b"SLTQIX1\0" | b"SLTQIX2\0" | b"SLTQIX3\0" | b"SLTQIX4\0" | b"SLTQIX5\0"
+                b"SLTQIX1\0"
+                    | b"SLTQIX2\0"
+                    | b"SLTQIX3\0"
+                    | b"SLTQIX4\0"
+                    | b"SLTQIX5\0"
+                    | b"SLTQIX6\0"
             )
         {
             // Summary indexes wrap the same payload dictionary kinds.

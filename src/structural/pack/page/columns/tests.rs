@@ -28,11 +28,31 @@ fn round_trip(mode: u8, kind: Kind, cells: &[&[u8]]) -> Option<Vec<u8>> {
     append_bytes(&mut encoded, &candidate).expect("write");
     let mut result = vec![0; raw.len()];
     let mut at = 0;
-    restore(&encoded, &mut at, None, None, &mut result).expect("restore");
+    if mode == DELTA {
+        assert!(restore(&encoded, &mut 0, None, None, &mut result).is_err());
+        restore_fields(&encoded, &mut at, &[], &mut result, true).expect("SLP4");
+        assert!(restore_fields(&encoded[..at - 1], &mut 0, &[], &mut result, true).is_err());
+    } else {
+        restore(&encoded, &mut at, None, None, &mut result).expect("restore");
+    }
     assert_eq!(result, raw);
     assert_eq!(at, encoded.len());
     assert!(restore(&encoded[..at - 1], &mut 0, None, None, &mut result).is_err());
     Some(encoded)
+}
+
+#[test]
+fn ordinal_deltas_preserve_partition_gaps_and_decline_lossy_spellings() {
+    let values = &[b"0".as_slice(), b"2", b"2", b"128", b"131", b"4294967295"];
+    round_trip(DELTA, Kind::Field, values).expect("unsigned gaps");
+    for last in [b"4".as_slice(), b"08", b"-1", b"4294967296", b"6ms"] {
+        assert!(round_trip(DELTA, Kind::Field, &[b"5", last]).is_none());
+    }
+    let mut frame = round_trip(DELTA, Kind::Field, &[b"1", b"4294967295"]).expect("two ordinals");
+    let first = frame.len() - 6;
+    assert_eq!(frame[first], 1);
+    frame[first] = 2;
+    assert!(restore_fields(&frame, &mut 0, &[], &mut [0; 13], true).is_err());
 }
 
 #[test]
