@@ -92,6 +92,10 @@ pub(super) struct Contexts {
 }
 
 impl Contexts {
+    pub(super) fn has_declarations(&self) -> bool {
+        self.entries.iter().any(|entry| entry.kind == Part::Schema)
+    }
+
     pub(super) fn retained_bytes(&self) -> usize {
         self.bytes.capacity() + self.entries.capacity() * size_of::<Context>() + size_of::<Self>()
     }
@@ -141,6 +145,7 @@ impl Contexts {
 #[derive(Default)]
 pub(super) struct Builder {
     limit: usize,
+    declared_expansion: usize,
     saved: usize,
     columns: columns::Columns,
     contexts: Contexts,
@@ -167,10 +172,10 @@ impl Builder {
                     .saturating_sub(FIXED + FIXED_BYTES)
                     / 2,
             )
-            .min(work.max_control_object_bytes / 4)
-            .min(MAX_FRAME);
+            .min(work.max_control_object_bytes / 4);
         Self {
-            limit,
+            limit: limit.min(MAX_FRAME),
+            declared_expansion: limit.min(MAX_DECLARED_EXPANSION),
             ..Self::default()
         }
     }
@@ -247,7 +252,7 @@ impl Builder {
             return Ok(None);
         }
         let data = Sections::open(frame, source)?;
-        let prepared = match self.prepare(frame, &data) {
+        let prepared = match self.prepare(frame, &data, self.declared_expansion) {
             Ok(len) => len,
             Err(TelemetryError::InvalidBlockEncoding(_) | TelemetryError::RecordTooLarge) => {
                 return Ok(None);
@@ -283,7 +288,7 @@ impl Builder {
 
     fn encode(&mut self, frame: &IndexedIngestFrame, source: &[u8]) -> TelemetryResult<usize> {
         let data = Sections::open(frame, source)?;
-        let expanded = self.prepare(frame, &data)?;
+        let expanded = self.prepare(frame, &data, self.limit)?;
         let out = &mut self.encoded;
         out.clear();
         reserve_table(out, data.head.len() + 20, self.limit)?;
@@ -297,6 +302,7 @@ impl Builder {
         &mut self,
         frame: &IndexedIngestFrame,
         data: &Sections<'_>,
+        expanded_limit: usize,
     ) -> TelemetryResult<usize> {
         if !self.typed_ready {
             self.expand_typed(data.lane)?;
@@ -307,7 +313,7 @@ impl Builder {
             .checked_sub(data.lane_bytes)
             .ok_or_else(invalid)?
             + expanded_section_bytes(self.typed.len());
-        if expanded > self.limit {
+        if expanded > expanded_limit {
             return Err(invalid());
         }
         Ok(expanded)
@@ -374,7 +380,8 @@ impl Builder {
         }
         self.columns.reset(self.limit);
         metadata::fields(fields, rows, &self.typed, &mut self.columns, &self.aliases)?;
-        self.columns.encode(out)?;
+        self.columns
+            .encode_typed(out, (offset != 0).then_some(&self.contexts))?;
         let length = out.len() + index.len();
         reserve_table(out, length, expanded)?;
         out.extend_from_slice(index);
@@ -510,7 +517,13 @@ pub(super) fn restore(frame: &IndexedIngestFrame, data: &mut Vec<u8>) -> Telemet
     let contexts = table.contexts.as_deref().ok_or_else(invalid)?;
     let expected = frame.structural_bytes;
     let encoded = data.len();
-    if expected > MAX_FRAME || encoded > expected {
+    let declared = data.starts_with(declared::MAGIC);
+    let maximum = if declared {
+        MAX_DECLARED_EXPANSION
+    } else {
+        MAX_FRAME
+    };
+    if expected > maximum || encoded > expected {
         return Err(invalid());
     }
     data.try_reserve_exact(expected)
@@ -525,7 +538,7 @@ pub(super) fn restore(frame: &IndexedIngestFrame, data: &mut Vec<u8>) -> Telemet
         cursor: 0,
     };
     output.append(head)?;
-    let declaration = if packed.starts_with(declared::MAGIC) {
+    let declaration = if declared {
         let end = prefix(head, STRUCTURAL_BLOCK_MAGIC, &frame.index)?;
         require_consumed(head, end)?;
         Some(declared::Head::read(
@@ -540,7 +553,11 @@ pub(super) fn restore(frame: &IndexedIngestFrame, data: &mut Vec<u8>) -> Telemet
     };
     let fields = read_usize(packed, &mut at)?;
     let raw = read_usize(packed, &mut at)?;
-    if fields > expected.saturating_sub(output.cursor) || raw > expected {
+    let section_limit = MAX_FRAME.min(expected);
+    if output.cursor > section_limit
+        || fields > section_limit - output.cursor
+        || raw > section_limit
+    {
         return Err(invalid());
     }
     let field_start = output.cursor;
@@ -552,7 +569,7 @@ pub(super) fn restore(frame: &IndexedIngestFrame, data: &mut Vec<u8>) -> Telemet
     }
     let (start, tail) = output.bytes.split_at_mut(output.cursor);
     let (typed, rest) = tail.split_at_mut_checked(raw).ok_or_else(invalid)?;
-    if let Some(page) = declaration {
+    if let Some(page) = &declaration {
         page.expand(
             table,
             &frame.index,
@@ -570,7 +587,7 @@ pub(super) fn restore(frame: &IndexedIngestFrame, data: &mut Vec<u8>) -> Telemet
     let search = start
         .get_mut(field_start..field_start + fields)
         .ok_or_else(invalid)?;
-    columns::restore(packed, &mut at, None, Some(typed), search)?;
+    columns::restore_fields(packed, &mut at, typed, search, declaration.is_some())?;
     let index = &packed[at..];
     let mut cursor = 0;
     read_section(index, &mut cursor)?;

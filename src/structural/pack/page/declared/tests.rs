@@ -54,6 +54,24 @@ fn shared_literals_have_one_descriptor_per_distinct_declaration() {
     }
     let fresh = Templates::declared_dictionary(encoded).expect("reader");
     let symbols = fresh.contexts.as_ref().expect("symbols");
+    // The larger destination is available only to a declared dictionary
+    // with the full reader allowance, never to the native transfer codec.
+    let mut limits = crate::NativeQueryWorkLimits::for_ram_budget(256 << 20, 1);
+    let bytes = MAX_FRAME + 1;
+    let charge = 2 * bytes + FIXED_BYTES + FIXED;
+    limits.max_decoded_sidecar_bytes = charge;
+    fresh
+        .validate_frame(bytes, 1, Some(limits))
+        .expect("full reservation");
+    assert!(crate::structural::pack::validate_expansion(bytes, 1, Some(limits)).is_err());
+    assert!(table().validate_frame(bytes, 1, Some(limits)).is_err());
+    assert!(
+        fresh
+            .validate_frame(MAX_DECLARED_EXPANSION + 1, 1, None)
+            .is_err()
+    );
+    limits.max_decoded_sidecar_bytes -= 1;
+    assert!(fresh.validate_frame(bytes, 1, Some(limits)).is_err());
     for (id, original) in [(a, first), (b, second)] {
         let reader = schema::Schema::open(id, &fresh, symbols).expect("descriptor");
         let mut out = Output {

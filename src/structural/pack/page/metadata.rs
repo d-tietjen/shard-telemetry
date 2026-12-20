@@ -372,6 +372,55 @@ pub(super) fn context_columns(
     reader.literal(columns)
 }
 
+// Pack one copy of the common row only when every other byte is
+// identical. This also checks the precise MessagePack integer spelling.
+fn dense_rows(input: &[u8], rows: usize) -> Option<(&[u8], &[u8])> {
+    if !(4..=MAX_ROWS).contains(&rows) {
+        return None;
+    }
+    let mut rest = input;
+    let row = item(&mut rest).ok()?;
+    let mut cells = row;
+    tuple(&mut cells, 14).ok()?;
+    item(&mut cells).ok()?;
+    item(&mut cells).ok()?;
+    let head = &row[..row.len() - cells.len()];
+    let tail = cells.strip_prefix(&[0])?;
+    for i in 1..rows {
+        let mut bytes = [0; 3];
+        rest = rest
+            .strip_prefix(head)?
+            .strip_prefix(set_id(i, &mut bytes).ok()?)?
+            .strip_prefix(tail)?;
+    }
+    rest.is_empty().then_some((head, tail))
+}
+
+// A frame has at most 8,192 rows. Its largest set ID fits MessagePack uint16.
+fn set_id(i: usize, bytes: &mut [u8; 3]) -> TelemetryResult<&[u8]> {
+    let mut writer = std::io::Cursor::new(&mut bytes[..]);
+    rmp::encode::write_uint(&mut writer, i as u64).map_err(|_| invalid())?;
+    let n = writer.position() as usize;
+    Ok(&bytes[..n])
+}
+
+pub(super) fn restore_rows(
+    rows: usize,
+    head: &[u8],
+    tail: &[u8],
+    out: &mut Output<'_>,
+) -> TelemetryResult<()> {
+    if !(4..=MAX_ROWS).contains(&rows) || head.len() < 3 || tail.len() < 11 {
+        return Err(invalid());
+    }
+    for i in 0..rows {
+        out.append(head)?;
+        out.append(set_id(i, &mut [0; 3])?)?;
+        out.append(tail)?;
+    }
+    Ok(())
+}
+
 pub(super) fn transpose(
     raw: &[u8],
     rows: usize,
@@ -396,7 +445,8 @@ pub(super) fn transpose(
         reader.input = raw.get(offset..).ok_or_else(invalid)?;
         reader.mark = offset;
     }
-    for _ in 0..array(&mut reader.input)? {
+    let sets = array(&mut reader.input)?;
+    for _ in 0..sets {
         reader.attributes(Some(columns), Some(aliases))?;
     }
     for scope in [false, true] {
@@ -429,8 +479,14 @@ pub(super) fn transpose(
     if array(&mut reader.input)? != rows {
         return Err(invalid());
     }
-    // Rows are already dictionary references. Their exact representation,
-    // including null rows and the correlation flags, is the final literal.
+    if offset != 0
+        && sets == rows
+        && let Some((head, tail)) = dense_rows(reader.input, rows)
+    {
+        reader.literal(columns)?;
+        return columns.dense_rows(rows, head, tail);
+    }
+    // Preserve nulls, repeated sets and varying correlation flags verbatim.
     columns.literal(&raw[reader.mark..])
 }
 
@@ -491,6 +547,52 @@ pub(super) fn fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inferred_row_ids_require_an_exact_consecutive_messagepack_sequence() {
+        let mut raw = Vec::new();
+        let count = 513;
+        for i in 0..count {
+            let mut cells = [0_u32; 14];
+            cells[1] = 2;
+            cells[2] = i as u32;
+            rmp_serde::encode::write(&mut raw, &cells).expect("row");
+        }
+        let (head, tail) = dense_rows(&raw, count).expect("dense");
+        let mut plan = Columns::default();
+        plan.reset(1 << 16);
+        plan.dense_rows(count, head, tail).expect("row pattern");
+        let mut page = Vec::new();
+        plan.encode_typed(&mut page, Some(&Contexts::default()))
+            .expect("encode");
+        assert!(page.len() < 32);
+        let mut restored = vec![0; raw.len()];
+        let mut at = 0;
+        columns::restore_declared(&page, &mut at, &Contexts::default(), &mut restored)
+            .expect("rebuild");
+        assert_eq!(at, page.len());
+        assert_eq!(restored, raw);
+        assert!(columns::restore(&page, &mut 0, None, None, &mut restored).is_err());
+        assert!(
+            columns::restore_declared(&page, &mut 0, &Contexts::default(), &mut restored[1..],)
+                .is_err()
+        );
+        assert!(dense_rows(&raw, count - 1).is_none());
+        // A noncanonical zero, duplicate set, missing row or changed flag
+        // must keep the original bytes, even when the row count matches.
+        let id = head.len();
+        let second = head.len() + 1 + tail.len();
+        for (at, byte) in [
+            (id, 0xcc),
+            (second + id, 0),
+            (second, 0xc0),
+            (raw.len() - 1, 1),
+        ] {
+            let mut different = raw.clone();
+            different[at] = byte;
+            assert!(dense_rows(&different, count).is_none());
+        }
+    }
 
     #[test]
     fn reversible_fields_store_only_references_and_keep_distinct_spellings_literal() {

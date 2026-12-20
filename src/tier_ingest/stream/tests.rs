@@ -682,3 +682,18 @@ fn page_index_mixes_frame_versions_and_ignores_stale_sizing_hints() {
     assert!(stream(&bad, work()).is_err());
     assert!(decode_tier_ingest_group(&bad, &blocks).is_err());
 }
+
+#[test]
+fn declared_page_savings_include_the_index_and_manifest_length_margin() {
+    let group = |object_bytes, total| Group {
+        blocks: Vec::new(),
+        object_bytes,
+        total,
+        declared: true,
+    };
+    let prior = group(1000, 1100);
+    assert!(!group(1000, 1100).beats(&prior));
+    assert!(!group(920, 1084).beats(&prior));
+    assert!(!group(1001, 1068).beats(&prior));
+    assert!(group(940, 1083).beats(&prior));
+}

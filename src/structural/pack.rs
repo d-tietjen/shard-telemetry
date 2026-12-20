@@ -19,6 +19,9 @@ const MAX_LOCAL: usize = 64;
 const MAX_SLOTS: usize = 64;
 pub(crate) const MAX_ROWS: usize = 8192;
 pub(crate) const MAX_FRAME: usize = 512 * 1024;
+// Only a declared page may expand a bounded structural frame and
+// separately bounded typed lane into the same destination.
+const MAX_DECLARED_EXPANSION: usize = 2 * MAX_FRAME;
 
 fn typed_size(len: usize) -> usize {
     if len == 0 { 0 } else { len + 4 }
@@ -46,7 +49,16 @@ pub(crate) fn validate_expansion(
     rows: u32,
     work: Option<crate::NativeQueryWorkLimits>,
 ) -> TelemetryResult<()> {
-    if bytes == 0 || bytes > MAX_FRAME || rows == 0 || rows as usize > MAX_ROWS {
+    check_expansion(bytes, rows, work, MAX_FRAME)
+}
+
+fn check_expansion(
+    bytes: usize,
+    rows: u32,
+    work: Option<crate::NativeQueryWorkLimits>,
+    limit: usize,
+) -> TelemetryResult<()> {
+    if bytes == 0 || bytes > limit || rows == 0 || rows as usize > MAX_ROWS {
         return Err(invalid());
     }
     if work.is_some_and(|w| 2 * bytes + FIXED_BYTES > w.max_decoded_sidecar_bytes) {
@@ -161,6 +173,14 @@ impl Templates {
             }
             limits
         });
+        if bytes > MAX_FRAME
+            && self
+                .contexts
+                .as_deref()
+                .is_some_and(page::Contexts::has_declarations)
+        {
+            return check_expansion(bytes, rows, work, MAX_DECLARED_EXPANSION);
+        }
         validate_expansion(bytes, rows, work)
     }
 

@@ -12,7 +12,7 @@ const UNIT: u8 = 1 << 6;
 const MISSING: u8 = 1 << 7;
 const CELLS: usize = 7;
 
-fn take<'a>(input: &mut &'a [u8], prefix: &[u8]) -> TelemetryResult<()> {
+fn take(input: &mut &[u8], prefix: &[u8]) -> TelemetryResult<()> {
     *input = input.strip_prefix(prefix).ok_or_else(invalid)?;
     Ok(())
 }

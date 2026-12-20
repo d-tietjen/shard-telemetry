@@ -11,6 +11,7 @@ const ALIAS: usize = 2;
 const FIRST_COLUMN: usize = 3;
 const MAX_COLUMNS: usize = 256;
 const MAX_CODES: usize = 256;
+const DENSE_ROWS: usize = FIRST_COLUMN + MAX_COLUMNS;
 
 const DIRECT: u8 = 0;
 const DICTIONARY: u8 = 1;
@@ -20,6 +21,8 @@ const HEX: u8 = 4;
 const UUID: u8 = 5;
 const NATIVE: u8 = 6;
 const CONSTANT: u8 = 7;
+// Canonical decimal ordinals. A gap can span records sent to other partitions.
+const DELTA: u8 = 8;
 // Reserved in MessagePack, hence distinct from every literal attribute prefix.
 const SHARED_NAME: u8 = 0xc1;
 const TEXT_MODES: u8 = (1 << UNSIGNED) | (1 << SIGNED) | (1 << HEX) | (1 << UUID);
@@ -105,6 +108,20 @@ impl Columns {
             append_bytes(&mut self.layout, raw)?;
         }
         Ok(())
+    }
+
+    /// One invariant row with a hole for the consecutive attribute-set ID.
+    pub(super) fn dense_rows(
+        &mut self,
+        rows: usize,
+        head: &[u8],
+        tail: &[u8],
+    ) -> TelemetryResult<()> {
+        self.reserve_layout(20 + head.len() + tail.len())?;
+        write_varint(DENSE_ROWS as u64, &mut self.layout);
+        write_varint(rows as u64, &mut self.layout);
+        append_bytes(&mut self.layout, head)?;
+        append_bytes(&mut self.layout, tail)
     }
 
     pub(super) fn context(&mut self, id: usize) -> TelemetryResult<()> {
@@ -243,6 +260,9 @@ impl Columns {
             } else {
                 match column.kind {
                     Kind::Item => &[DIRECT, DICTIONARY],
+                    Kind::Field if symbols.is_some() && column.modes & (1 << UNSIGNED) != 0 => {
+                        &[DIRECT, DICTIONARY, UNSIGNED, SIGNED, HEX, UUID, DELTA]
+                    }
                     Kind::Text | Kind::Field => &[DIRECT, DICTIONARY, UNSIGNED, SIGNED, HEX, UUID],
                     Kind::Integer | Kind::Bits | Kind::Binary => &[DIRECT, DICTIONARY, NATIVE],
                 }
@@ -338,6 +358,20 @@ fn write_values(
 ) -> TelemetryResult<bool> {
     if mode == DICTIONARY {
         return dictionary(values, out, bytes);
+    }
+    if mode == DELTA {
+        let mut previous = 0;
+        for value in values {
+            let Some((word, false)) = slots::number(value) else {
+                return Ok(false);
+            };
+            if word > u64::from(u32::MAX) || word < previous {
+                return Ok(false);
+            }
+            write_varint(word - previous, out);
+            previous = word;
+        }
+        return Ok(true);
     }
     for value in values {
         match mode {
@@ -495,6 +529,7 @@ impl<'a> ColumnReader<'a> {
         let mut pos = 0;
         match mode {
             DIRECT => (),
+            DELTA if declared && kind == Kind::Field => (),
             CONSTANT if declared => {
                 let mut end = 0;
                 pos = read_usize(values, &mut end)?;
@@ -587,8 +622,19 @@ impl<'a> ColumnReader<'a> {
                 let mut pos = u16::from_le_bytes([offset[0], offset[1]]) as usize;
                 read_bytes(data, &mut pos)?
             }
-            UNSIGNED | SIGNED => {
-                let word = read_varint(data, &mut self.pos)?;
+            UNSIGNED | SIGNED | DELTA => {
+                let word = if self.mode == DELTA {
+                    // Slice off each consumed gap and reuse the cursor to hold
+                    // the prior u32. No extra storage per open column.
+                    let mut consumed = 0;
+                    let gap = read_varint(data, &mut consumed)?;
+                    let next = (self.pos as u64).checked_add(gap).ok_or_else(invalid)?;
+                    self.pos = u32::try_from(next).map_err(|_| invalid())? as usize;
+                    self.values = &data[consumed..];
+                    next
+                } else {
+                    read_varint(data, &mut self.pos)?
+                };
                 let (mut n, negative) = if self.mode == SIGNED {
                     let signed = slots::unzigzag(word);
                     (signed.unsigned_abs(), signed < 0)
@@ -662,6 +708,16 @@ pub(super) fn restore(
     expand(data, at, contexts, typed, bytes, false)
 }
 
+pub(super) fn restore_fields(
+    data: &[u8],
+    at: &mut usize,
+    typed: &[u8],
+    bytes: &mut [u8],
+    declared: bool,
+) -> TelemetryResult<()> {
+    expand(data, at, None, Some(typed), bytes, declared)
+}
+
 pub(super) fn restore_declared(
     data: &[u8],
     at: &mut usize,
@@ -708,6 +764,13 @@ fn expand(
                 let len = read_usize(layout, &mut cursor)?;
                 metadata::restore_alias(typed.ok_or_else(invalid)?, start, len, &mut out)?;
             }
+            DENSE_ROWS if declared && typed.is_none() => {
+                let rows = read_usize(layout, &mut cursor)?;
+                let head = read_bytes(layout, &mut cursor)?;
+                let tail = read_bytes(layout, &mut cursor)?;
+                require_consumed(layout, cursor)?;
+                metadata::restore_rows(rows, head, tail, &mut out)?;
+            }
             id => columns
                 .get_mut(id - FIRST_COLUMN)
                 .and_then(Option::as_mut)
@@ -716,13 +779,10 @@ fn expand(
         }
     }
     if out.cursor != out.bytes.len()
-        || columns.iter().flatten().any(|c| {
-            c.pos
-                != if c.mode == CONSTANT {
-                    0
-                } else {
-                    c.values.len()
-                }
+        || columns.iter().flatten().any(|c| match c.mode {
+            DELTA => !c.values.is_empty(),
+            CONSTANT => c.pos != 0,
+            _ => c.pos != c.values.len(),
         })
     {
         return Err(invalid());

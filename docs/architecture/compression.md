@@ -266,7 +266,19 @@ reconstructs the seek checkpoints in the original order. A constant
 column needs one value and a checked count. The existing layout records
 where that value appears. Missing arguments retain their declared
 spelling and their typed empty value. Undeclared rows keep their own
-body bytes.
+body bytes. A field of nondecreasing decimal ordinals can store the
+first value and unsigned differences. A gap after partition routing
+still recovers the original ordinal. This mode competes on compressed
+size and rejects noncanonical spellings. If every row has its own
+attribute set in order and all remaining row bytes match, the page
+stores that shared row once. Otherwise the original references remain.
+
+The original structural input and the expanded typed lane each have
+a 512 KiB ceiling. Their combined destination can use up to 1 MiB for
+an `SLP4` page only when the worker and the reader both have room for
+the complete expansion and scratch. The reader checks the length before
+allocating the output. Smaller allowances still take precedence. The
+older page and native transfer limits stay unchanged.
 
 The publishing worker verifies the exact slot spelling before omitting
 it. A mismatch, unsupported schema or exhausted table keeps the older
