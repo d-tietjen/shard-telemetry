@@ -396,6 +396,19 @@ pub(super) fn write_atomically(
     path: &Path,
     write: impl FnOnce(&mut File) -> std::io::Result<()>,
 ) -> TelemetryResult<()> {
+    publish_file(path, Publication::Durable, write)
+}
+
+enum Publication {
+    Durable,
+    ReadCache,
+}
+
+fn publish_file(
+    path: &Path,
+    publication: Publication,
+    write: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> TelemetryResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| storage_io("create object parent directory", error))?;
@@ -409,11 +422,16 @@ pub(super) fn write_atomically(
         .map_err(|error| storage_io("create temporary object", error))?;
     let result = (|| {
         write(&mut file).map_err(|error| storage_io("write temporary object", error))?;
-        file.sync_data()
-            .map_err(|error| storage_io("sync temporary object", error))?;
+        if matches!(publication, Publication::Durable) {
+            file.sync_data()
+                .map_err(|error| storage_io("sync temporary object", error))?;
+        }
         fs::rename(&temporary, path)
             .map_err(|error| storage_io("publish temporary object", error))?;
-        sync_parent(path)
+        match publication {
+            Publication::Durable => sync_parent(path),
+            Publication::ReadCache => Ok(()),
+        }
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
@@ -503,12 +521,19 @@ pub(super) fn write_cache_chunk_atomically(
     path: &Path,
     key: cache::CacheKey,
     bytes: &[u8],
+    fill: cache::Fill,
 ) -> TelemetryResult<()> {
     let mut header = [0; CACHE_HEADER_BYTES];
     header[..8].copy_from_slice(CACHE_HEADER_MAGIC);
     header[8..16].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
     header[16..].copy_from_slice(key.checksum(bytes).as_bytes());
-    write_atomically(path, |file| {
+    // A demand read can always refetch a lost chunk by immutable version
+    // and range. Keep atomic visibility and verify the checksum on reuse.
+    let publication = match fill {
+        cache::Fill::Demand => Publication::ReadCache,
+        cache::Fill::Import | cache::Fill::Warm => Publication::Durable,
+    };
+    publish_file(path, publication, |file| {
         file.write_all(&header)?;
         file.write_all(bytes)
     })

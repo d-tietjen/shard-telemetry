@@ -1,8 +1,11 @@
 //! Give the range planner a bounded, ordered selection from one immutable pack.
 //! Keep only index data between reads and expand one structural frame at a time.
 
+mod plan;
+mod prefetch;
 use super::*;
 use crate::tier::{CachedObjectRange, Payloads};
+use prefetch::{Pipeline, Policy};
 use std::ops::Range;
 use std::time::Instant;
 
@@ -130,34 +133,52 @@ struct Window<'a> {
     ranges: Vec<Range<u64>>,
     slots: usize,
     budget: usize,
+    serial_budget: usize,
     used: usize,
+    runs: usize,
+    holes: u64,
+    pipeline: Option<Pipeline<'a>>,
     deadline: Option<Instant>,
 }
 
 impl<'a> Window<'a> {
     fn new(
-        cache: &SsdObjectCache,
+        cache: &'a SsdObjectCache,
         work: NativeQueryWorkLimits,
         selection: Option<IndexedScan<'a>>,
         newest: Option<&'a dyn Fn(u64, u64) -> bool>,
         scan: bool,
+        policy: Policy,
         buffer: &'a mut Vec<u8>,
     ) -> Self {
         let admission = ReadAdmission::current();
-        let room = work
+        let fragment = work
             .max_encoded_block_bytes
             .min(work.max_control_object_bytes)
-            .min(usize::try_from(cache.max_read_bytes()).unwrap_or(usize::MAX))
             .min(
                 admission
                     .as_ref()
                     .map_or(usize::MAX, |a| a.reserved_bytes()),
             );
+        let room = fragment.min(usize::try_from(cache.max_read_bytes()).unwrap_or(usize::MAX));
         // Use at most a quarter of the fragment for all descriptor capacities.
         // Limit lookahead even for readers with a very large reservation.
         const SLOT: usize =
             size_of::<Selected>() + size_of::<Range<u64>>() + size_of::<CachedObjectRange>();
         let scan = scan && room >= 16 << 20;
+        let serial_budget = (room / 2).min(if scan { 40 << 20 } else { 8 << 20 });
+        let mut budget = serial_budget;
+        let mut descriptors = room / 4;
+        let deadline = admission.as_ref().map(|a| a.deadline());
+        let pipeline = (scan && policy != Policy::Serial).then(|| {
+            // Divide one fragment between the current and queued windows.
+            // Each includes all four copies of every admitted byte. Neither
+            // may borrow from the decoder, output or write reservations.
+            descriptors =
+                descriptors.saturating_sub(size_of::<plan::Plan>() + size_of::<Pipeline<'_>>()) / 2;
+            budget = budget.min(fragment / 4);
+            Pipeline::new(cache, policy, budget, deadline)
+        });
         Self {
             selection,
             newest,
@@ -165,10 +186,14 @@ impl<'a> Window<'a> {
             buffer,
             frames: Vec::new(),
             ranges: Vec::new(),
-            slots: (room / 4 / SLOT).min(if scan { 4096 } else { 512 }),
-            budget: (room / 2).min(if scan { 40 << 20 } else { 8 << 20 }),
+            slots: (descriptors / SLOT).min(if scan { 4096 } else { 512 }),
+            budget,
+            serial_budget,
             used: 0,
-            deadline: admission.as_ref().map(|a| a.deadline()),
+            runs: 0,
+            holes: 0,
+            pipeline,
+            deadline,
         }
     }
 
@@ -178,6 +203,22 @@ impl<'a> Window<'a> {
         visit: &mut Visitor<'_>,
     ) -> TelemetryResult<()> {
         check_log_read(self.deadline)?;
+        if self.frames.is_empty() {
+            return Ok(());
+        }
+        if let Some(pipeline) = &mut self.pipeline {
+            self.runs = 0;
+            self.holes = 0;
+            if self.used <= self.budget {
+                pipeline.submit(&mut self.frames, &self.ranges, self.buffer, payloads, visit)?;
+                self.used = 0;
+                self.ranges.clear();
+                return Ok(());
+            }
+            // This run grew into the space for the previous GET after it settled.
+            debug_assert!(self.used <= self.serial_budget);
+            debug_assert!(self.ranges.windows(2).all(|w| w[0].end == w[1].start));
+        }
         // The index is streamed in storage order. Sort just this admitted
         // window of descriptors and recheck the cutoff before each fetch.
         // Frames can interleave, so use the entire append's last offset.
@@ -245,6 +286,13 @@ impl<'a> Window<'a> {
         Ok(())
     }
 
+    fn finish(&mut self, visit: &mut Visitor<'_>) -> TelemetryResult<()> {
+        if let Some(pipeline) = &mut self.pipeline {
+            pipeline.finish(self.buffer, visit)?;
+        }
+        Ok(())
+    }
+
     fn push(
         &mut self,
         frame: Selected,
@@ -264,20 +312,50 @@ impl<'a> Window<'a> {
         };
         // Spend the same reservation for a skipped byte as for a selected
         // one. A large gap or a tight budget starts a new window.
-        let bridge = (gap.min(MAX_CANDIDATE_GAP) as usize) * PAYLOAD_COPIES;
+        let ahead = self.pipeline.is_some();
+        let max_gap = if ahead { plan::GAP } else { MAX_CANDIDATE_GAP };
+        let bridge = gap.min(max_gap) as usize * PAYLOAD_COPIES;
+        if ahead
+            && (range.is_empty()
+                || self
+                    .ranges
+                    .last()
+                    .is_some_and(|last| range.start < last.end))
+        {
+            return Err(TelemetryError::CorruptTier(
+                "invalid payload frame order".into(),
+            ));
+        }
+        // A contiguous run can use both slots. Once it does, a gap must
+        // start a new window, even when the gap itself would be cheap.
+        let ceiling = if gap == 0 && self.holes == 0 {
+            self.serial_budget
+        } else {
+            self.budget
+        };
         if self.frames.len() == self.slots
             || (self.scan
                 && self.ranges.first().is_some_and(|first| {
                     range.end.saturating_sub(first.start) > MAX_SCAN_SPAN as u64
                 }))
-            || gap > MAX_CANDIDATE_GAP
-            || charge.saturating_add(bridge) > self.budget - self.used
+            || gap > max_gap
+            || (ahead
+                && gap != 0
+                && (self.runs == plan::RUNS || self.holes.saturating_add(gap) > plan::HOLES))
+            || self.used.saturating_add(charge).saturating_add(bridge) > ceiling
         {
             self.flush(payloads, visit)?;
         } else {
             self.used += bridge;
+            if ahead {
+                self.holes += gap;
+            }
         }
-        if self.slots < 2 || charge > self.budget {
+        if self.slots < 2
+            || charge > self.serial_budget
+            || (ahead && range.end - range.start > MAX_SCAN_SPAN as u64)
+        {
+            self.finish(visit)?;
             if self.newest.is_some_and(|competitive| {
                 !competitive(
                     frame.cold.max_timestamp_unix_nanos,
@@ -289,6 +367,9 @@ impl<'a> Window<'a> {
             *self.buffer = Vec::new();
             return frame.deliver(payloads.single(range)?, visit);
         }
+        if self.used <= self.budget && charge > self.budget - self.used {
+            self.finish(visit)?;
+        }
         if self.frames.len() == self.frames.capacity() {
             let reserve = self.frames.len().max(4).min(self.slots - self.frames.len());
             self.frames
@@ -299,6 +380,9 @@ impl<'a> Window<'a> {
                     .try_reserve_exact(reserve)
                     .map_err(|_| TelemetryError::RecordTooLarge)?;
             }
+        }
+        if ahead && (gap != 0 || self.frames.is_empty()) {
+            self.runs += 1;
         }
         self.frames.push(frame);
         // A newest-first window reads the winning descriptors in time order.
@@ -419,7 +503,16 @@ fn read(
             .iter()
             .all(|field| field.key.as_ref() != "resource.loki.tenant");
     let scan = indexed || query.limit.is_none() && query.after.is_none() && !filtered;
-    let mut window = Window::new(payload_cache, work, selection, newest, scan, buffer);
+    let policy = if matches!(selection, Some(IndexedScan::Aggregate(_)))
+        && query.limit.is_none()
+        && query.after.is_none()
+        && tier.object_store().can_prefetch()
+    {
+        Policy::for_counts()?
+    } else {
+        Policy::Serial
+    };
+    let mut window = Window::new(payload_cache, work, selection, newest, scan, policy, buffer);
     let observer = tier.object_store().repack_scan();
     for_each_admitted_log_group(tier, control, range, work, newest, |group, key, meta| {
         let sequence = group.sequence;
@@ -572,7 +665,8 @@ fn read(
             scan.record(tier, sequence, meta.bytes, selected_bytes);
         }
         Ok(true)
-    })
+    })?;
+    window.finish(visit)
 }
 
 #[cfg(test)]

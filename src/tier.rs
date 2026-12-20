@@ -21,7 +21,7 @@ use crate::{
 };
 
 mod cache;
-pub(crate) use cache::Payloads;
+pub(crate) use cache::{Payloads, Prefetched};
 mod catalog_fence;
 mod catalog_open;
 mod catalog_publish;
