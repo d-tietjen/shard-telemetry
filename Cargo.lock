@@ -4627,9 +4627,9 @@ dependencies = [
 
 [[package]]
 name = "zrip"
-version = "0.8.11"
+version = "0.8.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e85bd0b02784d8753fe5cc435dfb65043be505cb621643a3ac4a0c43eb49e4a"
+checksum = "12875274b0a63f7a3de4b72d78884bbbce292260f4b9263a67a9229dc836f279"
 dependencies = [
  "zrip-core",
  "zrip-decode",
@@ -4638,15 +4638,15 @@ dependencies = [
 
 [[package]]
 name = "zrip-core"
-version = "0.11.0"
+version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dec95be8c75252532ba0ef5e738d9da26a6f51ad52cb45f4ed90c89979727c1"
+checksum = "e844454a6c680b855f29249030f9720e692571916eafdcf588fa8a50bc7354a0"
 
 [[package]]
 name = "zrip-decode"
-version = "0.8.10"
+version = "0.8.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aca029cf83b6a6e282008a9aa1079e13f216b28bac670eb1fb0769c1d256cb0e"
+checksum = "4c09a43cbae5bad296f5e4f1960f91a78fc8273ff64afad8e69d13eb63b9a657"
 dependencies = [
  "fearless_simd",
  "zrip-core",
@@ -4654,9 +4654,9 @@ dependencies = [
 
 [[package]]
 name = "zrip-encode"
-version = "0.9.0"
+version = "0.10.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b657fa83287fe6799596e53540a7b1f179ca34ffd8589d5c576a5b8a1bcc4260"
+checksum = "9da2c55532dbf13078afbebe13275deedfca52a509ae6009d53eff22d129e9eb"
 dependencies = [
  "fearless_simd",
  "zrip-core",
