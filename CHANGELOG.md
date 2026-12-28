@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.30.1] - Unreleased
+
+### Fixed
+
+- [ShardStream 0.4.5](https://github.com/d-tietjen/shard-stream/pull/14)
+  lets durable sinks resume replay after an aborted transaction and reach
+  later commits. Ordinary reads still skip aborted records. The storage
+  format is unchanged.
+
 ## [0.30.0] - Unreleased
 
 ### Added
