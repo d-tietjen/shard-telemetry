@@ -30,8 +30,8 @@ documentation="$(
 )"
 test "$documentation" = "https://docs.rs/shard-telemetry" || fail "docs.rs package metadata is missing"
 
-expected_shard_stream_rev="4cb80f19b0e29b698d6acd114ac9fa94076e1827"
-expected_shard_stream_version="=0.4.4"
+expected_shard_stream_rev="339901bd24a39991c66194970c0e1defa8c77eaa"
+expected_shard_stream_version="=0.4.5"
 expected_logger_rev="3a125a70b3474d45690d21a2a36de5c94d15944b"
 expected_logger_version="=0.2.0"
 logger_dependencies=0
