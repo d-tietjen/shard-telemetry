@@ -4,7 +4,24 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
-## [0.30.1] - Unreleased
+## [0.30.1] - 2026-12-28
+
+This release includes the changes listed under 0.26.3 through 0.30.0.
+Cold S3 readers can skip empty catalog partitions, and S3 counts can
+overlap reads with decoding.
+
+### Upgrading from 0.26.2
+
+Upgrade readers, recovery hosts and repacking workers to 0.30.1 before
+starting new writers or repacking data. Mixed log summaries can use
+`SLTQIX5` indexes. Writers can also use `SLTQIX6` when you enable
+[`declared-log-packs`](docs/architecture/compression.md#declared-log-pages),
+which is off by default. Readers on 0.26.2 cannot open either format.
+
+Keep the previous binary and a verified backup until the second successful
+restart. To [roll back](docs/guides/embedded-runtime.md#upgrading-readers-and-writers)
+after publishing either format, keep a compatible reader or restore a
+separate pre-upgrade snapshot and reconcile later writes.
 
 ### Fixed
 
