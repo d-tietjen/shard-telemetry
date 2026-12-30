@@ -18,11 +18,11 @@ use shard_telemetry::OtlpLogEvent;
 mod archive;
 #[path = "../support/checkout.rs"]
 mod checkout;
-#[path = "endpoint.rs"]
+#[path = "../support/endpoint.rs"]
 mod endpoint;
 #[path = "local.rs"]
 mod local;
-#[path = "measure.rs"]
+#[path = "../support/measure.rs"]
 mod measure;
 #[path = "storage.rs"]
 mod storage;

@@ -1,4 +1,5 @@
-//! A stage can cover several disjoint calls. Never add it to a containing stage.
+//! Shared by the reader and durability benchmarks. A stage can cover several
+//! disjoint calls. Never add it to a containing stage.
 use std::{collections::BTreeMap, time::Instant};
 
 use rustix::time::{ClockId, clock_gettime};

@@ -3,7 +3,11 @@
 use std::{
     collections::BTreeMap,
     net::TcpListener,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -18,9 +22,17 @@ use serde::Serialize;
 use shard_telemetry::S3ObjectStoreConfig;
 use tokio::sync::{Notify, Semaphore};
 
-use super::{Case, Result};
+use super::Result;
+
+#[derive(Default)]
+pub(super) struct Behavior {
+    pub retry: bool,
+    pub hold_upload: bool,
+    pub upload_delay: Duration,
+}
 
 const LIMIT: usize = 32 << 20;
+const CONNECTIONS: u32 = 8;
 const META: &str = "x-amz-meta-shard-telemetry-blake3";
 
 #[derive(Clone, Copy, Default, Serialize)]
@@ -60,13 +72,25 @@ struct Data {
 pub(super) struct Backend {
     data: Mutex<Data>,
     permits: Semaphore,
-    case: Case,
-    delay: Duration,
+    behavior: Behavior,
+    pub hold_next_get: AtomicBool,
     notice: mpsc::SyncSender<()>,
     pub release: Notify,
 }
 
 impl Backend {
+    // A client dropping its body may finish before the loopback handler sees
+    // the close. Drain only the fixture work already in flight.
+    #[allow(dead_code)]
+    pub async fn idle(&self) -> Result<()> {
+        let _permit = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.permits.acquire_many(CONNECTIONS),
+        )
+        .await??;
+        Ok(())
+    }
+
     pub fn snapshot(&self) -> Result<(Traffic, Option<Instant>)> {
         let data = self.data.lock().expect("fixture state");
         if let Some(error) = data.failure {
@@ -78,16 +102,21 @@ impl Backend {
         Ok((data.traffic, data.selection))
     }
 
-    pub fn bodies(&self) -> Result<(Bytes, Bytes)> {
+    pub fn bodies(&self) -> Result<(String, Bytes, Bytes)> {
         let data = self.data.lock().expect("fixture state");
         let body = |part: &str| {
             data.files
                 .iter()
-                .find(|(name, _)| leaf(name).starts_with(part))
-                .map(|(_, v)| v.bytes.clone())
+                .filter(|(name, _)| leaf(name).starts_with(part))
+                .max_by_key(|(_, item)| item.bytes.len())
+                .map(|(key, v)| (key, v.bytes.clone()))
                 .ok_or("missing selected artifact")
         };
-        Ok((body("payload-")?, body("CURRENT")?))
+        let (key, bytes) = body("payload-")?;
+        let relative = key
+            .strip_prefix("/benchmark/fixture/")
+            .ok_or("wrong prefix")?;
+        Ok((relative.to_owned(), bytes, body("CURRENT")?.1))
     }
 }
 
@@ -99,7 +128,7 @@ pub(super) struct Server {
 }
 
 impl Server {
-    pub fn start(case: Case, delay_ms: u64) -> Result<Self> {
+    pub fn start(behavior: Behavior) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         listener.set_nonblocking(true)?;
@@ -110,9 +139,9 @@ impl Server {
         let (notice, waiting) = mpsc::sync_channel(1);
         let backend = Arc::new(Backend {
             data: Mutex::default(),
-            permits: Semaphore::new(8),
-            case,
-            delay: Duration::from_millis(delay_ms),
+            permits: Semaphore::new(CONNECTIONS as usize),
+            behavior,
+            hold_next_get: AtomicBool::new(false),
             notice,
             release: Notify::new(),
         });
@@ -170,10 +199,16 @@ async fn request_inner(
         .map_err(|_| "fixture concurrency cap")?;
     let (parts, body) = request.into_parts();
     let key = parts.uri.path();
-    if !key.starts_with("/benchmark/fixture/") || key.len() > 1024 || parts.uri.query().is_some() {
+    let batch_delete =
+        parts.method == Method::POST && key == "/benchmark" && parts.uri.query() == Some("delete");
+    if !batch_delete
+        && (!key.starts_with("/benchmark/fixture/")
+            || key.len() > 1024
+            || parts.uri.query().is_some())
+    {
         return Err("unexpected object path or operation");
     }
-    let body = to_bytes(body, 8 << 20)
+    let body = to_bytes(body, if batch_delete { 128 << 10 } else { 8 << 20 })
         .await
         .map_err(|_| "fixture body limit")?;
     let method = parts.method;
@@ -184,13 +219,20 @@ async fn request_inner(
         if data.traffic.requests > 8192 {
             return Err("fixture request cap");
         }
+        if batch_delete {
+            return data.delete_batch(&body);
+        }
+        // Charge arrival even if cancellation drops the future at the gate.
+        if method == Method::GET {
+            data.traffic.gets += 1;
+        }
         if method == Method::PUT {
             data.traffic.puts += 1;
             data.traffic.put_bytes += body.len();
         }
         if payload {
             data.traffic.payload_puts += 1;
-            if server.case == Case::Retry && data.traffic.payload_puts == 1 {
+            if server.behavior.retry && data.traffic.payload_puts == 1 {
                 data.traffic.failed_bytes += body.len();
                 data.retry = Some((key.to_owned(), body));
                 return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
@@ -204,19 +246,19 @@ async fn request_inner(
         }
         payload && data.traffic.payload_puts == 1
     };
-    if first_payload && server.case.overlaps() {
+    if (first_payload && server.behavior.hold_upload)
+        || (method == Method::GET && server.hold_next_get.swap(false, Ordering::AcqRel))
+    {
         server
             .notice
             .try_send(())
-            .map_err(|_| "maintenance rendezvous")?;
+            .map_err(|_| "fixture rendezvous")?;
         tokio::time::timeout(Duration::from_secs(10), server.release.notified())
             .await
-            .map_err(|_| "maintenance gate timeout")?;
+            .map_err(|_| "fixture gate timeout")?;
     }
-    if first_payload
-        && (server.case.overlaps() || matches!(server.case, Case::Delayed | Case::Serial))
-    {
-        tokio::time::sleep(server.delay).await;
+    if first_payload && !server.behavior.upload_delay.is_zero() {
+        tokio::time::sleep(server.behavior.upload_delay).await;
     }
     let mut data = server.data.lock().expect("fixture state");
     match method {
@@ -235,6 +277,47 @@ async fn request_inner(
 
 type Reply = std::result::Result<Response, &'static str>;
 impl Data {
+    // The materialized-view writer retires staging objects in a single
+    // DeleteObjects request. Count one operation regardless of key count.
+    fn delete_batch(&mut self, body: &[u8]) -> Reply {
+        #[derive(serde::Deserialize)]
+        struct Batch {
+            #[serde(rename = "Object")]
+            objects: Vec<Object>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Object {
+            #[serde(rename = "Key")]
+            key: String,
+        }
+        let batch: Batch = quick_xml::de::from_reader(body).map_err(|_| "invalid delete batch")?;
+        if batch.objects.is_empty()
+            || batch.objects.len() > 1000
+            || batch.objects.iter().any(|v| {
+                !v.key.starts_with("fixture/")
+                    || v.key.len() > 1000
+                    || !v
+                        .key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-/_.".contains(&b))
+            })
+        {
+            return Err("invalid fixture deletion");
+        }
+        self.traffic.deletes += 1;
+        let mut xml = String::from("<DeleteResult>");
+        for object in batch.objects {
+            if let Some(item) = self.files.remove(&format!("/benchmark/{}", object.key)) {
+                self.traffic.stored_bytes -= item.bytes.len();
+            }
+            xml.push_str("<Deleted><Key>");
+            xml.push_str(&object.key);
+            xml.push_str("</Key></Deleted>");
+        }
+        xml.push_str("</DeleteResult>");
+        Ok(Response::new(Body::from(xml)))
+    }
+
     fn put(&mut self, key: &str, headers: &HeaderMap, bytes: Bytes, payload: bool) -> Reply {
         let existing = self.files.get(key);
         if headers.get("if-none-match").is_some_and(|h| h == "*") {
@@ -285,8 +368,6 @@ impl Data {
     fn get(&mut self, key: &str, headers: &HeaderMap, head: bool) -> Reply {
         if head {
             self.traffic.heads += 1;
-        } else {
-            self.traffic.gets += 1;
         }
         let Some(item) = self.files.get(key) else {
             return Ok(status(StatusCode::NOT_FOUND));

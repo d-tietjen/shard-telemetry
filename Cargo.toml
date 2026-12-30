@@ -1,6 +1,6 @@
 [package]
 name = "shard-telemetry"
-version = "0.32.4"
+version = "0.32.5"
 edition = "2024"
 license = "Apache-2.0"
 description = "Signal-native, object-tiered observability storage for shard-stream"
@@ -134,6 +134,18 @@ harness = false
 name = "durability-allocations"
 path = "benches/durability/allocations.rs"
 harness = false
+
+[[bench]]
+name = "readers"
+path = "benches/readers/timing.rs"
+harness = false
+required-features = ["s3-read-observations"]
+
+[[bench]]
+name = "reader-allocations"
+path = "benches/readers/allocations.rs"
+harness = false
+required-features = ["s3-read-observations"]
 
 [lints.rust]
 unsafe_code = "deny"
