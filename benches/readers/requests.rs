@@ -3,7 +3,7 @@
 //! even when a response fits in one frame. Always drain to terminal EOF.
 use axum::{
     Router,
-    body::Body,
+    body::{Body, Bytes},
     http::{Request, StatusCode},
 };
 use futures_util::{TryStreamExt, future::try_join_all};
@@ -32,7 +32,7 @@ struct Service {
 }
 
 enum Reply {
-    Complete(Vec<u8>, u64),
+    Complete(Vec<u8>, u64, Option<Bytes>),
     Busy { partial_bytes: usize },
 }
 type Replies = Vec<Reply>;
@@ -121,11 +121,12 @@ impl Service {
         Ok(admitted)
     }
 
-    fn collect(&self, bodies: Vec<Body>, start: Instant) -> Result<Replies> {
+    fn collect(&self, bodies: Vec<Body>, start: Instant, hold: bool) -> Result<Replies> {
         self.io
             .block_on(try_join_all(bodies.into_iter().map(|body| async move {
                 let mut stream = body.into_data_stream();
                 let mut data = Vec::new();
+                let mut pinned = None;
                 loop {
                     let frame = match stream.try_next().await {
                         Ok(Some(frame)) => frame,
@@ -146,11 +147,20 @@ impl Service {
                         return Err("reply budget exceeded".into());
                     }
                     data.extend_from_slice(&frame);
+                    // The original frame carries the read lease. Keep one
+                    // without copying it again, even if the stream reaches EOF.
+                    if hold && pinned.is_none() && !frame.is_empty() {
+                        pinned = Some(frame);
+                    }
                 }
                 if data.is_empty() {
                     return Err("empty reply".into());
                 }
-                Ok(Reply::Complete(data, start.elapsed().as_nanos() as u64))
+                Ok(Reply::Complete(
+                    data,
+                    start.elapsed().as_nanos() as u64,
+                    pinned,
+                ))
             })))
     }
 }
@@ -166,7 +176,7 @@ fn wave(api: &Service, q: &Query, clients: usize, admit: usize) -> Result<Wave> 
     let bodies = api.issue(q, clients, admit)?;
     let headers_ns = start.elapsed().as_nanos() as u64;
     let delivery = Instant::now();
-    let replies = api.collect(bodies, start)?;
+    let replies = api.collect(bodies, start, false)?;
     let delivery_ns = delivery.elapsed().as_nanos() as u64;
     api.settle()?;
     Ok(Wave {
@@ -190,7 +200,7 @@ fn check(
     let admitted = wave.replies.len();
     for reply in wave.replies {
         match reply {
-            Reply::Complete(body, elapsed) => {
+            Reply::Complete(body, elapsed, _) => {
                 q.verify(&body)?;
                 bytes += body.len();
                 latencies.push(elapsed);
@@ -217,7 +227,7 @@ fn check(
 
 fn interrupt(api: &Service, q: &Query, trial: &mut Trial, server: &Server) -> Result<()> {
     server.backend.hold_next_get.store(true, Ordering::Release);
-    let release = trial.measure(server, "cancel", 1, || {
+    let (release, idle) = trial.measure(server, "cancel", 1, || {
         let mut one = api.issue(q, 1, 1)?;
         server.waiting.recv_timeout(TIMEOUT)?;
         let start = Instant::now();
@@ -226,12 +236,12 @@ fn interrupt(api: &Service, q: &Query, trial: &mut Trial, server: &Server) -> Re
         api.settle()?;
         let elapsed = start.elapsed().as_nanos() as u64;
         api.io.block_on(server.backend.idle())?;
-        Ok(elapsed)
+        Ok((elapsed, start.elapsed().as_nanos() as u64))
     })?;
     trial.details.insert(
         "cancel",
         json!({"offered":1,"completed":0,"cancelled":1,
-        "refused":0,"settled":1,"drop_to_idle_ns":release}),
+        "refused":0,"settled":1,"drop_to_lease_release_ns":release,"drop_to_idle_ns":idle}),
     );
     Ok(())
 }
@@ -250,50 +260,70 @@ fn write(
     let admit = clients.min(usize::from(args.slots));
     let n = args.rows as usize;
     let events = (n..n + ADDITIONAL).map(fixture::log).collect();
-    let (result, stage, held) = trial.measure(server, "writer-wave", 1, || {
-        let start = Instant::now();
-        let bodies = api.issue(q, clients, admit)?;
-        let headers_ns = start.elapsed().as_nanos() as u64;
-        std::thread::scope(|scope| -> Result<_> {
-            let (ready, go) = std::sync::mpsc::sync_channel(1);
-            let task = scope.spawn(move || -> Result<_> {
-                let mut stage = Stages::default();
-                let held = api.state.admission_in_flight().2;
-                ready.send(())?;
-                stage.time("writer-indexed", ADDITIONAL, || {
-                    fixture::append(store, n, events)
-                })?;
-                Ok((stage, held))
-            });
-            go.recv_timeout(TIMEOUT)?;
-            let delivery = Instant::now();
-            let replies = api.collect(bodies, start)?;
-            let delivery_ns = delivery.elapsed().as_nanos() as u64;
-            let (stage, held) = task.join().map_err(|_| "writer panicked")??;
-            api.settle()?;
-            Ok((
-                Wave {
-                    replies,
-                    headers_ns,
-                    delivery_ns,
-                },
-                stage,
-                held,
-            ))
-        })
-    })?;
+    let (result, stage, before, after, overlap) =
+        trial.measure(server, "writer-wave", 1, || {
+            let start = Instant::now();
+            let bodies = api.issue(q, clients, admit)?;
+            let headers_ns = start.elapsed().as_nanos() as u64;
+            std::thread::scope(|scope| -> Result<_> {
+                let task = scope.spawn(move || -> Result<_> {
+                    let mut stage = Stages::default();
+                    let before = api.state.admission_in_flight().2;
+                    let (begin, end) =
+                        stage.time("writer-indexed", ADDITIONAL, || -> Result<_> {
+                            let begin = Instant::now();
+                            fixture::append(store, n, events)?;
+                            Ok((begin, Instant::now()))
+                        })?;
+                    let after = api.state.admission_in_flight().2;
+                    Ok((stage, before, after, begin, end))
+                });
+                let delivery = Instant::now();
+                let mut replies = api.collect(bodies, start, true)?;
+                let drained = Instant::now();
+                let delivery_ns = drained.duration_since(delivery).as_nanos() as u64;
+                let (stage, before, after, begin, end) =
+                    task.join().map_err(|_| "writer panicked")??;
+                let overlap = if clients == 0 {
+                    0
+                } else {
+                    end.min(drained)
+                        .saturating_duration_since(begin.max(delivery))
+                        .as_nanos() as u64
+                };
+                for reply in &mut replies {
+                    if let Reply::Complete(_, _, pinned) = reply {
+                        drop(pinned.take().ok_or("missing pinned response")?);
+                    }
+                }
+                api.settle()?;
+                Ok((
+                    Wave {
+                        replies,
+                        headers_ns,
+                        delivery_ns,
+                    },
+                    stage,
+                    before,
+                    after,
+                    overlap,
+                ))
+            })
+        })?;
     let delivered = result
         .replies
         .iter()
         .filter(|r| matches!(r, Reply::Complete(..)))
         .count();
-    if held > admit || held < delivered {
-        return Err("read leases released before concurrent insert".into());
+    if before > admit || after > before || after < delivered {
+        return Err("read leases not held through indexed append".into());
     }
     trial.stages.include(stage)?;
-    trial
-        .details
-        .insert("writer-indexed", json!({"rows":ADDITIONAL,"leases":held}));
+    trial.details.insert(
+        "writer-indexed",
+        json!({"rows":ADDITIONAL,"leases":before,
+            "leases_after":after, "delivery_overlap_ns":overlap}),
+    );
     check(trial, q, "writer-wave", clients, admit, result)
 }
 
@@ -345,7 +375,7 @@ pub(super) fn run(
         .sum();
     for _ in 0..busy {
         let mut single = wave(&api, &q, 1, 1)?;
-        let Some(Reply::Complete(body, _)) = single.replies.pop() else {
+        let Some(Reply::Complete(body, _, _)) = single.replies.pop() else {
             return Err("reader did not recover after pressure".into());
         };
         q.verify(&body)?;

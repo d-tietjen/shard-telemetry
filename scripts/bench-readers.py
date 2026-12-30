@@ -122,7 +122,10 @@ def validate(row, args, case, clients, counted, tracing):
                     and a["completed"] + a.get("stripe_busy", 0) == accepted - cancelled
                     and a["cancelled"] == cancelled,
                     "query receipts failed to reconcile")
-            if not cancelled:
+            if cancelled:
+                require(0 < a["drop_to_lease_release_ns"] <= a["drop_to_idle_ns"]
+                        <= stages[key]["wall_ns"], "invalid cancellation clocks")
+            else:
                 require(len(a["latency_ns"]) == a["completed"]
                         and all(0 < delay <= stages[key]["wall_ns"] for delay in a["latency_ns"])
                         and (a["response_bytes"] > 0) == bool(accepted), "invalid response lifetimes")
@@ -130,8 +133,12 @@ def validate(row, args, case, clients, counted, tracing):
         require(d["recovery"]["verified"] == sum(v.get("stripe_busy", 0) for v in d.values()),
                 "failed to recover after overload")
     if case in COMPETE:
-        require(d["writer-wave"]["completed"] <= d["writer-indexed"]["leases"]
+        w = d["writer-indexed"]
+        require(d["writer-wave"]["completed"] <= w["leases_after"] <= w["leases"]
                 <= (admitted if case == "mixed" else 0)
+                and 0 <= w["delivery_overlap_ns"] <= min(stages["writer-indexed"]["wall_ns"],
+                                                        d["writer-wave"]["delivery_ns"])
+                and (case == "mixed" or w["delivery_overlap_ns"] == 0)
                 and row["final"]["selections"] > row["seed"]["selections"], "write was not proved")
     else:
         require(row["traffic"]["catalog-open"]["get_bytes"] > 0
@@ -146,7 +153,7 @@ def validate(row, args, case, clients, counted, tracing):
                         and row["traffic"][k]["ranges"] == row["traffic"][k]["requests"] == 1
                         for k in ("range-get", "cache-fill"))
                 and all(row["traffic"][k]["requests"] == 0 for k in ("cache-ram", "cache-reopen")),
-            "cache never served the repeated data")
+                "cache never served the repeated data")
 
 
 def unit_for(k):
@@ -192,7 +199,7 @@ def summarize(args, k, timed, counted):
                 latencies = [n for d in detail for n in d[field]]
                 if latencies:
                     stats["latency_ns"] = tails(latencies)
-            elif field in ("completed", "stripe_busy", "leases", "refused"):
+            elif field in ("completed", "stripe_busy", "leases", "leases_after", "refused"):
                 values = [d[field] for d in detail]
                 stats[field + "_total"] = sum(values)
                 stats[field + "_per_wave"] = tails(values)
@@ -205,6 +212,8 @@ def summarize(args, k, timed, counted):
                     stats["offered_total"] = sum(d["offered"] for d in detail)
             elif field.endswith(("_ns", "_bytes")):
                 stats[field] = tails([d[field] for d in detail])
+                if field == "delivery_overlap_ns":
+                    stats["overlapping_waves"] = sum(d[field] > 0 for d in detail)
             else:
                 require(all(d[field] == detail[0][field] for d in detail), f"{k} changed {field}")
                 stats[field] = detail[0][field]

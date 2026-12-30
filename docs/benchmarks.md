@@ -321,8 +321,11 @@ useful for smoke checks. Use at least 100 for a meaningful p99.
   Peak RSS includes setup and verification. The first observed refusal marks
   an admission limit. It does not establish a CPU throughput plateau.
 - `writer_rate_ratio` compares median indexed rows per second against the
-  writer-only run. A value of 0.85 means 15% less throughput. Read leases
-  cover delivery, so a worker can finish computing before the insert starts.
+  writer-only run. A value of 0.85 means 15% less throughput. The client holds
+  one response frame per completed query through the append. The harness
+  checks leases before and after the append. A worker can finish computing
+  before the insert starts. `delivery_overlap_ns` records only wall time
+  shared with draining replies. `overlapping_waves` counts nonzero overlaps.
   `writer-indexed` is nested in `writer-wave`. Publication is outside both.
 - `--profile` runs separate single-client pairs for detached scans and
   cancellation. Each profile joins the client ledger with the read trace,
