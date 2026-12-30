@@ -141,6 +141,8 @@ impl OwnerCommand {
     fn reject_read(self, shard_id: ShardId, reason: &'static str) {
         let error = TelemetryError::QueryWorkerUnavailable(reason.into());
         match self.command {
+            #[cfg(test)]
+            SinkCommand::VisitOwner(_) => unreachable!("test visit has no read admission"),
             SinkCommand::Query { response, .. }
             | SinkCommand::QueryProjected { response, .. }
             | SinkCommand::QueryProjectedSingle { response, .. } => {
@@ -568,6 +570,8 @@ pub(super) fn run_sink_worker(
             owner.retire(&mut stripe, &checkpoints, journal.as_deref(), true);
         }
         match pending.command {
+            #[cfg(test)]
+            SinkCommand::VisitOwner(observe) => observe(),
             SinkCommand::Apply(mut command) => {
                 let next = command.next;
                 let partition = next.topic_partition;

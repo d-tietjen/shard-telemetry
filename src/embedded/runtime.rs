@@ -40,7 +40,7 @@ impl EmbeddedTelemetryRuntime {
     /// Opens and recovers the local durable store. The data directory remains
     /// exclusively owned until this runtime and all store clones are dropped.
     pub fn open(config: EmbeddedTelemetryConfig) -> Result<Self, LokiApiError> {
-        Self::open_inner(config, CatalogDiscovery::DefaultEndpoint)
+        Self::open_inner(config, CatalogDiscovery::DefaultEndpoint, None)
     }
 
     /// Opens a runtime whose S3 endpoint guarantees strongly consistent listings.
@@ -52,12 +52,19 @@ impl EmbeddedTelemetryRuntime {
     pub fn open_with_consistent_s3_listing(
         config: EmbeddedTelemetryConfig,
     ) -> Result<Self, LokiApiError> {
-        Self::open_inner(config, CatalogDiscovery::ConsistentListing)
+        Self::open_inner(config, CatalogDiscovery::ConsistentListing, None)
     }
 
-    fn open_inner(
+    /// Verified writer placement and shared memory budget, when configured.
+    #[must_use]
+    pub fn writer_plan(&self) -> Option<&EmbeddedWriterPlan> {
+        self.writer.as_deref()
+    }
+
+    pub(super) fn open_inner(
         config: EmbeddedTelemetryConfig,
         discovery: CatalogDiscovery,
+        writer: Option<Arc<EmbeddedWriterPlan>>,
     ) -> Result<Self, LokiApiError> {
         config.validate()?;
         let s3_publication_limits = config.s3_publication_limits()?;
@@ -85,10 +92,12 @@ impl EmbeddedTelemetryRuntime {
                 warm_on_publish: config.memory_profile != EmbeddedMemoryProfile::Writer,
                 start_refresh: false,
                 discovery,
+                writer: writer.clone(),
             },
         )?;
         let runtime = Self {
             store: Arc::new(store),
+            writer,
             data_directory,
             max_ssd_bytes,
             max_lifetime_rollup_bytes,

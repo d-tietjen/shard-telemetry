@@ -4,6 +4,13 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.31.0] - Unreleased
+
+- Embedded writers can select physical cores under one memory limit and pin
+  each index owner and its corresponding submission thread on Linux. The new
+  writer entry point checks the recovered layout before accepting writes.
+  The existing constructors, WAL and object formats remain compatible.
+
 ## [0.30.1] - 2026-12-28
 
 This release includes the changes listed under 0.26.3 through 0.30.0.
