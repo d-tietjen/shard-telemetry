@@ -80,8 +80,18 @@ impl SealedPack {
     // Resident frames are already funded by their stripe. New compressed
     // outputs must fit at allocation capacity, even if their length is tiny.
     pub(crate) fn retain(&mut self, extra: usize, chunk: impl FnOnce() -> Bytes) -> bool {
-        if self.chunks.len() == self.chunks.capacity() || extra > self.allowance - self.charge {
+        let Some(remaining) = (self.allowance - self.charge).checked_sub(extra) else {
             return false;
+        };
+        if self.chunks.len() == self.chunks.capacity() {
+            // The owner cannot know the number of winning groups until
+            // compaction finishes. Grow only within the unused grant and
+            // charge spare slots too. Spill before taking the next buffer.
+            let slots = self.chunks.len().min(remaining / HANDLE_BYTES);
+            if slots == 0 || self.chunks.try_reserve_exact(slots).is_err() {
+                return false;
+            }
+            self.charge += slots * HANDLE_BYTES;
         }
         self.charge += extra;
         self.chunks.push(chunk());

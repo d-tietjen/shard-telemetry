@@ -24,10 +24,14 @@ impl From<Bytes> for Body {
 
 struct Fragment {
     bytes: Bytes,
-    // A response can precede disposal of the final transport handle. Even
-    // on cancellation, each outstanding slice still owns the same lane.
+    _flight: Arc<Flight>,
+}
+
+// A response can precede disposal of the final transport handle. Keep a
+// single lane reference per request even when it spans many frames.
+struct Flight {
     _lane: Arc<PublicationReservation>,
-    _completion: Arc<oneshot::Sender<()>>,
+    _completion: oneshot::Sender<()>,
 }
 
 impl AsRef<[u8]> for Fragment {
@@ -39,13 +43,15 @@ impl AsRef<[u8]> for Fragment {
 impl Body {
     fn sealed(chunks: impl Iterator<Item = Bytes>, lane: &Arc<PublicationReservation>) -> Self {
         let (complete, released) = oneshot::channel();
-        let complete = Arc::new(complete);
+        let flight = Arc::new(Flight {
+            _lane: Arc::clone(lane),
+            _completion: complete,
+        });
         let payload = chunks
             .map(|bytes| {
                 Bytes::from_owner(Fragment {
                     bytes,
-                    _lane: Arc::clone(lane),
-                    _completion: Arc::clone(&complete),
+                    _flight: Arc::clone(&flight),
                 })
             })
             .collect();

@@ -468,8 +468,11 @@ fn write_group(
     // The publisher funds one descriptor per input frame. Grouping may
     // shrink that count. Don't retain a geometric tail in the upload queue.
     let max_blocks: usize = appends.iter().map(|a| a.frames.len()).sum();
+    // The file and grouped representations have the same upper bound, but
+    // hundreds of input frames can produce a single retained allocation.
+    let initial_handles = if grouping.is_some() { 1 } else { max_blocks };
     let mut payload =
-        output.map(|(path, _, plan)| output::Output::new(path, buffer, max_blocks, plan));
+        output.map(|(path, _, plan)| output::Output::new(path, buffer, initial_handles, plan));
     if output.is_some() {
         let expected = if grouping.is_none() {
             max_blocks

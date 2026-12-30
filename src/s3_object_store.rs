@@ -709,7 +709,14 @@ async fn upload_multipart(
         .map_err(|error| cloud_error("start multipart upload", key, error))?;
     let sent = match &mut source {
         MultipartSource::File(source) => {
-            send_file_parts(upload.as_mut(), source, expected_bytes, &reservation, key).await
+            send_file_parts(
+                upload.as_mut(),
+                source,
+                expected_bytes,
+                reservation.as_ref(),
+                key,
+            )
+            .await
         }
         MultipartSource::Sealed(chunks) => {
             sealed::send_parts(
@@ -747,7 +754,7 @@ async fn send_file_parts(
     upload: &mut dyn object_store::MultipartUpload,
     source: &Path,
     expected_bytes: u64,
-    reservation: &Option<Arc<PublicationReservation>>,
+    reservation: Option<&Arc<PublicationReservation>>,
     key: &str,
 ) -> TelemetryResult<()> {
     let window = match reservation {
@@ -760,7 +767,7 @@ async fn send_file_parts(
     };
     let (sender, receiver) = tokio::sync::mpsc::channel(window.queued);
     let reader_source = source.to_path_buf();
-    let reader_reservation = reservation.clone();
+    let reader_reservation = reservation.cloned();
     let reader = tokio::task::spawn_blocking(move || {
         read_file_chunks(reader_source, expected_bytes, sender, reader_reservation)
     });

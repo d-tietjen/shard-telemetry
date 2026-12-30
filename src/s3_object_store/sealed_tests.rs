@@ -234,8 +234,15 @@ fn owned_log_frames_match_the_file_layout_even_after_a_mid_pack_spill() {
     assert!((2..512).contains(&blocks.len()));
     let direct = direct.expect("grouped frames");
     let charge = direct.charge();
+    assert!(charge < 4096, "retained input handles after compaction");
     let expected = direct.into_chunks().concat();
     let expected_index = std::fs::read(&index.0).expect("index");
+    let (exact, packed) = seal(work, charge);
+    assert_eq!(exact, blocks);
+    assert_eq!(
+        packed.expect("exact grant").into_chunks().concat(),
+        expected
+    );
     assert!(!payload.0.exists(), "unexpected pack file");
     let (other, spill) = seal(work, charge - 1);
     assert!(spill.is_none());
