@@ -173,6 +173,9 @@ pub(crate) fn append_metric_chunk(
         values,
         compressed_sidecars,
     ];
+    // The frame and its compressed sections share the encoding budget.
+    // Release the sorted row references and source lanes before reservation.
+    drop((sorted, offsets, timestamps));
     let start = encoded.len();
     // Header, length-prefixed sections and the inner checksum. Keep the
     // outer envelope prefix out of the inner checksum.
@@ -195,7 +198,7 @@ pub(crate) fn append_metric_chunk(
     encoded.extend_from_slice(&partition.topic_id.get().to_le_bytes());
     encoded.extend_from_slice(&partition.partition_id.get().to_le_bytes());
     encoded.extend_from_slice(
-        &u32::try_from(sorted.len())
+        &u32::try_from(points.len())
             .map_err(|_| TelemetryError::RecordTooLarge)?
             .to_le_bytes(),
     );
