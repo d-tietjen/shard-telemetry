@@ -27,6 +27,12 @@ impl DurableTelemetryStore {
         settings: crate::InsertSettings,
     ) -> Result<crate::NativeTelemetryAppendAck, LokiApiError> {
         self.check_append_partition_sizes(&batch.partitions)?;
+        if let Some(slots) = self.append_submission_pool.batch() {
+            batch
+                .checked_wire_len()
+                .map_err(|error| LokiApiError::bad_request(error.to_string()))?;
+            return slots.native(self, batch, wait_for_index, settings);
+        }
         let encoded = batch
             .encode()
             .map_err(|error| LokiApiError::bad_request(error.to_string()))?;
@@ -193,6 +199,10 @@ impl DurableTelemetryStore {
             ));
         }
         let router = self.telemetry_router;
+        if let Some(mut batch) = self.append_submission_pool.batch() {
+            batch.logs(router, events, tenant)?;
+            return batch.submit(self, tenant, wait_for_index, settings);
+        }
         let mut routed = foldhash::HashMap::<TopicPartition, Vec<crate::OtlpLogEvent>>::new();
         for event in events {
             let identity = event.resource.id().get().to_le_bytes();
@@ -236,6 +246,10 @@ impl DurableTelemetryStore {
             });
         }
         let router = self.telemetry_router;
+        if let Some(mut batch) = self.append_submission_pool.batch() {
+            batch.spans(router, events)?;
+            return batch.submit(self, "", wait_for_index, crate::InsertSettings::default());
+        }
         // Trace blocks carry one envelope tenant. Partition keys therefore
         // include the tenant, while `append_partitioned_envelopes` retains the
         // physical partition's single append order below.
@@ -274,6 +288,10 @@ impl DurableTelemetryStore {
         point: crate::DurableMetricPoint,
         wait_for_index: bool,
     ) -> Result<crate::NativeTelemetryAppendAck, LokiApiError> {
+        if let Some(mut batch) = self.append_submission_pool.batch() {
+            batch.point(self.telemetry_router, point, None)?;
+            return batch.submit(self, "", wait_for_index, crate::InsertSettings::default());
+        }
         let event = crate::OtlpMetricEvent::from_durable(point)
             .map_err(|error| LokiApiError::bad_request(error.to_string()))?;
         let partition = self
@@ -306,6 +324,12 @@ impl DurableTelemetryStore {
             });
         }
         let router = self.telemetry_router;
+        if let Some(mut batch) = self.append_submission_pool.batch() {
+            for point in points {
+                batch.point(router, point, None)?;
+            }
+            return batch.submit(self, "", wait_for_index, crate::InsertSettings::default());
+        }
         // Fast-telemetry snapshots frequently contain one metric series. Keep
         // that common embedded case on a direct lane: no series map, fan-out
         // map, or Rayon scheduling is needed for one already owned point.

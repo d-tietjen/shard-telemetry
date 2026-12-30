@@ -297,15 +297,13 @@ impl DurableTelemetryStore {
         let max_fetch_bytes = u32::try_from(limits.max_fetch_bytes).map_err(|_| {
             LokiApiError::configuration("max_fetch_bytes must fit the v1 u32 fetch limit")
         })?;
-        let append_submission_pool =
-            build_append_submission_pool(config.shard_count, limits.append_submission_threads)?;
-        if let Some(plan) = &startup.writer {
-            // Bind only this private pool. Neither the opening thread nor the
-            // global Rayon pool should inherit an owner's restricted mask.
-            for result in append_submission_pool.broadcast(|ctx| plan.bind(ctx.index())) {
-                result.map_err(LokiApiError::configuration)?;
-            }
-        }
+        let append_submission_pool = match &startup.writer {
+            Some(plan) => slabs::Submissions::local(plan)?,
+            None => slabs::Submissions::Shared(build_append_submission_pool(
+                config.shard_count,
+                limits.append_submission_threads,
+            )?),
+        };
         object_tier_config
             .validate()
             .map_err(|error| LokiApiError::configuration(error.to_string()))?;
@@ -723,7 +721,10 @@ impl DurableTelemetryStore {
                 LokiApiError::configuration("tenant_partitions must fit the v1 u16 routing space")
             })?)
             .ok_or_else(|| LokiApiError::configuration("tenant_partitions must be nonzero"))?;
-        let append_submission_pool = build_append_submission_pool(ingest_stripes_per_tenant, None)?;
+        let append_submission_pool = slabs::Submissions::Shared(build_append_submission_pool(
+            ingest_stripes_per_tenant,
+            None,
+        )?);
         let data_directory_lease = Arc::new(DataDirectoryLease::acquire(&data_directory)?);
         let deletes = DeleteCatalog::open(data_directory.join("delete-catalog-v1.json"))?;
         let append_receipts = AppendReceiptCatalog::open(&data_directory)?;

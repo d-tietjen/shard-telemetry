@@ -68,43 +68,77 @@ impl TelemetryEnvelope {
 
     /// Encodes the single pre-release `STEL` wire format.
     pub fn encode(&self) -> TelemetryResult<Vec<u8>> {
-        let total_len = self.encoded_len()?;
-        let mut encoded = Vec::with_capacity(total_len);
+        let (bytes, ()) = Self::frame(
+            self.signal,
+            &self.tenant,
+            self.item_count,
+            &self.routing_metadata,
+            self.encoded_len()?,
+            |dst| {
+                dst.extend_from_slice(&self.payload);
+                Ok(())
+            },
+        )?;
+        Ok(bytes)
+    }
+
+    // The codecs append directly after the header. Only the length and
+    // checksum need backfilling. The result and sidecar can move to the WAL.
+    pub(crate) fn frame<T>(
+        signal: TelemetrySignal,
+        tenant: &str,
+        item_count: u32,
+        routing_metadata: &[u8],
+        initial_capacity: usize,
+        write: impl FnOnce(&mut Vec<u8>) -> TelemetryResult<T>,
+    ) -> TelemetryResult<(Vec<u8>, T)> {
+        let prefix = ENVELOPE_HEADER_BYTES
+            .saturating_add(tenant.len())
+            .saturating_add(routing_metadata.len());
+        if prefix >= MAX_TELEMETRY_ENVELOPE_BYTES {
+            return Err(TelemetryError::TelemetryEnvelopeTooLarge);
+        }
+        let mut encoded = Vec::with_capacity(initial_capacity.max(prefix));
         encoded.resize(ENVELOPE_HEADER_BYTES, 0);
         encoded[..4].copy_from_slice(&ENVELOPE_MAGIC);
         encoded[4] = ENVELOPE_VERSION;
-        encoded[5] = self.signal as u8;
-        encoded[8..12].copy_from_slice(&self.item_count.to_le_bytes());
-        encoded[12..16].copy_from_slice(
-            &u32::try_from(self.tenant.len())
-                .map_err(|_| TelemetryError::TelemetryEnvelopeTooLarge)?
-                .to_le_bytes(),
-        );
-        encoded[16..20].copy_from_slice(
-            &u32::try_from(self.routing_metadata.len())
-                .map_err(|_| TelemetryError::TelemetryEnvelopeTooLarge)?
-                .to_le_bytes(),
-        );
-        encoded[20..28].copy_from_slice(
-            &u64::try_from(self.payload.len())
-                .map_err(|_| TelemetryError::TelemetryEnvelopeTooLarge)?
-                .to_le_bytes(),
-        );
-        encoded.extend_from_slice(self.tenant.as_bytes());
-        encoded.extend_from_slice(&self.routing_metadata);
-        encoded.extend_from_slice(&self.payload);
+        encoded[5] = signal as u8;
+        encoded[8..12].copy_from_slice(&item_count.to_le_bytes());
+        encoded[12..16].copy_from_slice(&(tenant.len() as u32).to_le_bytes());
+        encoded[16..20].copy_from_slice(&(routing_metadata.len() as u32).to_le_bytes());
+        encoded.extend_from_slice(tenant.as_bytes());
+        encoded.extend_from_slice(routing_metadata);
+        let other = write(&mut encoded)?;
+        let payload = &encoded[prefix..];
+        Self::parts_len(tenant, item_count, routing_metadata, payload)?;
+        let len = payload.len() as u64;
+        encoded[20..28].copy_from_slice(&len.to_le_bytes());
         let checksum = checksum(&encoded);
         encoded[CHECKSUM_OFFSET..CHECKSUM_OFFSET + 32].copy_from_slice(checksum.as_bytes());
-        Ok(encoded)
+        Ok((encoded, other))
     }
 
     /// Returns the exact durable encoding size without allocating its bytes.
     pub(crate) fn encoded_len(&self) -> TelemetryResult<usize> {
-        self.validate()?;
+        Self::parts_len(
+            &self.tenant,
+            self.item_count,
+            &self.routing_metadata,
+            &self.payload,
+        )
+    }
+
+    fn parts_len(
+        tenant: &str,
+        item_count: u32,
+        routing_metadata: &[u8],
+        payload: &[u8],
+    ) -> TelemetryResult<usize> {
+        Self::validate_parts(tenant, item_count, payload)?;
         let total_len = ENVELOPE_HEADER_BYTES
-            .checked_add(self.tenant.len())
-            .and_then(|value| value.checked_add(self.routing_metadata.len()))
-            .and_then(|value| value.checked_add(self.payload.len()))
+            .checked_add(tenant.len())
+            .and_then(|value| value.checked_add(routing_metadata.len()))
+            .and_then(|value| value.checked_add(payload.len()))
             .ok_or(TelemetryError::TelemetryEnvelopeTooLarge)?;
         if total_len > MAX_TELEMETRY_ENVELOPE_BYTES {
             return Err(TelemetryError::TelemetryEnvelopeTooLarge);
@@ -221,17 +255,21 @@ impl TelemetryEnvelope {
     }
 
     fn validate(&self) -> TelemetryResult<()> {
-        if self.tenant.is_empty() {
+        Self::validate_parts(&self.tenant, self.item_count, &self.payload)
+    }
+
+    fn validate_parts(tenant: &str, item_count: u32, payload: &[u8]) -> TelemetryResult<()> {
+        if tenant.is_empty() {
             return Err(TelemetryError::InvalidTelemetryEnvelope(
                 "tenant must not be empty",
             ));
         }
-        if self.item_count == 0 {
+        if item_count == 0 {
             return Err(TelemetryError::InvalidTelemetryEnvelope(
                 "item count must not be zero",
             ));
         }
-        if self.payload.is_empty() {
+        if payload.is_empty() {
             return Err(TelemetryError::InvalidTelemetryEnvelope(
                 "payload must not be empty",
             ));

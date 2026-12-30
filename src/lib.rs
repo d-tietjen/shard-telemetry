@@ -16,6 +16,7 @@ mod dictionary;
 #[cfg(feature = "eden-logger")]
 mod eden_logger;
 mod embedded;
+mod encoding_work;
 mod envelope;
 mod error;
 mod evidence;
@@ -91,8 +92,8 @@ pub use eden_logger::{
 pub use embedded::{
     EmbeddedEvictionPolicy, EmbeddedMaintenanceWorker, EmbeddedMemoryPlan, EmbeddedMemoryProfile,
     EmbeddedStorageHealth, EmbeddedTelemetryConfig, EmbeddedTelemetryRuntime,
-    EmbeddedTelemetryState, EmbeddedWriterConfig, EmbeddedWriterOptions, EmbeddedWriterPlan,
-    WriterPlacement,
+    EmbeddedTelemetryState, EmbeddedWriterBatch, EmbeddedWriterConfig, EmbeddedWriterOptions,
+    EmbeddedWriterPlan, WriterPlacement,
 };
 pub use envelope::{MAX_TELEMETRY_ENVELOPE_BYTES, TelemetryEnvelope};
 pub use error::{TelemetryError, TelemetryResult};

@@ -19,13 +19,7 @@ impl NativeTelemetryBatch {
 
     /// Encodes the bounded signal-aware native v1 payload.
     pub fn encode(&self) -> Result<Vec<u8>, NativeProtocolError> {
-        if self.partitions.is_empty() || self.partitions.len() > 256 {
-            return Err(NativeProtocolError::new(
-                "native telemetry batch requires 1..=256 partitions",
-            ));
-        }
-        let mut seen = (self.partitions.len() > 1).then(BTreeSet::new);
-        let mut encoded = Vec::new();
+        let mut encoded = Vec::with_capacity(self.checked_wire_len()?);
         encoded.extend_from_slice(&TELEMETRY_BATCH_MAGIC);
         encoded.extend_from_slice(
             &u16::try_from(self.partitions.len())
@@ -34,18 +28,6 @@ impl NativeTelemetryBatch {
         );
         encoded.extend_from_slice(&[0; 2]);
         for partition in &self.partitions {
-            if let Some(seen) = &mut seen
-                && !seen.insert(partition.topic_partition)
-            {
-                return Err(NativeProtocolError::new(
-                    "native telemetry batch contains a duplicate partition",
-                ));
-            }
-            if partition.topic_partition.topic_id != partition.envelope.signal.topic_id() {
-                return Err(NativeProtocolError::new(
-                    "native telemetry partition topic disagrees with its signal",
-                ));
-            }
             let envelope = partition
                 .envelope
                 .encode()
@@ -66,12 +48,53 @@ impl NativeTelemetryBatch {
             );
             encoded.extend_from_slice(transient_context);
         }
-        if encoded.len() > MAX_NATIVE_FRAME_BYTES {
+        Ok(encoded)
+    }
+
+    // Embedded owners accept typed native partitions directly. Keep exactly
+    // the same count, uniqueness, signal and byte checks as the wire encoder.
+    pub(crate) fn checked_wire_len(&self) -> Result<usize, NativeProtocolError> {
+        if self.partitions.is_empty() || self.partitions.len() > 256 {
+            return Err(NativeProtocolError::new(
+                "native telemetry batch requires 1..=256 partitions",
+            ));
+        }
+        let mut seen = (self.partitions.len() > 1).then(BTreeSet::new);
+        let mut total = 8usize;
+        for partition in &self.partitions {
+            if let Some(seen) = &mut seen
+                && !seen.insert(partition.topic_partition)
+            {
+                return Err(NativeProtocolError::new(
+                    "native telemetry batch contains a duplicate partition",
+                ));
+            }
+            if partition.topic_partition.topic_id != partition.envelope.signal.topic_id() {
+                return Err(NativeProtocolError::new(
+                    "native telemetry partition topic disagrees with its signal",
+                ));
+            }
+            let len = partition
+                .envelope
+                .encoded_len()
+                .map_err(|error| NativeProtocolError::new(error.to_string()))?;
+            // Topic, partition, envelope length and context length.
+            total = total
+                .saturating_add(16 + 4 + 4 + 4)
+                .saturating_add(len)
+                .saturating_add(
+                    partition
+                        .transient_context
+                        .as_ref()
+                        .map_or(0, |bytes| bytes.len()),
+                );
+        }
+        if total > MAX_NATIVE_FRAME_BYTES {
             return Err(NativeProtocolError::new(
                 "native telemetry batch exceeds the frame limit",
             ));
         }
-        Ok(encoded)
+        Ok(total)
     }
 
     /// Decodes and verifies every STEL envelope before returning any partition.

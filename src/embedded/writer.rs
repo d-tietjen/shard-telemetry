@@ -137,7 +137,7 @@ impl EmbeddedWriterConfig {
         }
         if max_ram_bytes > isize::MAX as u64
             || config.max_ram_bytes.is_some_and(|cap| cap < max_ram_bytes)
-            || slab_bytes == 0
+            || slab_bytes < crate::telemetry_store::MIN_WRITER_SLOT_BYTES
             || slabs_per_owner < 3
         {
             return Err(LokiApiError::configuration(

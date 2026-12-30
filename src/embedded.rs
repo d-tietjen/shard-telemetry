@@ -3,6 +3,7 @@ mod config;
 mod filesystem;
 mod repack;
 mod runtime;
+pub use runtime::EmbeddedWriterBatch;
 mod writer;
 use filesystem::*;
 pub use writer::{

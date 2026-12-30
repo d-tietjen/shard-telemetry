@@ -339,7 +339,7 @@ impl SourceOrdinal {
     }
 }
 
-struct Row<'a> {
+pub(crate) struct Row<'a> {
     timestamp: u64,
     observed: u64,
     flags: u32,
@@ -595,7 +595,58 @@ pub(crate) fn prepare<'a>(
     id: u128,
     input: impl Into<EdenLogGroup<'a>>,
 ) -> Result<Vec<NativePartitionAppend>, LokiApiError> {
-    let input = input.into();
+    with_rows(router, config, id, input.into(), |cohort, routed| {
+        let invalid = |e: crate::TelemetryError| LokiApiError::bad_request(e.to_string());
+        routed
+            .into_iter()
+            .map(|(topic_partition, projection)| {
+                let rows = projection.rows;
+                let count = u32::try_from(rows.len()).map_err(|_| too_large())?;
+                let pack = prepare_single_cohort_ingest_pack(&rows, cohort).map_err(invalid)?;
+                let envelope = TelemetryEnvelope::new(
+                    TelemetrySignal::Logs,
+                    Arc::clone(&config.tenant),
+                    count,
+                    Arc::<[u8]>::from([]),
+                    Arc::<[u8]>::from(pack.payload),
+                )
+                .map_err(invalid)?;
+                Ok(NativePartitionAppend {
+                    topic_partition,
+                    envelope,
+                    transient_context: Some(pack.transient_context.into()),
+                })
+            })
+            .collect()
+    })
+}
+
+#[derive(Default)]
+pub(crate) struct Projection<'a> {
+    pub(crate) rows: Vec<Row<'a>>,
+    charge: usize,
+}
+
+impl Projection<'_> {
+    pub(crate) fn retained(&self) -> usize {
+        let spare = self.rows.capacity() - self.rows.len();
+        self.charge
+            .saturating_add(spare.saturating_mul(size_of::<Row<'_>>()))
+    }
+}
+
+// The logger pool retains the input, declaration and source tables until
+// every interested owner has finished borrowing its typed projection.
+pub(crate) fn with_rows<T>(
+    router: TelemetryRouter,
+    config: &EdenLoggerConfig,
+    id: u128,
+    input: EdenLogGroup<'_>,
+    consume: impl FnOnce(
+        CompressionCohortId,
+        BTreeMap<TopicPartition, Projection<'_>>,
+    ) -> Result<T, LokiApiError>,
+) -> Result<T, LokiApiError> {
     let batch = input.batch;
     let count = batch.records().len();
     if count == 0 || count > config.limits.records || count > u32::MAX as usize || !config.valid() {
@@ -606,8 +657,9 @@ pub(crate) fn prepare<'a>(
     let mut budget = Budget(config.max_batch_bytes);
     let source = SourceFields::new(input, id, &mut budget)?;
     let cohort = source.cohort();
+    let mut before = config.max_batch_bytes;
     let mut definitions = HashMap::new();
-    let mut routed = BTreeMap::<TopicPartition, Vec<Row<'_>>>::new();
+    let mut routed = BTreeMap::<TopicPartition, Projection<'_>>::new();
     for (position, record) in batch.records().enumerate() {
         let mut row = Row::new(
             &record,
@@ -622,31 +674,13 @@ pub(crate) fn prepare<'a>(
             row.trace_id,
             &row.source().identity.to_le_bytes(),
         );
-        let rows = routed.entry(partition).or_default();
-        row.ordinal = LogicalOffset::new(rows.len() as u64);
-        rows.push(row);
+        let projection = routed.entry(partition).or_default();
+        projection.charge += before - budget.0;
+        before = budget.0;
+        row.ordinal = LogicalOffset::new(projection.rows.len() as u64);
+        projection.rows.push(row);
     }
-    let invalid = |e: crate::TelemetryError| LokiApiError::bad_request(e.to_string());
-    routed
-        .into_iter()
-        .map(|(topic_partition, rows)| {
-            let count = u32::try_from(rows.len()).map_err(|_| too_large())?;
-            let pack = prepare_single_cohort_ingest_pack(&rows, cohort).map_err(invalid)?;
-            let envelope = TelemetryEnvelope::new(
-                TelemetrySignal::Logs,
-                Arc::clone(&config.tenant),
-                count,
-                Arc::<[u8]>::from([]),
-                Arc::<[u8]>::from(pack.payload),
-            )
-            .map_err(invalid)?;
-            Ok(NativePartitionAppend {
-                topic_partition,
-                envelope,
-                transient_context: Some(pack.transient_context.into()),
-            })
-        })
-        .collect()
+    consume(cohort, routed)
 }
 
 /// A transfer keeps only borrowed records, route keys and original ordinals

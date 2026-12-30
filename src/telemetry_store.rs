@@ -73,6 +73,8 @@ mod retention;
 #[cfg(test)]
 mod retention_qualification;
 mod signal_query;
+mod slabs;
+pub(crate) use slabs::{Batch as WriterBatch, MIN_WRITER_SLOT_BYTES};
 mod startup;
 #[cfg(test)]
 mod tests;
@@ -459,7 +461,7 @@ pub struct StoreState {
     ingest_stripes_per_tenant: u32,
     indexed_ack_timeout: Duration,
     max_fetch_bytes: u32,
-    append_submission_pool: ThreadPool,
+    append_submission_pool: slabs::Submissions,
     next_request_id: AtomicU64,
     append_receipts: AppendReceiptCatalog,
     lifetime_rollups: Option<Mutex<MetricRollupCatalog>>,

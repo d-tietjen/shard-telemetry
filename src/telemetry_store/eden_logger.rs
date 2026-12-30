@@ -7,6 +7,13 @@ use crate::{EdenLogAck, EdenLogRecord, EdenLoggerConfig, NativeTelemetryAppendAc
 #[cfg(test)]
 mod tests;
 
+pub(super) struct Frame {
+    pub(super) topic: TopicPartition,
+    pub(super) count: u32,
+    pub(super) payload: Bytes,
+    pub(super) context: Option<Bytes>,
+}
+
 impl DurableTelemetryStore {
     pub(crate) fn append_eden_batch(
         &self,
@@ -14,6 +21,12 @@ impl DurableTelemetryStore {
         id: u128,
         batch: crate::EdenLogGroup<'_>,
     ) -> EdenLogAck {
+        if let Some(mut slots) = self.append_submission_pool.batch() {
+            return match slots.logger(self, config, id, batch) {
+                Ok(frames) => self.settle_logger(config, id, frames),
+                Err(error) => EdenLogAck::Rejected(error),
+            };
+        }
         let partitions = match prepare(self.telemetry_router, config, id, batch) {
             Ok(partitions) => partitions,
             Err(error) => return EdenLogAck::Rejected(error),
@@ -21,6 +34,30 @@ impl DurableTelemetryStore {
         if let Err(error) = self.check_append_partitions(&partitions) {
             return EdenLogAck::Rejected(error);
         }
+        let mut encoded = Vec::with_capacity(partitions.len());
+        for partition in partitions {
+            let payload = match partition.envelope.encode() {
+                Ok(payload) => Bytes::from(payload),
+                Err(error) => {
+                    return EdenLogAck::Rejected(LokiApiError::bad_request(error.to_string()));
+                }
+            };
+            encoded.push(Frame {
+                topic: partition.topic_partition,
+                count: partition.envelope.item_count,
+                payload,
+                context: partition.transient_context.map(Bytes::from_owner),
+            });
+        }
+        self.settle_logger(config, id, encoded)
+    }
+
+    fn settle_logger(
+        &self,
+        config: &EdenLoggerConfig,
+        id: u128,
+        encoded: Vec<Frame>,
+    ) -> EdenLogAck {
         // The first receipt binds the *whole* ordered set, even if a retry
         // changes every trace route. A different acknowledgement boundary
         // cannot turn a previous WAL-only receipt into an indexed receipt.
@@ -31,43 +68,41 @@ impl DurableTelemetryStore {
         identity.update(&id.to_le_bytes());
         let mut digest = identity.clone();
         digest.update(&[u8::from(config.wait_for_index)]);
-        let mut encoded = Vec::with_capacity(partitions.len());
-        for partition in partitions {
-            let payload = match partition.envelope.encode() {
-                Ok(payload) => Bytes::from(payload),
-                Err(error) => {
-                    return EdenLogAck::Rejected(LokiApiError::bad_request(error.to_string()));
-                }
-            };
-            digest.update(&partition.topic_partition.partition_id.get().to_le_bytes());
-            digest.update(&(payload.len() as u64).to_le_bytes());
-            digest.update(&payload);
-            encoded.push((
-                partition.topic_partition,
-                partition.envelope.item_count,
-                payload,
-                partition.transient_context.map(Bytes::from_owner),
-            ));
+        for frame in &encoded {
+            digest.update(&frame.topic.partition_id.get().to_le_bytes());
+            digest.update(&(frame.payload.len() as u64).to_le_bytes());
+            digest.update(&frame.payload);
         }
         let digest = digest.finalize().to_hex().to_string();
         let mut confirmed = NativeTelemetryAppendAck {
             partitions: Vec::with_capacity(encoded.len()),
         };
-        for (index, (topic, count, payload, context)) in encoded.into_iter().enumerate() {
+        for (
+            index,
+            Frame {
+                topic,
+                count,
+                payload,
+                context,
+            },
+        ) in encoded.into_iter().enumerate()
+        {
             let hash = identity
                 .clone()
                 .update(&(index as u64).to_le_bytes())
                 .finalize();
             let retry_id = u128::from_le_bytes(hash.as_bytes()[..16].try_into().expect("digest"));
-            let result = self.append_validated_native_metadata_with_retry_id_and_encoded_envelope(
-                topic,
-                count,
-                payload,
-                context,
-                config.wait_for_index,
-                retry_id,
-                digest.clone(),
-            );
+            let result = self.append_submission_pool.on_partition(topic, || {
+                self.append_validated_native_metadata_with_retry_id_and_encoded_envelope(
+                    topic,
+                    count,
+                    payload,
+                    context,
+                    config.wait_for_index,
+                    retry_id,
+                    digest.clone(),
+                )
+            });
             match result {
                 Ok(ack) => confirmed.partitions.extend(ack.partitions),
                 Err(error) if index == 0 && error.is_bad_request() => {

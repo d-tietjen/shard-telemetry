@@ -23,6 +23,7 @@ pub use fingerprint::{
 pub(crate) use fingerprint::{
     estimated_arc_str_bytes, estimated_arc_vec_storage, estimated_resource_context_bytes,
     estimated_scope_context_bytes, estimated_telemetry_attribute_bytes,
+    estimated_telemetry_attributes_bytes, estimated_telemetry_value_heap_bytes,
 };
 mod configuration;
 pub use configuration::{ShardTelemetryConfig, SignalConfig};

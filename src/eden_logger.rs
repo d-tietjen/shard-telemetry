@@ -16,7 +16,7 @@ mod model;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use encoding::{RoutedLogs, prepare};
+pub(crate) use encoding::{RoutedLogs, prepare, with_rows};
 pub(crate) use model::recover;
 pub use model::{EdenLogParameter, EdenLogRecord, EdenLogTemplate, EdenLogValue};
 
@@ -128,6 +128,20 @@ impl EdenLoggerConfig {
             && Self::buffer_bytes(self.limits).is_some_and(|bytes| bytes <= self.max_buffer_bytes)
     }
 
+    /// Combined storage for [EdenLogger::start_per_owner], including a
+    /// separate template registry per queue and one ID per batch.
+    #[must_use]
+    pub fn owner_buffer_bytes(limits: Limits, owners: usize) -> Option<usize> {
+        if owners == 0 || owners > limits.batches {
+            return None;
+        }
+        let registries = Limits {
+            templates: limits.templates.checked_mul(owners)?,
+            ..limits
+        };
+        Self::buffer_bytes(registries)
+    }
+
     /// Fixed backing bytes for the logger pool and ordered submission IDs.
     /// Excludes handles, synchronization, static declarations, allocator overhead
     /// and the single worker's conversion and codec scratch space.
@@ -227,6 +241,54 @@ impl EdenLogger {
             tickets,
             worker: Some(worker),
         })
+    }
+
+    /// Create one independent FIFO per producer core in a placed writer.
+    /// The callback can run concurrently across queues. Its first argument is
+    /// the producer index. Register templates on each returned handle and use
+    /// unique IDs across all queues for a tenant. A trace still routes to its
+    /// original storage partition regardless of which producer emitted it.
+    ///
+    /// The total number of batches and the combined buffer allowance are
+    /// shared across all queues. The conversion limit remains per batch.
+    pub fn start_per_owner(
+        runtime: Arc<EmbeddedTelemetryRuntime>,
+        config: EdenLoggerConfig,
+        settled: impl Fn(usize, u128, &Batch, EdenLogAck) + Send + Sync + 'static,
+    ) -> Result<Vec<Self>, LokiApiError> {
+        let owners = runtime
+            .writer_plan()
+            .ok_or_else(|| {
+                LokiApiError::configuration("per-owner logger queues require a placed writer")
+            })?
+            .owner_cpus
+            .len();
+        let required =
+            EdenLoggerConfig::owner_buffer_bytes(config.limits, owners).ok_or_else(|| {
+                LokiApiError::configuration("insufficient logger batches for all owners")
+            })?;
+        if required > config.max_buffer_bytes {
+            return Err(LokiApiError::configuration(
+                "combined logger pool exceeds buffer budget",
+            ));
+        }
+        let settled = Arc::new(settled);
+        (0..owners)
+            .map(|index| {
+                let mut local = config.clone();
+                local.limits.batches = config.limits.batches / owners
+                    + usize::from(index < config.limits.batches % owners);
+                let callback = Arc::clone(&settled);
+                let host = Arc::clone(&runtime);
+                // First-touch the storage and start the FIFO receiver on the
+                // selected thread. On Linux the receiver inherits its CPU mask.
+                runtime.start_logger_on(index, move || {
+                    Self::start(host, local, move |id, batch, ack| {
+                        callback(index, id, batch, ack)
+                    })
+                })?
+            })
+            .collect()
     }
 
     /// Binds a static definition once. An ID cannot be redefined in this pool.

@@ -29,8 +29,8 @@ pub(crate) use checkpoint::CheckpointPlan;
 mod stripe;
 #[cfg(test)]
 mod tests;
-pub(crate) use codec::decode_metric_chunk_with_work_limits;
 use codec::*;
+pub(crate) use codec::{append_metric_chunk, decode_metric_chunk_with_work_limits};
 pub use codec::{decode_metric_chunk, encode_metric_chunk};
 pub use query_helpers::prometheus_string_labels;
 use query_helpers::*;
@@ -260,7 +260,9 @@ impl MetricIdentity {
     /// Computes the process-independent canonical series fingerprint.
     #[must_use]
     pub fn fingerprint(&self) -> SeriesFingerprint {
-        let mut canonical = Vec::new();
+        // Only unordered attribute keys need temporary backing. A large
+        // tenant should never be copied into a concatenated routing key.
+        let mut canonical = blake3::Hasher::new();
         append_bytes(&mut canonical, self.tenant.as_bytes());
         self.resource.append_identity(&mut canonical);
         self.scope.append_identity(&mut canonical);
@@ -281,7 +283,7 @@ impl MetricIdentity {
         for attribute in attributes {
             append_bytes(&mut canonical, &attribute);
         }
-        SeriesFingerprint::from_canonical(&canonical)
+        SeriesFingerprint::from_digest(canonical.finalize())
     }
 }
 
@@ -321,7 +323,7 @@ impl DurableMetricPoint {
     ///
     /// This is deliberately conservative because it bounds memory admission;
     /// it is not a wire-size calculation.
-    fn estimated_head_bytes(&self) -> usize {
+    pub(crate) fn estimated_head_bytes(&self) -> usize {
         size_of::<Self>()
             .saturating_add(estimated_metric_identity_bytes(&self.identity))
             .saturating_add(estimated_arc_str_bytes(&self.description))

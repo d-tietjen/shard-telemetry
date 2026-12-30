@@ -14,7 +14,7 @@ pub(crate) fn estimated_arc_vec_storage<T>(capacity: usize) -> usize {
         .saturating_add(capacity.saturating_mul(size_of::<T>()))
 }
 
-pub(super) fn estimated_telemetry_value_heap_bytes(value: &TelemetryValue) -> usize {
+pub(crate) fn estimated_telemetry_value_heap_bytes(value: &TelemetryValue) -> usize {
     match value {
         TelemetryValue::String(value) => estimated_arc_str_bytes(value),
         TelemetryValue::Bytes(value) => ARC_ALLOCATION_OVERHEAD.saturating_add(value.len()),
@@ -239,19 +239,41 @@ impl SeriesFingerprint {
         Self(value)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_canonical(canonical: &[u8]) -> Self {
-        let digest = blake3::hash(canonical);
+        Self::from_digest(blake3::hash(canonical))
+    }
+
+    pub(crate) fn from_digest(digest: blake3::Hash) -> Self {
         Self(u128::from_le_bytes(
             digest.as_bytes()[..16].try_into().expect("fixed digest"),
         ))
     }
 }
 
-pub(super) fn append_len(output: &mut Vec<u8>, len: usize) {
+// A series can consume canonical fields in order. Resource IDs still
+// need the complete length before their domain-specific prefix.
+pub(crate) trait IdentityWriter {
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+}
+
+impl IdentityWriter for Vec<u8> {
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Vec::extend_from_slice(self, bytes);
+    }
+}
+
+impl IdentityWriter for blake3::Hasher {
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.update(bytes);
+    }
+}
+
+pub(super) fn append_len(output: &mut impl IdentityWriter, len: usize) {
     output.extend_from_slice(&(len as u64).to_le_bytes());
 }
 
-pub(super) fn append_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
+pub(super) fn append_bytes(output: &mut impl IdentityWriter, bytes: &[u8]) {
     append_len(output, bytes.len());
     output.extend_from_slice(bytes);
 }

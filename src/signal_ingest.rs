@@ -125,12 +125,29 @@ pub(crate) fn prepare_log_envelope_owned_with_context(
     tenant: &str,
     mut events: Vec<OtlpLogEvent>,
 ) -> TelemetryResult<(TelemetryEnvelope, Arc<[u8]>)> {
+    normalize_log_fields(tenant, &mut events)?;
+    let prepared = prepare_ingest_pack(&events)?;
+    let envelope = TelemetryEnvelope::new(
+        TelemetrySignal::Logs,
+        tenant,
+        u32::try_from(events.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
+        Arc::<[u8]>::from([]),
+        Arc::<[u8]>::from(prepared.payload),
+    )?;
+    Ok((envelope, Arc::<[u8]>::from(prepared.transient_context)))
+}
+
+pub(crate) fn normalize_log_fields(
+    tenant: &str,
+    events: &mut [OtlpLogEvent],
+) -> TelemetryResult<()> {
     if tenant.is_empty() {
         return Err(TelemetryError::InvalidNativePayload(
             "log tenant must not be empty".into(),
         ));
     }
-    for event in &mut events {
+    let mut tenant_field: Option<MetadataField> = None;
+    for event in events {
         match event
             .fields
             .iter()
@@ -142,7 +159,11 @@ pub(crate) fn prepare_log_envelope_owned_with_context(
                 ));
             }
             Some(_) => {}
-            None => Arc::make_mut(&mut event.fields).push(MetadataField::new(TENANT_FIELD, tenant)),
+            None => {
+                let field =
+                    tenant_field.get_or_insert_with(|| MetadataField::new(TENANT_FIELD, tenant));
+                Arc::make_mut(&mut event.fields).push(field.clone());
+            }
         }
         for (key, value) in [
             (
@@ -160,15 +181,7 @@ pub(crate) fn prepare_log_envelope_owned_with_context(
             }
         }
     }
-    let prepared = prepare_ingest_pack(&events)?;
-    let envelope = TelemetryEnvelope::new(
-        TelemetrySignal::Logs,
-        tenant,
-        u32::try_from(events.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
-        Arc::<[u8]>::from([]),
-        Arc::<[u8]>::from(prepared.payload),
-    )?;
-    Ok((envelope, Arc::<[u8]>::from(prepared.transient_context)))
+    Ok(())
 }
 
 /// Decodes and verifies the exact log records in one durable v1 envelope.
