@@ -39,6 +39,10 @@ fn with_window(
         EmbeddedWriterOptions::new(WRITER_BYTES, WriterPlacement::Automatic { max_cores: 1 });
     options.slabs_per_owner = SLOTS;
     options.slab_bytes = args.slab_kib << 10;
+    // A slot cannot exceed the configured per-shard append ceiling.
+    // Larger benchmark slots still come out of the same managed budget.
+    cfg.local_limits.max_batch_bytes = cfg.local_limits.max_batch_bytes.max(options.slab_bytes);
+    cfg.local_limits.max_fetch_bytes = cfg.local_limits.max_fetch_bytes.max(options.slab_bytes);
     let writer = EmbeddedWriterConfig::from_config(cfg, options)?;
     if writer.plan().charged_bytes() > WRITER_BYTES || writer.plan().owner_cpus.len() != 1 {
         return Err("placement exceeded the requested budget".into());

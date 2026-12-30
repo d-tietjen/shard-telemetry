@@ -204,7 +204,7 @@ async fn request_inner(
         }
         payload && data.traffic.payload_puts == 1
     };
-    if first_payload && server.case == Case::Overlap {
+    if first_payload && server.case.overlaps() {
         server
             .notice
             .try_send(())
@@ -213,7 +213,9 @@ async fn request_inner(
             .await
             .map_err(|_| "maintenance gate timeout")?;
     }
-    if first_payload && matches!(server.case, Case::Delayed | Case::Overlap | Case::Serial) {
+    if first_payload
+        && (server.case.overlaps() || matches!(server.case, Case::Delayed | Case::Serial))
+    {
         tokio::time::sleep(server.delay).await;
     }
     let mut data = server.data.lock().expect("fixture state");

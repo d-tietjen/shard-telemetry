@@ -57,7 +57,8 @@ pub(super) fn run(args: &Args, case: Case, root: &Path) -> Result<Trial> {
     let mut maintenance_ns = None;
     let start = Instant::now();
     let mut foreground = None;
-    if matches!(case, Case::Overlap | Case::Serial) {
+    let acknowledged;
+    if case.overlaps() || case == Case::Serial {
         let first = args.rows / 2;
         delayed_rows = first;
         local::append(
@@ -96,7 +97,7 @@ pub(super) fn run(args: &Args, case: Case, root: &Path) -> Result<Trial> {
                 (first..args.rows).map(log),
                 first,
                 args.batch_rows,
-                true,
+                case != Case::LocalOverlap,
             )?;
             let end = Instant::now();
             let elapsed = match completed {
@@ -108,15 +109,16 @@ pub(super) fn run(args: &Args, case: Case, root: &Path) -> Result<Trial> {
                 .snapshot()?
                 .1
                 .ok_or("missing maintenance selection")?;
-            if (selection >= begin) != (case == Case::Overlap) {
+            if (selection >= begin) != case.overlaps() {
                 return Err("maintenance and foreground ordering not demonstrated".into());
             }
-            Ok((elapsed, (end - begin).as_nanos() as u64))
+            Ok((elapsed, (end - begin).as_nanos() as u64, end))
         })?;
         let (maintenance, ns) = control.0;
         trial.stages.include(maintenance)?;
         maintenance_ns = Some(ns);
         foreground = Some(control.1);
+        acknowledged = control.2;
     } else {
         local::append(
             &mut trial,
@@ -126,9 +128,10 @@ pub(super) fn run(args: &Args, case: Case, root: &Path) -> Result<Trial> {
             args.batch_rows,
             true,
         )?;
+        acknowledged = Instant::now();
     }
-    let acknowledged = Instant::now();
-    local::verify(&db, args.rows)?;
+    // The maintenance task can outlive the final local acknowledgement.
+    // Its join and the selection probe are outside the foreground interval.
     let (before, _) = server.backend.snapshot()?;
     if before.selections != usize::from(delayed_rows > 0) {
         return Err("unexpected early archive selection".into());
@@ -162,8 +165,17 @@ pub(super) fn run(args: &Args, case: Case, root: &Path) -> Result<Trial> {
     {
         return Err(format!("unexpected publication counts {}", json!(writes)).into());
     }
+    // Keep both full readbacks outside the visibility interval. A writer
+    // query may itself fetch archived bytes after the local drain.
+    let check_started = Instant::now();
+    local::verify(&db, args.rows)?;
+    let check_elapsed = check_started.elapsed();
     drop(db);
     local::wait_for_close(root)?;
+    let (verified, _) = server.backend.snapshot()?;
+    if verified.puts != writes.puts || verified.deletes != writes.deletes {
+        return Err("verification changed the archive".into());
+    }
     let empty = root.join("reader");
     let cfg = EmbeddedTelemetryConfig::bounded(&empty, RETENTION, policy)
         .with_memory_profile(EmbeddedMemoryProfile::Reader, WRITER_BYTES);
@@ -183,7 +195,7 @@ pub(super) fn run(args: &Args, case: Case, root: &Path) -> Result<Trial> {
     let (after, _) = server.backend.snapshot()?;
     if after.puts != writes.puts
         || after.deletes != writes.deletes
-        || after.get_bytes <= writes.get_bytes
+        || after.get_bytes <= verified.get_bytes
     {
         return Err("independent confirmation did not read from the selected archive".into());
     }
@@ -237,15 +249,20 @@ pub(super) fn run(args: &Args, case: Case, root: &Path) -> Result<Trial> {
     trial.verified_rows = args.rows;
     trial.encoded_bytes = Some(writes.payload_bytes as u64);
     trial.details = json!({
-        "local_rows":args.rows, "archive_rows":args.rows,
+        "local_rows":args.rows, "archive_rows":args.rows,"checked_after_drain":check_started>=selected,
         "pending_before_drain":args.rows-delayed_rows, "selected_before_drain":delayed_rows,
         "to_last_ack_ns":(acknowledged-start).as_nanos() as u64,
         "drain_to_selection_ns":(selected-barrier).as_nanos() as u64,
-        "local_check_ns":(barrier-acknowledged).as_nanos() as u64,
+        "post_ack_wait_ns":(barrier-acknowledged).as_nanos() as u64,
+        "local_check_ns":check_elapsed.as_nanos() as u64,
+        "check_started_ns":(check_started-start).as_nanos() as u64,
+        "check_requests":verified.requests-writes.requests,
+        "check_bytes":verified.get_bytes-writes.get_bytes,
+        "to_selection_ns":(selected-start).as_nanos() as u64,
         "maintenance_ns":maintenance_ns,"foreground_ns":foreground,
         "foreground_rows":args.rows-delayed_rows,"writer":writes,
-        "reader_requests":after.requests-writes.requests,"reader_bytes":after.get_bytes-writes.get_bytes,
-        "reader_ranges":after.ranges-writes.ranges,"probe":probes,
+        "reader_requests":after.requests-verified.requests,"reader_bytes":after.get_bytes-verified.get_bytes,
+        "reader_ranges":after.ranges-verified.ranges,"probe":probes,
         "jobs_peak":stats.peak_jobs,"jobs_limit":stats.max_jobs,
         "handoff_peak":stats.peak_handoff_bytes, "payload_peak":stats.peak_payload_bytes,
         "backpressure":stats.backpressure,"handoff_limit":stats.max_handoff_bytes,"payload_limit":stats.max_payload_bytes

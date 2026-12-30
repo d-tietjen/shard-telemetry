@@ -157,20 +157,25 @@ python3 scripts/bench-durability.py --output benchmark-results/baseline \
 python3 scripts/bench-durability.py --output benchmark-results/room \
   --slab-kib 512 --rows 513 --batch-rows 32,64,96,128
 
+# Hold the same writer allowance while sweeping requests up to 1,024 rows.
+python3 scripts/bench-durability.py --output benchmark-results/large \
+  --case local --case indexed --case archive --case wal \
+  --slab-kib 4096 --rows 8192 --batch-rows 64,128,256,512,1024
+
 # Find where a filled slab can no longer be encoded. Verify the prior prefix.
 python3 scripts/bench-durability.py --output benchmark-results/capacity \
   --case capacity --rows 513 --batch-rows 32,64,65,66,67,68,80,96,128
 
 # Increase work at constant batch size. Delay only the first payload.
 python3 scripts/bench-durability.py --output benchmark-results/publication \
-  --case archive --case serial --case overlap --case delayed --case retry \
+  --case archive --case serial --case overlap --case local-overlap --case delayed --case retry \
   --batch-rows 64 --rows 257,513,1025,2049,4097,8192 --delay-ms 30
 ```
 
 The driver builds the `durability` and `durability-allocations` release
 executables with the producer feature set. Alternatively, supply that pair
 via `--binary` and `--allocation-binary`. Each invocation sweeps one axis
-with up to 16 values. Use 2–8,192 rows, batches of 1–128 rows and at most
+with up to 16 values. Use 2–8,192 rows, batches of 1–1,024 rows and at most
 512 nominal batches. Pressure can stop a sweep earlier. The common source
 digest covers the producer suite's checkout events in order. The store
 receives their timestamps and rendered messages as ordinary logs. These
@@ -187,15 +192,18 @@ measurements do not cover typed templates, metrics or spans.
 | `capacity` | Commit a prefix in batches of up to 64. Fill the last batch with up to the requested batch size. Record whether encoding accepts it. Only an explicit size refusal before commitment is expected. Check the retained rows before and after restart. |
 | `interrupt` | Exit the writer process with one unsubmitted row and no final drain. Time recovery, check the acknowledged prefix, submit only the tail and verify the entire stream on a second open. |
 | `retention` | Check a sealed, expired stream, append live rows, run retention and require physical reclamation. Reopen with time filtering relaxed so hidden stale rows would fail verification. |
-| `archive` | Check indexed rows locally before draining the publisher. Open a read-only store in an empty directory and check every selected row. Separately time a copy, a digest, an immutable upload and a conditional pointer write with the actual selected bodies on disposable keys. |
+| `archive` | Check the writer after draining the publisher. Open a read-only store in an empty directory and check every selected row. Separately time a copy, a digest, an immutable upload and a conditional pointer write with the actual selected bodies on disposable keys. |
 | `delayed`, `retry` | Delay the first payload, or return one temporary failure and require the same key and bytes on retry. Verify the selected archive again. |
+| `local-overlap` | Write the suffix during publication. Wait only for the WAL on the suffix. Check local index visibility after the final drain and read every archived row independently. |
 | `serial`, `overlap` | Publish the first half with a delay. Start the remaining writes after selection or during the blocked upload. Require the observed order, confirm both selections and read back the combined stream. |
 
 ### How to interpret the measurements
 
 - Use the [producer report conventions](#reading-the-results) for percentiles,
   repeated runs and plateau detection. A stage sample sums its calls in one
-  trial. Rates count the rows that stage covered. `calls` is the actual
+  trial. A plateau needs three different stage call counts when changing
+  batch size, or three different stage row counts when changing demand.
+  Rates count the rows that stage covered. `calls` is the actual
   invocation count. `batches` is the nominal input count. A prefix, tail or
   midpoint split can change the actual count. Input and encoded sizes are
   whole-case values. A local-only case without a payload measurement records
@@ -204,9 +212,12 @@ measurements do not cover typed templates, metrics or spans.
   archive work. Refused fills and variable capacity probes are excluded
   from throughput. The raw records retain their timings. A local
   acknowledgement establishes no archive visibility. `to_last_ack_ns`
-  includes event preparation. `local_check_ns` separates local verification
-  from `drain_to_selection_ns`, which ends when the backend accepts the
-  final pointer. The fresh reader separately confirms visibility.
+  includes event preparation. `post_ack_wait_ns` includes any remaining
+  maintenance join and the pre-drain selection probe. `drain_to_selection_ns`
+  ends when the backend accepts the final pointer. `to_selection_ns`
+  includes these three intervals. Both readbacks follow the drain.
+  `local_check_ns` measures the writer query. Its requests and response
+  bytes are separate from publication and independent reader traffic.
 - Worker, store and loopback threads share a CPU. Process CPU time includes
   background work. The report also gives the invoking thread's CPU time.
   Overlap and isolated baselines must not be added together. Allocation
@@ -216,7 +227,9 @@ measurements do not cover typed templates, metrics or spans.
   space cap applies per process. Use a cgroup to bound the whole run.
 - The placed writer has a 256 MiB managed allowance, including four slots
   and one encoder workspace of the selected size. Larger slots reduce the
-  budget available to the rest of the store. Encoding work depends on
+  budget available to the rest of the store. For 2 or 4 MiB slots the
+  fixture raises the per-shard batch and fetch ceilings to the slot size.
+  The default runtime configuration stays unchanged. Encoding work depends on
   token and field counts as well as raw bytes. A fill can fit and its
   encoding can still exceed the available workspace.
 - The S3 client uses an isolated loopback service with 8 request permits,

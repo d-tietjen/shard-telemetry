@@ -16,7 +16,7 @@ import tempfile
 # Keep both the arithmetic and the build metadata consistent with the producer suite.
 common = runpy.run_path(str(Path(__file__).with_name("bench-producers.py")))
 require, write, tails = (common[n] for n in ("require", "write", "percentiles"))
-REMOTE = ("archive", "delayed", "retry", "serial", "overlap")
+REMOTE = ("archive", "delayed", "retry", "serial", "overlap", "local-overlap")
 CASES = ("wal", "pack", "local", "indexed", "pressure", "capacity", "interrupt", "retention", *REMOTE)
 
 
@@ -26,7 +26,7 @@ def arguments():
     p.add_argument("--output", type=Path, required=True, help="new directory on the volume to test")
     p.add_argument("--rows", default="513", help="offered rows, comma-separated to sweep")
     p.add_argument("--batch-rows", default="8,16,32,48,64")
-    p.add_argument("--slab-kib", type=int, choices=(256, 512), default=256)
+    p.add_argument("--slab-kib", type=int, choices=(256, 512, 1024, 2048, 4096), default=256)
     p.add_argument("--delay-ms", type=int, default=20, help="delay the first payload in delayed, serial and overlap")
     p.add_argument("--warmup", type=int, default=1)
     p.add_argument("--repeats", type=int, default=5)
@@ -45,7 +45,7 @@ def arguments():
     args.case = args.case or list(CASES)
     require(len(set(args.case)) == len(args.case), "duplicate case")
     grid = {"offered_rows": common["limits"](args.rows, 8192),
-            "batch_rows": common["limits"](args.batch_rows, 128)}
+            "batch_rows": common["limits"](args.batch_rows, 1024)}
     demand, batches = grid.values()
     require(len(demand) == 1 or len(batches) == 1, "vary one limit at a time")
     require(demand[0] >= 2 and demand[-1] <= 512 * batches[0], "expected 2+ rows in at most 512 batches")
@@ -101,10 +101,13 @@ def shape(case, rows, batch, accepted):
     if case == "retention":
         return {**stages, "retention": (1, rows)}
     if case in REMOTE:
-        first = rows // 2 if case in ("serial", "overlap") else 0
+        first = rows // 2 if case in ("serial", "overlap", "local-overlap") else 0
         if first:
             stages = {s: (chunks(first) + chunks(rows - first), rows) for s in stages}
             stages["maintenance"] = (1, first)
+            if case == "local-overlap":
+                stages["submit-indexed"] = (chunks(first), first)
+                stages["submit-local"] = (chunks(rows - first), rows - first)
         if case == "archive":
             for key in ("payload-copy", "payload-digest", "provider-upload", "provider-select"):
                 stages[key] = (1, rows)
@@ -147,7 +150,11 @@ def validate(r, counted, case, rows, batch, delay, slab_kib):
                 "empty payload pack")
     if case in REMOTE:
         w = d["writer"]
-        prior = rows // 2 if case in ("serial", "overlap") else 0
+        require(d["to_selection_ns"] == d["to_last_ack_ns"] + d["post_ack_wait_ns"]
+                + d["drain_to_selection_ns"], "invalid selection timeline")
+        prior = rows // 2 if case in ("serial", "overlap", "local-overlap") else 0
+        require(d["checked_after_drain"] and d["check_started_ns"] >= d["to_selection_ns"]
+                and d["local_check_ns"] > 0, "readback overlapped publication")
         require(d["archive_rows"] == rows and d["selected_before_drain"] == prior
                 and d["pending_before_drain"] == rows - prior and d["reader_bytes"] > 0
                 and 0 < d["jobs_peak"] <= d["jobs_limit"]
@@ -242,7 +249,11 @@ def details(timed):
         result["refused_fills"] = first["details"]["refused_fills"]
         result["refusal_wall_ns"] = tails([r["stages"]["refuse-full"]["wall_ns"] for r in timed])
     if first["case"] in REMOTE:
-        for value in ("to_last_ack_ns", "local_check_ns", "drain_to_selection_ns",
+        for field in ("pending_before_drain", "selected_before_drain", "checked_after_drain"):
+            result[field] = first["details"][field]
+        for value in ("to_last_ack_ns", "post_ack_wait_ns", "local_check_ns",
+                      "drain_to_selection_ns", "to_selection_ns", "check_started_ns",
+                      "check_requests", "check_bytes",
                       "maintenance_ns", "foreground_ns", "reader_bytes", "reader_requests",
                       "jobs_peak", "handoff_peak", "payload_peak", "backpressure"):
             if first["details"][value] is not None:
@@ -252,6 +263,16 @@ def details(timed):
         result["foreground_rows"] = first["details"]["foreground_rows"]
         result["archive_rows"] = first["details"]["archive_rows"]
     return result
+
+
+def classify(cells, axis):
+    refused = [x[axis] for x in cells if x["refused"]]
+    if refused:
+        return {"result": "refused", "at": refused}
+    # Ignore identical measured work. A ragged tail can have one call
+    # regardless of how many nominal batches were offered to the writer.
+    unit = "calls" if axis == "batch_rows" else "rows"
+    return common["classify"]([dict(c, batches=c[unit]) for c in cells], axis)
 
 
 def main():
@@ -292,10 +313,7 @@ def main():
                         raise
     summary = {}
     for name, cells in stages.items():
-        refused = [x[axis] for x in cells if x["refused"]]
-        classification = ({"result": "refused", "at": refused} if refused else
-                          common["classify"](cells, axis))
-        summary[name] = {"cells": cells, **classification}
+        summary[name] = {"cells": cells, **classify(cells, axis)}
     write(args.output / "delivery.json", measured)
     write(args.output / "summary.json", summary)
 

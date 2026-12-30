@@ -50,6 +50,13 @@ enum Case {
     Retry,
     Serial,
     Overlap,
+    LocalOverlap,
+}
+
+impl Case {
+    fn overlaps(self) -> bool {
+        matches!(self, Self::Overlap | Self::LocalOverlap)
+    }
 }
 
 #[derive(Parser)]
@@ -71,13 +78,13 @@ struct Args {
 impl Args {
     fn validate(&self) -> Result<()> {
         if !(2..=8192).contains(&self.rows)
-            || !(1..=128).contains(&self.batch_rows)
+            || !(1..=1024).contains(&self.batch_rows)
             || self.rows.div_ceil(self.batch_rows) > 512
-            || !matches!(self.slab_kib, 256 | 512)
+            || !matches!(self.slab_kib, 256 | 512 | 1024 | 2048 | 4096)
             || !(1..=250).contains(&self.delay_ms)
         {
             return Err(
-                "expected 2..8192 rows, batches of 1..128, at most 512 batches, 256 or 512 KiB slots, 1..250 ms"
+                "expected 2..8192 rows, batches of 1..1024, at most 512 batches, power-of-two slots of 256..4096 KiB, 1..250 ms"
                     .into(),
             );
         }
@@ -148,7 +155,12 @@ fn run(args: &Args, case: Case, path: &Path, counted: bool, cpu: usize) -> Resul
         source.update(b"\n");
     }
     let trial = match case {
-        Case::Archive | Case::Delayed | Case::Retry | Case::Serial | Case::Overlap => {
+        Case::Archive
+        | Case::Delayed
+        | Case::Retry
+        | Case::Serial
+        | Case::Overlap
+        | Case::LocalOverlap => {
             if std::env::var_os("BENCH_LOOPBACK").is_none() {
                 return archive::isolated(args, case, path);
             }
