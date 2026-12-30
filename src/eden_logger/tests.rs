@@ -61,6 +61,180 @@ static DATA: Template = Template {
 };
 
 #[test]
+fn producer_queues_keep_one_budget_and_replay_identical_declared_rows() {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos() as u64;
+    let dir = std::env::temp_dir().join(format!("logger-owners-{}-{now}", std::process::id()));
+    let setup = crate::EmbeddedWriterConfig::bounded(
+        &dir,
+        Duration::from_secs(600),
+        crate::EmbeddedEvictionPolicy::Delete,
+        crate::EmbeddedWriterOptions::new(
+            128 << 20,
+            crate::WriterPlacement::Automatic { max_cores: 2 },
+        ),
+    )
+    .expect("plan");
+    let owners = setup.plan().owner_cpus.len();
+    let db = Arc::new(setup.clone().open().expect("open"));
+    let mut options = config();
+    options.limits.batches = owners;
+    let bytes = EdenLoggerConfig::owner_buffer_bytes(options.limits, owners).expect("total");
+    options.max_buffer_bytes = bytes - 1;
+    assert!(
+        EdenLogger::start_per_owner(Arc::clone(&db), options.clone(), |_, _, _, _| {}).is_err()
+    );
+    options.max_buffer_bytes += 1;
+    let (tx, rx) = mpsc::channel();
+    let queues = EdenLogger::start_per_owner(
+        Arc::clone(&db),
+        options.clone(),
+        move |owner, id, batch, ack| {
+            let Value::Text(text) = batch
+                .records()
+                .next()
+                .expect("row")
+                .arguments()
+                .next()
+                .expect("argument")
+                .1
+            else {
+                panic!("type")
+            };
+            tx.send((owner, id, text.as_ptr() as usize, ack))
+                .expect("outcome");
+        },
+    )
+    .expect("pool");
+    db.mark_ready().expect("ready");
+    assert_eq!(queues.len(), owners);
+    let router = TelemetryRouter::new(NonZeroU16::new(owners as u16).expect("partitions"));
+    let traces: Vec<_> = (0..owners)
+        .map(|owner| {
+            (1..500_u128)
+                .map(|n| crate::TraceId::from_bytes(n.to_be_bytes()).expect("id"))
+                .find(|&id| router.log("test", Some(id), &[]).partition_id.get() == owner as u32)
+                .expect("routed")
+                .to_string()
+        })
+        .collect();
+    let fill = |batch: &mut EdenLogBatch<'_>, definition: &Registered| {
+        for (i, trace) in traces.iter().enumerate() {
+            let ctx = Context {
+                timestamp_unix_nanos: now + i as u64,
+                trace_id: Some(trace),
+                ..Default::default()
+            };
+            assert_eq!(
+                batch.push(
+                    definition,
+                    ctx,
+                    &[
+                        Value::Text("disk"),
+                        Value::U64(123),
+                        Value::F64Bits(3.5_f64.to_bits())
+                    ]
+                ),
+                Ok(Outcome::Staged)
+            );
+        }
+    };
+    let mut leases = Vec::new();
+    for (owner, queue) in queues.iter().enumerate() {
+        let definition = queue.register(&DATA).expect("register");
+        let mut batch = queue
+            .batch(10 + owner as u128, Source::default())
+            .expect("partial");
+        assert!(matches!(
+            queue.batch(20, Source::default()),
+            Err(Error::Full)
+        ));
+        fill(&mut batch, &definition);
+        leases.push(batch);
+    }
+    let mut inputs = Vec::new();
+    for batch in leases {
+        let Value::Text(text) = batch
+            .records()
+            .next()
+            .expect("row")
+            .arguments()
+            .next()
+            .expect("argument")
+            .1
+        else {
+            panic!("type")
+        };
+        inputs.push(text.as_ptr() as usize);
+        batch.submit().expect("send");
+    }
+    for queue in queues {
+        queue.shutdown().expect("flush and join");
+    }
+    let mut acks = Vec::new();
+    for (index, id, input, ack) in rx {
+        assert_eq!(id, 10 + index as u128);
+        assert_eq!(input, inputs[index]);
+        let EdenLogAck::Indexed(receipt) = ack else {
+            panic!("ack {ack:?}")
+        };
+        assert_eq!(receipt.partitions.len(), owners);
+        acks.push((id, receipt));
+    }
+    assert_eq!(acks.len(), owners);
+    db.drain().expect("drain");
+    drop(db);
+    // The old single-FIFO path must recognize the same whole-batch digest.
+    let mut legacy = EmbeddedTelemetryConfig::bounded_local(&dir, Duration::from_secs(600));
+    legacy.store.shard_count = owners as u32;
+    legacy.store.tenant_partitions = owners as u32;
+    let db = Arc::new(
+        EmbeddedTelemetryRuntime::open(legacy.with_max_ram_bytes(128 << 20))
+            .expect("legacy reopen"),
+    );
+    db.mark_ready().expect("ready");
+    let (tx, rx) = mpsc::channel();
+    let queue = EdenLogger::start(Arc::clone(&db), options, move |_, _, ack| {
+        tx.send(ack).expect("ack")
+    })
+    .expect("legacy");
+    let definition = queue.register(&DATA).expect("definition");
+    for (id, expected) in acks {
+        let mut lease = queue.batch(id, Source::default()).expect("retry lease");
+        fill(&mut lease, &definition);
+        lease.submit().expect("retry");
+        let EdenLogAck::Indexed(actual) =
+            rx.recv_timeout(Duration::from_secs(5)).expect("settlement")
+        else {
+            panic!("retry")
+        };
+        assert_eq!(actual, expected);
+        let rows = db
+            .query_eden_batch("test", id, owners as u32)
+            .expect("ordered rows");
+        assert_eq!(rows.len(), owners);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.ordinal, i as u32);
+            assert_eq!(row.trace_id(), Some(traces[i].as_str()));
+            assert_eq!(row.arguments[1], EdenLogValue::U64(123));
+            assert_eq!(
+                row.template.as_ref().expect("declaration").id.as_ref(),
+                DATA.id
+            );
+        }
+    }
+    queue.shutdown().expect("join");
+    db.drain().expect("close");
+    drop(db);
+    std::fs::remove_dir_all(dir).expect("cleanup");
+    eprintln!(
+        "registered logger: {owners} producer pools, {bytes} reserved bytes, exact retry from legacy writer"
+    );
+}
+
+#[test]
 fn mixed_group_rejects_ambiguous_invalid_and_over_budget_origins() {
     let mut options = config();
     let (sink, _receiver) = Sink::new(options.limits).expect("pool");

@@ -29,8 +29,8 @@ pub(crate) use checkpoint::CheckpointPlan;
 mod stripe;
 #[cfg(test)]
 mod tests;
-pub(crate) use codec::decode_metric_chunk_with_work_limits;
 use codec::*;
+pub(crate) use codec::{append_metric_chunk, decode_metric_chunk_with_work_limits};
 pub use codec::{decode_metric_chunk, encode_metric_chunk};
 pub use query_helpers::prometheus_string_labels;
 use query_helpers::*;
@@ -321,7 +321,7 @@ impl DurableMetricPoint {
     ///
     /// This is deliberately conservative because it bounds memory admission;
     /// it is not a wire-size calculation.
-    fn estimated_head_bytes(&self) -> usize {
+    pub(crate) fn estimated_head_bytes(&self) -> usize {
         size_of::<Self>()
             .saturating_add(estimated_metric_identity_bytes(&self.identity))
             .saturating_add(estimated_arc_str_bytes(&self.description))

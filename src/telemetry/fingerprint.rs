@@ -14,7 +14,7 @@ pub(crate) fn estimated_arc_vec_storage<T>(capacity: usize) -> usize {
         .saturating_add(capacity.saturating_mul(size_of::<T>()))
 }
 
-pub(super) fn estimated_telemetry_value_heap_bytes(value: &TelemetryValue) -> usize {
+pub(crate) fn estimated_telemetry_value_heap_bytes(value: &TelemetryValue) -> usize {
     match value {
         TelemetryValue::String(value) => estimated_arc_str_bytes(value),
         TelemetryValue::Bytes(value) => ARC_ALLOCATION_OVERHEAD.saturating_add(value.len()),

@@ -1,5 +1,7 @@
 use super::*;
 
+const FIXED_HEADER: usize = 36;
+
 pub(super) fn estimated_span_attributes_bytes(attributes: &Arc<Vec<TelemetryAttribute>>) -> usize {
     estimated_arc_vec_storage::<TelemetryAttribute>(attributes.capacity()).saturating_add(
         attributes
@@ -106,6 +108,16 @@ struct TraceBlockSidecars {
 /// Records are sorted by trace ID, start time, and durable offset. Offsets
 /// remain the durable identity and are reconstructed exactly during decode.
 pub fn encode_trace_block(records: &[DurableSpan]) -> TelemetryResult<Vec<u8>> {
+    let mut out = Vec::new();
+    append_trace_block(&mut out, records, usize::MAX)?;
+    Ok(out)
+}
+
+pub(crate) fn append_trace_block(
+    encoded: &mut Vec<u8>,
+    records: &[DurableSpan],
+    limit: usize,
+) -> TelemetryResult<()> {
     let Some(first) = records.first() else {
         return Err(TelemetryError::InvalidBlockEncoding(
             "trace block must contain at least one span",
@@ -122,6 +134,9 @@ pub fn encode_trace_block(records: &[DurableSpan]) -> TelemetryResult<Vec<u8>> {
             "trace block records do not share a trace partition and owner",
         ));
     }
+    // Prepay sorted references, numeric lanes, packed row IDs and
+    // interning tables before creating any of the per-row intermediates.
+    let work = crate::encoding_work::remaining(limit, records.len().saturating_mul(2048))?;
     let mut sorted = records.iter().collect::<Vec<_>>();
     sorted.sort_unstable_by_key(|record| {
         (
@@ -144,15 +159,35 @@ pub fn encode_trace_block(records: &[DurableSpan]) -> TelemetryResult<Vec<u8>> {
         .collect::<Vec<_>>();
     let id_lane = encode_span_ids(&sorted)?;
     let sidecars = encode_trace_sidecars(&sorted)?;
-    let sidecar_bytes = rmp_serde::to_vec(&sidecars)
-        .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))?;
-    let compressed_sidecars = TRACE_COMPRESSOR.with_borrow_mut(|compressor| {
-        compressor
-            .compress(&sidecar_bytes)
-            .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))
+    let available = crate::encoding_work::remaining(work, id_lane.capacity())?;
+    let compressed_sidecars = TRACE_COMPRESSOR.with_borrow_mut(|codec| {
+        crate::encoding_work::packed(
+            &sidecars,
+            codec,
+            available,
+            crate::encoding_work::Prefix::None,
+        )
     })?;
-
-    let mut encoded = Vec::new();
+    drop(sidecars);
+    let sections = [
+        compress_u64(&offsets)?,
+        compress_u64(&starts)?,
+        compress_u64(&durations)?,
+        id_lane,
+        compressed_sidecars,
+    ];
+    let start = encoded.len();
+    // Header, length-prefixed sections and the inner checksum. Keep the
+    // outer envelope prefix out of the inner checksum.
+    let bytes = sections.iter().fold(FIXED_HEADER + 32, |n, s| {
+        n.saturating_add(4).saturating_add(s.len())
+    });
+    if start.saturating_add(bytes) > limit {
+        return Err(TelemetryError::RecordTooLarge);
+    }
+    encoded
+        .try_reserve_exact(bytes)
+        .map_err(|_| TelemetryError::RecordTooLarge)?;
     encoded.extend_from_slice(&TRACE_BLOCK_MAGIC);
     encoded.push(TRACE_BLOCK_VERSION);
     encoded.extend_from_slice(&[0; 3]);
@@ -164,17 +199,12 @@ pub fn encode_trace_block(records: &[DurableSpan]) -> TelemetryResult<Vec<u8>> {
             .map_err(|_| TelemetryError::RecordTooLarge)?
             .to_le_bytes(),
     );
-    for section in [
-        compress_u64(&offsets)?,
-        compress_u64(&starts)?,
-        compress_u64(&durations)?,
-        id_lane,
-        compressed_sidecars,
-    ] {
-        append_section(&mut encoded, &section)?;
+    for section in sections {
+        append_section(encoded, &section)?;
     }
-    encoded.extend_from_slice(blake3::hash(&encoded).as_bytes());
-    Ok(encoded)
+    encoded.extend_from_slice(blake3::hash(&encoded[start..]).as_bytes());
+    debug_assert_eq!(encoded.len() - start, bytes);
+    Ok(())
 }
 
 /// Decodes and verifies a signal-native trace block.
@@ -206,7 +236,6 @@ pub(crate) fn decode_trace_block_with_work_limits(
     if let Some(limits) = limits {
         limits.encoded(encoded.len())?;
     }
-    const FIXED_HEADER: usize = 36;
     if encoded.len() < FIXED_HEADER + 32 || encoded[..4] != TRACE_BLOCK_MAGIC {
         return Err(TelemetryError::InvalidBlockEncoding(
             "missing trace block header",

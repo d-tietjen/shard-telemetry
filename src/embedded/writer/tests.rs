@@ -2,6 +2,12 @@ use super::*;
 use crate::{NativeQuery, NativeQueryDirection};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+impl EmbeddedTelemetryRuntime {
+    pub(crate) fn writer_test_store(&self) -> &DurableTelemetryStore {
+        &self.store
+    }
+}
+
 const RAM: u64 = 128 << 20;
 const RETENTION: Duration = Duration::from_secs(600);
 

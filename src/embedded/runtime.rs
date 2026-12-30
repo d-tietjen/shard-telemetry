@@ -1,6 +1,8 @@
 use super::*;
 use crate::s3_object_store::CatalogDiscovery;
 
+mod batch;
+pub use batch::EmbeddedWriterBatch;
 mod materialized;
 mod projections;
 
@@ -358,6 +360,15 @@ impl EmbeddedTelemetryRuntime {
         self.store.append_eden_batch(config, id, group)
     }
 
+    #[cfg(feature = "eden-logger")]
+    pub(crate) fn start_logger_on<R: Send>(
+        &self,
+        index: usize,
+        f: impl FnOnce() -> R + Send,
+    ) -> Result<R, LokiApiError> {
+        self.store.start_logger_on(index, f)
+    }
+
     /// Reads retained, visible events from a single submitted batch in source
     /// order. Fails if more than `max_records` are present. An empty result
     /// does not establish whether an append reached the WAL.
@@ -425,6 +436,16 @@ impl EmbeddedTelemetryRuntime {
         let _lease = self.begin_ingest()?;
         self.store
             .append_prepared_telemetry_partitions(partitions, wait_for_index)
+    }
+
+    #[cfg(feature = "fast-telemetry")]
+    pub(crate) fn append_writer_snapshot(
+        &self,
+        points: impl Iterator<Item = (DurableMetricPoint, crate::SeriesFingerprint)>,
+        wait_for_index: bool,
+    ) -> Result<usize, LokiApiError> {
+        let _lease = self.begin_ingest()?;
+        self.store.append_writer_snapshot(points, wait_for_index)
     }
 
     /// Flushes pending local blocks and reclaims complete WAL/object groups

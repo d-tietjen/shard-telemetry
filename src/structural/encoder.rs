@@ -364,8 +364,54 @@ pub(super) fn encode_fields(
     ))
 }
 
+// Refuse before constructing the layout tables. Alternating tokens can
+// require far more storage for ranges, template slots and term occurrences
+// than the raw UTF-8 length suggests. Reserve their work separately from
+// the serialized typed metadata and its compression destination.
+pub(super) fn metadata_room<R: StructuralRecordView>(
+    records: &[R],
+    limit: usize,
+) -> TelemetryResult<usize> {
+    if limit == usize::MAX {
+        return Ok(limit);
+    }
+    let mut left = limit;
+    for record in records {
+        let message = record.structural_message();
+        let words = message
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .count();
+        // Parsed rows, layout lookups and the seven structural lanes.
+        let mut charge = 1024_usize
+            .saturating_add(message.len().saturating_mul(4))
+            .saturating_add(words.saturating_mul(16 * size_of::<Range<usize>>()));
+        #[cfg(feature = "eden-logger")]
+        if let Some(slots) = record.structural_slots() {
+            charge =
+                charge.saturating_add(slots.len().saturating_mul(4 * size_of::<Range<usize>>()));
+        }
+        record.try_for_each_structural_field(|k, v| {
+            // Key and value tables, normalized fields and index locators.
+            charge = charge
+                .saturating_add(512)
+                .saturating_add(k.len().saturating_add(v.len()).saturating_mul(4));
+            Ok(())
+        })?;
+        if let Some(meta) = record.structural_log_metadata() {
+            charge = charge
+                .saturating_add(std::mem::size_of_val(meta.attributes))
+                .saturating_add(meta.event_name.len())
+                .saturating_add(meta.severity_text.len());
+        }
+        left = crate::encoding_work::remaining(left, charge)?;
+    }
+    Ok(left)
+}
+
 pub(super) fn encode_typed_metadata<R: StructuralRecordView>(
     records: &[R],
+    limit: usize,
 ) -> TelemetryResult<Vec<u8>> {
     if records
         .iter()
@@ -449,9 +495,9 @@ pub(super) fn encode_typed_metadata<R: StructuralRecordView>(
         strings: strings.into_values(),
         rows,
     };
-    let raw = rmp_serde::to_vec(&packed)
-        .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))?;
-    compress_typed_metadata(&raw)
+    TYPED_METADATA_COMPRESSOR.with_borrow_mut(|codec| {
+        crate::encoding_work::packed(&packed, codec, limit, crate::encoding_work::Prefix::Length)
+    })
 }
 
 pub(super) fn compress_typed_metadata(raw: &[u8]) -> TelemetryResult<Vec<u8>> {

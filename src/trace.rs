@@ -27,9 +27,9 @@ mod query_helpers;
 mod stripe;
 #[cfg(test)]
 mod tests;
-pub(crate) use codec::decode_trace_block_with_work_limits;
 use codec::*;
 pub(crate) use codec::{TraceProjection, decode_trace_block_matching};
+pub(crate) use codec::{append_trace_block, decode_trace_block_with_work_limits};
 pub use codec::{decode_trace_block, encode_trace_block};
 pub(crate) use query_helpers::trace_query_matches;
 use query_helpers::*;
@@ -161,7 +161,7 @@ impl DurableSpan {
     ///
     /// This is deliberately conservative because it bounds memory admission;
     /// it is not a wire-size calculation.
-    fn estimated_head_bytes(&self) -> usize {
+    pub(crate) fn estimated_head_bytes(&self) -> usize {
         size_of::<Self>()
             .saturating_add(estimated_arc_str_bytes(&self.tenant))
             .saturating_add(estimated_resource_context_bytes(&self.resource))

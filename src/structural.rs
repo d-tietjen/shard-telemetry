@@ -856,6 +856,14 @@ pub fn encode_structural_records<R: StructuralRecordView>(
 pub fn encode_indexed_structural_records<R: StructuralRecordView>(
     records: &[R],
 ) -> TelemetryResult<IndexedStructuralBlock> {
+    encode_indexed_records_with_limit(records, usize::MAX)
+}
+
+pub(crate) fn encode_indexed_records_with_limit<R: StructuralRecordView>(
+    records: &[R],
+    limit: usize,
+) -> TelemetryResult<IndexedStructuralBlock> {
+    let work = encoder::metadata_room(records, limit)?;
     let parsed_messages = parse_messages(records)?;
     let (templates, template_ids) = select_templates(&parsed_messages)?;
     let (attributes, resolved_fields, field_membership) = build_attribute_tables(records)?;
@@ -866,7 +874,7 @@ pub fn encode_indexed_structural_records<R: StructuralRecordView>(
     let bodies = encode_bodies(&parsed_messages, &template_ids)?;
     let attribute_tables = encode_attribute_tables(&attributes)?;
     let (fields, parsed_fields) = encode_fields(&resolved_fields, &attributes, field_membership)?;
-    let typed_metadata = encode_typed_metadata(records)?;
+    let typed_metadata = encode_typed_metadata(records, work)?;
     let timestamp_offset_ordinal_ordered = records.windows(2).all(|pair| {
         (
             pair[0].structural_timestamp_unix_nanos(),
@@ -886,13 +894,16 @@ pub fn encode_indexed_structural_records<R: StructuralRecordView>(
     let embedded_index = index.encode()?;
     let embedded_index_bytes = embedded_index.len();
 
-    let mut encoded = Vec::new();
-    encoded.extend_from_slice(STRUCTURAL_BLOCK_MAGIC);
-    write_varint(
-        u64::try_from(records.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
-        &mut encoded,
-    );
-    for section in [
+    // Free the working dictionaries before allocating the structural block.
+    drop((
+        parsed_messages,
+        templates,
+        template_ids,
+        attributes,
+        resolved_fields,
+        parsed_fields,
+    ));
+    let sections = [
         offsets,
         timestamps,
         template_bytes,
@@ -900,7 +911,30 @@ pub fn encode_indexed_structural_records<R: StructuralRecordView>(
         attribute_tables,
         fields,
         typed_metadata,
-    ] {
+    ];
+    let required = sections
+        .iter()
+        .chain([&embedded_index])
+        .fold(STRUCTURAL_BLOCK_MAGIC.len() + 10, |size, section| {
+            size.saturating_add(10).saturating_add(section.len())
+        });
+    let live = sections
+        .iter()
+        .chain([&embedded_index])
+        .fold(0_usize, |n, v| n.saturating_add(v.capacity()));
+    if required.saturating_add(live) > limit {
+        return Err(TelemetryError::RecordTooLarge);
+    }
+    let mut encoded = Vec::new();
+    encoded
+        .try_reserve_exact(required)
+        .map_err(|_| TelemetryError::RecordTooLarge)?;
+    encoded.extend_from_slice(STRUCTURAL_BLOCK_MAGIC);
+    write_varint(
+        u64::try_from(records.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
+        &mut encoded,
+    );
+    for section in sections {
         append_bytes(&mut encoded, &section)?;
     }
     append_bytes(&mut encoded, &embedded_index)?;

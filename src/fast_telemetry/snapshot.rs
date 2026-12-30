@@ -134,6 +134,17 @@ impl Batch {
         if self.points.is_empty() {
             return Ok(0);
         }
+        if embedded.writer_plan().is_some() {
+            // The source runtime already aggregated its counters. Visit once,
+            // then move each point with its cached fingerprint to exactly one
+            // owner. Drain preserves the snapshot vector for the next tick.
+            let slots = &self.slots;
+            let points = self.points.drain(..).map(|point| {
+                let series = slots[point.record_ref.offset.get() as usize].fingerprint;
+                (point, series)
+            });
+            return embedded.append_writer_snapshot(points, config.wait_for_index);
+        }
         let partitions = u16::try_from(embedded.telemetry_partition_count())
             .ok()
             .and_then(NonZeroU16::new)

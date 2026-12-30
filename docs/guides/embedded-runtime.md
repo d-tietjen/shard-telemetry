@@ -228,9 +228,9 @@ topology it falls back to one core. Without affinity support it uses a single
 unpinned owner. To select specific logical CPUs use
 `WriterPlacement::Explicit(vec![2, 5])` on a host where those CPUs are
 permitted and belong to different cores. The list follows shard order. Each
-index worker and its corresponding submission pool thread run on the selected
-CPU. The submission pool can balance tasks across workers. The application's
-own threads and the shared WAL and network dispatchers keep their placement.
+index worker and its corresponding submission worker run on the selected
+CPU. A worker processes only its own partitions. The application's own
+threads and the shared WAL and network dispatchers keep their placement.
 
 The default reserve per owner is five times 256 KiB. Four slots cover filling,
 queued and outstanding data together. The fifth allowance covers encoder
@@ -240,6 +240,54 @@ writer does not preallocate 256 MiB. Check `writer_plan()` on the runtime
 for the applied limits. A single slab must fit the smallest of the WAL batch,
 signal request and encoded block limits after RAM and SSD sizing. Reduce
 `slab_bytes` if any of those limits is smaller than 256 KiB.
+
+### Submitting typed batches
+
+Call the same embedded append methods from your exporter. A call checks out
+one reusable slot on each owner it touches. Each slot holds the owner's
+partition groups, typed rows and, once encoded, their WAL buffers. Logs keep
+their trace or resource route, spans stay grouped by tenant and metrics
+stay grouped by series. Each group preserves input order. A partial batch
+is submitted immediately, even when all other cores are quiet.
+
+To fill a slot directly, start with `let mut batch = runtime.writer_batch("demo")?;`
+and pass owned records to `batch.push_log(event)?`, `batch.push_span(span)?`
+or `batch.push_metric(point)?`. Call `batch.submit(true)?` for an indexed
+local acknowledgement. This avoids a separate input vector. Pushes use the
+same tenant and a failed push discards the whole unsubmitted fill. Submit
+the tail before shutdown. Dropping a batch never writes it.
+
+A busy owner with no free slots returns an availability error before any
+partition in the call is written. A batch exceeding an owner's byte ceiling
+must be split by the producer. Allow room for the typed vectors, their
+referenced data and the encoded frame with its live index sidecar. Reused
+vector capacity counts toward the ceiling. The encoder also checks the
+space for layout tables, intermediate binary metadata and compression
+output. A record that fits as a string can still exceed this allowance when
+split into terms or expanded into a binary representation. Each slot
+must be at least 1 KiB. Larger slots may be required by the signal codec.
+Stop producers and join exporters before calling `drain()`.
+The usual per-partition durability and failure rules apply after admission.
+
+When using the `eden-logger` feature, `EdenLogger::start_per_owner` returns
+one queue per selected CPU. Give each producer its corresponding handle and
+register its templates on that handle. Use
+`EdenLoggerConfig::owner_buffer_bytes(limits, owners)` for the combined
+caller-owned pool. It divides the batch count among queues and includes all
+template registries. Keep tenant-wide batch IDs unique. Settlement is FIFO
+within a queue and callbacks can overlap across queues. Use
+`EdenLogger::start` if the application needs one ordered callback.
+
+With `fast-telemetry`, attach one exporter to the source runtime. It visits
+each scope once and routes the collected points with cached series identities.
+The recording path stays independent of storage and the number of owners.
+
+Ownership transfer keeps the original string, byte and typed vector
+allocations across dispatch. Normalization can add metadata. The typed
+codecs append new bytes directly to the WAL frame. The owner fills in its
+length and checksum in place and passes the buffer to the WAL. The live
+index context moves separately. S3 upload happens after local
+ingestion and has its own queue and memory budget.
 
 For an existing layout use `EmbeddedWriterConfig::from_config(config, options)`
 with the original shard and tenant partition counts. CPU IDs can change on

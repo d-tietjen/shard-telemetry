@@ -77,6 +77,9 @@ impl TelemetryRouter {
             TelemetrySignal::Traces => 1,
             TelemetrySignal::Metrics => 2,
         };
+        if self.logical_partitions[signal_index] == 1 {
+            return TopicPartition::new(signal.topic_id(), LogicalPartitionId::new(0));
+        }
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"shard-telemetry-route-v1\0");
         hasher.update(&[signal as u8]);

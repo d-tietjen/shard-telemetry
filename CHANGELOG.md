@@ -4,6 +4,13 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.32.0] - Unreleased
+
+- Core-local writers now hand typed batches to dedicated submission workers
+  through bounded reusable slots. Eden Logger can start a separate producer
+  queue per selected core. Fast telemetry keeps one snapshot across all
+  owners. Existing WAL, retry receipts and reader formats are unchanged.
+
 ## [0.31.0] - Unreleased
 
 - Embedded writers can select physical cores under one memory limit and pin

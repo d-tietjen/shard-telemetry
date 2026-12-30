@@ -40,15 +40,37 @@ impl ExportMetrics for Requests {
 
 #[test]
 fn reuse_and_revalidate_positions_on_retry_registration_and_shutdown() {
+    verify_snapshot(false);
+}
+
+#[test]
+fn one_snapshot_across_placed_owners() {
+    verify_snapshot(true);
+}
+
+fn verify_snapshot(placed: bool) {
     let t = unix_nanos_now();
     let path = std::env::temp_dir().join(format!("snapshot-{}-{t}", std::process::id()));
-    let embedded = Arc::new(
+    let embedded = Arc::new(if placed {
+        crate::EmbeddedWriterConfig::bounded(
+            &path,
+            Duration::from_secs(300),
+            crate::EmbeddedEvictionPolicy::Delete,
+            crate::EmbeddedWriterOptions::new(
+                128 << 20,
+                crate::WriterPlacement::Automatic { max_cores: 2 },
+            ),
+        )
+        .expect("plan")
+        .open()
+        .expect("writer")
+    } else {
         EmbeddedTelemetryRuntime::open(EmbeddedTelemetryConfig::bounded_local(
             &path,
             Duration::from_secs(300),
         ))
-        .expect("open"),
-    );
+        .expect("open")
+    });
     let runtime = Runtime::new(RuntimeConfig::default());
     let a = runtime.register_metrics(MetricScope::new("api"), Requests::new());
     let exporter = embedded

@@ -71,6 +71,13 @@ pub struct OtlpMetricEvent {
 impl OtlpMetricEvent {
     /// Wraps an already validated transport-independent metric point before routing.
     pub fn from_durable(point: DurableMetricPoint) -> TelemetryResult<Self> {
+        Self::from_snapshot(point, None)
+    }
+
+    pub(crate) fn from_snapshot(
+        point: DurableMetricPoint,
+        series: Option<crate::SeriesFingerprint>,
+    ) -> TelemetryResult<Self> {
         if point.record_ref.signal != TelemetrySignal::Metrics
             || point.identity.tenant.is_empty()
             || point.identity.name.is_empty()
@@ -79,7 +86,7 @@ impl OtlpMetricEvent {
                 "metric event requires the metrics signal, tenant, and name".into(),
             ));
         }
-        let fingerprint = point.series_fingerprint();
+        let fingerprint = series.unwrap_or_else(|| point.series_fingerprint());
         Ok(Self { point, fingerprint })
     }
 

@@ -400,7 +400,7 @@ fn bounded_native_queries_scan_many_groups_with_exact_types_cursors_and_restart(
     }
 }
 
-fn work_span_events(
+pub(super) fn work_span_events(
     tenant: &str,
     trace: TraceId,
     id: u64,
@@ -937,7 +937,7 @@ fn append_navigation_spans(
     )
 }
 
-fn navigation_metric(
+pub(super) fn navigation_metric(
     tenant: &str,
     timestamp: u64,
     trace: TraceId,
