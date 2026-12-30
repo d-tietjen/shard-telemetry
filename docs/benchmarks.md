@@ -29,6 +29,99 @@ Benchmark outputs default to benchmark-results beneath the checkout. That
 directory is ignored by Git so results and local corpora are not accidentally
 committed.
 
+## Producer benchmarks
+
+Use the [producer driver](../scripts/bench-producers.py) from a clean checkout on
+Linux with Python 3.10 or newer and the pinned Rust toolchain. Select distinct
+physical cores and a memory allowance before running. The driver builds two
+release executables. The first times the work. The second measures allocations
+on the same workers. Neither needs a running server or an object store.
+
+~~~sh
+# One operation, fixed input per worker, increasing batch sizes
+python3 scripts/bench-producers.py --output benchmark-results/columns \
+  --stage log-encode-declared --rows 4099 --batch-rows 32,128,512,2048,4096
+
+# Hold rows fixed, vary the input byte limit
+python3 scripts/bench-producers.py --output benchmark-results/bytes \
+  --stage log-encode --stage log-encode-declared --stage log-encode-by-route --batch-rows 4096 \
+  --batch-bytes 16384,65536,262144,1048576
+
+# Two physical cores, one stage at a time
+python3 scripts/bench-producers.py --output benchmark-results/scaling \
+  --batch-rows 512 --workers 1,2 --memory-mib 2048 --repeats 31
+
+# Short correctness check used by the all-target test suite
+cargo test --locked --all-features --bench producers --bench producer-allocations
+~~~
+
+Omit `--stage` for every stage. Repeat it to choose a subset. Sweep only one
+axis per command. For managed builds, pass `--binary` and `--allocation-binary`
+with the two release executables from this checkout. Build both with
+`cargo build --locked --release --bench producers --bench producer-allocations --features fast-telemetry,eden-logger,declared-log-packs`.
+Record the compiler and flags used for prebuilt artifacts separately.
+
+### What each stage covers
+
+| Stage names | One unit of work and its check |
+| --- | --- |
+| `fast-record-hot` | One increment on a worker-owned counter. Swap verifies the exact total. |
+| `fast-series[-record]-{stable,churn}` | Resolve a dynamic counter handle, optionally increment it. Stable uses a registered label. Churn creates distinct series from an empty registry every pass. A reversible update checks each handle against its label. |
+| `fast-record`, `fast-visit`, `fast-record-visit` | Increment, visit or do both for one series per row. The scoped runtime visits a reusable sink that checks metadata, labels, order and totals. |
+| `metric-fingerprint`, `metric-cached`, `metric-route`, `metric-fingerprint-route` | Append `-stable` or `-churn`. Compare canonical identity construction with reading the event's cached fingerprint and routing by it. |
+| `metric-point`, `metric-chunk`, `metric-point-chunk` | Append `-stable`, `-explicit` or `-sparse`. Construct typed gauge or histogram points, encode one series per chunk or do both. Read back the entire ordered chunk. |
+| `log-register`, `log-raw`, `log-format-raw`, `log-declared`, `log-declared-handoff` | Resolve an existing template, stage preformatted text, render and stage text, stage typed parameters or stage and submit. The receiver checks arguments, timestamp, level, audience and rendered text. |
+| `log-route` | Route by tenant and stream identity and compare the ordered partition sequence. |
+| `log-columns`, `log-zstd`, `log-encode` | Build structural columns and their index, compress a prepared block, or combine construction and Zstd level 1. Decode and compare all fields including typed attributes. Output includes the embedded index. |
+| `span-build`, `span-route`, `span-encode`, `span-build-encode` | Decode a typed OTLP request, partition the batch, encode trace blocks, or do all three with native envelope framing. Validate complete spans, offsets, partition order, block sort keys and envelope metadata. Add `-skewed` to route seven of every eight complete traces to one partition. |
+
+Each case uses generated data. Checkout requests reuse the routes and status
+codes in the signal benchmark. Log request IDs are distinct and deterministic.
+For `log-columns` and `log-encode`, the default infers slots. Add `-declared`
+to pass route, status and request ID as parameters to one template. Add
+`-by-route` to use four templates with the route as literal text and the other
+two parameters unchanged. The message and searchable attributes stay identical.
+Traces have eight spans each with tied and out-of-order timestamps. The byte
+limit counts compact JSON plus one newline per logical input row. It excludes
+shared protocol envelopes. Encoded byte counts describe the selected stage.
+Dividing these two numbers does not yield a settled storage compression ratio.
+
+### Reading the results
+
+- `manifest.json` records the revision, environment, executable digests and
+  workload. Each worker takes a distinct core from the allowed CPU set and
+  prepares an independent stream. Increasing workers increases total demand.
+- `samples.jsonl` contains the two passes per cell, CPU IDs, batch and tail
+  counts, ordered BLAKE3 digests and raw samples. Every worker stops timing
+  before decoding begins. The driver checks the same worker's input and
+  digest across batch boundaries. Every timing and allocation pair must
+  also agree on output sizes. Unencoded stages emit zero wire bytes.
+- `summary.json` reports results per verified stream. Throughput divides
+  verified rows by the interval from first start to last finish. Per-core
+  rates divide that result by worker count. Latency percentiles use nearest
+  ranks of **whole-stream** durations. Use many repeats to study tails.
+  CPU time sums per-thread clocks. Allocation totals cover Rust allocations
+  in the measured worker code. Peak net allocation is the largest increase
+  on one thread. Peak RSS includes setup, native libraries and verification.
+- A plateau requires three different batch counts or worker counts with a
+  maximum rate within 5% of the minimum, a rate coefficient of variation at
+  most 10% and median start skew at most 5% of elapsed time in each cell.
+  A sweep limit leaves peak throughput unknown. A failed cell stops the run,
+  records `incomplete.json` with unknown delivery counts and produces no
+  summary. Use a fresh directory for every invocation.
+- Each worker holds up to 16,384 rows, 512 batches and 16 MiB of canonical
+  input. Each batch holds up to 8,192 rows and 8 MiB. The process address
+  space cap includes resident code and allocator reservations. Configure
+  a cgroup for a hard physical memory budget covering the entire run.
+  Reduce the row count when testing very small batches.
+
+These tests measure in-memory components. Independent workers do not contend
+for one shared registry. Metric descriptor admission, native pack assembly,
+WAL sync, background compaction, object publication and query execution are
+outside the measurements. Trace and metric encoders include their internal
+compression. The log structural encoder includes index construction. Treat
+combined stages as separate measurements and avoid adding overlapping times.
+
 ## Component benchmarks
 
 Build the release binaries first:
