@@ -120,6 +120,38 @@ fn placed_encoder_limits_metadata_and_term_work_before_writing() {
                 .is_bad_request()
         );
 
+        // This identity is present twice during encoding, in the STEL
+        // prefix and in the serialized sidecar. Neither can borrow the
+        // other one's scratch space.
+        let long = "r".repeat(48 << 10);
+        let mut oversized = db.writer_batch(&long).expect("batch");
+        oversized
+            .push_metric(navigation_metric(
+                &long,
+                now,
+                trace,
+                &TelemetryAttribute::new("key", TelemetryValue::Integer(2)),
+                &Arc::default(),
+                &Arc::default(),
+            ))
+            .expect("metric itself fits");
+        assert!(
+            oversized
+                .submit(true)
+                .expect_err("live metric prefix")
+                .is_bad_request()
+        );
+        let mut oversized = db.writer_batch(&long).expect("batch");
+        oversized
+            .push_span(work_span_events(&long, trace, 2, now, true).remove(0))
+            .expect("span itself fits");
+        assert!(
+            oversized
+                .submit(true)
+                .expect_err("live trace prefix")
+                .is_bad_request()
+        );
+
         sample.metadata = Arc::default();
         sample.description = "q".repeat(48 << 10).into();
         let mut batch = db.writer_batch("a").expect("returned slot");
@@ -143,6 +175,48 @@ fn placed_encoder_limits_metadata_and_term_work_before_writing() {
         assert_eq!(found[0].description.as_ref(), "q".repeat(48 << 10));
         db.drain().expect("drain");
     });
+}
+
+#[test]
+fn streamed_series_identity_matches_the_stored_byte_order() {
+    let trace = TraceId::from_bytes([7; 16]).expect("trace");
+    let field = TelemetryAttribute::new("z", TelemetryValue::Integer(9));
+    let mut sample = navigation_metric(
+        &"r".repeat(48 << 10),
+        42,
+        trace,
+        &field,
+        &Arc::default(),
+        &Arc::default(),
+    );
+    let identity = Arc::make_mut(&mut sample.identity);
+    identity.point_attributes = Arc::new(vec![
+        field,
+        TelemetryAttribute::new("a", TelemetryValue::Boolean(true)),
+    ]);
+    let mut bytes = Vec::new();
+    let append = |out: &mut Vec<u8>, slice: &[u8]| {
+        out.extend_from_slice(&(slice.len() as u64).to_le_bytes());
+        out.extend_from_slice(slice);
+    };
+    append(&mut bytes, identity.tenant.as_bytes());
+    identity.resource.append_identity(&mut bytes);
+    identity.scope.append_identity(&mut bytes);
+    append(&mut bytes, identity.name.as_bytes());
+    append(&mut bytes, identity.unit.as_bytes());
+    append(
+        &mut bytes,
+        &rmp_serde::to_vec(&identity.kind).expect("kind"),
+    );
+    for label in identity.point_attributes.iter().rev() {
+        let mut encoded = Vec::new();
+        label.append_canonical(&mut encoded);
+        append(&mut bytes, &encoded);
+    }
+    assert_eq!(
+        identity.fingerprint(),
+        SeriesFingerprint::from_canonical(&bytes)
+    );
 }
 
 fn fixture(cores: usize, test: impl FnOnce(EmbeddedTelemetryRuntime, u64, usize)) {

@@ -137,7 +137,14 @@ pub(crate) fn append_metric_chunk(
     }
     // Prepay sorted references, numeric lanes, packed row IDs and
     // interning tables before creating any of the per-row intermediates.
-    let work = crate::encoding_work::remaining(limit, points.len().saturating_mul(768))?;
+    // The tenant and routing header are already live in the destination.
+    // MessagePack also carries the tenant inside the signal identity.
+    let work = crate::encoding_work::remaining(
+        limit,
+        encoded
+            .capacity()
+            .saturating_add(points.len().saturating_mul(768)),
+    )?;
     let mut sorted = points.iter().collect::<Vec<_>>();
     sorted.sort_unstable_by_key(|point| (point.timestamp_unix_nanos, point.record_ref.offset));
     let offsets = sorted
@@ -172,7 +179,10 @@ pub(crate) fn append_metric_chunk(
     let bytes = sections.iter().fold(FIXED_HEADER + 32, |n, s| {
         n.saturating_add(4).saturating_add(s.len())
     });
-    if start.saturating_add(bytes) > limit {
+    let section_bytes = sections
+        .iter()
+        .fold(0_usize, |used, s| used.saturating_add(s.capacity()));
+    if start.saturating_add(bytes).saturating_add(section_bytes) > limit {
         return Err(TelemetryError::RecordTooLarge);
     }
     encoded
@@ -1094,9 +1104,9 @@ pub(super) fn decompress_u64(encoded: &[u8], count: usize) -> TelemetryResult<Ve
     Ok(values)
 }
 
-pub(super) fn append_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
-    output.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-    output.extend_from_slice(bytes);
+pub(super) fn append_bytes(output: &mut blake3::Hasher, bytes: &[u8]) {
+    output.update(&(bytes.len() as u64).to_le_bytes());
+    output.update(bytes);
 }
 
 pub(super) fn append_section(encoded: &mut Vec<u8>, section: &[u8]) -> TelemetryResult<()> {

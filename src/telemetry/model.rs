@@ -236,7 +236,7 @@ impl ResourceContext {
         ))
     }
 
-    pub(crate) fn append_identity(&self, output: &mut Vec<u8>) {
+    pub(crate) fn append_identity(&self, output: &mut impl IdentityWriter) {
         append_bytes(output, self.schema_url.as_bytes());
         output.extend_from_slice(&self.dropped_attributes_count.to_le_bytes());
         let mut attributes = self
@@ -297,7 +297,7 @@ impl ScopeContext {
         ))
     }
 
-    pub(crate) fn append_identity(&self, output: &mut Vec<u8>) {
+    pub(crate) fn append_identity(&self, output: &mut impl IdentityWriter) {
         append_bytes(output, self.name.as_bytes());
         append_bytes(output, self.version.as_bytes());
         append_bytes(output, self.schema_url.as_bytes());

@@ -136,7 +136,14 @@ pub(crate) fn append_trace_block(
     }
     // Prepay sorted references, numeric lanes, packed row IDs and
     // interning tables before creating any of the per-row intermediates.
-    let work = crate::encoding_work::remaining(limit, records.len().saturating_mul(2048))?;
+    // The tenant and routing header are already live in the destination.
+    // MessagePack also carries the tenant inside the signal identity.
+    let work = crate::encoding_work::remaining(
+        limit,
+        encoded
+            .capacity()
+            .saturating_add(records.len().saturating_mul(2048)),
+    )?;
     let mut sorted = records.iter().collect::<Vec<_>>();
     sorted.sort_unstable_by_key(|record| {
         (
@@ -182,7 +189,10 @@ pub(crate) fn append_trace_block(
     let bytes = sections.iter().fold(FIXED_HEADER + 32, |n, s| {
         n.saturating_add(4).saturating_add(s.len())
     });
-    if start.saturating_add(bytes) > limit {
+    let section_bytes = sections
+        .iter()
+        .fold(0_usize, |used, s| used.saturating_add(s.capacity()));
+    if start.saturating_add(bytes).saturating_add(section_bytes) > limit {
         return Err(TelemetryError::RecordTooLarge);
     }
     encoded

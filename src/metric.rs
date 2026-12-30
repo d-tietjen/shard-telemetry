@@ -260,7 +260,9 @@ impl MetricIdentity {
     /// Computes the process-independent canonical series fingerprint.
     #[must_use]
     pub fn fingerprint(&self) -> SeriesFingerprint {
-        let mut canonical = Vec::new();
+        // Only unordered attribute keys need temporary backing. A large
+        // tenant should never be copied into a concatenated routing key.
+        let mut canonical = blake3::Hasher::new();
         append_bytes(&mut canonical, self.tenant.as_bytes());
         self.resource.append_identity(&mut canonical);
         self.scope.append_identity(&mut canonical);
@@ -281,7 +283,7 @@ impl MetricIdentity {
         for attribute in attributes {
             append_bytes(&mut canonical, &attribute);
         }
-        SeriesFingerprint::from_canonical(&canonical)
+        SeriesFingerprint::from_digest(canonical.finalize())
     }
 }
 
