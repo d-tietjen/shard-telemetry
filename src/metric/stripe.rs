@@ -12,6 +12,7 @@ impl MetricStripe {
             head_budget_bytes,
             query_work_limits: None,
             resident_payload_limit: None,
+            object_seal: None,
             head_bytes: 0,
             out_of_order_nanos: DEFAULT_OUT_OF_ORDER_NANOS,
             chunk_bytes: DEFAULT_CHUNK_BYTES,
@@ -33,6 +34,26 @@ impl MetricStripe {
                     .min(MAX_DECODED_METRIC_CACHE_BYTES),
             )),
         })
+    }
+
+    /// A short-lived stripe for one in-memory publication. The encoder owns
+    /// these points exclusively and discards the entire candidate on error.
+    pub(crate) fn for_object_pack(
+        head_bytes: usize,
+        payload: usize,
+        scratch: usize,
+    ) -> TelemetryResult<Self> {
+        let mut stripe = Self::new(head_bytes)?;
+        stripe.object_seal = Some(ObjectSeal {
+            available: payload,
+            scratch: scratch.min(MAX_METRIC_DECODED_BYTES),
+        });
+        Ok(stripe)
+    }
+
+    pub(crate) fn into_object_chunks(self) -> Vec<SignalTierPayload> {
+        debug_assert!(self.object_seal.is_some());
+        self.pending_chunks
     }
 
     /// Applies one raw metric point under OTLP or Remote Write conflict rules.
@@ -66,7 +87,8 @@ impl MetricStripe {
                 "series fingerprint collision",
             ));
         }
-        if !self.series.contains_key(&fingerprint) {
+        // A pack builder needs conflict state, but never queries by series label.
+        if self.object_seal.is_none() && !self.series.contains_key(&fingerprint) {
             self.name_index
                 .entry(Arc::clone(&point.identity.name))
                 .or_default()
@@ -808,7 +830,23 @@ impl MetricStripe {
             .collect::<Vec<_>>();
         self.head_bytes = self.head_bytes.saturating_sub(head.bytes);
         head.bytes = 0;
-        let encoded = encode_metric_chunk(&points)?;
+        let encoded = if let Some(seal) = self.object_seal.as_mut() {
+            // This single-partition stripe is consumed after sealing. Encode
+            // once under the decoder's cap, with O(1) retained byte accounting.
+            let mut encoded = Vec::new();
+            append_metric_chunk(&mut encoded, &points, Some(series), seal.scratch)?;
+            let charge = encoded
+                .len()
+                .saturating_add(size_of::<SignalTierPayload>())
+                .saturating_add(size_of::<SealedMetricChunk>());
+            seal.available = seal
+                .available
+                .checked_sub(charge)
+                .ok_or(TelemetryError::RecordTooLarge)?;
+            encoded
+        } else {
+            encode_metric_chunk(&points)?
+        };
         let resident_id = self.next_chunk_id;
         self.next_chunk_id = self.next_chunk_id.saturating_add(1);
         let payload = Arc::<[u8]>::from(encoded);

@@ -49,6 +49,22 @@ impl Encoded {
         })
     }
 
+    // A borrowed projection must become owned before its producer can reuse
+    // the logger slot. An object archive never needs a WAL envelope.
+    #[cfg(feature = "eden-logger")]
+    pub(super) fn projected(
+        count: usize,
+        payload: Vec<u8>,
+        context: Vec<u8>,
+    ) -> Result<Self, LokiApiError> {
+        Ok(Self {
+            count: u32::try_from(count).map_err(|_| full())?,
+            bytes: payload.capacity().saturating_add(context.capacity()),
+            payload: payload.into(),
+            context: (!context.is_empty()).then(|| context.into()),
+        })
+    }
+
     pub(super) fn bytes(&self) -> usize {
         self.bytes
     }

@@ -482,49 +482,8 @@ impl TraceStripe {
             }
         }
         let payload = Arc::<[u8]>::from(block.clone());
-        let first_offset = spans
-            .iter()
-            .map(|span| span.record_ref.offset.get())
-            .min()
-            .expect("sealed trace block is nonempty");
-        let last_offset = spans
-            .iter()
-            .map(|span| span.record_ref.offset.get())
-            .max()
-            .expect("sealed trace block is nonempty");
-        let min_timestamp_unix_nanos = spans
-            .iter()
-            .map(|span| span.start_time_unix_nanos)
-            .min()
-            .expect("sealed trace block is nonempty");
-        let max_timestamp_unix_nanos = spans
-            .iter()
-            .map(|span| span.end_time_unix_nanos().unwrap_or(u64::MAX))
-            .max()
-            .expect("sealed trace block is nonempty");
-        let min_signal_identity = spans
-            .iter()
-            .map(|span| u128::from_be_bytes(*span.trace_id.as_bytes()))
-            .min()
-            .expect("sealed trace block is nonempty");
-        let max_signal_identity = spans
-            .iter()
-            .map(|span| u128::from_be_bytes(*span.trace_id.as_bytes()))
-            .max()
-            .expect("sealed trace block is nonempty");
-        self.pending_blocks.push(SignalTierPayload {
-            resident_id: block_id,
-            topic_partition: spans[0].record_ref.topic_partition,
-            min_signal_identity,
-            max_signal_identity,
-            first_offset,
-            last_offset,
-            record_count: u32::try_from(spans.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
-            min_timestamp_unix_nanos,
-            max_timestamp_unix_nanos,
-            payload: Arc::clone(&payload),
-            correlation_filter: CorrelationBlockFilter::for_spans(&spans),
-        });
+        self.pending_blocks
+            .push(Self::block_payload(&spans, block_id, Arc::clone(&payload))?);
         self.sealed_blocks.insert(block_id, payload);
         Ok(block)
     }
@@ -927,5 +886,60 @@ impl TraceStripe {
     #[must_use]
     pub const fn late_grace_nanos(&self) -> u64 {
         self.late_grace_nanos
+    }
+}
+
+impl TraceStripe {
+    pub(crate) fn block_payload(
+        spans: &[DurableSpan],
+        block_id: u64,
+        payload: Arc<[u8]>,
+    ) -> TelemetryResult<SignalTierPayload> {
+        if spans.is_empty() {
+            return Err(TelemetryError::InvalidBlockEncoding("empty trace payload"));
+        }
+        let first_offset = spans
+            .iter()
+            .map(|span| span.record_ref.offset.get())
+            .min()
+            .expect("sealed trace block is nonempty");
+        let last_offset = spans
+            .iter()
+            .map(|span| span.record_ref.offset.get())
+            .max()
+            .expect("sealed trace block is nonempty");
+        let min_timestamp_unix_nanos = spans
+            .iter()
+            .map(|span| span.start_time_unix_nanos)
+            .min()
+            .expect("sealed trace block is nonempty");
+        let max_timestamp_unix_nanos = spans
+            .iter()
+            .map(|span| span.end_time_unix_nanos().unwrap_or(u64::MAX))
+            .max()
+            .expect("sealed trace block is nonempty");
+        let min_signal_identity = spans
+            .iter()
+            .map(|span| u128::from_be_bytes(*span.trace_id.as_bytes()))
+            .min()
+            .expect("sealed trace block is nonempty");
+        let max_signal_identity = spans
+            .iter()
+            .map(|span| u128::from_be_bytes(*span.trace_id.as_bytes()))
+            .max()
+            .expect("sealed trace block is nonempty");
+        Ok(SignalTierPayload {
+            resident_id: block_id,
+            topic_partition: spans[0].record_ref.topic_partition,
+            min_signal_identity,
+            max_signal_identity,
+            first_offset,
+            last_offset,
+            record_count: u32::try_from(spans.len()).map_err(|_| TelemetryError::RecordTooLarge)?,
+            min_timestamp_unix_nanos,
+            max_timestamp_unix_nanos,
+            payload,
+            correlation_filter: CorrelationBlockFilter::for_spans(spans),
+        })
     }
 }

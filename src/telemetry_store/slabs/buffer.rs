@@ -103,6 +103,33 @@ fn reserve<T>(v: &mut Vec<T>, room: usize) -> Result<usize, LokiApiError> {
 }
 
 impl Slab {
+    pub(super) fn charge(&self) -> usize {
+        self.used
+    }
+
+    pub(super) fn selected_rows(&self) -> impl Iterator<Item = (TopicPartition, usize)> + '_ {
+        self.groups[..self.active].iter().map(|g| {
+            let n = match (&g.rows, &g.frame) {
+                (_, Some(frame)) => frame.count as usize,
+                (Rows::Logs(rows), None) => rows.len(),
+                (Rows::Spans(rows), None) => rows.len(),
+                (Rows::Metrics(_, rows), None) => rows.len(),
+                (Rows::Borrowed(n), None) => *n,
+            };
+            (g.topic, n)
+        })
+    }
+
+    pub(super) fn for_topic(
+        &mut self,
+        topic: TopicPartition,
+    ) -> impl Iterator<Item = (&mut Rows, &mut Option<Encoded>)> {
+        self.groups[..self.active]
+            .iter_mut()
+            .filter(move |g| g.topic == topic)
+            .map(|g| (&mut g.rows, &mut g.frame))
+    }
+
     pub(super) fn unused(&self) -> bool {
         self.groups.is_empty()
     }

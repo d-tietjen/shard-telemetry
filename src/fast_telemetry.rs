@@ -158,6 +158,50 @@ pub struct FastTelemetryExportReport {
     pub skipped_busy: bool,
 }
 
+/// A reusable, caller-owned visitor for an object writer. Keep this with the
+/// application's metric registry. The visitor's point and series limits cap
+/// its own descriptor cache independently of the writer's fixed-size slots.
+pub struct FastTelemetryObjectSource {
+    runtime: Arc<Runtime>,
+    config: FastTelemetryConfig,
+    snapshot: snapshot::Snapshot,
+}
+
+/// Counts for one metric observation. Queue admission is not durability.
+pub struct ObjectMetricSubmission {
+    /// Points observed after empty-cumulative filtering.
+    pub observed_points: usize,
+    /// Points excluded by configured point or series limits.
+    pub dropped_points: usize,
+    /// Points handed to the writer, pending catalog selection.
+    pub queued_points: usize,
+    /// No receipt is necessary for an empty snapshot.
+    pub receipt: Option<crate::ObjectReceipt>,
+}
+
+impl FastTelemetryObjectSource {
+    /// Attach to an existing registry without adding work to counter updates.
+    pub fn new(runtime: Arc<Runtime>, config: FastTelemetryConfig) -> Result<Self, LokiApiError> {
+        config.validate()?;
+        Ok(Self {
+            runtime,
+            snapshot: snapshot::Snapshot::new(&config),
+            config,
+        })
+    }
+
+    /// Visit once on the host's export tick. The object writer has no local
+    /// index, so the caller uses the returned receipt for durable completion.
+    pub fn submit_at(
+        &mut self,
+        writer: &crate::ObjectWriter,
+        timestamp_unix_nanos: u64,
+    ) -> Result<ObjectMetricSubmission, LokiApiError> {
+        self.snapshot
+            .object(&self.runtime, writer, &self.config, timestamp_unix_nanos)
+    }
+}
+
 /// Background-driven bridge from a `fast-telemetry` runtime to local durable
 /// storage.
 pub struct FastTelemetryExporter {

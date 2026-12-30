@@ -14,6 +14,8 @@ use crate::{
 
 mod cost;
 mod group;
+#[cfg(test)]
+mod object_tests;
 mod output;
 mod stream;
 pub(crate) use stream::TierIngestIndexReader;
@@ -257,42 +259,96 @@ pub(crate) fn seal_tier_ingest_group(
     hint: Option<LayoutHint>,
     plan: Option<crate::tier::PackPlan<'_>>,
 ) -> TelemetryResult<(Vec<TierBlockEntry>, Option<crate::tier::SealedPack>)> {
+    check_appends(appends)?;
+    create_parent(payload_path)?;
+    create_parent(query_index_path)?;
+    let output = Destination::Files(payload_path, query_index_path, plan);
+    let group = select_group(appends, Some(output), grouping, hint)?;
+    Ok((group.blocks, group.payload))
+}
+
+pub(crate) fn seal_log_memory(
+    appends: &[IndexedFrameAppend],
+    sequence: u64,
+    checkpoint: crate::tier::TierCheckpoint,
+    limits: crate::NativeQueryWorkLimits,
+    scratch: usize,
+    plan: crate::tier::PackPlan<'_>,
+) -> TelemetryResult<crate::tier::StagedGroup> {
+    check_appends(appends)?;
+    let group = select_group(
+        appends,
+        Some(Destination::Memory(plan)),
+        Some((limits, scratch)),
+        None,
+    )?;
+    let payload = group.payload.ok_or(TelemetryError::RecordTooLarge)?;
+    let index = group.index.ok_or(TelemetryError::RecordTooLarge)?;
+    Ok(crate::tier::StagedGroup::in_memory(
+        crate::TelemetrySignal::Logs,
+        sequence,
+        checkpoint,
+        group.blocks,
+        payload,
+        index,
+    ))
+}
+
+fn check_appends(appends: &[IndexedFrameAppend]) -> TelemetryResult<()> {
     if appends.is_empty() || appends.iter().any(|append| append.frames.is_empty()) {
         return Err(TelemetryError::ObjectStore(
             "an ingest tier group requires nonempty appends and frames".into(),
         ));
     }
-    create_parent(payload_path)?;
-    create_parent(query_index_path)?;
-    let output = Some((payload_path, query_index_path, plan));
+    Ok(())
+}
+
+fn select_group(
+    appends: &[IndexedFrameAppend],
+    output: Spool<'_>,
+    grouping: Option<(crate::NativeQueryWorkLimits, usize)>,
+    hint: Option<LayoutHint>,
+) -> TelemetryResult<Group> {
+    let memory = matches!(output, Some(Destination::Memory(_)));
     let candidate = best_group(
         appends,
         output,
         grouping,
         hint,
         cfg!(feature = "declared-log-packs"),
+        memory,
     )?;
     if !candidate.declared {
-        return Ok((candidate.blocks, candidate.payload));
+        return Ok(candidate);
     }
 
     // Re-run the incumbent selection without opening either spool. Its scratch
     // replaces the candidate's released buffers. Only one descriptor vector
     // is live. All of this precedes publication, so no extra object requests.
-    let prior = best_group(appends, None, grouping, hint, false)?;
+    let prior = match best_group(appends, None, grouping, hint, false, memory) {
+        Ok(prior) => prior,
+        Err(TelemetryError::RecordTooLarge) if memory => return Ok(candidate),
+        Err(e) => return Err(e),
+    };
     if candidate.beats(&prior) {
-        return Ok((candidate.blocks, candidate.payload));
+        return Ok(candidate);
     }
     drop(candidate);
-    let winner = best_group(appends, output, grouping, hint, false)?;
-    Ok((winner.blocks, winner.payload))
+    best_group(appends, output, grouping, hint, false, memory)
 }
 
-type Spool<'a> = Option<(&'a Path, &'a Path, Option<crate::tier::PackPlan<'a>>)>;
+#[derive(Clone, Copy)]
+enum Destination<'a> {
+    Files(&'a Path, &'a Path, Option<crate::tier::PackPlan<'a>>),
+    Memory(crate::tier::PackPlan<'a>),
+}
+
+type Spool<'a> = Option<Destination<'a>>;
 
 struct Group {
     blocks: Vec<TierBlockEntry>,
     payload: Option<crate::tier::SealedPack>,
+    index: Option<Vec<u8>>,
     object_bytes: u64,
     total: u64,
     declared: bool,
@@ -308,6 +364,7 @@ impl Group {
 
 #[derive(Default)]
 struct Attempt {
+    memory: bool,
     allow_declarations: bool,
     declared: bool,
     retry_pages: bool,
@@ -319,8 +376,10 @@ fn best_group(
     grouping: Option<(crate::NativeQueryWorkLimits, usize)>,
     hint: Option<LayoutHint>,
     allow_declarations: bool,
+    memory: bool,
 ) -> TelemetryResult<Group> {
     let mut attempt = Attempt {
+        memory,
         allow_declarations,
         ..Attempt::default()
     };
@@ -336,7 +395,10 @@ fn best_group(
             // A full dictionary or oversized index must not deprive the
             // incumbent of the same attempt, including its search summaries.
             if attempt.declared {
-                attempt = Attempt::default();
+                attempt = Attempt {
+                    memory,
+                    ..Attempt::default()
+                };
                 if let Some(group) =
                     write_group(appends, output, grouping, layout, hint, &mut attempt)?
                 {
@@ -350,10 +412,15 @@ fn best_group(
     write_group(
         appends,
         output,
-        None,
+        // The plain layout still has to fit the destination's decoded and
+        // encoded index budgets. File-based fallback keeps its existing rules.
+        if memory { grouping } else { None },
         Layout::Plain,
         None,
-        &mut Attempt::default(),
+        &mut Attempt {
+            memory,
+            ..Attempt::default()
+        },
     )?
     .ok_or(TelemetryError::RecordTooLarge)
 }
@@ -421,6 +488,9 @@ fn write_group(
     // Reserve fixed planning space and the added index capacity before
     // packing. Preserve the combined-size test on regrouped and typed pages.
     // On unchanged frames, permit a small explicit index cost for search.
+    let index_limits = grouping;
+    let memory_limits = grouping.filter(|_| attempt.memory);
+    let grouping = grouping.filter(|_| layout != Layout::Plain);
     let mut remaining_summary =
         grouping
             .filter(|_| layout == Layout::Summaries)
@@ -471,8 +541,13 @@ fn write_group(
     // The file and grouped representations have the same upper bound, but
     // hundreds of input frames can produce a single retained allocation.
     let initial_handles = if grouping.is_some() { 1 } else { max_blocks };
-    let mut payload =
-        output.map(|(path, _, plan)| output::Output::new(path, buffer, initial_handles, plan));
+    let mut payload = output.map(|dest| {
+        let (path, plan) = match dest {
+            Destination::Files(path, _, plan) => (Some(path), plan),
+            Destination::Memory(plan) => (None, Some(plan)),
+        };
+        output::Output::new(path, buffer, initial_handles, plan)
+    });
     if output.is_some() {
         let expected = if grouping.is_none() {
             max_blocks
@@ -497,7 +572,7 @@ fn write_group(
     let mut stored = 0_u32;
     let mut cost = cost::Cost::default();
     let mut regrouped = false;
-    let mut groups = group::Groups::default();
+    let mut groups = group::Groups::new(attempt.memory);
     let mut storage = [0; summary::MAX_SUMMARY];
     let mut remaining = appends;
     let mut payload_offset = 0u64;
@@ -528,6 +603,16 @@ fn write_group(
             return Err(TelemetryError::CorruptTier(
                 "ingest tier append bounds are invalid".into(),
             ));
+        }
+        if let Some((limits, _)) = memory_limits {
+            // Tenant length, two offsets, row/frame counts and one fixed
+            // header per frame. Reject before extending an oversized index.
+            let minimum = 28usize
+                .saturating_add(append.tenant.len())
+                .saturating_add(64usize.saturating_mul(append.frames.len()));
+            if raw_index.len().saturating_add(minimum) > limits.max_control_object_bytes {
+                return Ok(None);
+            }
         }
         append_header(&mut raw_index, append)?;
         for frame in &append.frames {
@@ -595,6 +680,17 @@ fn write_group(
             } else {
                 &[]
             };
+            // Preflight under the encoding grant, then check the exact
+            // serialized length before growing the next frame.
+            if let Some((_, scratch)) = memory_limits
+                && raw_index
+                    .len()
+                    .saturating_add(frame.index.cache_bytes())
+                    .saturating_add(summary.len() + 66)
+                    > scratch
+            {
+                return Ok(None);
+            }
             frame_header(
                 &mut raw_index,
                 frame,
@@ -604,6 +700,11 @@ fn write_group(
                 packed,
                 summary,
             )?;
+            if memory_limits
+                .is_some_and(|(limits, _)| raw_index.len() > limits.max_control_object_bytes)
+            {
+                return Ok(None);
+            }
             cost.add(append, frame, structural_bytes, payload_bytes);
             if let Some(payload_checksum) = payload_checksum {
                 if blocks.len() == blocks.capacity() {
@@ -703,7 +804,7 @@ fn write_group(
     // Combined frames can add term postings even without a dictionary.
     // Apply the same whole-index limits as a cold reader, including the
     // header on disk, before installing either optional layout.
-    if grouping.is_some_and(|(work, _)| {
+    if index_limits.is_some_and(|(work, _)| {
         raw_index.len() > work.max_control_object_bytes || raw_index.len() > MAX_QUERY_INDEX_BYTES
     }) {
         return Ok(None);
@@ -717,7 +818,7 @@ fn write_group(
     let raw_len = raw_index.len();
     let compressed_index = zstd::bulk::compress(&raw_index, QUERY_INDEX_LEVEL)
         .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))?;
-    if grouping.is_some_and(|(work, _)| {
+    if index_limits.is_some_and(|(work, _)| {
         compressed_index.len() + QUERY_INDEX_HEADER_BYTES > work.max_control_object_bytes
     }) {
         return Ok(None);
@@ -731,14 +832,31 @@ fn write_group(
     let mut group = Group {
         blocks,
         payload: None,
+        index: None,
         object_bytes: payload_offset.saturating_add(index_bytes as u64),
         total: cost.with_index(index_bytes),
         declared: attempt.declared,
     };
-    let (Some((payload_path, query_index_path, _)), Some(payload)) = (output, payload) else {
+    let (Some(dest), Some(payload)) = (output, payload) else {
         return Ok(Some(group));
     };
     group.payload = payload.finish()?;
+    let Destination::Files(payload_path, query_index_path, _) = dest else {
+        // Reuse the compressed allocation. The header and body are identical
+        // to the file index so readers need no special case.
+        let mut index = compressed_index;
+        index
+            .try_reserve_exact(QUERY_INDEX_HEADER_BYTES)
+            .map_err(|_| TelemetryError::RecordTooLarge)?;
+        let len = index.len();
+        index.resize(index_bytes, 0);
+        index.copy_within(..len, QUERY_INDEX_HEADER_BYTES);
+        index[..magic.len()].copy_from_slice(magic);
+        index[magic.len()..QUERY_INDEX_HEADER_BYTES]
+            .copy_from_slice(&(raw_len as u64).to_le_bytes());
+        group.index = Some(index);
+        return Ok(Some(group));
+    };
     let mut index_file = open_truncated(query_index_path, "create ingest query index")?;
     index_file
         .write_all(magic)

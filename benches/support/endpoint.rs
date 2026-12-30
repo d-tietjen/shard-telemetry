@@ -74,6 +74,11 @@ pub(super) struct Backend {
     permits: Semaphore,
     behavior: Behavior,
     pub hold_next_get: AtomicBool,
+    // Test controls for committed writes whose response is lost. These
+    // stay off for every benchmark.
+    pub lose_next_selection: AtomicBool,
+    pub disconnect_after_selection: AtomicBool,
+    pub offline: AtomicBool,
     notice: mpsc::SyncSender<()>,
     pub release: Notify,
 }
@@ -142,6 +147,9 @@ impl Server {
             permits: Semaphore::new(CONNECTIONS as usize),
             behavior,
             hold_next_get: AtomicBool::new(false),
+            lose_next_selection: AtomicBool::new(false),
+            disconnect_after_selection: AtomicBool::new(false),
+            offline: AtomicBool::new(false),
             notice,
             release: Notify::new(),
         });
@@ -219,6 +227,9 @@ async fn request_inner(
         if data.traffic.requests > 8192 {
             return Err("fixture request cap");
         }
+        if server.offline.load(Ordering::Acquire) {
+            return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
+        }
         if batch_delete {
             return data.delete_batch(&body);
         }
@@ -262,7 +273,19 @@ async fn request_inner(
     }
     let mut data = server.data.lock().expect("fixture state");
     match method {
-        Method::PUT => data.put(key, &parts.headers, body, payload),
+        Method::PUT => {
+            let response = data.put(key, &parts.headers, body, payload)?;
+            if leaf(key) == "CURRENT"
+                && response.status().is_success()
+                && server.lose_next_selection.swap(false, Ordering::AcqRel)
+            {
+                if server.disconnect_after_selection.load(Ordering::Acquire) {
+                    server.offline.store(true, Ordering::Release);
+                }
+                return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
+            }
+            Ok(response)
+        }
         Method::HEAD | Method::GET => data.get(key, &parts.headers, method == Method::HEAD),
         Method::DELETE => {
             data.traffic.deletes += 1;

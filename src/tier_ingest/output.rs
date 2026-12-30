@@ -1,5 +1,5 @@
 //! Stage each frame once. If the next retained allocation cannot fit, spill
-//! the prefix in order and continue writing the same layout to the spool.
+//! the prefix only for a writer that explicitly supplied a spool path.
 
 use super::*;
 use crate::ingest_pack::IndexedIngestFrame;
@@ -7,7 +7,7 @@ use crate::tier::{PackPlan, SealedPack};
 use std::io::BufWriter;
 
 pub(super) struct Output<'a> {
-    path: &'a Path,
+    path: Option<&'a Path>,
     buffer: usize,
     pack: Option<SealedPack>,
     file: Option<BufWriter<File>>,
@@ -15,7 +15,7 @@ pub(super) struct Output<'a> {
 
 impl<'a> Output<'a> {
     pub(super) fn new(
-        path: &'a Path,
+        path: Option<&'a Path>,
         buffer: usize,
         blocks: usize,
         plan: Option<PackPlan<'_>>,
@@ -62,7 +62,10 @@ impl<'a> Output<'a> {
             None => {
                 let file = self.file.insert(BufWriter::with_capacity(
                     self.buffer,
-                    open_truncated(self.path, "create ingest payload pack")?,
+                    open_truncated(
+                        self.path.ok_or(TelemetryError::RecordTooLarge)?,
+                        "create ingest payload pack",
+                    )?,
                 ));
                 if let Some(pack) = self.pack.take() {
                     for chunk in pack.into_chunks() {

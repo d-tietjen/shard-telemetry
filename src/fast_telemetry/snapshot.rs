@@ -81,6 +81,52 @@ impl Snapshot {
         config: &FastTelemetryConfig,
         timestamp: u64,
     ) -> Result<FastTelemetryExportReport, LokiApiError> {
+        let mut report = self.collect(runtime, config, timestamp);
+        let count = self.batch.points.len();
+        // Drop sampled values on both paths. A failed export must never
+        // leak stale point values into the next cumulative snapshot.
+        let result = self.batch.append(embedded, config);
+        self.batch.points.clear();
+        report.append_batches = result?;
+        report.appended_points = count;
+        Ok(report)
+    }
+
+    pub(super) fn object(
+        &mut self,
+        runtime: &Runtime,
+        writer: &crate::ObjectWriter,
+        config: &FastTelemetryConfig,
+        timestamp: u64,
+    ) -> Result<ObjectMetricSubmission, LokiApiError> {
+        let report = self.collect(runtime, config, timestamp);
+        let queued_points = self.batch.points.len();
+        let receipt = if queued_points == 0 {
+            None
+        } else {
+            let slots = &self.batch.slots;
+            let points = self
+                .batch
+                .points
+                .drain(..)
+                .enumerate()
+                .map(|(i, point)| (point, slots[i].fingerprint));
+            Some(writer.submit_snapshot(Arc::clone(&config.tenant), points)?)
+        };
+        Ok(ObjectMetricSubmission {
+            observed_points: report.observed_points,
+            dropped_points: report.dropped_points,
+            queued_points,
+            receipt,
+        })
+    }
+
+    fn collect(
+        &mut self,
+        runtime: &Runtime,
+        config: &FastTelemetryConfig,
+        timestamp: u64,
+    ) -> FastTelemetryExportReport {
         // Registration is append-only. Take the count first so a concurrent
         // registration is either seen now or forces a refresh on the next tick.
         let registrations = runtime.registered_metrics_len();
@@ -114,14 +160,8 @@ impl Snapshot {
         }
         let count = self.batch.points.len();
         self.batch.slots.truncate(count);
-        // Drop sampled values on both paths. A failed export must never
-        // leak stale point values into the next cumulative snapshot.
-        let result = self.batch.append(embedded, config);
-        self.batch.points.clear();
-        report.append_batches = result?;
-        report.appended_points = count;
         report.admitted_series = self.batch.admitted.len();
-        Ok(report)
+        report
     }
 }
 

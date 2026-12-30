@@ -28,8 +28,10 @@ mod stripe;
 #[cfg(test)]
 mod tests;
 use codec::*;
+pub(crate) use codec::{
+    MAX_TRACE_SIDECAR_BYTES, append_trace_block, decode_trace_block_with_work_limits,
+};
 pub(crate) use codec::{TraceProjection, decode_trace_block_matching};
-pub(crate) use codec::{append_trace_block, decode_trace_block_with_work_limits};
 pub use codec::{decode_trace_block, encode_trace_block};
 pub(crate) use query_helpers::trace_query_matches;
 use query_helpers::*;

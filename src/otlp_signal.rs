@@ -27,6 +27,8 @@ use crate::{
     TelemetrySignal, TraceId,
 };
 
+mod native_span;
+
 /// One fully validated OTLP span awaiting its durable offset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OtlpSpanEvent {

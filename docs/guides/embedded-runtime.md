@@ -59,6 +59,88 @@ transport encryption, use a dedicated object-store prefix, and follow the
 object-storage and recovery guidance in [Security](../../SECURITY.md) and
 [Tiered storage](../architecture/tiered-storage.md).
 
+## Writing directly to S3 without local storage
+
+Use the experimental `ObjectWriter` on a device that can buffer telemetry in
+memory and lose unconfirmed work on a crash. Each writer needs a fresh,
+dedicated S3 prefix. Keep exactly one writer and a stable partition count per
+prefix. This release refuses to open a prefix that already has a selected
+catalog for one of its partitions. Reusing a prefix after restart, automatic
+failover, and replay of unknown outcomes are unsupported.
+
+The writer takes no filesystem path. It keeps typed rows in per-core slots
+until an exporter seals them by size, age, flush or shutdown. The exporter
+uses the existing compressed frames, query indexes and catalog. It writes
+no WAL, record files, checkpoint files, or temporary packs on the device.
+Use `EmbeddedWriterConfig` when collecting through a restart requires a local
+journal.
+
+```rust
+use shard_telemetry::{
+    EmbeddedWriterOptions, ObjectDisposition, ObjectWriterConfig, OtlpLogEvent,
+    S3ObjectStoreConfig, WriterPlacement,
+};
+
+fn publish(destination: S3ObjectStoreConfig, log: OtlpLogEvent)
+    -> Result<(), Box<dyn std::error::Error>>
+{
+    let buffers = EmbeddedWriterOptions::new(
+        64 << 20,
+        WriterPlacement::Automatic { max_cores: 1 },
+    );
+    let writer = ObjectWriterConfig::new(destination, buffers).open()?;
+    let mut batch = writer.batch("demo")?;
+    batch.push_log(log)?;
+    let receipt = batch.submit()?;
+
+    // In a service, return the receipt to an exporter and keep collecting.
+    let status = writer.shutdown()?;
+    let reports = receipt.wait();
+    if reports.len() != 1
+        || !matches!(reports[0].outcome, ObjectDisposition::Selected { .. })
+        || status.confirmed != 1
+    {
+        return Err("object selection was not confirmed".into());
+    }
+    Ok(())
+}
+```
+
+`push_span` and `push_metric` can share the same batch. Native producers can
+pass a `DurableSpan` through `OtlpSpanEvent::from_durable` without encoding
+an OTLP request. The writer preserves the typed fields and trace identity and
+assigns a new shard, partition and offset. A failed push
+invalidates the complete fill and releases its slots. With `eden-logger`,
+`submit_logger` borrows an `EdenLogGroup` only through encoding. With
+`fast-telemetry`, call `FastTelemetryObjectSource::submit_at` from the
+host's export timer. The caller owns its metric registry and descriptor
+cache. Use the source's series and point limits to bound this separate cost.
+
+### Reading receipts
+
+Admission is volatile. Only `Selected` confirms that the partition's exact
+range is in the selected catalog. A batch touching multiple partitions can
+have different outcomes. Read every result. `Refused` means this writer
+did not select those rows. `Unknown` means selection may have succeeded.
+The affected lane stops publishing. Preserve its receipt and inspect the
+archive before considering a replay. Blind retries can duplicate records.
+`flush()` waits for earlier submissions. Check `confirmed`, `refused`,
+`unknown` and `pending` on the returned snapshot. Cumulative counters
+also include refusals at fill time.
+
+Use `plan()` to inspect the memory split. The budget covers the slots,
+sealing and catalog work, retained upload bodies and configured transfer
+windows across all owners. Caller data, completed receipts, thread stacks,
+the allocator and provider internals require additional host memory.
+`max_age` defaults to five seconds and measures the oldest admission.
+An outstanding upload or retry can delay selection. When the owner runs out
+of slots, producers get an error without waiting for S3. There is no spill.
+
+A separate reader can open the selected catalog on a fresh reader path with
+the same shard and logical partition counts. Check `is_read_only()` before
+querying. The [loopback test](../../tests/object_writer.rs) starts the reader
+after the writer exits and checks logs, spans and metric points.
+
 ## Bounded embedded recent history
 
 The optional [Eden Logger adapter](eden-logger.md) accepts producer-local

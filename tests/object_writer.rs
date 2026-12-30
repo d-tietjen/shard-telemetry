@@ -1,0 +1,774 @@
+//! Three-signal publication through the production S3 client on loopback.
+//! The writer has no telemetry directory. Open the reader only after it exits.
+use shard_stream_core::{LogicalOffset, LogicalPartitionId, ShardId, TopicPartition};
+use shard_telemetry::{
+    DurableMetricPoint, DurableSpan, EmbeddedEvictionPolicy, EmbeddedMemoryProfile,
+    EmbeddedTelemetryConfig, EmbeddedTelemetryRuntime, EmbeddedWriterOptions, MetricIdentity,
+    MetricKind, MetricQuery, MetricValue, NativeQuery, NativeQueryDirection, NumberValue,
+    ObjectDisposition, ObjectReceipt, ObjectWriter, ObjectWriterConfig, OtlpLogEvent,
+    OtlpSpanEvent, ResourceContext, S3ObjectStoreConfig, ScopeContext, SpanId, TelemetryAttribute,
+    TelemetryRecordRef, TelemetrySignal, TelemetryValue, TraceId, TraceQuery, WriterPlacement,
+};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+#[path = "../benches/support/endpoint.rs"]
+#[allow(dead_code)]
+mod endpoint;
+
+fn config(s3: S3ObjectStoreConfig) -> ObjectWriterConfig {
+    let mut cfg = ObjectWriterConfig::new(
+        s3,
+        EmbeddedWriterOptions::new(64 << 20, WriterPlacement::Automatic { max_cores: 1 }),
+    );
+    cfg.transport.max_retries = 0;
+    cfg
+}
+
+fn one(writer: &ObjectWriter, now: u64, n: u64) -> ObjectReceipt {
+    let mut b = writer.batch("demo").expect("fill");
+    b.push_log(OtlpLogEvent {
+        timestamp_unix_nanos: now + n,
+        message: Arc::from(format!("line {n}")),
+        trace_id: Some(TraceId::from_bytes([7; 16]).expect("trace")),
+        span_id: Some(SpanId::from_bytes([8; 8]).expect("span")),
+        ..Default::default()
+    })
+    .expect("log");
+    b.submit().expect("queue")
+}
+
+fn confirmed(receipt: ObjectReceipt, n: u64) {
+    let expected = receipt.rows();
+    let got = receipt.wait();
+    assert_eq!(got.iter().map(|r| r.rows).sum::<u64>(), expected);
+    for r in got {
+        assert!(
+            matches!(r.outcome,ObjectDisposition::Selected{first_offset,next_offset,..}
+            if first_offset==n && next_offset==n+r.rows),
+            "{r:?}"
+        );
+    }
+}
+
+fn reference(signal: TelemetrySignal, lane: u32, offset: u64) -> TelemetryRecordRef {
+    TelemetryRecordRef::for_signal(
+        signal,
+        TopicPartition::new(signal.topic_id(), LogicalPartitionId::new(lane)),
+        LogicalOffset::new(offset),
+    )
+}
+
+fn typed_span(now: u64) -> DurableSpan {
+    DurableSpan {
+        // Deliberately from a different shard and offset. A new writer must
+        // replace these while preserving the original trace and span IDs.
+        stream_shard_id: ShardId::new(9),
+        record_ref: reference(TelemetrySignal::Traces, 9, 321),
+        tenant: "demo".into(),
+        resource: Arc::default(),
+        scope: Arc::default(),
+        trace_id: TraceId::from_bytes([7; 16]).expect("trace"),
+        span_id: SpanId::from_bytes([8; 8]).expect("span"),
+        parent_span_id: None,
+        trace_state: "".into(),
+        flags: 1,
+        name: "embedded span".into(),
+        kind: 2,
+        start_time_unix_nanos: now,
+        duration_nanos: 1,
+        attributes: Arc::new(vec![TelemetryAttribute::new(
+            "status",
+            TelemetryValue::Integer(200),
+        )]),
+        dropped_attributes_count: 0,
+        events: Arc::default(),
+        dropped_events_count: 0,
+        links: Arc::default(),
+        dropped_links_count: 0,
+        status: None,
+    }
+}
+
+#[test]
+fn typed_span_reuses_fields_and_validates_before_routing() -> Result<()> {
+    let span = typed_span(23);
+    let event = OtlpSpanEvent::from_durable(span.clone())?;
+    let new_addr = reference(TelemetrySignal::Traces, 4, 11);
+    let reassigned = event.into_durable(ShardId::new(2), new_addr.topic_partition, new_addr.offset);
+    assert!(Arc::ptr_eq(&reassigned.attributes, &span.attributes));
+    assert_eq!(reassigned.record_ref, new_addr);
+    assert_eq!(reassigned.trace_id, span.trace_id);
+    assert!(OtlpSpanEvent::from_durable(typed_span(u64::MAX)).is_err());
+    let mut invalid = span.clone();
+    invalid.record_ref = reference(TelemetrySignal::Metrics, 0, 0);
+    assert!(OtlpSpanEvent::from_durable(invalid).is_err());
+    let mut invalid = span.clone();
+    invalid.tenant = "".into();
+    assert!(OtlpSpanEvent::from_durable(invalid).is_err());
+    let mut invalid = span.clone();
+    invalid.name = "".into();
+    assert!(OtlpSpanEvent::from_durable(invalid).is_err());
+    let nested = TelemetryValue::Array(Arc::new(vec![TelemetryValue::Map(Arc::new(
+        vec![span.attributes[0].clone(); 2],
+    ))]));
+    let mut invalid = span.clone();
+    invalid.attributes = Arc::new(vec![TelemetryAttribute::new("extra", nested)]);
+    assert!(OtlpSpanEvent::from_durable(invalid).is_err());
+    let mut wide = span;
+    wide.attributes = Arc::new(
+        (0..32)
+            .map(|i| TelemetryAttribute::new(format!("n{i}"), TelemetryValue::Integer(i)))
+            .collect(),
+    );
+    OtlpSpanEvent::from_durable(wide.clone())?;
+    let duplicate = wide.attributes[0].clone();
+    Arc::make_mut(&mut wide.attributes).push(duplicate);
+    assert!(OtlpSpanEvent::from_durable(wide).is_err());
+    Ok(())
+}
+
+fn gauge(now: u64, name: &str, value: i64) -> DurableMetricPoint {
+    let signal = TelemetrySignal::Metrics;
+    DurableMetricPoint {
+        stream_shard_id: ShardId::new(0),
+        record_ref: TelemetryRecordRef::for_signal(
+            signal,
+            TopicPartition::new(signal.topic_id(), LogicalPartitionId::new(0)),
+            LogicalOffset::new(0),
+        ),
+        identity: Arc::new(MetricIdentity {
+            tenant: Arc::from("demo"),
+            resource: Arc::new(ResourceContext::default()),
+            scope: Arc::new(ScopeContext::default()),
+            name: Arc::from(name),
+            unit: Arc::from("items"),
+            kind: MetricKind::Gauge,
+            point_attributes: Arc::default(),
+        }),
+        description: Arc::from("queue depth"),
+        metadata: Arc::default(),
+        start_time_unix_nanos: 0,
+        timestamp_unix_nanos: now,
+        flags: 0,
+        value: MetricValue::Gauge(NumberValue::Integer(value)),
+        exemplars: Arc::default(),
+    }
+}
+
+fn mixed(writer: &ObjectWriter, now: u64) -> ObjectReceipt {
+    let point = gauge(now, "queued", 42);
+
+    let mut batch = writer.batch("demo").expect("batch");
+    batch
+        .push_span(OtlpSpanEvent::from_durable(typed_span(now)).expect("typed span"))
+        .expect("span");
+    batch.push_metric(point).expect("gauge");
+    batch.submit().expect("signals")
+}
+
+fn write(s3: S3ObjectStoreConfig, now: u64) {
+    let cfg = config(s3);
+    let writer = cfg.clone().open().expect("fresh writer");
+    assert!(writer.plan().charged_bytes() <= 64 << 20);
+    for start in [0, 3, 6] {
+        let mut group = Vec::new();
+        for n in start..(start + 3).min(8) {
+            group.push(one(&writer, now, n));
+        }
+        let other = (start == 0).then(|| mixed(&writer, now));
+        let status = writer.flush().expect("publication");
+        assert_eq!(status.pending, 0);
+        for (n, receipt) in group.into_iter().enumerate() {
+            confirmed(receipt, start + n as u64);
+        }
+        if let Some(r) = other {
+            confirmed(r, 0);
+        }
+    }
+    let status = writer.shutdown().expect("closed");
+    assert_eq!(
+        (
+            status.confirmed,
+            status.refused,
+            status.unknown,
+            status.packs
+        ),
+        (10, 0, 0, 5)
+    );
+    assert!(
+        cfg.open().is_err(),
+        "never reuse an existing writer position"
+    );
+}
+
+fn verify(s3: S3ObjectStoreConfig, now: u64) {
+    let trace_id = TraceId::from_bytes([7; 16]).expect("trace");
+    let root = std::env::temp_dir().join(format!("object-reader-{}-{now}", std::process::id()));
+    std::fs::create_dir(&root).expect("reader root");
+    let cfg = EmbeddedTelemetryConfig::bounded(
+        &root,
+        Duration::from_secs(3600),
+        EmbeddedEvictionPolicy::OffloadToS3(s3),
+    )
+    .with_memory_profile(EmbeddedMemoryProfile::Reader, 256 << 20);
+    let reader = EmbeddedTelemetryRuntime::open(cfg).expect("detached open");
+    reader.mark_ready().expect("ready");
+    assert!(reader.is_read_only());
+    let logs = reader
+        .query_native(&NativeQuery {
+            tenant: "demo".into(),
+            labels: Default::default(),
+            terms: vec![],
+            start_timestamp_unix_nanos: None,
+            end_timestamp_unix_nanos: None,
+            limit: 20,
+            direction: NativeQueryDirection::OldestFirst,
+        })
+        .expect("logs");
+    assert_eq!(logs.len(), 8);
+    for (i, row) in logs.iter().enumerate() {
+        assert_eq!(row.line, format!("line {i}"));
+        assert_eq!(row.timestamp_unix_nanos, (now + i as u64) as i64);
+    }
+    let spans = reader
+        .query_traces(&TraceQuery {
+            tenant: Arc::from("demo"),
+            trace_id: Some(trace_id),
+            limit: 10,
+            ..Default::default()
+        })
+        .expect("trace");
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].record_ref.offset.get(), 0);
+    let mut expected = typed_span(now);
+    expected.stream_shard_id = ShardId::new(0);
+    expected.record_ref = reference(TelemetrySignal::Traces, 0, 0);
+    assert_eq!(spans[0], expected);
+    let points = reader
+        .query_metrics(&MetricQuery {
+            tenant: Arc::from("demo"),
+            limit: 10,
+            ..Default::default()
+        })
+        .expect("metrics");
+    assert_eq!(points.len(), 1);
+    assert_eq!(
+        points[0].value,
+        MetricValue::Gauge(NumberValue::Integer(42))
+    );
+    assert_eq!(points[0].record_ref.offset.get(), 0);
+
+    assert_eq!(spans[0].trace_id, trace_id);
+    assert_eq!(*spans[0].span_id.as_bytes(), [8; 8]);
+    reader.drain().expect("close");
+    drop(reader);
+    std::fs::remove_dir_all(&root).expect("remove reader");
+}
+
+fn child(case: &str) -> Command {
+    let mut cmd = Command::new(std::env::current_exe().expect("test binary"));
+    cmd.env_clear()
+        .env("AWS_SKIP_SIGNATURE", "true")
+        .env("ARCHIVE_CASE", case)
+        .args(["--exact", "object_writer_contract", "--nocapture"]);
+    cmd
+}
+
+fn roundtrip(now: u64) -> Result<()> {
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    let mut writer = child("write");
+    writer
+        .env(
+            "ARCHIVE_URL",
+            server.config.endpoint.as_ref().expect("loopback"),
+        )
+        .env("ARCHIVE_TIME", now.to_string());
+    // On Linux, neither a relative writer file nor a conventional temporary
+    // file can be created here. The reader uses its own fresh directory.
+    #[cfg(target_os = "linux")]
+    writer
+        .current_dir("/proc/self")
+        .env("HOME", "/proc/self")
+        .env("TMPDIR", "/proc/self");
+    assert!(writer.status()?.success());
+    let (old, _) = server.backend.snapshot()?;
+    assert_eq!((old.payload_puts, old.selections), (5, 5));
+    verify(server.config.clone(), now);
+    let (new, _) = server.backend.snapshot()?;
+    assert!(new.get_bytes > old.get_bytes);
+    assert_eq!((new.puts, new.deletes), (old.puts, old.deletes));
+    Ok(())
+}
+
+#[test]
+fn object_writer_contract() -> Result<()> {
+    match std::env::var("ARCHIVE_CASE").as_deref() {
+        Ok("write") => {
+            let endpoint = std::env::var("ARCHIVE_URL")?;
+            let port = endpoint
+                .strip_prefix("http://127.0.0.1:")
+                .ok_or("expected a local fixture")?
+                .parse::<u16>()?;
+            let s3 = S3ObjectStoreConfig {
+                bucket: "benchmark".into(),
+                prefix: "fixture".into(),
+                endpoint: Some(format!("http://127.0.0.1:{port}")),
+                region: Some("us-east-1".into()),
+                allow_http: true,
+                virtual_hosted_style: false,
+            };
+            write(s3, std::env::var("ARCHIVE_TIME")?.parse()?);
+        }
+        Ok("loopback") => {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+            roundtrip(now)?;
+            stalled(now)?;
+            replies(now)?;
+            unresolved(now)?;
+            abort_fill(now)?;
+            partial_signals(now)?;
+            #[cfg(all(feature = "eden-logger", feature = "fast-telemetry"))]
+            adapters(now)?;
+        }
+        _ => {
+            assert!(
+                child("loopback")
+                    .env("TMPDIR", std::env::temp_dir())
+                    .status()?
+                    .success()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn stalled(now: u64) -> Result<()> {
+    let server = endpoint::Server::start(endpoint::Behavior {
+        hold_upload: true,
+        ..Default::default()
+    })?;
+    let mut cfg = config(server.config.clone());
+    cfg.seal_bytes = 1;
+    cfg.buffers.slabs_per_owner = 3;
+    let writer = cfg.open()?;
+    let first = one(&writer, now, 0);
+    server.waiting.recv_timeout(Duration::from_secs(5))?;
+    assert_eq!(writer.stats().pending, 1);
+    assert_eq!(writer.stats().confirmed, 0);
+    assert!(matches!(
+        first.try_next(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    let second = one(&writer, now, 1);
+    let third = one(&writer, now, 2);
+    for _ in 0..128 {
+        let mut fill = writer.batch("demo")?;
+        assert!(fill.push_log(OtlpLogEvent::default()).is_err());
+        assert!(fill.submit().is_err());
+    }
+    let waiting = writer.stats();
+    assert_eq!(
+        (waiting.pending, waiting.refused, waiting.confirmed),
+        (3, 128, 0)
+    );
+    server.backend.release.notify_one();
+    confirmed(first, 0);
+    confirmed(second, 1);
+    confirmed(third, 2);
+    let last = one(&writer, now, 3);
+    let status = writer.shutdown()?;
+    confirmed(last, 3);
+    assert_eq!(
+        (
+            status.pending,
+            status.confirmed,
+            status.unknown,
+            status.refused
+        ),
+        (0, 4, 0, 128)
+    );
+    Ok(())
+}
+
+fn replies(now: u64) -> Result<()> {
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    let mut cfg = config(server.config.clone());
+    cfg.max_age = Duration::from_millis(30);
+    let writer = cfg.open()?;
+    server
+        .backend
+        .lose_next_selection
+        .store(true, Ordering::Release);
+    let pending = one(&writer, now, 0);
+    // No flush, no second submission and no shutdown to trigger a seal.
+    confirmed(pending, 0);
+    assert_eq!(server.backend.snapshot()?.0.selections, 1);
+    assert_eq!(server.backend.snapshot()?.0.payload_puts, 1);
+    server.backend.offline.store(true, Ordering::Release);
+    let failed = one(&writer, now, 1).wait();
+    assert_eq!(failed.len(), 1);
+    assert!(matches!(failed[0].outcome, ObjectDisposition::Refused(_)));
+    server.backend.offline.store(false, Ordering::Release);
+    confirmed(one(&writer, now, 2), 1);
+    let status = writer.shutdown()?;
+    assert_eq!(
+        (
+            status.pending,
+            status.confirmed,
+            status.unknown,
+            status.refused
+        ),
+        (0, 2, 0, 1)
+    );
+    assert_eq!(server.backend.snapshot()?.0.selections, 2);
+
+    let server = endpoint::Server::start(endpoint::Behavior {
+        retry: true,
+        ..Default::default()
+    })?;
+    let mut cfg = config(server.config.clone());
+    cfg.transport.max_retries = 2;
+    let writer = cfg.open()?;
+    let last = one(&writer, now, 0);
+    assert_eq!(writer.shutdown()?.confirmed, 1);
+    confirmed(last, 0);
+    let traffic = server.backend.snapshot()?.0;
+    assert_eq!(
+        (traffic.selections, traffic.payload_puts, traffic.retries),
+        (1, 2, 1)
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "eden-logger", feature = "fast-telemetry"))]
+fn adapters(now: u64) -> Result<()> {
+    use eden_logger::declared::{
+        Context, Kind, Limits, Outcome, Parameter, Render, Sink, Source, Template, Value,
+    };
+    use eden_logger::{LogAudience, LogLevel};
+    use fast_telemetry::{
+        Counter, ExportMetrics, MetricKind as FastKind, MetricLabels, MetricMeta, MetricScope,
+        MetricVisitor, Runtime, RuntimeConfig,
+    };
+    use shard_telemetry::{
+        EdenLogGroup, EdenLogValue, EdenLoggerConfig, FastTelemetryConfig,
+        FastTelemetryObjectSource,
+    };
+
+    struct Items(Counter);
+    impl ExportMetrics for Items {
+        fn visit_metrics<V: MetricVisitor + ?Sized>(&self, v: &mut V) {
+            v.counter(
+                MetricMeta {
+                    name: "items",
+                    help: "Stored items",
+                    kind: FastKind::Counter,
+                    unit: Some("1"),
+                },
+                MetricLabels::none(),
+                self.0.sum() as i64,
+            );
+        }
+    }
+    static ITEM: Template = Template {
+        id: "stored",
+        level: LogLevel::Info,
+        audience: LogAudience::Internal,
+        literals: &["stored item ", ""],
+        parameters: &[Parameter {
+            name: "item",
+            kind: Kind::U64,
+            render: Render::Display,
+            unit: None,
+            missing: None,
+        }],
+    };
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    let writer = config(server.config.clone()).open()?;
+    let runtime = Runtime::new(RuntimeConfig::default());
+    let items = runtime.register_metrics(MetricScope::new("worker"), Items(Counter::new(1)));
+    let mut source =
+        FastTelemetryObjectSource::new(runtime, FastTelemetryConfig::new("demo", "worker"))?;
+    let limits = Limits {
+        templates: 1,
+        batches: 2,
+        records: 16,
+        values: 32,
+        bytes: 4096,
+    };
+    let logger = EdenLoggerConfig {
+        tenant: "demo".into(),
+        limits,
+        max_batch_bytes: 128 << 10,
+        max_buffer_bytes: EdenLoggerConfig::buffer_bytes(limits).expect("pool"),
+        wait_for_index: false,
+    };
+    let (sink, _consumer) = Sink::new(limits).expect("logger pool");
+    let registered = sink.register(&ITEM).expect("declaration");
+    for i in 0..2 {
+        let mut batch = sink.batch(Source::default()).expect("logger slot");
+        let ctx = Context {
+            timestamp_unix_nanos: now + i,
+            trace_id: Some("07070707070707070707070707070707"),
+            span_id: Some("0808080808080808"),
+            ..Context::default()
+        };
+        assert_eq!(
+            batch.push(&registered, ctx, &[Value::U64(i)]),
+            Ok(Outcome::Staged)
+        );
+        if i == 0 {
+            // The direct producer holds the sole conversion allowance. The
+            // logger must fail before materializing its projection and the
+            // same group must remain usable after the fill is dropped.
+            let mut hold = writer.batch("demo")?;
+            hold.push_metric(gauge(now, "busy", 1))?;
+            assert!(
+                writer
+                    .submit_logger(&logger, 51, EdenLogGroup::from(&batch))
+                    .is_err()
+            );
+            assert_eq!((writer.stats().refused, writer.stats().pending), (1, 0));
+        }
+        let logs = writer.submit_logger(&logger, u128::from(i) + 1, EdenLogGroup::from(&batch))?;
+        drop(batch);
+        items.0.inc();
+        let metrics = source.submit_at(&writer, now + i)?;
+        assert_eq!(
+            (
+                metrics.observed_points,
+                metrics.dropped_points,
+                metrics.queued_points
+            ),
+            (1, 0, 1)
+        );
+        writer.flush()?;
+        confirmed(logs, i);
+        confirmed(metrics.receipt.expect("point receipt"), i);
+    }
+    assert_eq!(writer.shutdown()?.confirmed, 4);
+    let root = std::env::temp_dir().join(format!("object-adapters-{}-{now}", std::process::id()));
+    std::fs::create_dir(&root)?;
+    let cfg = EmbeddedTelemetryConfig::bounded(
+        &root,
+        Duration::from_secs(3600),
+        EmbeddedEvictionPolicy::OffloadToS3(server.config.clone()),
+    )
+    .with_memory_profile(EmbeddedMemoryProfile::Reader, 256 << 20);
+    let reader = EmbeddedTelemetryRuntime::open(cfg)?;
+    reader.mark_ready()?;
+    assert!(reader.is_read_only());
+    let mut points = reader.query_metrics(&MetricQuery {
+        tenant: "demo".into(),
+        limit: 3,
+        ..Default::default()
+    })?;
+    points.sort_by_key(|p| p.timestamp_unix_nanos);
+    assert_eq!(points.len(), 2);
+    for (ordinal, point) in points.iter().enumerate() {
+        let i = ordinal as u64;
+        let records = reader.query_eden_batch("demo", u128::from(i) + 1, 2)?;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].arguments, [EdenLogValue::U64(i)]);
+        assert_eq!(*records[0].log.trace_id.expect("trace").as_bytes(), [7; 16]);
+        assert_eq!(*records[0].log.span_id.expect("span").as_bytes(), [8; 8]);
+        assert_eq!(
+            point.value,
+            MetricValue::Sum(NumberValue::Integer(1 + i as i64))
+        );
+        assert_eq!(point.timestamp_unix_nanos, now + i);
+        assert_eq!(point.identity, points[0].identity);
+    }
+    reader.drain()?;
+    drop(reader);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+fn unresolved(now: u64) -> Result<()> {
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    let mut cfg = config(server.config.clone());
+    cfg.seal_bytes = 1;
+    let writer = cfg.open()?;
+    server
+        .backend
+        .lose_next_selection
+        .store(true, Ordering::Release);
+    server
+        .backend
+        .disconnect_after_selection
+        .store(true, Ordering::Release);
+    let r = one(&writer, now, 0).wait();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].outcome, ObjectDisposition::Unknown);
+    server.backend.offline.store(false, Ordering::Release);
+    assert!(matches!(
+        one(&writer, now, 1).wait()[0].outcome,
+        ObjectDisposition::Refused(_)
+    ));
+    let status = writer.shutdown()?;
+    assert_eq!(
+        (
+            status.pending,
+            status.confirmed,
+            status.unknown,
+            status.refused
+        ),
+        (0, 0, 1, 1)
+    );
+    let traffic = server.backend.snapshot()?.0;
+    assert_eq!((traffic.selections, traffic.payload_puts), (1, 1));
+    Ok(())
+}
+
+fn abort_fill(now: u64) -> Result<()> {
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    let writer = config(server.config.clone()).open()?;
+    let mut batch = writer.batch("demo")?;
+    batch.push_log(OtlpLogEvent {
+        timestamp_unix_nanos: now,
+        ..Default::default()
+    })?;
+    let over = OtlpLogEvent {
+        message: Arc::from("x".repeat(256 << 10)),
+        ..Default::default()
+    };
+    assert!(batch.push_log(over).is_err());
+    assert!(batch.submit().is_err());
+    let r = writer.flush()?;
+    assert_eq!((r.refused, r.pending, r.confirmed), (2, 0, 0));
+    assert_eq!(server.backend.snapshot()?.0.puts, 0);
+    let last = one(&writer, now, 0);
+    assert_eq!(writer.shutdown()?.confirmed, 1);
+    confirmed(last, 0);
+    Ok(())
+}
+
+fn partial_signals(now: u64) -> Result<()> {
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    let writer = config(server.config.clone()).open()?;
+    let log = |i: u64| OtlpLogEvent {
+        timestamp_unix_nanos: now + i,
+        message: format!("request {i}").into(),
+        ..Default::default()
+    };
+    let mut batch = writer.batch("demo")?;
+    batch.push_log(log(0))?;
+    batch.push_metric(gauge(now, "busy", 1))?;
+    batch.push_metric(gauge(now, "busy", 2))?;
+    let receipt = batch.submit()?;
+    let status = writer.flush()?;
+    let outcomes = receipt.wait();
+    assert_eq!(outcomes.len(), 2);
+    assert!(
+        outcomes
+            .iter()
+            .any(|r| r.partition.topic_id == TelemetrySignal::Logs.topic_id()
+                && matches!(
+                    r.outcome,
+                    ObjectDisposition::Selected {
+                        first_offset: 0,
+                        next_offset: 1,
+                        ..
+                    }
+                ))
+    );
+    assert!(outcomes.iter().any(
+        |r| r.partition.topic_id == TelemetrySignal::Metrics.topic_id()
+            && r.rows == 2
+            && matches!(r.outcome, ObjectDisposition::Refused(_))
+    ));
+    assert_eq!(
+        (
+            status.confirmed,
+            status.refused,
+            status.unknown,
+            status.pending
+        ),
+        (1, 2, 0, 0)
+    );
+
+    let mut receipts = Vec::new();
+    for i in 0..2 {
+        let mut batch = writer.batch("demo")?;
+        batch.push_log(log(i + 1))?;
+        batch.push_metric(gauge(now + i, "busy", 10 + i as i64))?;
+        batch.push_metric(gauge(now + i, "free", 20 + i as i64))?;
+        receipts.push(batch.submit()?);
+    }
+    let status = writer.shutdown()?;
+    assert_eq!(
+        (
+            status.confirmed,
+            status.refused,
+            status.unknown,
+            status.pending
+        ),
+        (7, 2, 0, 0)
+    );
+    for (i, receipt) in receipts.into_iter().enumerate() {
+        let reports = receipt.wait();
+        assert_eq!(reports.len(), 2);
+        for (signal, first, n) in [
+            (TelemetrySignal::Logs, i as u64 + 1, 1),
+            (TelemetrySignal::Metrics, i as u64 * 2, 2),
+        ] {
+            assert!(reports.iter().any(|r|r.partition.topic_id==signal.topic_id() && r.rows==n && matches!(r.outcome,ObjectDisposition::Selected{first_offset,next_offset,..} if first_offset==first && next_offset==first+n)));
+        }
+    }
+    let root = std::env::temp_dir().join(format!("object-partial-{}-{now}", std::process::id()));
+    std::fs::create_dir(&root)?;
+    let cfg = EmbeddedTelemetryConfig::bounded(
+        &root,
+        Duration::from_secs(3600),
+        EmbeddedEvictionPolicy::OffloadToS3(server.config.clone()),
+    )
+    .with_memory_profile(EmbeddedMemoryProfile::Reader, 256 << 20);
+    let reader = EmbeddedTelemetryRuntime::open(cfg)?;
+    reader.mark_ready()?;
+    assert!(reader.is_read_only());
+    let mut actual = reader.query_metrics(&MetricQuery {
+        tenant: "demo".into(),
+        limit: 8,
+        ..Default::default()
+    })?;
+    actual.sort_by_key(|p| p.record_ref.offset.get());
+    assert_eq!(actual.len(), 4);
+    for (i, pair) in actual.chunks_exact(2).enumerate() {
+        for (name, v) in [("busy", 10), ("free", 20)] {
+            let row = pair
+                .iter()
+                .find(|p| p.identity.name.as_ref() == name)
+                .expect("series");
+            assert_eq!(
+                row.value,
+                MetricValue::Gauge(NumberValue::Integer(v + i as i64))
+            );
+            assert_eq!(row.timestamp_unix_nanos, now + i as u64);
+        }
+    }
+    for (i, row) in actual.iter().enumerate() {
+        assert_eq!(row.record_ref.offset.get(), i as u64);
+    }
+    let logs = reader.query_native(&NativeQuery {
+        tenant: "demo".into(),
+        labels: Default::default(),
+        terms: vec![],
+        start_timestamp_unix_nanos: None,
+        end_timestamp_unix_nanos: None,
+        limit: 5,
+        direction: NativeQueryDirection::OldestFirst,
+    })?;
+    assert_eq!(logs.len(), 3);
+    for (i, row) in logs.iter().enumerate() {
+        assert_eq!(row.line, format!("request {i}"));
+    }
+    reader.drain()?;
+    drop(reader);
+    std::fs::remove_dir_all(&root)?;
+    Ok(())
+}

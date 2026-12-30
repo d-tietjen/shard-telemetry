@@ -1,6 +1,7 @@
 use super::*;
 
 const FIXED_HEADER: usize = 36;
+pub(crate) const MAX_TRACE_SIDECAR_BYTES: usize = 256 * 1024 * 1024;
 
 pub(super) fn estimated_span_attributes_bytes(attributes: &Arc<Vec<TelemetryAttribute>>) -> usize {
     estimated_arc_vec_storage::<TelemetryAttribute>(attributes.capacity()).saturating_add(
@@ -307,8 +308,8 @@ pub(crate) fn decode_trace_block_with_work_limits(
             "trailing trace block sections",
         ));
     }
-    let sidecar_limit = limits.map_or(Ok(256 * 1024 * 1024), |limits| {
-        limits.sidecar(compressed_sidecars, 256 * 1024 * 1024)
+    let sidecar_limit = limits.map_or(Ok(MAX_TRACE_SIDECAR_BYTES), |limits| {
+        limits.sidecar(compressed_sidecars, MAX_TRACE_SIDECAR_BYTES)
     })?;
     let sidecar_bytes = TRACE_DECOMPRESSOR.with_borrow_mut(|decompressor| {
         decompressor

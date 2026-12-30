@@ -32,6 +32,10 @@ pub struct EmbeddedWriterOptions {
 }
 
 impl EmbeddedWriterOptions {
+    pub(crate) fn object_owners(&self) -> Result<Box<[Option<usize>]>, LokiApiError> {
+        placement::select(&self.placement, None)
+    }
+
     /// Reserve four 256 KiB slots and one 256 KiB encoder workspace per shard.
     #[must_use]
     pub fn new(max_ram_bytes: u64, placement: WriterPlacement) -> Self {

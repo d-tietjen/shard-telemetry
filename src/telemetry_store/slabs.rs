@@ -10,6 +10,7 @@ use crate::{
 
 mod buffer;
 mod encode;
+pub(crate) mod object;
 use buffer::{Rows, Slab};
 use encode::Encoded;
 
@@ -104,18 +105,26 @@ impl Submissions {
 }
 
 struct Lease<'a> {
-    owner: &'a Owner,
+    owner: Option<&'a Owner>,
     slab: Slab,
     outcome: Result<(), LokiApiError>,
 }
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        // Release payloads before taking the short checkout lock. Keep the
-        // typed backing allocations on this owner for the next fill.
-        self.slab.reset();
-        if let Ok(mut free) = self.owner.free.lock() {
-            free.push(std::mem::take(&mut self.slab));
+        if let Some(owner) = self.owner {
+            owner.recycle(std::mem::take(&mut self.slab));
+        }
+    }
+}
+
+impl Owner {
+    fn recycle(&self, mut slab: Slab) {
+        // Keep typed vector capacities on their originating owner. Reset first
+        // so releasing the previous events cannot hold up a checkout.
+        slab.reset();
+        if let Ok(mut free) = self.free.lock() {
+            free.push(slab);
         }
     }
 }
@@ -164,7 +173,7 @@ impl Batch<'_> {
             };
             slab.begin(owner.bytes);
             let lease = Lease {
-                owner,
+                owner: Some(owner),
                 slab,
                 outcome: Ok(()),
             };
@@ -254,7 +263,7 @@ impl Batch<'_> {
             rest: &mut [Lease<'a>],
             f: &(impl Fn(&mut Slab) -> Result<(), LokiApiError> + Sync),
         ) {
-            let worker = &lease.owner.worker;
+            let worker = &lease.owner.expect("attached during dispatch").worker;
             let mut work = || {
                 lease.outcome = f(&mut lease.slab);
             };

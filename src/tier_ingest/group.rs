@@ -17,9 +17,19 @@ pub(super) struct Groups {
     decoded: Vec<DecodedStructuralRecord>,
     pub(super) structural: Vec<u8>,
     passthrough: usize,
+    // Memory batches get a single selection boundary after encoding. They have
+    // no WAL checkpoints to preserve between contiguous submissions.
+    memory: bool,
 }
 
 impl Groups {
+    pub(super) fn new(memory: bool) -> Self {
+        Self {
+            memory,
+            ..Self::default()
+        }
+    }
+
     /// The caller has paid for the structural buffers and decoded rows.
     /// Reserve field tables before decoding and token/layout vectors before
     /// parsing the expanded messages again. A rejected plan is optional.
@@ -105,7 +115,7 @@ impl Groups {
                 || frame.cohort != head.cohort
                 || append.tenant != first.tenant
                 || append.first_offset.get() != expected
-                || append.next_checkpoint.is_none()
+                || (!self.memory && append.next_checkpoint.is_none())
                 || frame.record_count() != append.record_count
                 || n > MAX_ROWS
                     .min(query.max_decoded_records)
@@ -264,7 +274,7 @@ impl Groups {
                     .get()
                     .checked_sub(append.first_offset.get())
                     != Some(n as u64 - 1)
-                || append.next_checkpoint.is_none()
+                || (!self.memory && append.next_checkpoint.is_none())
                 || n > MAX_MIXED_ROWS
                     .min(query.max_decoded_records)
                     .min(query.max_winner_records)

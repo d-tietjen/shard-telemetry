@@ -111,6 +111,26 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         Ok(Some(manifest))
     }
 
+    // Reconcile a lost reply using only the already staged selection. Do not
+    // rebuild the pack, choose a different boundary or reload a local index.
+    pub(crate) fn resolve_owned_selection(
+        &mut self,
+        sequence: u64,
+        checkpoint: TierCheckpoint,
+    ) -> TelemetryResult<bool> {
+        let Some(retry) = self.sealed_retry else {
+            return Ok(false);
+        };
+        let selected = self.resume_sealed_selection(retry, sequence, checkpoint)?;
+        Ok(selected
+            && self.durable_checkpoint() == Some(checkpoint)
+            && self
+                .root
+                .pages
+                .last()
+                .is_some_and(|p| p.last_group_sequence == sequence))
+    }
+
     /// Each APPEND block has its own conditional publication. Only previous
     /// root and page metadata can retire. All old groups remain selected.
     pub(crate) fn append_refresh_block(
@@ -178,7 +198,20 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let StagedGroup {
             source,
             mut payload,
+            index,
         } = staged;
+        if let Some(bytes) = &index {
+            if payload.is_none() || bytes.is_empty() {
+                return Err(TelemetryError::InvalidConfig(
+                    "missing in-memory group artifact",
+                ));
+            }
+            ensure_control_size(
+                bytes.len(),
+                self.config.max_control_object_bytes,
+                "query index",
+            )?;
+        }
         validate_source(&source)?;
         // Only the fixed payload/index pair can carry a direct payload.
         // Its first entry is the one whose bytes we own through selection.
@@ -200,6 +233,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             let source_metadata = match &payload {
                 Some(pack) if artifact_source.kind == TierArtifactKind::PayloadPack => {
                     pack.metadata()?
+                }
+                _ if artifact_source.kind == TierArtifactKind::QueryIndex && index.is_some() => {
+                    metadata_for_bytes(index.as_deref().expect("checked owned index"))
                 }
                 _ => hash_file(&artifact_source.path)?,
             };
@@ -586,7 +622,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             for (key, path, expected) in &artifact_objects {
                 let stored = match payload.take() {
                     Some(pack) => pack.upload(key, expected)?,
-                    None => self.store.put_file_if_absent(key, path)?,
+                    None => match index.as_deref() {
+                        Some(bytes) => self.store.put_bytes_if_absent(key, bytes)?,
+                        None => self.store.put_file_if_absent(key, path)?,
+                    },
                 };
                 verify_object_metadata(&stored, expected, "group artifact")?;
             }
@@ -650,7 +689,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.complete_transaction(&marker);
         Ok(Some(SelectedGroup {
             manifest,
-            fresh: Some(FreshObjects {
+            fresh: index.is_none().then_some(FreshObjects {
                 entry,
                 manifest_bytes,
                 page: page_ref,

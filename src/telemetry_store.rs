@@ -74,6 +74,10 @@ mod retention;
 mod retention_qualification;
 mod signal_query;
 mod slabs;
+pub use slabs::object::{
+    ObjectDisposition, ObjectPartitionResult, ObjectReceipt, ObjectWriter, ObjectWriterBatch,
+    ObjectWriterConfig, ObjectWriterStats,
+};
 pub(crate) use slabs::{Batch as WriterBatch, MIN_WRITER_SLOT_BYTES};
 mod startup;
 #[cfg(test)]

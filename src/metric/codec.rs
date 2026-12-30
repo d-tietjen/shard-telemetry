@@ -1,6 +1,7 @@
 use super::*;
 
 const FIXED_HEADER: usize = 52;
+pub(super) const MAX_METRIC_DECODED_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) fn estimated_metric_identity_bytes(identity: &Arc<MetricIdentity>) -> usize {
     size_of::<MetricIdentity>()
@@ -277,8 +278,8 @@ pub(crate) fn decode_metric_chunk_with_work_limits(
             "trailing metric chunk sections",
         ));
     }
-    let sidecar_limit = limits.map_or(Ok(64 * 1024 * 1024), |limits| {
-        limits.sidecar(compressed_sidecars, 64 * 1024 * 1024)
+    let sidecar_limit = limits.map_or(Ok(MAX_METRIC_DECODED_BYTES), |limits| {
+        limits.sidecar(compressed_sidecars, MAX_METRIC_DECODED_BYTES)
     })?;
     let sidecar_bytes = METRIC_DECOMPRESSOR.with_borrow_mut(|decompressor| {
         decompressor
@@ -794,7 +795,7 @@ pub(super) fn decode_zstd_value_lane<T: for<'de> Deserialize<'de>>(
     if let Some(limits) = limits {
         limits.metric_values(raw_len)?;
     }
-    if raw_len > 64 * 1024 * 1024 {
+    if raw_len > MAX_METRIC_DECODED_BYTES {
         return Err(TelemetryError::InvalidBlockEncoding(
             "metric value lane exceeds safety limit",
         ));
