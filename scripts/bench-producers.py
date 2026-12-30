@@ -89,8 +89,11 @@ def metadata(args, grid, axis, binaries):
     def read(*cmd):
         return subprocess.check_output(cmd, cwd=ROOT, text=True).strip()
 
-    def field(name):
+    def hierarchy(name):
+        # A parent cgroup can impose a lower cap. Keep the visible limits
+        # from the current group to the mount root without storing host paths.
         root = Path("/sys/fs/cgroup")
+        caps = []
         for line in Path("/proc/self/cgroup").read_text().splitlines():
             if line.startswith("0::"):
                 group = root / line[3:].lstrip("/")
@@ -99,9 +102,9 @@ def metadata(args, grid, axis, binaries):
                 while group.is_relative_to(root):
                     path = group / name
                     if path.is_file():
-                        return path.read_text().strip()
+                        caps.append(path.read_text().strip())
                     group = group.parent
-        return None
+        return caps
 
     model = next((line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text()
                   .splitlines() if line.startswith("model name")), platform.machine())
@@ -118,7 +121,7 @@ def metadata(args, grid, axis, binaries):
         "prebuilt": bool(args.binary), "host_rustc": read("rustc", "-Vv"),
         "kernel": platform.release(), "cpu_model": model,
         "permitted_cpus": sorted(os.sched_getaffinity(0)),
-        "cpu_max": field("cpu.max"), "memory_max": field("memory.max"),
+        "cgroup_cpu_max": hierarchy("cpu.max"), "cgroup_memory_max": hierarchy("memory.max"),
         "address_space_bytes": args.memory_mib << 20, "timeout_s": args.timeout,
         "grid": grid, "axis": axis, "rows_per_worker": args.rows,
         "warmup": args.warmup, "repeats": args.repeats, "allocation_repeats": 2,
@@ -218,6 +221,7 @@ def summarize(shape, timed, counted):
 def classify(rows, axis):
     # A tighter byte or row cap can generate exactly the same batches. Do not
     # count that as an independent observation. A noisy sweep stays inconclusive.
+    best = max(item["rows_s"] for item in rows)
     candidates = []
     for item in rows:
         if axis != "workers" and candidates and candidates[-1]["batches"] == item["batches"]:
@@ -227,7 +231,7 @@ def classify(rows, axis):
         if len(window) < 3:
             continue
         rates = [c["rows_s"] for c in window]
-        if (max(rates) <= 1.05 * min(rates)
+        if (best <= 1.05 * min(rates)
                 and all(c["rate_cv"] <= 0.10 and c["start_skew_fraction"] <= 0.05 for c in window)):
             return {"result": "observed_plateau", "first": window[0][axis],
                     "through": window[-1][axis]}

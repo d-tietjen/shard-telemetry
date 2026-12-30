@@ -88,8 +88,10 @@ Dividing these two numbers does not yield a settled storage compression ratio.
 
 ### Reading the results
 
-- `manifest.json` records the revision, environment, executable digests and
-  workload. Each worker takes a distinct core from the allowed CPU set and
+- `manifest.json` records the revision, executable digests, workload and
+  visible cgroup v2 limits from the process to the mount root. Parent groups
+  may share capacity with other tasks. Record the resource grant separately.
+  Each worker takes a distinct core from the allowed CPU set and
   prepares an independent stream. Increasing workers increases total demand.
 - `samples.jsonl` contains the two passes per cell, CPU IDs, batch and tail
   counts, ordered BLAKE3 digests and raw samples. Every worker stops timing
@@ -103,9 +105,10 @@ Dividing these two numbers does not yield a settled storage compression ratio.
   CPU time sums per-thread clocks. Allocation totals cover Rust allocations
   in the measured worker code. Peak net allocation is the largest increase
   on one thread. Peak RSS includes setup, native libraries and verification.
-- A plateau requires three different batch counts or worker counts with a
-  maximum rate within 5% of the minimum, a rate coefficient of variation at
-  most 10% and median start skew at most 5% of elapsed time in each cell.
+- A plateau requires three different batch counts or worker counts. The
+  best median rate in the whole sweep must be within 5% of the slowest of
+  those three rates. Each cell needs a rate coefficient of variation at
+  most 10% and median start skew at most 5% of elapsed time.
   A sweep limit leaves peak throughput unknown. A failed cell stops the run,
   records `incomplete.json` with unknown delivery counts and produces no
   summary. Use a fresh directory for every invocation.
