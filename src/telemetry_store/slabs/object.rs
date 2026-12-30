@@ -10,8 +10,13 @@ use crate::{
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
+use crate::tier::object_writer::{
+    Claim, History, Key, Recovery, Selected as SelectedRange, Source,
+};
+
 mod batch;
 mod conversion;
+mod identity;
 mod pack;
 mod plan;
 mod publish;
@@ -43,6 +48,8 @@ pub struct ObjectWriter {
     handles: Vec<JoinHandle<()>>,
     stats: Arc<Stats>,
     flush: Mutex<()>,
+    history: Mutex<History>,
+    generation: u64,
     conversion: conversion::Pool,
 }
 
@@ -52,6 +59,7 @@ enum Command {
 }
 
 struct Job {
+    claim: Option<Claim>,
     admitted: Instant,
     tenant: Arc<str>,
     owner: usize,
@@ -107,12 +115,26 @@ impl ObjectWriter {
         plan: EmbeddedWriterPlan,
         budget: Budget,
         store: SharedTelemetryObjectStore,
+        resume: bool,
     ) -> Result<Self, LokiApiError> {
         let count = plan.owner_cpus.len();
         let partitions = NonZeroU16::new(count as u16)
             .ok_or_else(|| LokiApiError::configuration("missing object writer owner"))?;
         let pool = Arc::new(Submissions::local(&plan)?);
+        let mut recovery = Recovery::new(partitions.get(), resume);
+        let mut publishers = (0..count)
+            .map(|owner| publish::Publisher::open(owner, budget, &store, &mut recovery))
+            .collect::<TelemetryResult<Vec<_>>>()
+            .map_err(invalid)?;
+        for publisher in &mut publishers {
+            publisher.fence(recovery.generation).map_err(invalid)?;
+        }
+        for publisher in &publishers {
+            publisher.verify().map_err(invalid)?;
+        }
         let mut writer = Self {
+            generation: recovery.generation,
+            history: Mutex::new(recovery.history),
             router: TelemetryRouter::new(partitions),
             lanes: Vec::with_capacity(count),
             handles: Vec::with_capacity(count),
@@ -122,8 +144,7 @@ impl ObjectWriter {
             pool,
             plan,
         };
-        for owner in 0..count {
-            let publisher = publish::Publisher::open(owner, budget, &store).map_err(invalid)?;
+        for (owner, publisher) in publishers.into_iter().enumerate() {
             // At most one flush marker can be in each inbox. It has a
             // reserved position and cannot take a producer's last slot.
             let slots = writer.plan.slabs_per_owner;
@@ -142,6 +163,11 @@ impl ObjectWriter {
             writer.handles.push(handle);
         }
         Ok(writer)
+    }
+
+    /// Fencing generation installed on every signal and partition at open.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// CPU ownership and byte limits, shared with the local writer planner.

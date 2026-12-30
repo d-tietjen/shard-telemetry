@@ -21,6 +21,7 @@ impl CatalogSelection {
         )?;
         let namespace = catalog_namespace(shard_id, partition);
         let selection = Self {
+            object_writer: None,
             pointer: CatalogPointer {
                 format_version: TIER_FORMAT_VERSION,
                 generation: 0,
@@ -56,8 +57,10 @@ impl CatalogSelection {
     /// A first fence can create a synthetic EMPTY anchor. A view's existing
     /// generation-zero root instead owns its selected input positions.
     pub(super) fn selected_root_key(&self) -> Option<&str> {
-        (self.fence.is_none() || self.pointer.generation != 0 || self.view_positions.is_some())
-            .then_some(self.pointer.root_key.as_str())
+        ((self.fence.is_none() && self.object_writer.is_none())
+            || self.pointer.generation != 0
+            || self.view_positions.is_some())
+        .then_some(self.pointer.root_key.as_str())
     }
 }
 
@@ -87,7 +90,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     }
 
     pub(super) fn control_budget(&self) -> TelemetryResult<Option<CatalogRecoveryBudget>> {
-        if !self.log_partition() {
+        if !self.log_partition() && self.object_writer.is_none() {
             return Ok(None);
         }
         self.recovery_reservation
@@ -96,7 +99,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             .transpose()
     }
 
-    fn read_selection(
+    pub(super) fn read_selection(
         &self,
         key: &str,
         metadata: &ObjectMetadata,
@@ -131,10 +134,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.fence_log_or_empty(base.as_ref())
     }
 
-    fn fence_log_or_empty(&mut self, base: Option<&ObjectMetadata>) -> TelemetryResult<()> {
+    pub(super) fn fence_log_or_empty(
+        &mut self,
+        base: Option<&ObjectMetadata>,
+    ) -> TelemetryResult<()> {
         let key = format!("{}/CURRENT", self.namespace);
         let nonce = self.transaction_id(self.root.generation);
-        let (selection, empty_root) = if let Some(metadata) = base {
+        let (mut selection, empty_root) = if let Some(metadata) = base {
             let (mut current, _) =
                 self.read_selection(&key, metadata, self.control_budget()?.as_ref())?;
             if current.pointer.generation != self.root.generation
@@ -153,6 +159,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 CatalogSelection::empty_fence(self.shard_id, self.partition, nonce)?;
             (selection, Some(empty))
         };
+        if let Some(writer) = &self.object_writer {
+            // Older readers allow the top-level fence only on logs and
+            // projections. Keep our nonce inside the optional writer state.
+            let mut cursor = writer.clone();
+            cursor.fence = selection.fence.take();
+            selection.object_writer = Some(cursor);
+        }
         let bytes = selection.encode()?;
         if let Some(reservation) = &mut self.recovery_reservation {
             reservation.reserve_fence(published_root_charge(
@@ -257,6 +270,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// the exact root whose acknowledgement was lost. A matching checkpoint
     /// alone cannot identify a selected append from a different publisher.
     pub(super) fn adopt_log_selection(&mut self) -> TelemetryResult<Option<ObjectMetadata>> {
+        if self.object_writer.is_some() {
+            // A generation change is a takeover even when coverage is unchanged.
+            return Ok(None);
+        }
         let key = format!("{}/CURRENT", self.namespace);
         let Some(metadata) = self.store.head(&key)? else {
             return Ok(None);
@@ -362,11 +379,12 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         token: &str,
     ) -> TelemetryResult<Option<String>> {
         let key = self.pending_key();
-        if !self.log_partition() {
+        if !self.log_partition() && self.object_writer.is_none() {
             self.store.delete(&key)?;
             return Ok(None);
         }
         let released = CatalogTransaction {
+            object_writer: transaction.object_writer.clone(),
             format_version: transaction.format_version,
             transaction_id: transaction.transaction_id.clone(),
             target_generation: transaction.target_generation,

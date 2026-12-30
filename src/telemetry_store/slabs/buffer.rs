@@ -120,6 +120,14 @@ impl Slab {
         })
     }
 
+    pub(super) fn replay_rows(
+        &self,
+    ) -> impl Iterator<Item = (TopicPartition, &Rows, Option<&Encoded>)> {
+        self.groups[..self.active]
+            .iter()
+            .map(|g| (g.topic, &g.rows, g.frame.as_ref()))
+    }
+
     pub(super) fn for_topic(
         &mut self,
         topic: TopicPartition,

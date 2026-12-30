@@ -35,6 +35,7 @@ mod legacy_catalog;
 mod legacy_control;
 mod legacy_json;
 mod object_store;
+pub(crate) mod object_writer;
 mod owned;
 pub(crate) use owned::{PackPlan, SealedPack, StagedGroup};
 mod refresh;
@@ -1195,6 +1196,8 @@ struct CatalogSelection {
     #[serde(flatten)]
     pointer: CatalogPointer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    object_writer: Option<Box<object_writer::Cursor>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     checkpoint_override: Option<TierCheckpoint>,
     // Enables an attached writer to recognize a physical-only replacement.
     // Older readers ignore this optional field and retain the same frontier.
@@ -1291,6 +1294,8 @@ impl CatalogSelection {
 /// selected, without listing storage or tracing reachability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CatalogTransaction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    object_writer: Option<Box<object_writer::Cursor>>,
     format_version: u8,
     transaction_id: String,
     target_generation: u64,
@@ -1592,6 +1597,8 @@ pub struct TelemetryObjectTier<S> {
     pending_on_open: bool,
     // Warm publications can reuse a matching committed log marker after HEAD.
     committed_marker: Option<blake3::Hash>,
+    // Installed only by the diskless writer. WAL owners and readers stay independent.
+    object_writer: Option<Box<object_writer::Cursor>>,
     root: Arc<CatalogRoot>,
     current_root_key: Option<String>,
     current_version: Option<String>,

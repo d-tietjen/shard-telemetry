@@ -3349,7 +3349,7 @@ dependencies = [
 
 [[package]]
 name = "shard-telemetry"
-version = "0.33.0"
+version = "0.34.0"
 dependencies = [
  "allocation-counter",
  "arrow-array",

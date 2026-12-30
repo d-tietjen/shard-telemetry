@@ -1,5 +1,6 @@
 use super::pack::Boundary;
 use super::*;
+use crate::MetricStripe;
 use crate::tier::SignalRecovery;
 
 pub(super) struct Publisher {
@@ -19,25 +20,27 @@ impl Publisher {
         owner: usize,
         budget: Budget,
         store: &SharedTelemetryObjectStore,
+        recovery: &mut Recovery,
     ) -> TelemetryResult<Self> {
         let mut partitions = Vec::with_capacity(SIGNALS.len());
         for signal in SIGNALS {
             let topic = partition(owner, signal);
-            let (tier, _) = Tier::open_bounded(
+            let (mut tier, _) = Tier::open_bounded(
                 store.clone(),
                 ShardId::new(owner as u32),
                 topic,
                 budget.tier,
                 budget.catalog,
             )?;
-            if tier.has_selected_root() || tier.durable_checkpoint().is_some() {
-                return Err(TelemetryError::InvalidConfig(
-                    "object writer requires an empty selected archive",
-                ));
+            let previous = recovery.discover(&mut tier)?;
+            if !previous.is_empty() {
+                // An unusable accumulator index must fail before any takeover.
+                let mut stripe = MetricStripe::new(budget.work / 4)?;
+                stripe.restore_accumulator_checkpoints(&previous)?;
             }
             partitions.push(Partition {
                 tier,
-                previous: Vec::new(),
+                previous,
                 stopped: false,
             });
         }
@@ -48,9 +51,24 @@ impl Publisher {
         })
     }
 
+    pub fn fence(&mut self, generation: u64) -> TelemetryResult<()> {
+        for partition in &mut self.partitions {
+            partition.tier.fence_object_writer(generation)?;
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self) -> TelemetryResult<()> {
+        for partition in &self.partitions {
+            partition.tier.check_object_writer()?;
+        }
+        Ok(())
+    }
+
     pub fn run(mut self, rx: mpsc::Receiver<Command>, worker: &ThreadPool, slots: usize) {
         let mut pending = Vec::<Job>::with_capacity(slots);
         let mut charge = 0;
+        let mut latest = [None; 3];
         loop {
             // A busy owner must honor the same age bound as a quiet owner.
             // Use the oldest admission, even when it waited behind a PUT.
@@ -66,6 +84,18 @@ impl Publisher {
             };
             match next {
                 Ok(Command::Slot(job)) => {
+                    if let Some(claim) = job.claim {
+                        let source = claim.source as usize;
+                        // A duplicate in the current wave must observe its
+                        // predecessor's selection, never become another row.
+                        if latest[source] == Some(claim.key) {
+                            self.publish(worker, &mut pending);
+                            pending.clear();
+                            charge = 0;
+                            latest = [None; 3];
+                        }
+                        latest[source] = Some(claim.key);
+                    }
                     charge += job.slot.charge();
                     pending.push(job);
                 }
@@ -74,6 +104,7 @@ impl Publisher {
                         self.publish(worker, &mut pending);
                         pending.clear();
                         charge = 0;
+                        latest = [None; 3];
                     }
                     match other {
                         Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -89,6 +120,32 @@ impl Publisher {
 
     fn publish(&mut self, worker: &ThreadPool, jobs: &mut [Job]) {
         for (i, state) in self.partitions.iter_mut().enumerate() {
+            for job in jobs.iter_mut() {
+                let Some(claim) = job.claim else { continue };
+                if job.remaining[i] == 0 || state.stopped {
+                    continue;
+                }
+                match state.tier.replay_object(claim) {
+                    Ok(None) => {}
+                    Ok(Some(range)) if range.next - range.first == job.remaining[i] => {
+                        job.finish(
+                            i,
+                            ObjectDisposition::Selected {
+                                group_sequence: range.sequence,
+                                first_offset: range.first,
+                                next_offset: range.next,
+                            },
+                        );
+                    }
+                    _ => {
+                        state.stopped = true;
+                        job.finish(
+                            i,
+                            ObjectDisposition::Refused("unproven replay or stale object writer"),
+                        );
+                    }
+                }
+            }
             let rows = jobs.iter().map(|job| job.remaining[i]).sum::<u64>();
             if rows == 0 {
                 continue;
@@ -183,9 +240,27 @@ impl Partition {
         };
         let seq = bounds.sequence;
         let checkpoint = bounds.checkpoint;
-        let published = self
-            .tier
-            .publish_sealed_group(pack.group, pack.recovery.as_ref());
+        let mut first = bounds.first;
+        let lane = SIGNALS
+            .iter()
+            .position(|s| *s == signal)
+            .expect("writer signal");
+        let entries = jobs.iter().filter_map(|job| {
+            let count = job.remaining[lane];
+            if count == 0 {
+                return None;
+            }
+            let range = SelectedRange {
+                sequence: seq,
+                first,
+                next: first + count,
+            };
+            first += count;
+            job.claim.map(|claim| (claim, range))
+        });
+        let published =
+            self.tier
+                .select_object_group(pack.group, pack.recovery.as_ref(), checkpoint, entries);
         if published.is_err() {
             // A failed artifact upload precedes selection. Only a conditional
             // update with an uncertain reply can require selection recovery.

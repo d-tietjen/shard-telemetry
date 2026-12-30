@@ -236,13 +236,20 @@ impl CatalogStartup {
                 tier.read_artifact_cached(artifact, tier.config.max_group_payload_bytes, cache)?;
             return decode_signal_recovery_state(&bytes, TelemetrySignal::Metrics).map(Some);
         };
+        Self::bounded_metric_state(tier, recovery)
+    }
+
+    pub(super) fn bounded_metric_state(
+        tier: &mut TelemetryObjectTier<SharedTelemetryObjectStore>,
+        recovery: &CatalogRecoveryBudget,
+    ) -> TelemetryResult<Option<Vec<u8>>> {
         let Some(reference) = tier.root.pages.last() else {
             return Ok(None);
         };
         let before = recovery.begin_catalog();
         let entry = {
             let bytes = recovery.read_control(
-                &self.store,
+                &tier.store,
                 &reference.page_key,
                 reference.page_bytes,
                 tier.config.max_control_object_bytes,
@@ -256,7 +263,7 @@ impl CatalogStartup {
         };
         let artifact = {
             let bytes = recovery.read_control(
-                &self.store,
+                &tier.store,
                 &entry.manifest_key,
                 entry.manifest_bytes,
                 tier.config.max_control_object_bytes,
@@ -284,7 +291,7 @@ impl CatalogStartup {
                 .ok_or_else(missing_metric_recovery_index)?
         };
         let bytes = recovery.read_control(
-            &self.store,
+            &tier.store,
             &artifact.object_key,
             artifact.bytes,
             tier.config.max_control_object_bytes,
@@ -440,6 +447,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     legacy_manifest_writes: false,
                     pending_on_open: false,
                     committed_marker: None,
+                    object_writer: None,
                     root: Arc::new(CatalogRoot::empty(shard_id, partition)),
                     current_root_key: None,
                     current_version: None,
@@ -498,6 +506,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             legacy_manifest_writes: false,
             pending_on_open: false,
             committed_marker: None,
+            object_writer: None,
             root: Arc::new(root),
             current_root_key,
             current_version: Some(current_metadata.version_token),
@@ -650,6 +659,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         };
         self.check_projection_snapshot(&self.root, &pointer)?;
         let selection = CatalogSelection {
+            object_writer: None,
             pointer,
             checkpoint_override: self.checkpoint_override,
             repacked: false,
@@ -768,6 +778,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             legacy_manifest_writes: self.legacy_manifest_writes,
             pending_on_open: false,
             committed_marker: None,
+            object_writer: None,
             root: Arc::clone(&self.root),
             current_root_key: None,
             current_version: None,
@@ -1194,7 +1205,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             None,
             PendingAction::Replace(receipt),
         )?;
-        if committed_version.is_none() || self.log_partition() {
+        if committed_version.is_none() || self.log_partition() || self.object_writer.is_some() {
             self.pending_on_open = false;
             if self.deferred_selection.is_some() {
                 // Another opener may have removed PENDING after observing a
@@ -1214,13 +1225,18 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         Ok(committed_version)
     }
 
-    fn validate_pending_metadata(&self, metadata: &ObjectMetadata) -> TelemetryResult<()> {
+    pub(super) fn validate_pending_metadata(
+        &self,
+        metadata: &ObjectMetadata,
+    ) -> TelemetryResult<()> {
         if metadata.bytes > self.config.max_control_object_bytes {
             return Err(TelemetryError::CorruptTier(
                 "catalog PENDING transaction exceeds its read limit".into(),
             ));
         }
-        if self.log_partition() && metadata.version_token.is_empty() {
+        if (self.log_partition() || self.object_writer.is_some())
+            && metadata.version_token.is_empty()
+        {
             return Err(TelemetryError::CorruptTier(
                 "catalog PENDING has no version token".into(),
             ));
@@ -1242,7 +1258,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         )
     }
 
-    fn read_transaction(
+    pub(super) fn read_transaction(
         &self,
         pending_key: &str,
         metadata: &ObjectMetadata,
@@ -1275,7 +1291,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         drop(bytes);
         transaction.validate(&self.namespace, self.max_transaction_objects())?;
 
-        if transaction.released && !self.log_partition() {
+        if transaction.released && !self.log_partition() && transaction.object_writer.is_none() {
             return Err(TelemetryError::CorruptTier(
                 "released PENDING outside a log catalog".into(),
             ));
@@ -1302,7 +1318,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let committed = self.current_root_key.as_deref()
             == Some(transaction.target_root_key.as_str())
             && self.root.generation == transaction.target_generation;
-        if self.log_partition() && (committed || transaction.released) {
+        if (self.log_partition() || self.object_writer.is_some())
+            && (committed || transaction.released)
+        {
             // The selected marker is already safe to replace. No DELETE
             // can race the next PENDING compare-and-swap on this partition.
             self.committed_marker = Some(digest);
@@ -1322,7 +1340,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             return Ok(Some(metadata.version_token));
         }
         let base = if !committed {
-            if unix_time_millis() < transaction.reclaim_after_unix_millis {
+            if !self.fenced_object_transaction(&transaction)?
+                && unix_time_millis() < transaction.reclaim_after_unix_millis
+            {
                 return Err(TelemetryError::ObjectStoreUnavailable(format!(
                     "catalog transaction {} is still owned by an active writer lease",
                     transaction.transaction_id
@@ -1338,7 +1358,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             return Ok(None);
         }
         if !committed {
-            if self.log_partition() {
+            if self.log_partition() && self.object_writer.is_none() {
                 if self.store.head(pending_key)?.as_ref() != Some(&metadata) {
                     return Err(TelemetryError::ObjectStoreUnavailable(
                         "log transaction changed during recovery".into(),
@@ -1372,8 +1392,8 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         recovery: Option<(RecoveryCharge, Option<RecoveryCharge>)>,
         log_marker: Option<String>,
     ) -> TelemetryResult<String> {
-        let logs = self.partition.topic_id == TelemetrySignal::Logs.topic_id();
-        let committed_version = if logs {
+        let versioned = self.log_partition() || self.object_writer.is_some();
+        let committed_version = if versioned {
             // Claim exactly the inspected version. If a repacker or edge
             // writer won meanwhile, CAS fails before any immutable PUT.
             log_marker
@@ -1409,7 +1429,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         // A maintenance reader and edge writer can each have observed an
         // absent marker. Check the base under exclusive ownership, closing
         // the gap in which a complete publication could otherwise intervene.
-        if logs && let Err(error) = self.verify_current_pointer() {
+        if versioned && let Err(error) = self.verify_current_pointer() {
             return Err(self.abort_transaction(transaction, &marker.version_token, error));
         }
         Ok(marker.version_token)
@@ -1457,8 +1477,8 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     }
 
     pub(super) fn complete_transaction(&mut self, marker: &str) {
-        if self.log_partition() {
-            // A selected log transaction needs no further mutation. Its
+        if self.log_partition() || self.object_writer.is_some() {
+            // A selected versioned transaction needs no further mutation. Its
             // successor replaces this exact marker under a version check.
             self.committed_marker = Some(blake3::hash(marker.as_bytes()));
             return;

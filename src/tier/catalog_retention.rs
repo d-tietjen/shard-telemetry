@@ -360,6 +360,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             content_digest: root_checksum,
         };
         let selection = CatalogSelection {
+            object_writer: None,
             repacked: false,
             fence: None,
             pointer: CatalogPointer {
@@ -384,6 +385,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             .collect::<Vec<_>>();
         owned_objects.push(root_key);
         let transaction = CatalogTransaction {
+            object_writer: None,
             format_version: TIER_FORMAT_VERSION,
             transaction_id,
             target_generation: next_generation,
