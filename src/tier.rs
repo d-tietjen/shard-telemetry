@@ -35,6 +35,8 @@ mod legacy_catalog;
 mod legacy_control;
 mod legacy_json;
 mod object_store;
+mod owned;
+pub(crate) use owned::{PackPlan, SealedPack, StagedGroup};
 mod refresh;
 pub(crate) mod repack;
 pub(crate) use refresh::RefreshReceipt;
@@ -336,12 +338,16 @@ impl TierGroupSource {
     // Internal staging always emits this pair. Keep the cleanup paths
     // independent of the descriptors moved into catalog publication.
     pub(crate) fn staged_paths(&self) -> TelemetryResult<[PathBuf; 2]> {
+        Ok(self.staged_pair()?.map(Path::to_owned))
+    }
+
+    fn staged_pair(&self) -> TelemetryResult<[&Path; 2]> {
         match self.artifacts.as_slice() {
             [payload, index]
                 if payload.kind == TierArtifactKind::PayloadPack
                     && index.kind == TierArtifactKind::QueryIndex =>
             {
-                Ok([payload.path.clone(), index.path.clone()])
+                Ok([&payload.path, &index.path])
             }
             _ => Err(TelemetryError::ObjectStore(
                 "invalid staged artifact pair".into(),
@@ -398,7 +404,9 @@ pub fn stage_signal_group(
         checkpoint,
         payloads,
         Some(recovery_state),
+        None,
     )
+    .map(|staged| staged.source)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -411,7 +419,8 @@ pub(crate) fn stage_signal_files(
     checkpoint: TierCheckpoint,
     payloads: &[SignalTierPayload],
     recovery_state: Option<&[u8]>,
-) -> TelemetryResult<TierGroupSource> {
+    plan: Option<PackPlan<'_>>,
+) -> TelemetryResult<StagedGroup> {
     if payloads.is_empty() || !matches!(signal, TelemetrySignal::Traces | TelemetrySignal::Metrics)
     {
         return Err(TelemetryError::ObjectStore(
@@ -464,22 +473,31 @@ pub(crate) fn stage_signal_files(
             payload.correlation_filter.clone(),
         )?);
     }
-    write_atomically(&payload_path, |file| {
-        let buffer = if payloads.len() == 1 {
-            0
-        } else {
-            payload_end.min(64 * 1024) as usize
-        };
-        let mut writer = std::io::BufWriter::with_capacity(buffer, file);
+    let mut direct = plan.and_then(|plan| plan.begin(payloads.len()));
+    if let Some(pack) = &mut direct {
         for payload in payloads {
-            writer.write_all(&payload.payload)?;
+            if !pack.retain(0, || bytes::Bytes::from_owner(Arc::clone(&payload.payload))) {
+                return Err(TelemetryError::RecordTooLarge);
+            }
         }
-        writer.flush()
-    })?;
+    } else {
+        write_atomically(&payload_path, |file| {
+            let buffer = if payloads.len() == 1 {
+                0
+            } else {
+                payload_end.min(64 * 1024) as usize
+            };
+            let mut writer = std::io::BufWriter::with_capacity(buffer, file);
+            for payload in payloads {
+                writer.write_all(&payload.payload)?;
+            }
+            writer.flush()
+        })?;
+    }
     if let Some(state) = recovery_state {
         write_bytes_atomically(&index_path, &encode_signal_index(signal, state)?)?;
     }
-    Ok(TierGroupSource {
+    let source = TierGroupSource {
         group_sequence,
         checkpoint,
         blocks,
@@ -495,6 +513,10 @@ pub(crate) fn stage_signal_files(
                 path: index_path,
             },
         ],
+    };
+    Ok(StagedGroup {
+        source,
+        payload: direct,
     })
 }
 

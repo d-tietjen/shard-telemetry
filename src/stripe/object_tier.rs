@@ -607,7 +607,10 @@ pub(crate) struct LogPublication {
 impl LogPublication {
     // Keep the exact same encoder and retries for local, background and
     // placed writers. A placed owner seals before yielding the catalog writer.
-    pub(crate) fn stage(&mut self) -> TelemetryResult<TierGroupSource> {
+    pub(crate) fn stage(
+        &mut self,
+        reserve: impl FnOnce() -> usize,
+    ) -> TelemetryResult<crate::tier::StagedGroup> {
         let partition = self.partition;
         let sources = self.appends.as_slice();
         let checkpoint = sources[self.plan.count - 1]
@@ -630,11 +633,20 @@ impl LogPublication {
         let hint = self
             .layout_hint
             .filter(|h| h.compatible(tier.root(), sources));
-        let blocks =
-            write_tier_ingest_group(sources, &payload_path, &query_index_path, grouping, hint)?;
+        let plan = tier
+            .object_store()
+            .plan_pack(self.warm_local_cache_on_publish, reserve);
+        let (blocks, payload) = seal_tier_ingest_group(
+            sources,
+            &payload_path,
+            &query_index_path,
+            grouping,
+            hint,
+            plan,
+        )?;
         self.layout_hint =
             crate::tier_ingest::LayoutHint::from_group(group_sequence, sources, &blocks);
-        Ok(TierGroupSource {
+        let source = TierGroupSource {
             group_sequence,
             checkpoint: TierCheckpoint {
                 next_placement_sequence: checkpoint.next_placement_sequence.get(),
@@ -653,20 +665,21 @@ impl LogPublication {
                     path: query_index_path,
                 },
             ],
-        })
+        };
+        Ok(crate::tier::StagedGroup { source, payload })
     }
 
     pub(crate) fn publish(&mut self, spare: impl Fn() -> usize) -> TelemetryResult<usize> {
-        let source = self.stage()?;
+        let source = self.stage(|| 0)?;
         self.publish_staged(source, spare)
     }
 
     pub(crate) fn publish_staged(
         &mut self,
-        source: TierGroupSource,
+        source: crate::tier::StagedGroup,
         spare: impl Fn() -> usize,
     ) -> TelemetryResult<usize> {
-        let [payload_path, query_index_path] = source.staged_paths()?;
+        let [payload_path, query_index_path] = source.source.staged_paths()?;
         let group_directory = payload_path
             .parent()
             .ok_or_else(|| TelemetryError::ObjectStore("missing staged group directory".into()))?;

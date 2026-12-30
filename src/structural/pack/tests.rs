@@ -310,7 +310,7 @@ fn compact_pages_restore_typed_values_search_projections_and_reused_contexts() {
         .pack(&frame, &bytes, false)
         .expect("repeat")
         .expect("compressed again");
-    assert_eq!(repeated, page);
+    assert_eq!(repeated.as_slice(), page);
     assert!(packer.finish().expect("table"));
     let table = packer.dictionary();
     for key in ["custom-telemetry", "https://example.org/resource/v1"] {

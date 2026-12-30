@@ -17,7 +17,7 @@ use crate::ingest_pack::{
 };
 use crate::query::{bounded_levenshtein, scan_clickhouse_tokens, text_matches};
 use crate::tier_ingest::{
-    DecodedTierIngestAppend, decode_tier_ingest_group, write_tier_ingest_group,
+    DecodedTierIngestAppend, decode_tier_ingest_group, seal_tier_ingest_group,
 };
 use crate::{
     AnalyticsGroupKey, BlockCatalog, BlockDescriptor, BlockId, CaseSensitivity,

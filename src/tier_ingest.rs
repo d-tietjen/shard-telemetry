@@ -14,6 +14,7 @@ use crate::{
 
 mod cost;
 mod group;
+mod output;
 mod stream;
 pub(crate) use stream::TierIngestIndexReader;
 
@@ -237,6 +238,25 @@ pub(crate) fn write_tier_ingest_group(
     grouping: Option<(crate::NativeQueryWorkLimits, usize)>,
     hint: Option<LayoutHint>,
 ) -> TelemetryResult<Vec<TierBlockEntry>> {
+    seal_tier_ingest_group(
+        appends,
+        payload_path,
+        query_index_path,
+        grouping,
+        hint,
+        None,
+    )
+    .map(|(blocks, _)| blocks)
+}
+
+pub(crate) fn seal_tier_ingest_group(
+    appends: &[IndexedFrameAppend],
+    payload_path: &Path,
+    query_index_path: &Path,
+    grouping: Option<(crate::NativeQueryWorkLimits, usize)>,
+    hint: Option<LayoutHint>,
+    plan: Option<crate::tier::PackPlan<'_>>,
+) -> TelemetryResult<(Vec<TierBlockEntry>, Option<crate::tier::SealedPack>)> {
     if appends.is_empty() || appends.iter().any(|append| append.frames.is_empty()) {
         return Err(TelemetryError::ObjectStore(
             "an ingest tier group requires nonempty appends and frames".into(),
@@ -244,7 +264,7 @@ pub(crate) fn write_tier_ingest_group(
     }
     create_parent(payload_path)?;
     create_parent(query_index_path)?;
-    let output = Some((payload_path, query_index_path));
+    let output = Some((payload_path, query_index_path, plan));
     let candidate = best_group(
         appends,
         output,
@@ -253,7 +273,7 @@ pub(crate) fn write_tier_ingest_group(
         cfg!(feature = "declared-log-packs"),
     )?;
     if !candidate.declared {
-        return Ok(candidate.blocks);
+        return Ok((candidate.blocks, candidate.payload));
     }
 
     // Re-run the incumbent selection without opening either spool. Its scratch
@@ -261,16 +281,18 @@ pub(crate) fn write_tier_ingest_group(
     // is live. All of this precedes publication, so no extra object requests.
     let prior = best_group(appends, None, grouping, hint, false)?;
     if candidate.beats(&prior) {
-        return Ok(candidate.blocks);
+        return Ok((candidate.blocks, candidate.payload));
     }
     drop(candidate);
-    Ok(best_group(appends, output, grouping, hint, false)?.blocks)
+    let winner = best_group(appends, output, grouping, hint, false)?;
+    Ok((winner.blocks, winner.payload))
 }
 
-type Spool<'a> = Option<(&'a Path, &'a Path)>;
+type Spool<'a> = Option<(&'a Path, &'a Path, Option<crate::tier::PackPlan<'a>>)>;
 
 struct Group {
     blocks: Vec<TierBlockEntry>,
+    payload: Option<crate::tier::SealedPack>,
     object_bytes: u64,
     total: u64,
     declared: bool,
@@ -441,18 +463,13 @@ fn write_group(
         }
         bytes.min(64 * 1024)
     };
-    let mut payload = match output {
-        Some((path, _)) => Some(std::io::BufWriter::with_capacity(
-            buffer,
-            open_truncated(path, "create ingest payload pack")?,
-        )),
-        None => None,
-    };
     let mut raw_index = Vec::new();
     let mut blocks = Vec::new();
     // The publisher funds one descriptor per input frame. Grouping may
     // shrink that count. Don't retain a geometric tail in the upload queue.
     let max_blocks: usize = appends.iter().map(|a| a.frames.len()).sum();
+    let mut payload =
+        output.map(|(path, _, plan)| output::Output::new(path, buffer, max_blocks, plan));
     if output.is_some() {
         let expected = if grouping.is_none() {
             max_blocks
@@ -534,19 +551,20 @@ fn write_group(
             } else {
                 None
             };
-            let bytes = compact.unwrap_or(&frame.compressed);
+            let packed = compact.is_some();
+            let bytes = compact
+                .as_ref()
+                .map_or(&frame.compressed[..], |body| body.as_slice());
             let encoded_len = bytes.len();
             let payload_bytes =
                 u64::try_from(encoded_len).map_err(|_| TelemetryError::RecordTooLarge)?;
             let payload_checksum = if let Some(writer) = &mut payload {
-                writer
-                    .write_all(bytes)
-                    .map_err(|error| storage_io("write ingest payload pack", error))?;
-                Some(checksum_bytes(bytes))
+                let checksum = checksum_bytes(bytes);
+                writer.write(frame, compact, grouped.is_some())?;
+                Some(checksum)
             } else {
                 None
             };
-            let packed = compact.is_some();
             let structural_bytes = if packed {
                 packer.expanded_bytes()
             } else {
@@ -707,22 +725,17 @@ fn write_group(
         return Ok(None);
     }
     let index_bytes = compressed_index.len() + QUERY_INDEX_HEADER_BYTES;
-    let group = Group {
+    let mut group = Group {
         blocks,
+        payload: None,
         object_bytes: payload_offset.saturating_add(index_bytes as u64),
         total: cost.with_index(index_bytes),
         declared: attempt.declared,
     };
-    let (Some((payload_path, query_index_path)), Some(mut payload)) = (output, payload) else {
+    let (Some((payload_path, query_index_path, _)), Some(payload)) = (output, payload) else {
         return Ok(Some(group));
     };
-    payload
-        .flush()
-        .map_err(|error| storage_io("flush ingest payload pack", error))?;
-    payload
-        .get_ref()
-        .sync_data()
-        .map_err(|error| storage_io("sync ingest payload pack", error))?;
+    group.payload = payload.finish()?;
     let mut index_file = open_truncated(query_index_path, "create ingest query index")?;
     index_file
         .write_all(magic)

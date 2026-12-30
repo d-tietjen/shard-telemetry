@@ -353,16 +353,22 @@ fn fresh_reader_skips_empty_catalog_namespaces() {
 #[test]
 #[ignore = "requires a disposable S3/MinIO prefix with listing for cleanup"]
 fn all_three_signals_are_exact_after_background_upload_and_cold_open() {
-    verify_cold_signals(false);
+    verify_cold_signals(false, false);
+}
+
+#[test]
+#[ignore = "requires a disposable S3/MinIO prefix with listing for cleanup"]
+fn placed_writer_streams_three_signals_to_an_independent_reader() {
+    verify_cold_signals(false, true);
 }
 
 #[test]
 #[ignore = "requires a disposable S3/MinIO prefix with listing for cleanup"]
 fn all_three_signals_recover_through_sparse_catalog_discovery() {
-    verify_cold_signals(true);
+    verify_cold_signals(true, false);
 }
 
-fn verify_cold_signals(sparse: bool) {
+fn verify_cold_signals(sparse: bool, placed: bool) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
@@ -381,7 +387,22 @@ fn verify_cold_signals(sparse: bool) {
         }
     };
     let (retry_spans, retry_point) = {
-        let writer = open("writer", EmbeddedMemoryProfile::Writer);
+        let writer = if placed {
+            use shard_telemetry::{EmbeddedWriterConfig, EmbeddedWriterOptions, WriterPlacement};
+            let writer = EmbeddedWriterConfig::bounded(
+                fixture.directory.join("writer"),
+                Duration::from_secs(3600),
+                EmbeddedEvictionPolicy::OffloadToS3(fixture.s3.clone()),
+                EmbeddedWriterOptions::new(256 << 20, WriterPlacement::Automatic { max_cores: 1 }),
+            )
+            .expect("writer plan")
+            .open()
+            .expect("placed writer");
+            writer.mark_ready().expect("ready");
+            writer
+        } else {
+            open("writer", EmbeddedMemoryProfile::Writer)
+        };
         assert!(!writer.is_read_only());
         let trace = ExportTraceServiceRequest {
             resource_spans: vec![ResourceSpans {
@@ -444,6 +465,8 @@ fn verify_cold_signals(sparse: bool) {
         writer.drain().expect("publish");
         let stats = writer.publication_stats().expect("publisher");
         assert!(stats.published_groups >= 3);
+        assert!(stats.peak_handoff_bytes <= stats.max_handoff_bytes);
+        assert!(stats.peak_jobs <= stats.max_jobs);
         assert_eq!(
             (
                 stats.jobs,

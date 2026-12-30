@@ -131,6 +131,37 @@ impl Drop for PendingRange {
 }
 
 impl SharedTelemetryObjectStore {
+    pub(super) fn can_upload_chunks(&self) -> bool {
+        self.s3.is_some()
+    }
+
+    pub(crate) fn put_chunks(
+        &self,
+        key: &str,
+        chunks: Vec<bytes::Bytes>,
+        expected: &ObjectMetadata,
+    ) -> TelemetryResult<ObjectMetadata> {
+        let store = self.s3.as_ref().ok_or(TelemetryError::InvalidConfig(
+            "sealed chunks require the original S3 adapter",
+        ))?;
+        self.count_upload(|| store.put_chunks(key, chunks, expected))
+    }
+
+    fn count_upload(
+        &self,
+        write: impl FnOnce() -> TelemetryResult<ObjectMetadata>,
+    ) -> TelemetryResult<ObjectMetadata> {
+        self.counters.put_requests.fetch_add(1, Ordering::Relaxed);
+        let result = write();
+        self.record_failure(&result);
+        if let Ok(metadata) = &result {
+            self.counters
+                .put_bytes
+                .fetch_add(metadata.bytes, Ordering::Relaxed);
+        }
+        result
+    }
+
     pub(crate) fn can_prefetch(&self) -> bool {
         self.s3.is_some()
     }
@@ -266,15 +297,7 @@ impl TelemetryObjectStore for SharedTelemetryObjectStore {
     }
 
     fn put_file_if_absent(&self, key: &str, source: &Path) -> TelemetryResult<ObjectMetadata> {
-        self.counters.put_requests.fetch_add(1, Ordering::Relaxed);
-        let result = self.inner.put_file_if_absent(key, source);
-        self.record_failure(&result);
-        if let Ok(metadata) = &result {
-            self.counters
-                .put_bytes
-                .fetch_add(metadata.bytes, Ordering::Relaxed);
-        }
-        result
+        self.count_upload(|| self.inner.put_file_if_absent(key, source))
     }
 
     fn get(&self, key: &str, max_bytes: u64) -> TelemetryResult<Vec<u8>> {

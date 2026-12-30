@@ -256,7 +256,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 self.view_rewrite_generation = Some(next);
             }
             self.publish_with_selection(
-                source,
+                source.into(),
                 None,
                 before_select.is_none(),
                 None,
