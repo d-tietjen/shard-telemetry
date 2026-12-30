@@ -332,6 +332,24 @@ pub struct TierGroupSource {
     pub artifacts: Vec<TierArtifactSource>,
 }
 
+impl TierGroupSource {
+    // Internal staging always emits this pair. Keep the cleanup paths
+    // independent of the descriptors moved into catalog publication.
+    pub(crate) fn staged_paths(&self) -> TelemetryResult<[PathBuf; 2]> {
+        match self.artifacts.as_slice() {
+            [payload, index]
+                if payload.kind == TierArtifactKind::PayloadPack
+                    && index.kind == TierArtifactKind::QueryIndex =>
+            {
+                Ok([payload.path.clone(), index.path.clone()])
+            }
+            _ => Err(TelemetryError::ObjectStore(
+                "invalid staged artifact pair".into(),
+            )),
+        }
+    }
+}
+
 /// One already encoded trace block or metric chunk awaiting immutable publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignalTierPayload {

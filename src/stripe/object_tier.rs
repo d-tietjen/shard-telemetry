@@ -583,7 +583,7 @@ fn due(config: ObjectTierConfig, force: bool, work: usize, frames: usize, bytes:
 
 pub(crate) struct LogPlan {
     count: usize,
-    frames: usize,
+    pub(crate) frames: usize,
     work: usize,
     pub(crate) bytes: u64,
     pub(crate) split_bytes: usize,
@@ -605,7 +605,9 @@ pub(crate) struct LogPublication {
 }
 
 impl LogPublication {
-    pub(crate) fn publish(&mut self, spare: impl Fn() -> usize) -> TelemetryResult<usize> {
+    // Keep the exact same encoder and retries for local, background and
+    // placed writers. A placed owner seals before yielding the catalog writer.
+    pub(crate) fn stage(&mut self) -> TelemetryResult<TierGroupSource> {
         let partition = self.partition;
         let sources = self.appends.as_slice();
         let checkpoint = sources[self.plan.count - 1]
@@ -632,29 +634,43 @@ impl LogPublication {
             write_tier_ingest_group(sources, &payload_path, &query_index_path, grouping, hint)?;
         self.layout_hint =
             crate::tier_ingest::LayoutHint::from_group(group_sequence, sources, &blocks);
-        let selected = tier.publish_sealed_group(
-            TierGroupSource {
-                group_sequence,
-                checkpoint: TierCheckpoint {
-                    next_placement_sequence: checkpoint.next_placement_sequence.get(),
-                    next_offset: checkpoint.next_offset.get(),
-                },
-                blocks,
-                artifacts: vec![
-                    TierArtifactSource {
-                        kind: TierArtifactKind::PayloadPack,
-                        name: "payload.pack".into(),
-                        path: payload_path.clone(),
-                    },
-                    TierArtifactSource {
-                        kind: TierArtifactKind::QueryIndex,
-                        name: "query-index.sltqix".into(),
-                        path: query_index_path.clone(),
-                    },
-                ],
+        Ok(TierGroupSource {
+            group_sequence,
+            checkpoint: TierCheckpoint {
+                next_placement_sequence: checkpoint.next_placement_sequence.get(),
+                next_offset: checkpoint.next_offset.get(),
             },
-            None,
-        )?;
+            blocks,
+            artifacts: vec![
+                TierArtifactSource {
+                    kind: TierArtifactKind::PayloadPack,
+                    name: "payload.pack".into(),
+                    path: payload_path,
+                },
+                TierArtifactSource {
+                    kind: TierArtifactKind::QueryIndex,
+                    name: "query-index.sltqix".into(),
+                    path: query_index_path,
+                },
+            ],
+        })
+    }
+
+    pub(crate) fn publish(&mut self, spare: impl Fn() -> usize) -> TelemetryResult<usize> {
+        let source = self.stage()?;
+        self.publish_staged(source, spare)
+    }
+
+    pub(crate) fn publish_staged(
+        &mut self,
+        source: TierGroupSource,
+        spare: impl Fn() -> usize,
+    ) -> TelemetryResult<usize> {
+        let [payload_path, query_index_path] = source.staged_paths()?;
+        let group_directory = payload_path
+            .parent()
+            .ok_or_else(|| TelemetryError::ObjectStore("missing staged group directory".into()))?;
+        let selected = self.tier.publish_sealed_group(source, None)?;
         self.committed = true;
         if self.warm_local_cache_on_publish
             && let Some(selected) = selected
@@ -664,7 +680,7 @@ impl LogPublication {
         }
         remove_published_spool_file(&payload_path);
         remove_published_spool_file(&query_index_path);
-        let _ = fs::remove_dir(&group_directory);
+        let _ = fs::remove_dir(group_directory);
         if let Some(parent) = group_directory.parent() {
             let _ = fs::remove_dir(parent);
         }

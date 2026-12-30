@@ -452,23 +452,43 @@ cannot fund both publication and local storage before opening the store.
 ## Background S3 publication
 
 An embedded S3 writer sends sealed groups to one pool shared by every shard.
-The uploader builds log packs and stages immutable files. While a file is
-in flight the stripe can answer queries from the previous catalog and the
-same resident bytes. Other partitions can make progress. The stripe installs
+With `EmbeddedWriterConfig`, the selected core's index worker combines
+adjacent compatible log frames, compresses columns and stages its immutable
+log, metric and trace files. The uploader takes the resulting descriptors
+and publishes the files and catalog. Writers without placement continue to
+stage on the uploader. Both paths write the same format.
+
+When a partial log group comes due, the placed owner may process up to
+four ready apply commands first per timer turn. Each command can contain
+multiple appends. The owner leaves a blocked partition in its queue slot
+and never passes a flush barrier. It can seal one follow-up group per
+completion turn. Explicit flush and shutdown drain the remaining work.
+While a file is in flight the stripe can answer queries using the previous
+catalog and the same resident bytes. Other partitions can make progress. The stripe installs
 each new catalog root before releasing its resident prefix. Only one job
 per partition can be outstanding on that stripe. Embedded S3 writers default
 to at least three durable sink dispatchers so a single shard can serve
-independent signals. Partitions routed through the same dispatcher still
-serialize. An explicit dispatcher count takes precedence.
+independent signals. With placement and multiple owners, the writer uses
+a power-of-two dispatcher count covering the selected cores (at least four
+for S3). This keeps the first partition of each owner on a distinct
+dispatcher within each signal. Additional partitions and different signals
+can still share a dispatcher. An explicit dispatcher count takes precedence
+for writers without placement.
 
 With a RAM limit, the pool uses the existing S3 reservation. Half pays for
-request bodies, one quarter for handoff bookkeeping and metric checkpoints,
-and one quarter for packing scratch. Each worker gets one transfer lane and
-one share of the scratch space. The worker count is limited by 24 MiB per
+request bodies, one quarter for handoff bookkeeping, staged descriptors
+and metric checkpoints, and one quarter for packing scratch. Each uploader
+gets one transfer lane. Placed owners divide scratch by the maximum number
+of admitted jobs so all can seal concurrently within the same reservation.
+Other writers divide it by worker count. The worker count is limited by 24 MiB per
 worker, the partition count across signals and a ceiling of 16. Without a
 RAM limit the runtime defaults to 64 MiB per physical shard for up to four
 workers. The host must still budget for the rest of the process.
 
+- At startup, a placed writer checks that the handoff budget can cover
+  one full group of block descriptors, handles and a metric checkpoint.
+  If it cannot, lower `max_blocks_per_group` or increase the RAM limit.
+  The writer only charges the inputs of each admitted job.
 - The shared queue admits up to two jobs per worker, including running jobs
   and completions waiting for their owner. Payloads stay charged to resident
   storage. A second cap limits the bytes referenced by those jobs to the

@@ -4,17 +4,20 @@
 use super::*;
 use std::sync::{Condvar, PoisonError};
 
+#[cfg(test)]
+use super::publication_qualification::owners::StageObservation;
+
 /// Occupancy across all shards sharing an embedded S3 writer. Payload counts
 /// refer to existing resident bytes. Only the handles and scratch are additional.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PublicationStats {
-    /// Number of threads doing staging and remote writes.
+    /// Number of remote writers. Placed shards stage on their own index workers.
     pub workers: usize,
     /// Maximum number of queued, running and completed but unretired jobs.
     pub max_jobs: usize,
     /// Upper bound for resident bytes referenced by these jobs.
     pub max_payload_bytes: u64,
-    /// Byte allowance for all jobs' handles and metric checkpoint data.
+    /// Byte allowance for handles, staged descriptors and metric checkpoints.
     pub max_handoff_bytes: usize,
     /// Number of jobs holding permits now.
     pub jobs: usize,
@@ -36,10 +39,14 @@ pub struct PublicationStats {
     pub failures: u64,
 }
 
+const JOB_BYTES: usize = 8192;
+const DESCRIPTOR_BYTES: usize = size_of::<crate::TierBlockEntry>() + 80;
+
 #[derive(Debug)]
 struct Admission {
     usage: Mutex<PublicationStats>,
     released: Condvar,
+    scratch: usize,
 }
 
 impl Admission {
@@ -48,7 +55,7 @@ impl Admission {
             .try_lock()
             .ok()
             .filter(|usage| usage.jobs <= usage.workers)
-            .map_or(0, |usage| usage.max_handoff_bytes / usage.workers)
+            .map_or(0, |_| self.scratch)
     }
 
     fn reserve(
@@ -59,7 +66,7 @@ impl Admission {
     ) -> TelemetryResult<Permit> {
         // Covers the fixed envelope, paths and channel bookkeeping. No frame
         // payloads are cloned. Signal handles and recovery are charged separately.
-        let handoff = extra.saturating_add(8192);
+        let handoff = extra.saturating_add(JOB_BYTES);
         let mut usage = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
         if bytes > usage.max_payload_bytes || handoff > usage.max_handoff_bytes {
             return Err(TelemetryError::ObjectStore(
@@ -124,13 +131,26 @@ enum Publication {
 }
 
 impl Publication {
-    fn run(&mut self, permit: &Permit) -> TelemetryResult<usize> {
+    fn stage(&mut self) -> TelemetryResult<crate::TierGroupSource> {
+        match self {
+            Self::Logs(logs) => logs.stage(),
+            Self::Signal(signal) => signal.stage(),
+        }
+    }
+
+    fn run(
+        &mut self,
+        permit: &Permit,
+        staged: Option<crate::TierGroupSource>,
+    ) -> TelemetryResult<usize> {
         // Yield optional SSD work as soon as an export is waiting. The worker
         // reuses its staging allowance only after the upload has finished.
         let spare = || permit.admission.spare_scratch();
-        match self {
-            Self::Logs(logs) => logs.publish(spare),
-            Self::Signal(signal) => signal.publish(spare),
+        match (self, staged) {
+            (Self::Logs(logs), Some(group)) => logs.publish_staged(group, spare),
+            (Self::Signal(signal), Some(group)) => signal.publish_staged(group, spare),
+            (Self::Logs(logs), None) => logs.publish(spare),
+            (Self::Signal(signal), None) => signal.publish(spare),
         }
     }
 
@@ -144,6 +164,9 @@ impl Publication {
 
 pub(super) struct Transfer {
     publication: Publication,
+    // Keeps the selected input resident for queries and recovery. Only the
+    // descriptors of the finished pack cross into the detached uploader.
+    staged: Option<crate::TierGroupSource>,
     permit: Permit,
     pub(super) partition: TopicPartition,
 }
@@ -183,7 +206,9 @@ type Request = (Box<Transfer>, Destination);
 #[derive(Debug)]
 pub(super) struct Publisher {
     admission: Arc<Admission>,
-    scratch: usize,
+    pub(super) owner_staging: bool,
+    #[cfg(test)]
+    pub(super) stage_probe: OnceLock<SyncSender<StageObservation>>,
     sender: Option<SyncSender<Request>>,
     workers: Vec<JoinHandle<()>>,
     // A detached durable dispatcher may outlive its public store. Keep the
@@ -196,6 +221,7 @@ impl Publisher {
         workers: usize,
         budget: usize,
         payload_limit: u64,
+        owner_staging: bool,
         lease: Option<Arc<crate::storage_format::DataDirectoryLease>>,
     ) -> TelemetryResult<Self> {
         if workers == 0 || workers > 16 || budget / workers < 1024 * 1024 || payload_limit == 0 {
@@ -216,8 +242,13 @@ impl Publisher {
                     ..Default::default()
                 }),
                 released: Condvar::new(),
+                // Every admitted owner may be sealing at once. A permit
+                // moves to the exporter before that job can warm the cache.
+                scratch: budget / 2 / if owner_staging { max_jobs } else { workers },
             }),
-            scratch: budget / 2 / workers,
+            owner_staging,
+            #[cfg(test)]
+            stage_probe: OnceLock::new(),
             sender: Some(sender),
             workers: Vec::with_capacity(workers),
             _lease: lease,
@@ -236,7 +267,7 @@ impl Publisher {
                             };
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    job.publication.run(&job.permit)
+                                    job.publication.run(&job.permit, job.staged.take())
                                 }))
                                 .unwrap_or_else(|_| {
                                     Err(TelemetryError::ObjectStoreUnavailable(
@@ -267,6 +298,27 @@ impl Publisher {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    // A complete signal boundary cannot be split during flush or retry.
+    // Ensure even an empty queue can take a full group before WAL admission.
+    // This is a startup check only. Each job pays for its actual inputs.
+    pub(super) fn group_handoff_limit(blocks: usize) -> usize {
+        let handles = size_of::<crate::stripe::IndexedFrameAppend>()
+            .max(size_of::<crate::SignalTierPayload>());
+        JOB_BYTES
+            .saturating_add(blocks.saturating_mul(handles + DESCRIPTOR_BYTES))
+            .saturating_add(crate::metric::CheckpointPlan::max_work_bytes())
+    }
+
+    // The fixed handoff covers the two paths. The descriptor vector has
+    // at most one entry per input frame. Each entry owns a 64-byte digest
+    // and a codec name of at most 13 bytes. Signal filters are inline.
+    fn handoff(&self, handles: usize, blocks: usize) -> usize {
+        if !self.owner_staging {
+            return handles;
+        }
+        handles.saturating_add(blocks.saturating_mul(DESCRIPTOR_BYTES))
+    }
+
     fn prepare(
         &self,
         stripe: &mut TelemetryStripeState,
@@ -279,12 +331,14 @@ impl Publisher {
             let Some(plan) = stripe.logs.log_plan(partition, force)? else {
                 return Ok(None);
             };
-            let permit = self
-                .admission
-                .reserve(plan.bytes, plan.split_bytes, barrier)?;
+            let permit = self.admission.reserve(
+                plan.bytes,
+                self.handoff(plan.split_bytes, plan.frames),
+                barrier,
+            )?;
             let job = stripe
                 .logs
-                .prepare_publication(partition, plan, self.scratch)?;
+                .prepare_publication(partition, plan, self.admission.scratch)?;
             (permit, Publication::Logs(job))
         } else {
             let checkpoint = checkpoint.ok_or(TelemetryError::InvalidConfig(
@@ -293,13 +347,16 @@ impl Publisher {
             let Some(plan) = signal_plan(stripe, partition, checkpoint, force)? else {
                 return Ok(None);
             };
-            let permit = self
-                .admission
-                .reserve(plan.bytes, plan.work_bytes(), barrier)?;
+            let permit = self.admission.reserve(
+                plan.bytes,
+                self.handoff(plan.work_bytes(), plan.count),
+                barrier,
+            )?;
             (permit, Publication::Signal(plan.prepare(stripe)?))
         };
         Ok(Some(Box::new(Transfer {
             publication,
+            staged: None,
             permit,
             partition,
         })))
@@ -308,9 +365,30 @@ impl Publisher {
     fn submit(
         &self,
         stripe: &mut TelemetryStripeState,
-        job: Box<Transfer>,
+        mut job: Box<Transfer>,
         destination: Destination,
     ) -> TelemetryResult<()> {
+        if self.owner_staging {
+            // This runs on the bound index owner after apply has released
+            // its scratch. Never wait for an uploader while holding a queue
+            // lock. A failed seal must return the catalog and the exact prefix.
+            let staged =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.publication.stage()))
+                    .unwrap_or_else(|_| {
+                        Err(TelemetryError::ObjectStoreUnavailable(
+                            "writer pack staging panicked".into(),
+                        ))
+                    });
+            let group = match staged {
+                Ok(group) => group,
+                Err(error) => return Transfer::install(stripe, (job, Err(error))).map(drop),
+            };
+            #[cfg(test)]
+            if let Some(probe) = self.stage_probe.get() {
+                StageObservation::record(probe, job.partition, &group);
+            }
+            job.staged = Some(group);
+        }
         // Every queued job already owns a slot, including the one being sent.
         if let Err(error) = self
             .sender

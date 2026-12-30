@@ -58,6 +58,18 @@ pub struct EmbeddedWriterPlan {
 }
 
 impl EmbeddedWriterPlan {
+    // The durable sink stripes a topic by mixing each partition with an
+    // odd multiplier and XOR. A power of two preserves the distinct low
+    // bits of the first partition on each owner. Three workers can collide
+    // even for log partitions zero and one. Keep the one-owner S3 policy.
+    pub(crate) fn dispatchers(owners: usize, s3: bool) -> usize {
+        match (owners, s3) {
+            (1, true) => 3,
+            (2, true) => 4,
+            _ => owners.next_power_of_two(),
+        }
+    }
+
     /// Aggregate producer and scratch allowance including outstanding work.
     #[must_use]
     pub fn owner_bytes(&self) -> u64 {
@@ -155,12 +167,10 @@ impl EmbeddedWriterConfig {
                 LokiApiError::configuration("writer slabs and scratch exceed the RAM limit")
             })?;
         config.local_limits.append_submission_threads = Some(owners);
-        config.local_limits.durable_sink_threads =
-            Some(if config.store.s3_object_store.is_some() {
-                owners.max(3)
-            } else {
-                owners
-            });
+        config.local_limits.durable_sink_threads = Some(EmbeddedWriterPlan::dispatchers(
+            owners,
+            config.store.s3_object_store.is_some(),
+        ));
         config = config.with_memory_profile(EmbeddedMemoryProfile::Writer, store_bytes);
         if let Some(ssd) = config.max_ssd_bytes {
             config = config.with_max_ssd_bytes(ssd);

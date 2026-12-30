@@ -13,6 +13,17 @@ pub(crate) struct CheckpointPlan {
 }
 
 impl CheckpointPlan {
+    pub(crate) fn max_work_bytes() -> usize {
+        // The inline branch grows with the series count. Beyond its limit
+        // the staged branch uses a fixed sorting window.
+        Self { entries: INLINE }.work_bytes().max(
+            Self {
+                entries: INLINE + 1,
+            }
+            .work_bytes(),
+        )
+    }
+
     pub(crate) fn work_bytes(&self) -> usize {
         if self.entries <= INLINE {
             // Fixed-width scalars, MessagePack tags, vector growth and index.
