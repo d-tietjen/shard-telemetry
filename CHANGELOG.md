@@ -4,6 +4,12 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.32.4] - Unreleased
+
+The [durability benchmarks](docs/benchmarks.md#durability-benchmarks) separate
+local acknowledgements, restart, maintenance and archive visibility. They use
+generated logs, temporary directories and a bounded local object store.
+
 ## [0.32.3] - Unreleased
 
 The [producer benchmarks](docs/benchmarks.md#producer-benchmarks) measure recording,

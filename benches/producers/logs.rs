@@ -9,7 +9,9 @@ use eden_logger::declared::{
     Template, Value,
 };
 use eden_logger::{LogAudience, LogLevel};
-use serde::Serialize;
+#[path = "../support/checkout.rs"]
+mod checkout;
+use checkout::Event;
 use shard_stream_core::{LogicalOffset, TopicPartition};
 use shard_telemetry::{
     DecodedStructuralRecord, MetadataField, StructuralLogMetadataRef, StructuralRecordView,
@@ -57,33 +59,7 @@ static REQUEST: Template = Template {
     ],
 };
 
-#[derive(Serialize)]
-struct Event {
-    ordinal: usize,
-    time: u64,
-    route: &'static str,
-    status: u64,
-    request: u64,
-}
-
 impl Event {
-    fn new(i: usize) -> Self {
-        Self {
-            ordinal: i,
-            time: 1_785_700_000_000_000_000 + 10_000 * i as u64,
-            route: ["/checkout", "/cart", "/products", "/payment"][i & 3],
-            status: [200, 200, 200, 400, 404, 500, 502, 503][i & 7],
-            request: (i as u64).wrapping_mul(0x9e3779b97f4a7c15).rotate_right(17),
-        }
-    }
-
-    fn render(&self) -> String {
-        format!(
-            "completed POST {} status={} request_id={:016x}",
-            self.route, self.status, self.request
-        )
-    }
-
     fn arguments(&self) -> [Value<'_>; 3] {
         [
             Value::Text(self.route),

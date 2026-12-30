@@ -140,6 +140,92 @@ outside the measurements. Trace and metric encoders include their internal
 compression. The log structural encoder includes index construction. Treat
 combined stages as separate measurements and avoid adding overlapping times.
 
+## Durability benchmarks
+
+Run the [durability driver](../scripts/bench-durability.py) on Linux with
+Python 3.10 or newer. Each sample uses the first permitted CPU, a new
+process and new files beneath the output directory. Select the filesystem
+and CPU before running. Use a fresh directory per invocation.
+
+```sh
+# Run the small, offline correctness cases in both executables.
+cargo test --locked --all-features --bench durability --bench durability-allocations
+
+# Vary the batch size for all cases. Compare the same input with larger slots.
+python3 scripts/bench-durability.py --output benchmark-results/baseline \
+  --rows 513 --batch-rows 8,16,32,48,64
+python3 scripts/bench-durability.py --output benchmark-results/room \
+  --slab-kib 512 --rows 513 --batch-rows 32,64,96,128
+
+# Find where a filled slab can no longer be encoded. Verify the prior prefix.
+python3 scripts/bench-durability.py --output benchmark-results/capacity \
+  --case capacity --rows 513 --batch-rows 32,64,65,66,67,68,80,96,128
+
+# Increase work at constant batch size. Delay only the first payload.
+python3 scripts/bench-durability.py --output benchmark-results/publication \
+  --case archive --case serial --case overlap --case delayed --case retry \
+  --batch-rows 64 --rows 257,513,1025,2049,4097,8192 --delay-ms 30
+```
+
+The driver builds the `durability` and `durability-allocations` release
+executables with the producer feature set. Alternatively, supply that pair
+via `--binary` and `--allocation-binary`. Each invocation sweeps one axis
+with up to 16 values. Use 2–8,192 rows, batches of 1–128 rows and at most
+512 nominal batches. Pressure can stop a sweep earlier. The common source
+digest covers the producer suite's checkout events in order. The store
+receives their timestamps and rendered messages as ordinary logs. These
+measurements do not cover typed templates, metrics or spans.
+
+### What is timed
+
+| Case | Measurement and independent check |
+| --- | --- |
+| `wal` | Prepare envelopes, write and sync a dirty file, then append the same bytes to the stream with leader durability. Check contiguous offsets and fetch the exact batches after reopening. File sync is a separate baseline. |
+| `pack` | Apply durable records to a log stripe, seal at batch boundaries and write the staged frames to one file. Check every extent, byte and reconstructed row. |
+| `local`, `indexed` | Fill an owner slab, submit with or without an index wait, drain and reopen. Check all acknowledgements and read the exact rows in order. The drain includes outstanding work and checkpointing. |
+| `pressure` | Hold up to four fills. Reject later batches at their first push. Separately invalidate a fill after one valid row. Reopen and verify only the acknowledged prefix. |
+| `capacity` | Commit a prefix in batches of up to 64. Fill the last batch with up to the requested batch size. Record whether encoding accepts it. Only an explicit size refusal before commitment is expected. Check the retained rows before and after restart. |
+| `interrupt` | Exit the writer process with one unsubmitted row and no final drain. Time recovery, check the acknowledged prefix, submit only the tail and verify the entire stream on a second open. |
+| `retention` | Check a sealed, expired stream, append live rows, run retention and require physical reclamation. Reopen with time filtering relaxed so hidden stale rows would fail verification. |
+| `archive` | Check indexed rows locally before draining the publisher. Open a read-only store in an empty directory and check every selected row. Separately time a copy, a digest, an immutable upload and a conditional pointer write with the actual selected bodies on disposable keys. |
+| `delayed`, `retry` | Delay the first payload, or return one temporary failure and require the same key and bytes on retry. Verify the selected archive again. |
+| `serial`, `overlap` | Publish the first half with a delay. Start the remaining writes after selection or during the blocked upload. Require the observed order, confirm both selections and read back the combined stream. |
+
+### How to interpret the measurements
+
+- Use the [producer report conventions](#reading-the-results) for percentiles,
+  repeated runs and plateau detection. A stage sample sums its calls in one
+  trial. Rates count the rows that stage covered. `calls` is the actual
+  invocation count. `batches` is the nominal input count. A prefix, tail or
+  midpoint split can change the actual count. Input and encoded sizes are
+  whole-case values. A local-only case without a payload measurement records
+  a null encoded size.
+- `delivery.json` distinguishes verified rows, refused demand and pending
+  archive work. Refused fills and variable capacity probes are excluded
+  from throughput. The raw records retain their timings. A local
+  acknowledgement establishes no archive visibility. `to_last_ack_ns`
+  includes event preparation. `local_check_ns` separates local verification
+  from `drain_to_selection_ns`, which ends when the backend accepts the
+  final pointer. The fresh reader separately confirms visibility.
+- Worker, store and loopback threads share a CPU. Process CPU time includes
+  background work. The report also gives the invoking thread's CPU time.
+  Overlap and isolated baselines must not be added together. Allocation
+  counts cover only Rust calls on the invoking thread in a separate pass.
+  Peak call bytes are the largest net increase within one call. RSS is the
+  maximum process high-water mark including setup and checks. The address
+  space cap applies per process. Use a cgroup to bound the whole run.
+- The placed writer has a 256 MiB managed allowance, including four slots
+  and one encoder workspace of the selected size. Larger slots reduce the
+  budget available to the rest of the store. Encoding work depends on
+  token and field counts as well as raw bytes. A fill can fit and its
+  encoding can still exceed the available workspace.
+- The S3 client uses an isolated loopback service with 8 request permits,
+  an 8 MiB request body limit and 32 MiB of retained bodies. Writer counters
+  separate useful payloads, attempted PUT bodies including retries, and
+  GET response bodies. They exclude headers. Reader traffic and separate
+  probes have their own counters. These are local measurements. Measure
+  live S3 separately with an explicitly selected disposable fixture.
+
 ## Component benchmarks
 
 Build the release binaries first:

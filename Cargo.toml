@@ -1,6 +1,6 @@
 [package]
 name = "shard-telemetry"
-version = "0.32.3"
+version = "0.32.4"
 edition = "2024"
 license = "Apache-2.0"
 description = "Signal-native, object-tiered observability storage for shard-stream"
@@ -124,6 +124,16 @@ name = "producer-allocations"
 path = "benches/producers/allocations.rs"
 harness = false
 required-features = ["fast-telemetry", "eden-logger", "declared-log-packs"]
+
+[[bench]]
+name = "durability"
+path = "benches/durability/timing.rs"
+harness = false
+
+[[bench]]
+name = "durability-allocations"
+path = "benches/durability/allocations.rs"
+harness = false
 
 [lints.rust]
 unsafe_code = "deny"
