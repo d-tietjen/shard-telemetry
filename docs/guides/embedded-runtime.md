@@ -62,11 +62,10 @@ object-storage and recovery guidance in [Security](../../SECURITY.md) and
 ## Writing directly to S3 without local storage
 
 Use the experimental `ObjectWriter` on a device that can buffer telemetry in
-memory and lose unconfirmed work on a crash. Each writer needs a fresh,
-dedicated S3 prefix. Keep exactly one writer and a stable partition count per
-prefix. This release refuses to open a prefix that already has a selected
-catalog for one of its partitions. Reusing a prefix after restart, automatic
-failover, and replay of unknown outcomes are unsupported.
+memory and lose unconfirmed work on a crash. Initialize a dedicated S3 prefix
+with `ObjectWriterConfig::open()` once. Keep one writer and a stable owner
+count per prefix. [Resume the writer](#resuming-a-writer) explicitly after a
+restart.
 
 The writer takes no filesystem path. It keeps typed rows in per-core slots
 until an exporter seals them by size, age, flush or shutdown. The exporter
@@ -116,14 +115,61 @@ invalidates the complete fill and releases its slots. With `eden-logger`,
 host's export timer. The caller owns its metric registry and descriptor
 cache. Use the source's series and point limits to bound this separate cost.
 
+### Resuming a writer
+
+Stop the old host, then call `ObjectWriterConfig::resume()` with the original
+bucket, prefix and owner count. Physical CPU labels may change. The writer
+recovers the next offsets and bounded retry records from each selected
+catalog. It reads the last metric page, manifest and accumulator index when
+present. It does not list the prefix or scan payloads. The writer starts
+exporters only after conditional updates fence all partitions, including
+ones with no data. `generation()` reports the resulting writer generation.
+
+A new archive needs two setup PUTs per signal per owner, for the empty root
+and its conditional `CURRENT` pointer. Restart replaces the three pointers
+per owner without rewriting payloads. If rotation fails partway through,
+readers retain the same selected data. Keep the old host stopped and retry
+`resume()`. A generation can skip ahead following an interrupted rotation.
+
+An absent pointer, missing ownership data or an uncertain checkpoint prevents
+resume. Never silently fall back to creating a fresh writer. For archives
+created before 0.34.0, keep the existing reader on its original prefix and
+initialize a new dedicated prefix. To roll back, stop and drain the new
+writer and use a separate prefix for the previous writer. Never mix a
+WAL-backed writer, repacker or second publisher into an active archive.
+
+### Replaying an uncertain batch
+
+Use `batch.submit_with_id(id)` with increasing `u128` IDs. Keep each ID and
+its exact input until every partition confirms selection. If the reply is
+lost, resume and submit the same batch with its original ID before sending a
+newer one. Each already selected partition returns its original group and
+offset interval. Only missing partitions need to upload. A retry counts as a
+confirmed submission in the new receipt statistics. It adds no second copy
+of a selected pack.
+
+The writer keeps the latest ID per API for the entire archive, across tenants
+and owners. Older IDs and changed content under a retained ID are refused.
+Once a newer ID is admitted, retry of a previous one is no longer guaranteed.
+IDs become recoverable once a remote transaction has recorded them. A crash
+while data exists only in RAM can lose both the ID and the batch. Callers
+that require replay must retain their own exact inputs.
+
+Eden Logger uses its existing batch ID. Fast Telemetry uses the supplied
+snapshot timestamp. Keep each sequence increasing, including across
+restarts. Retrying a snapshot requires the original timestamp, descriptors
+and values. If a counter has changed, resampling it is a different operation.
+The original `batch.submit()` remains available for unkeyed traffic.
+
 ### Reading receipts
 
 Admission is volatile. Only `Selected` confirms that the partition's exact
 range is in the selected catalog. A batch touching multiple partitions can
 have different outcomes. Read every result. `Refused` means this writer
 did not select those rows. `Unknown` means selection may have succeeded.
-The affected lane stops publishing. Preserve its receipt and inspect the
-archive before considering a replay. Blind retries can duplicate records.
+The affected lane stops publishing. Preserve its receipt and follow the
+[retry procedure](#replaying-an-uncertain-batch) for keyed batches.
+Blind retries of unkeyed data can duplicate records.
 `flush()` waits for earlier submissions. Check `confirmed`, `refused`,
 `unknown` and `pending` on the returned snapshot. Cumulative counters
 also include refusals at fill time.
@@ -136,10 +182,16 @@ the allocator and provider internals require additional host memory.
 An outstanding upload or retry can delay selection. When the owner runs out
 of slots, producers get an error without waiting for S3. There is no spill.
 
-A separate reader can open the selected catalog on a fresh reader path with
-the same shard and logical partition counts. Check `is_read_only()` before
-querying. The [loopback test](../../tests/object_writer.rs) starts the reader
-after the writer exits and checks logs, spans and metric points.
+Open a separate reader on a fresh path with the same shard and logical
+partition counts. The `Reader` profile controls memory use.
+[`is_read_only()`](#resuming-an-archived-writer) reports whether the local
+source must stay read-only to preserve selected checkpoints. A newly initialized
+archive has no rows, so its zero offsets match an empty local source and
+the flag can be `false`. Once any partition has selected data, a fresh source
+is behind the archive and the flag becomes `true`. In both cases keep the
+reader dedicated to queries and leave producers and retention maintenance
+disabled. The [loopback test](../../tests/object_writer.rs) verifies logs,
+spans and metric points after restart.
 
 ## Bounded embedded recent history
 

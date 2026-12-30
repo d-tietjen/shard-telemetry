@@ -18,6 +18,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 #[path = "../benches/support/endpoint.rs"]
 #[allow(dead_code)]
 mod endpoint;
+#[path = "object_writer/resume.rs"]
+mod resume;
 
 fn config(s3: S3ObjectStoreConfig) -> ObjectWriterConfig {
     let mut cfg = ObjectWriterConfig::new(
@@ -160,14 +162,24 @@ fn gauge(now: u64, name: &str, value: i64) -> DurableMetricPoint {
 }
 
 fn mixed(writer: &ObjectWriter, now: u64) -> ObjectReceipt {
+    mixed_batch(writer, now, 8).submit().expect("signals")
+}
+
+fn mixed_batch(
+    writer: &ObjectWriter,
+    now: u64,
+    span_id: u8,
+) -> shard_telemetry::ObjectWriterBatch<'_> {
     let point = gauge(now, "queued", 42);
+    let mut span = typed_span(now);
+    span.span_id = SpanId::from_bytes([span_id; 8]).expect("span");
 
     let mut batch = writer.batch("demo").expect("batch");
     batch
-        .push_span(OtlpSpanEvent::from_durable(typed_span(now)).expect("typed span"))
+        .push_span(OtlpSpanEvent::from_durable(span).expect("typed span"))
         .expect("span");
     batch.push_metric(point).expect("gauge");
-    batch.submit().expect("signals")
+    batch
 }
 
 fn write(s3: S3ObjectStoreConfig, now: u64) {
@@ -278,9 +290,8 @@ fn child(case: &str) -> Command {
     cmd
 }
 
-fn roundtrip(now: u64) -> Result<()> {
-    let server = endpoint::Server::start(endpoint::Behavior::default())?;
-    let mut writer = child("write");
+fn restricted(case: &str, server: &endpoint::Server, now: u64) -> Command {
+    let mut writer = child(case);
     writer
         .env(
             "ARCHIVE_URL",
@@ -294,7 +305,12 @@ fn roundtrip(now: u64) -> Result<()> {
         .current_dir("/proc/self")
         .env("HOME", "/proc/self")
         .env("TMPDIR", "/proc/self");
-    assert!(writer.status()?.success());
+    writer
+}
+
+fn roundtrip(now: u64) -> Result<()> {
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    assert!(restricted("write", &server, now).status()?.success());
     let (old, _) = server.backend.snapshot()?;
     assert_eq!((old.payload_puts, old.selections), (5, 5));
     verify(server.config.clone(), now);
@@ -307,7 +323,7 @@ fn roundtrip(now: u64) -> Result<()> {
 #[test]
 fn object_writer_contract() -> Result<()> {
     match std::env::var("ARCHIVE_CASE").as_deref() {
-        Ok("write") => {
+        Ok(case @ ("write" | "initialize" | "interrupt" | "replay")) => {
             let endpoint = std::env::var("ARCHIVE_URL")?;
             let port = endpoint
                 .strip_prefix("http://127.0.0.1:")
@@ -321,11 +337,17 @@ fn object_writer_contract() -> Result<()> {
                 allow_http: true,
                 virtual_hosted_style: false,
             };
-            write(s3, std::env::var("ARCHIVE_TIME")?.parse()?);
+            let now = std::env::var("ARCHIVE_TIME")?.parse()?;
+            if case == "write" {
+                write(s3, now);
+            } else {
+                resume::restricted_writer(case, s3, now)?;
+            }
         }
         Ok("loopback") => {
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
             roundtrip(now)?;
+            resume::exercise(now)?;
             stalled(now)?;
             replies(now)?;
             unresolved(now)?;
@@ -488,7 +510,7 @@ fn adapters(now: u64) -> Result<()> {
         }],
     };
     let server = endpoint::Server::start(endpoint::Behavior::default())?;
-    let writer = config(server.config.clone()).open()?;
+    let mut writer = config(server.config.clone()).open()?;
     let runtime = Runtime::new(RuntimeConfig::default());
     let items = runtime.register_metrics(MetricScope::new("worker"), Items(Counter::new(1)));
     let mut source =
@@ -535,7 +557,6 @@ fn adapters(now: u64) -> Result<()> {
             assert_eq!((writer.stats().refused, writer.stats().pending), (1, 0));
         }
         let logs = writer.submit_logger(&logger, u128::from(i) + 1, EdenLogGroup::from(&batch))?;
-        drop(batch);
         items.0.inc();
         let metrics = source.submit_at(&writer, now + i)?;
         assert_eq!(
@@ -549,6 +570,26 @@ fn adapters(now: u64) -> Result<()> {
         writer.flush()?;
         confirmed(logs, i);
         confirmed(metrics.receipt.expect("point receipt"), i);
+        if i == 0 {
+            assert_eq!(writer.shutdown()?.confirmed, 2);
+            writer = config(server.config.clone()).resume()?;
+            let logs = writer.submit_logger(&logger, 1, EdenLogGroup::from(&batch))?;
+            let points = source
+                .submit_at(&writer, now)?
+                .receipt
+                .expect("point retry");
+            writer.flush()?;
+            confirmed(logs, 0);
+            confirmed(points, 0);
+            assert_eq!(server.backend.snapshot()?.0.payload_puts, 2);
+        } else {
+            assert!(source.submit_at(&writer, now).is_err());
+            assert!(
+                writer
+                    .submit_logger(&logger, 1, EdenLogGroup::from(&batch))
+                    .is_err()
+            );
+        }
     }
     assert_eq!(writer.shutdown()?.confirmed, 4);
     let root = std::env::temp_dir().join(format!("object-adapters-{}-{now}", std::process::id()));
@@ -628,6 +669,7 @@ fn unresolved(now: u64) -> Result<()> {
 fn abort_fill(now: u64) -> Result<()> {
     let server = endpoint::Server::start(endpoint::Behavior::default())?;
     let writer = config(server.config.clone()).open()?;
+    let before = server.backend.snapshot()?.0.puts;
     let mut batch = writer.batch("demo")?;
     batch.push_log(OtlpLogEvent {
         timestamp_unix_nanos: now,
@@ -641,7 +683,7 @@ fn abort_fill(now: u64) -> Result<()> {
     assert!(batch.submit().is_err());
     let r = writer.flush()?;
     assert_eq!((r.refused, r.pending, r.confirmed), (2, 0, 0));
-    assert_eq!(server.backend.snapshot()?.0.puts, 0);
+    assert_eq!(server.backend.snapshot()?.0.puts, before);
     let last = one(&writer, now, 0);
     assert_eq!(writer.shutdown()?.confirmed, 1);
     confirmed(last, 0);

@@ -93,6 +93,8 @@ impl ObjectWriterConfig {
         let queue = size
             .checked_mul(super::conversion::EXPANSION)
             .and_then(|v| v.checked_add(MESSAGE_BUDGET * (slots + 1)))
+            .and_then(|v| v.checked_add(size_of::<Option<Claim>>() * slots))
+            .and_then(|v| v.checked_add(crate::tier::object_writer::REPLAY_BYTES_PER_OWNER))
             .ok_or_else(invalid)?;
         let remaining = per_owner
             .checked_sub(held)
@@ -149,6 +151,20 @@ impl ObjectWriterConfig {
     /// Open an empty archive. Existing publications are never overwritten.
     /// An unconfirmed admission is volatile until the catalog selects its pack.
     pub fn open(self) -> Result<ObjectWriter, LokiApiError> {
+        self.start(false)
+    }
+
+    /// Resume an initialized object archive and fence prior exporters.
+    ///
+    /// Use the original owner count and a dedicated prefix. Validation reads
+    /// bounded catalog metadata and the latest metric recovery index. A missing
+    /// position or an older archive without ownership records fails closed.
+    /// Retry a failed rotation with this method, never with a fresh open.
+    pub fn resume(self) -> Result<ObjectWriter, LokiApiError> {
+        self.start(true)
+    }
+
+    fn start(self, resume: bool) -> Result<ObjectWriter, LokiApiError> {
         let (plan, budget) = self.resolve()?;
         let threads = plan.owner_cpus.len();
         let client = S3ObjectStore::open_with_publication_limits(
@@ -161,6 +177,11 @@ impl ObjectWriterConfig {
             },
         )
         .map_err(invalid)?;
-        ObjectWriter::start(plan, budget, SharedTelemetryObjectStore::for_s3(client))
+        ObjectWriter::start(
+            plan,
+            budget,
+            SharedTelemetryObjectStore::for_s3(client),
+            resume,
+        )
     }
 }

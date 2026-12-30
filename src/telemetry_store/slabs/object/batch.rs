@@ -71,10 +71,24 @@ impl ObjectWriterBatch<'_> {
     /// Transfer the slots without waiting for a PUT. An error during fill
     /// invalidates the entire batch. Each partition reports its own outcome.
     pub fn submit(self) -> Result<ObjectReceipt, LokiApiError> {
+        self.transfer(None)
+    }
+
+    /// Submit a replayable batch. Use strictly increasing IDs per archive
+    /// across tenants. The most recent ID can be retried with identical
+    /// content after restart. Older IDs and changed payloads are refused.
+    /// The logger and metric adapters have separate ID sequences.
+    pub fn submit_with_id(self, id: u128) -> Result<ObjectReceipt, LokiApiError> {
+        self.transfer(Some((Source::Batch, id)))
+    }
+
+    fn transfer(self, key: Option<(Source, u128)>) -> Result<ObjectReceipt, LokiApiError> {
         let slots = self
             .slots
             .ok_or_else(|| LokiApiError::bad_request("object batch already rejected"))?;
-        self.writer.enqueue(Arc::from(self.tenant), slots)
+        self.writer
+            .enqueue(Arc::from(self.tenant), slots, key, self.projection)
+            .inspect_err(|_| self.writer.stats.refuse(self.rows))
     }
 }
 
@@ -101,7 +115,13 @@ impl ObjectWriter {
         })
     }
 
-    fn enqueue(&self, tenant: Arc<str>, slots: Batch<'_>) -> Result<ObjectReceipt, LokiApiError> {
+    fn enqueue(
+        &self,
+        tenant: Arc<str>,
+        slots: Batch<'_>,
+        key: Option<(Source, u128)>,
+        projection: Option<conversion::Grant<'_>>,
+    ) -> Result<ObjectReceipt, LokiApiError> {
         let rows = slots
             .leases()
             .flat_map(|lane| lane.slab.selected_rows())
@@ -110,6 +130,29 @@ impl ObjectWriter {
         if rows == 0 {
             return Err(LokiApiError::bad_request("empty object submission"));
         }
+        let claim = key
+            .map(|(kind, id)| {
+                // Reuse the fill's grant. A keyed batch needing no other
+                // conversion still charges its streaming hash scratch.
+                let _scratch = match projection {
+                    Some(grant) => grant,
+                    None => self.conversion.reserve(self.plan.slab_bytes)?,
+                };
+                identity::claim(&slots, &tenant, kind, id)
+            })
+            .transpose()?;
+        // Serialize keyed dispatch across lanes. No producer holds this lock
+        // while hashing rows, sealing a pack, or waiting on the transport.
+        let _order = if let Some(claim) = claim {
+            let mut history = self
+                .history
+                .lock()
+                .map_err(|_| LokiApiError::unavailable("object writer history unavailable"))?;
+            history.admit(claim).map_err(LokiApiError::bad_request)?;
+            Some(history)
+        } else {
+            None
+        };
         let (tx, rx) = mpsc::sync_channel((1 + slots.rest.len()) * SIGNALS.len());
         let admitted = Instant::now();
         self.stats.admit(rows);
@@ -127,6 +170,7 @@ impl ObjectWriter {
             // No pool slot is returned until this job reaches its terminal state.
             lease.owner = None;
             let job = Job {
+                claim,
                 admitted,
                 tenant: Arc::clone(&tenant),
                 owner,
@@ -152,6 +196,7 @@ impl ObjectWriter {
     pub(crate) fn submit_snapshot(
         &self,
         tenant: Arc<str>,
+        timestamp: u64,
         points: impl ExactSizeIterator<Item = (DurableMetricPoint, SeriesFingerprint)>,
     ) -> Result<ObjectReceipt, LokiApiError> {
         let count = points.len();
@@ -160,12 +205,18 @@ impl ObjectWriter {
             for (point, series) in points {
                 slots.point(self.router, point, Some(series))?;
             }
-            self.enqueue(tenant, slots)
+            self.enqueue(
+                tenant,
+                slots,
+                Some((Source::Snapshot, u128::from(timestamp))),
+                None,
+            )
         };
         fill().inspect_err(|_| self.stats.refuse(count as u64))
     }
 
     /// Borrow one logger group and encode it on the destination owners.
+    /// Use increasing IDs across tenants. The latest ID can be replayed with identical contents.
     /// The projection is consumed before return. Keep the receipt until
     /// selection if the producer needs durable confirmation.
     #[cfg(feature = "eden-logger")]
@@ -181,7 +232,7 @@ impl ObjectWriter {
             .min(self.plan.slab_bytes * self.lanes.len());
         let fill = || {
             let mut slots = self.slots(&config.tenant)?;
-            let _projection = self.conversion.reserve(config.max_batch_bytes)?;
+            let projection = self.conversion.reserve(config.max_batch_bytes)?;
             crate::eden_logger::with_rows(self.router, &config, id, input, |cohort, routed| {
                 for (&topic, projection) in &routed {
                     slots.checkout(topic)?.borrowed(
@@ -207,7 +258,12 @@ impl ObjectWriter {
                     })
                 })
             })?;
-            self.enqueue(Arc::clone(&config.tenant), slots)
+            self.enqueue(
+                Arc::clone(&config.tenant),
+                slots,
+                Some((Source::Logger, id)),
+                Some(projection),
+            )
         };
         fill().inspect_err(|_| self.stats.refuse(input.record_count() as u64))
     }

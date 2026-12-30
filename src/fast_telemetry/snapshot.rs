@@ -111,7 +111,7 @@ impl Snapshot {
                 .drain(..)
                 .enumerate()
                 .map(|(i, point)| (point, slots[i].fingerprint));
-            Some(writer.submit_snapshot(Arc::clone(&config.tenant), points)?)
+            Some(writer.submit_snapshot(Arc::clone(&config.tenant), timestamp, points)?)
         };
         Ok(ObjectMetricSubmission {
             observed_points: report.observed_points,

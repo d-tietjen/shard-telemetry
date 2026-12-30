@@ -490,6 +490,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             content_digest: root_checksum,
         };
         let selection = CatalogSelection {
+            object_writer: self.object_writer.clone(),
             pointer: CatalogPointer {
                 format_version: TIER_FORMAT_VERSION,
                 generation: next_root.generation,
@@ -522,6 +523,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             root_key,
         ]);
         let transaction = CatalogTransaction {
+            object_writer: self.object_writer.clone(),
             format_version: TIER_FORMAT_VERSION,
             transaction_id,
             target_generation: next_generation,

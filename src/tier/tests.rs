@@ -1045,6 +1045,7 @@ fn startup_relinquishes_every_uncommitted_transaction_key_without_listing() {
         tier.namespace
     );
     let transaction = CatalogTransaction {
+        object_writer: None,
         format_version: TIER_FORMAT_VERSION,
         transaction_id,
         target_generation: 1,
@@ -1115,6 +1116,7 @@ fn startup_preserves_every_key_owned_by_an_active_writer_lease() {
         tier.namespace
     );
     let transaction = CatalogTransaction {
+        object_writer: None,
         format_version: TIER_FORMAT_VERSION,
         transaction_id,
         target_generation: 1,
@@ -1179,6 +1181,7 @@ fn startup_preserves_a_committed_transaction_when_pending_cleanup_was_interrupte
         .expect("root carries transaction identity")
         .to_owned();
     let transaction = CatalogTransaction {
+        object_writer: None,
         format_version: TIER_FORMAT_VERSION,
         transaction_id,
         target_generation: tier.root().generation,
@@ -1236,6 +1239,7 @@ fn startup_catalog_probes_preserve_transaction_selected_after_probe() {
         .expect("transaction identity")
         .to_owned();
     let transaction = CatalogTransaction {
+        object_writer: None,
         format_version: TIER_FORMAT_VERSION,
         transaction_id,
         target_generation: writer.root().generation,

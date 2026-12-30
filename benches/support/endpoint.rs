@@ -5,7 +5,7 @@ use std::{
     net::TcpListener,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -48,6 +48,10 @@ pub(super) struct Traffic {
     pub get_bytes: usize,
     pub payload_puts: usize,
     pub payload_bytes: usize,
+    #[serde(skip)]
+    pub payload_gets: usize,
+    #[serde(skip)]
+    pub fences: usize,
     pub selections: usize,
     pub failed_bytes: usize,
     pub stored_bytes: usize,
@@ -74,6 +78,12 @@ pub(super) struct Backend {
     permits: Semaphore,
     behavior: Behavior,
     pub hold_next_get: AtomicBool,
+    pub hold_before_select: AtomicBool,
+    pub delay_selection: AtomicUsize,
+    pub hold_after_select: AtomicBool,
+    pub hide_current: AtomicBool,
+    pub fail_fence: AtomicUsize,
+    pub fail_upload: AtomicBool,
     // Test controls for committed writes whose response is lost. These
     // stay off for every benchmark.
     pub lose_next_selection: AtomicBool,
@@ -84,6 +94,14 @@ pub(super) struct Backend {
 }
 
 impl Backend {
+    async fn rendezvous(&self) -> std::result::Result<(), &'static str> {
+        self.notice.try_send(()).map_err(|_| "fixture rendezvous")?;
+        tokio::time::timeout(Duration::from_secs(10), self.release.notified())
+            .await
+            .map_err(|_| "fixture gate timeout")?;
+        Ok(())
+    }
+
     // A client dropping its body may finish before the loopback handler sees
     // the close. Drain only the fixture work already in flight.
     #[allow(dead_code)]
@@ -93,6 +111,26 @@ impl Backend {
             self.permits.acquire_many(CONNECTIONS),
         )
         .await??;
+        Ok(())
+    }
+
+    // Rewrite an isolated test fixture with consistent transport metadata.
+    // Recovery must reject the contradictory catalog, not just a torn body.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn rewrite_current(&self, edit: impl Fn(&mut serde_json::Value)) -> Result<()> {
+        let mut data = self.data.lock().expect("fixture state");
+        for (key, item) in &mut data.files {
+            if leaf(key) != "CURRENT" {
+                continue;
+            }
+            let mut pointer: serde_json::Value = serde_json::from_slice(&item.bytes)?;
+            edit(&mut pointer);
+            item.bytes = serde_json::to_vec(&pointer)?.into();
+            item.digest = blake3::hash(&item.bytes).to_hex().to_string();
+            item.etag = format!("\"{}\"", item.digest);
+        }
+        data.traffic.stored_bytes = data.files.values().map(|item| item.bytes.len()).sum();
         Ok(())
     }
 
@@ -147,6 +185,12 @@ impl Server {
             permits: Semaphore::new(CONNECTIONS as usize),
             behavior,
             hold_next_get: AtomicBool::new(false),
+            hold_before_select: AtomicBool::new(false),
+            delay_selection: AtomicUsize::new(0),
+            hold_after_select: AtomicBool::new(false),
+            hide_current: AtomicBool::new(false),
+            fail_fence: AtomicUsize::new(0),
+            fail_upload: AtomicBool::new(false),
             lose_next_selection: AtomicBool::new(false),
             disconnect_after_selection: AtomicBool::new(false),
             offline: AtomicBool::new(false),
@@ -221,6 +265,11 @@ async fn request_inner(
         .map_err(|_| "fixture body limit")?;
     let method = parts.method;
     let payload = method == Method::PUT && leaf(key).starts_with("payload-");
+    let current = method == Method::PUT && leaf(key) == "CURRENT";
+    let fence = current
+        && memchr::memmem::find(&body, br#""object_writer":"#).is_some()
+        && memchr::memmem::find(&body, br#""fence":"#).is_some();
+    let selection = current && !fence;
     let first_payload = {
         let mut data = server.data.lock().expect("fixture state");
         data.traffic.requests += 1;
@@ -230,12 +279,34 @@ async fn request_inner(
         if server.offline.load(Ordering::Acquire) {
             return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
         }
+        if method == Method::HEAD
+            && leaf(key) == "CURRENT"
+            && server.hide_current.swap(false, Ordering::AcqRel)
+        {
+            return Ok(status(StatusCode::NOT_FOUND));
+        }
+        if fence
+            && server
+                .fail_fence
+                .compare_exchange(
+                    data.traffic.fences + 1,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
+        }
         if batch_delete {
             return data.delete_batch(&body);
         }
         // Charge arrival even if cancellation drops the future at the gate.
         if method == Method::GET {
             data.traffic.gets += 1;
+            if leaf(key).starts_with("payload-") {
+                data.traffic.payload_gets += 1;
+            }
         }
         if method == Method::PUT {
             data.traffic.puts += 1;
@@ -243,6 +314,9 @@ async fn request_inner(
         }
         if payload {
             data.traffic.payload_puts += 1;
+            if server.fail_upload.swap(false, Ordering::AcqRel) {
+                return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
+            }
             if server.behavior.retry && data.traffic.payload_puts == 1 {
                 data.traffic.failed_bytes += body.len();
                 data.retry = Some((key.to_owned(), body));
@@ -260,22 +334,39 @@ async fn request_inner(
     if (first_payload && server.behavior.hold_upload)
         || (method == Method::GET && server.hold_next_get.swap(false, Ordering::AcqRel))
     {
-        server
-            .notice
-            .try_send(())
-            .map_err(|_| "fixture rendezvous")?;
-        tokio::time::timeout(Duration::from_secs(10), server.release.notified())
-            .await
-            .map_err(|_| "fixture gate timeout")?;
+        server.rendezvous().await?;
     }
     if first_payload && !server.behavior.upload_delay.is_zero() {
         tokio::time::sleep(server.behavior.upload_delay).await;
     }
-    let mut data = server.data.lock().expect("fixture state");
     match method {
         Method::PUT => {
-            let response = data.put(key, &parts.headers, body, payload)?;
-            if leaf(key) == "CURRENT"
+            if selection
+                && server
+                    .delay_selection
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    == Ok(1)
+            {
+                server.rendezvous().await?;
+            }
+            if selection && server.hold_before_select.swap(false, Ordering::AcqRel) {
+                server.rendezvous().await?;
+                return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
+            }
+            let response = server.data.lock().expect("fixture state").put(
+                key,
+                &parts.headers,
+                body,
+                payload,
+                fence,
+            )?;
+            if selection
+                && response.status().is_success()
+                && server.hold_after_select.swap(false, Ordering::AcqRel)
+            {
+                server.rendezvous().await?;
+            }
+            if selection
                 && response.status().is_success()
                 && server.lose_next_selection.swap(false, Ordering::AcqRel)
             {
@@ -286,8 +377,13 @@ async fn request_inner(
             }
             Ok(response)
         }
-        Method::HEAD | Method::GET => data.get(key, &parts.headers, method == Method::HEAD),
+        Method::HEAD | Method::GET => server.data.lock().expect("fixture state").get(
+            key,
+            &parts.headers,
+            method == Method::HEAD,
+        ),
         Method::DELETE => {
+            let mut data = server.data.lock().expect("fixture state");
             data.traffic.deletes += 1;
             if let Some(removed) = data.files.remove(key) {
                 data.traffic.stored_bytes -= removed.bytes.len();
@@ -341,7 +437,14 @@ impl Data {
         Ok(Response::new(Body::from(xml)))
     }
 
-    fn put(&mut self, key: &str, headers: &HeaderMap, bytes: Bytes, payload: bool) -> Reply {
+    fn put(
+        &mut self,
+        key: &str,
+        headers: &HeaderMap,
+        bytes: Bytes,
+        payload: bool,
+        fence: bool,
+    ) -> Reply {
         let existing = self.files.get(key);
         if headers.get("if-none-match").is_some_and(|h| h == "*") {
             if existing.is_some() {
@@ -368,7 +471,9 @@ impl Data {
         if payload {
             self.traffic.payload_bytes += bytes.len();
         }
-        if leaf(key) == "CURRENT" {
+        if fence {
+            self.traffic.fences += 1;
+        } else if leaf(key) == "CURRENT" {
             self.traffic.selections += 1;
             self.selection = Some(Instant::now());
         }
