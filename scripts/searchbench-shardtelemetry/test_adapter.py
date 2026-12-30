@@ -19,6 +19,12 @@ from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import (
 
 os.environ.setdefault("ST_QUERY_FILE", "queries.sql")
 import adapter
+import accounting
+import join_otlp
+import otlp_wire
+import stream
+from test_inventory import BUCKET, PREFIX
+from test_otlp import InterruptedReply, Peer, evidence
 
 
 def corpus():
@@ -44,6 +50,111 @@ def corpus():
         "ScopeAttributes": pa.array([[("component", "payment")], []], attributes),
         "LogAttributes": pa.array([[("attempt", "1")], [("attempt", "2")]], attributes),
     })
+
+
+class OriginalSenderTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.wire = self.root / "wire.jsonl"
+        self.env = dict(ST_RUN_ID="fixture", ST_S3_BUCKET=BUCKET, ST_S3_PREFIX=PREFIX[:-1],
+                        ST_LOAD_WORKERS="1", ST_LOAD_BATCH_ROWS="2", SEARCHBENCH_DATASET="fixture",
+                        ST_OTLP_OBSERVATIONS=str(self.wire))
+        self.output = io.StringIO()
+
+    def load(self, batches, peers):
+        pq.write_table(pa.concat_tables([corpus()] * batches), self.root / "part_000.parquet")
+        replies = iter(peers)
+
+        def connect(connection):
+            connection.sock = next(replies)
+
+        with (patch.dict(os.environ, self.env, clear=True), redirect_stdout(self.output),
+              patch.object(adapter, "S3_DATASET_ROWS", {"fixture": batches * 2}),
+              patch.object(adapter, "TOKEN", "fixture-value"), patch.object(adapter, "TENANT", "fixture-team"),
+              patch.object(otlp_wire.Exchange, "connect", connect)):
+            adapter.load(self.root)
+
+    def test_original_http_totals_reconcile_with_independent_inventory(self):
+        reply = ExportLogsServiceResponse()
+        reply.partial_success.SetInParent()
+        body = reply.SerializeToString()
+        self.assertTrue(body)
+        empty = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        chunked = (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" +
+                   f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\nX-End: yes\r\n\r\n")
+        peers = [Peer(chunked if i % 2 else empty) for i in range(25)]
+        peers.append(Peer(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"))
+        self.load(25, peers)
+        self.assertEqual(self.wire.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(b"fixture-", self.wire.read_bytes())
+        self.assertNotIn(b"Authorization", self.wire.read_bytes())
+        self.assertNotIn(b"/v1/logs", self.wire.read_bytes())
+        receipt = self.root / "receipt.txt"
+        receipt.write_text(self.output.getvalue())
+        files = stream.identify(stream.files_in(self.root))
+        pin = dict(reference={"rows": 50}, batch_rows=2, max_request_bytes=16 << 20,
+                   arrow_bytes=16 << 20, source_id=stream.source_identity(files))
+        args = evidence(self.root, self.wire, receipt, pin)
+        join_otlp.join(**args)
+        with args["output"].open("rb") as output:
+            rows = [r for r in accounting.records(output) if r["kind"] == "wire"]
+        self.assertEqual(len(rows), 26)
+        for i, (row, peer) in enumerate(zip(rows, peers)):
+            headers, sent = peer.request.split(b"\r\n\r\n", 1)
+            self.assertTrue(headers.startswith(b"POST /v1/logs " if i < 25 else b"POST /flush "))
+            self.assertEqual(row["sent_bytes"], len(peer.request))
+            self.assertEqual(row["received_bytes"], len(peer.reply))
+            self.assertEqual(row["request_body_bytes"], len(sent))
+            self.assertEqual(row["response_body_bytes"], len(body) if peer.reply == chunked else 0)
+
+    def test_short_response_preserves_diagnostic_only(self):
+        headers = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
+        prefix = headers + b"abc"
+        for error in (RuntimeError, TimeoutError, ConnectionResetError):
+            with self.subTest(error=error):
+                path = self.root / f"{error.__name__}.jsonl"
+                self.env["ST_OTLP_OBSERVATIONS"] = str(path)
+                reply = prefix if error is RuntimeError else InterruptedReply(prefix, error)
+                with self.assertRaises(error):
+                    self.load(1, [Peer(reply)])
+                with path.open("rb") as file:
+                    row, = accounting.records(file)
+                self.assertTrue(row["failed"])
+                self.assertEqual(row["received_bytes"], len(headers) + 3)
+                self.assertEqual(self.output.getvalue(), "")
+
+    def test_requires_one_sender_and_exclusive_output(self):
+        self.env["ST_LOAD_WORKERS"] = "2"
+        with self.assertRaisesRegex(ValueError, "one loopback sender"):
+            self.load(1, [])
+        self.assertFalse(self.wire.exists())
+        self.env["ST_LOAD_WORKERS"] = "1"
+        self.wire.write_bytes(b"prior")
+        with self.assertRaises(FileExistsError):
+            self.load(1, [])
+        self.assertEqual(self.wire.read_bytes(), b"prior")
+
+    def test_default_receipt_keeps_its_original_bytes_and_boundaries(self):
+        del self.env["ST_OTLP_OBSERVATIONS"]
+        with (patch.object(adapter, "time") as clock, patch.object(adapter, "send_batch", return_value=2),
+              patch.object(adapter.http.client, "HTTPConnection") as connect,
+              patch.object(stream, "identify") as fingerprint):
+            clock.monotonic.side_effect = (5.0, 6.0, 7.0)
+            clock.perf_counter_ns.side_effect = (10, 130)
+            connect.return_value.getresponse.return_value.status = 204
+            self.load(1, [])
+            fingerprint.assert_not_called()
+        self.assertFalse(self.wire.exists())
+        self.assertEqual(self.output.getvalue(), (
+            "S3 settlement elapsed seconds: 2.000000\n"
+            "batch limits: 2 rows, 16777216 Arrow bytes, 16777216 OTLP bytes\n"
+            "accepted batches: 1\n"
+            "batch acceptance p50 upper ns: 120\n"
+            "batch acceptance p95 upper ns: 120\n"
+            "batch acceptance p99 upper ns: 120\n"
+            "loaded rows: 2\nload elapsed seconds: 1.000000\nrows per second: 2.00\n"))
 
 
 class SearchBenchAdapterTest(unittest.TestCase):

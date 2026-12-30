@@ -4,6 +4,12 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.32.3] - Unreleased
+
+- The original SearchBench OTLP sender can report HTTP and body byte counts
+  for each local request and reply. An offline check combines these counts
+  with independent S3 observations before cost accounting.
+
 ## [0.32.2] - Unreleased
 
 - Placed embedded S3 writers can send compressed log, metric and trace chunks directly from memory. The exporter keeps each allocation through retries and spills to the existing file format when the handoff budget fills.
