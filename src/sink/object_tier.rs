@@ -255,7 +255,10 @@ pub(super) struct SignalPublication {
 }
 
 impl SignalPublication {
-    pub(super) fn stage(&self) -> TelemetryResult<crate::TierGroupSource> {
+    pub(super) fn stage(
+        &self,
+        reserve: impl FnOnce() -> usize,
+    ) -> TelemetryResult<crate::tier::StagedGroup> {
         let signal = self.signal;
         let checkpoint = self.checkpoint;
         let group_sequence = self.group_sequence;
@@ -275,20 +278,23 @@ impl SignalPublication {
                 crate::tier::SignalRecovery::Inline(bytes) => Some(bytes.as_slice()),
                 crate::tier::SignalRecovery::Staged { .. } => None,
             },
+            self.tier
+                .object_store()
+                .plan_pack(self.warm_local_cache_on_publish, reserve),
         )
     }
 
     pub(super) fn publish(&mut self, spare: impl Fn() -> usize) -> TelemetryResult<usize> {
-        let source = self.stage()?;
+        let source = self.stage(|| 0)?;
         self.publish_staged(source, spare)
     }
 
     pub(super) fn publish_staged(
         &mut self,
-        source: crate::TierGroupSource,
+        source: crate::tier::StagedGroup,
         spare: impl Fn() -> usize,
     ) -> TelemetryResult<usize> {
-        let staged_paths = source.staged_paths()?;
+        let staged_paths = source.source.staged_paths()?;
         let selected = self.tier.publish_sealed_group(
             source,
             (self.signal == TelemetrySignal::Metrics).then_some(&self.recovery_state),

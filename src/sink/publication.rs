@@ -2,6 +2,7 @@
 //! A permit covers the complete trip, including queueing, retry and retirement.
 
 use super::*;
+use crate::tier::StagedGroup;
 use std::sync::{Condvar, PoisonError};
 
 #[cfg(test)]
@@ -17,7 +18,7 @@ pub struct PublicationStats {
     pub max_jobs: usize,
     /// Upper bound for resident bytes referenced by these jobs.
     pub max_payload_bytes: u64,
-    /// Byte allowance for handles, staged descriptors and metric checkpoints.
+    /// Byte allowance for handles, staged descriptors, retained compression output and metric checkpoints.
     pub max_handoff_bytes: usize,
     /// Number of jobs holding permits now.
     pub jobs: usize,
@@ -110,6 +111,40 @@ struct Permit {
     handoff: usize,
 }
 
+impl Permit {
+    // Borrow only this job's share of the free handoff space. This optional
+    // reservation never waits for another owner or touches the I/O lanes.
+    fn reserve_pack(&mut self) -> usize {
+        let mut usage = self
+            .admission
+            .usage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let limit = (usage.max_handoff_bytes / usage.max_jobs)
+            .saturating_sub(self.handoff)
+            .min(usage.max_handoff_bytes - usage.handoff_bytes);
+        self.handoff += limit;
+        usage.handoff_bytes += limit;
+        usage.peak_handoff_bytes = usage.peak_handoff_bytes.max(usage.handoff_bytes);
+        limit
+    }
+
+    fn return_unused(&mut self, retained: usize) {
+        if retained == self.handoff {
+            return;
+        }
+        let mut usage = self
+            .admission
+            .usage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        usage.handoff_bytes -= self.handoff - retained;
+        self.handoff = retained;
+        drop(usage);
+        self.admission.released.notify_all();
+    }
+}
+
 impl Drop for Permit {
     fn drop(&mut self) {
         let mut usage = self
@@ -131,18 +166,18 @@ enum Publication {
 }
 
 impl Publication {
-    fn stage(&mut self) -> TelemetryResult<crate::TierGroupSource> {
-        match self {
-            Self::Logs(logs) => logs.stage(),
-            Self::Signal(signal) => signal.stage(),
-        }
+    fn stage(&mut self, permit: &mut Permit) -> TelemetryResult<StagedGroup> {
+        let base = permit.handoff;
+        let reserve = || permit.reserve_pack();
+        let staged = match self {
+            Self::Logs(logs) => logs.stage(reserve),
+            Self::Signal(signal) => signal.stage(reserve),
+        }?;
+        permit.return_unused(base + staged.payload.as_ref().map_or(0, |pack| pack.charge()));
+        Ok(staged)
     }
 
-    fn run(
-        &mut self,
-        permit: &Permit,
-        staged: Option<crate::TierGroupSource>,
-    ) -> TelemetryResult<usize> {
+    fn run(&mut self, permit: &Permit, staged: Option<StagedGroup>) -> TelemetryResult<usize> {
         // Yield optional SSD work as soon as an export is waiting. The worker
         // reuses its staging allowance only after the upload has finished.
         let spare = || permit.admission.spare_scratch();
@@ -164,9 +199,9 @@ impl Publication {
 
 pub(super) struct Transfer {
     publication: Publication,
-    // Keeps the selected input resident for queries and recovery. Only the
-    // descriptors of the finished pack cross into the detached uploader.
-    staged: Option<crate::TierGroupSource>,
+    // The selected input stays resident for queries and recovery. A staged
+    // pack can carry immutable chunks or a bounded file source.
+    staged: Option<StagedGroup>,
     permit: Permit,
     pub(super) partition: TopicPartition,
 }
@@ -372,20 +407,21 @@ impl Publisher {
             // This runs on the bound index owner after apply has released
             // its scratch. Never wait for an uploader while holding a queue
             // lock. A failed seal must return the catalog and the exact prefix.
-            let staged =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.publication.stage()))
-                    .unwrap_or_else(|_| {
-                        Err(TelemetryError::ObjectStoreUnavailable(
-                            "writer pack staging panicked".into(),
-                        ))
-                    });
+            let staged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                job.publication.stage(&mut job.permit)
+            }))
+            .unwrap_or_else(|_| {
+                Err(TelemetryError::ObjectStoreUnavailable(
+                    "writer pack staging panicked".into(),
+                ))
+            });
             let group = match staged {
                 Ok(group) => group,
                 Err(error) => return Transfer::install(stripe, (job, Err(error))).map(drop),
             };
             #[cfg(test)]
             if let Some(probe) = self.stage_probe.get() {
-                StageObservation::record(probe, job.partition, &group);
+                StageObservation::record(probe, job.partition, &group.source);
             }
             job.staged = Some(group);
         }

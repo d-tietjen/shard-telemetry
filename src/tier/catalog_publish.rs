@@ -89,18 +89,23 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// recovery. The owner must retire the prefix rather than replay it.
     pub(crate) fn publish_sealed_group(
         &mut self,
-        source: TierGroupSource,
+        source: impl Into<StagedGroup>,
         metric_state: Option<&SignalRecovery>,
     ) -> TelemetryResult<Option<SelectedGroup>> {
+        let staged = source.into();
         if let Some(retry) = self.sealed_retry
-            && self.resume_sealed_selection(retry, source.group_sequence, source.checkpoint)?
+            && self.resume_sealed_selection(
+                retry,
+                staged.source.group_sequence,
+                staged.source.checkpoint,
+            )?
         {
             // The prior attempt already staged and verified its manifest.
             // Omit optional cache warming rather than fetching it again.
             return Ok(None);
         }
         let manifest = self
-            .publish_transaction(source, metric_state, true, None, Vec::new())?
+            .publish_with_selection(staged, metric_state, true, None, Vec::new(), None)?
             .expect("append is mandatory");
         self.reclaim_after_selection();
         Ok(Some(manifest))
@@ -113,8 +118,15 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         source: TierGroupSource,
         before_select: refresh::BeforeSelect<'_>,
     ) -> TelemetryResult<()> {
-        self.publish_with_selection(source, None, false, None, Vec::new(), Some(before_select))?
-            .expect("append is mandatory");
+        self.publish_with_selection(
+            source.into(),
+            None,
+            false,
+            None,
+            Vec::new(),
+            Some(before_select),
+        )?
+        .expect("append is mandatory");
         Ok(())
     }
 
@@ -134,12 +146,19 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         replacement: Option<Replacement<'_>>,
         retired: Vec<String>,
     ) -> TelemetryResult<Option<SelectedGroup>> {
-        self.publish_with_selection(source, metric_state, sealed, replacement, retired, None)
+        self.publish_with_selection(
+            source.into(),
+            metric_state,
+            sealed,
+            replacement,
+            retired,
+            None,
+        )
     }
 
     pub(super) fn publish_with_selection(
         &mut self,
-        source: TierGroupSource,
+        staged: StagedGroup,
         metric_state: Option<&SignalRecovery>,
         sealed: bool,
         mut replacement: Option<Replacement<'_>>,
@@ -156,7 +175,16 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         } else {
             None
         };
+        let StagedGroup {
+            source,
+            mut payload,
+        } = staged;
         validate_source(&source)?;
+        // Only the fixed payload/index pair can carry a direct payload.
+        // Its first entry is the one whose bytes we own through selection.
+        if payload.is_some() {
+            source.staged_pair()?;
+        }
         let next_generation =
             self.root.generation.checked_add(1).ok_or_else(|| {
                 TelemetryError::ObjectStore("catalog generation exhausted".into())
@@ -169,7 +197,12 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let mut artifacts = Vec::with_capacity(source.artifacts.len());
         let mut artifact_objects = Vec::with_capacity(source.artifacts.len());
         for artifact_source in source.artifacts {
-            let source_metadata = hash_file(&artifact_source.path)?;
+            let source_metadata = match &payload {
+                Some(pack) if artifact_source.kind == TierArtifactKind::PayloadPack => {
+                    pack.metadata()?
+                }
+                _ => hash_file(&artifact_source.path)?,
+            };
             let object_key = format!(
                 "{path}/{}-{}-{}",
                 artifact_source.kind.key_name(),
@@ -551,7 +584,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
 
         let staged = (|| -> TelemetryResult<()> {
             for (key, path, expected) in &artifact_objects {
-                let stored = self.store.put_file_if_absent(key, path)?;
+                let stored = match payload.take() {
+                    Some(pack) => pack.upload(key, expected)?,
+                    None => self.store.put_file_if_absent(key, path)?,
+                };
                 verify_object_metadata(&stored, expected, "group artifact")?;
             }
             let stored_manifest = self

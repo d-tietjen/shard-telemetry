@@ -56,6 +56,8 @@ macro_rules! provider {
 
 mod catalog;
 mod prefetch;
+mod sealed;
+use sealed::{Body, MultipartSource};
 
 /// Caller knowledge about the consistency of this reader's effective S3 endpoint.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -425,15 +427,55 @@ impl S3ObjectStore {
             .restrict_transfers(workers, bytes)
     }
 
+    fn put_large(
+        &self,
+        key: &str,
+        path: ObjectPath,
+        source: MultipartSource,
+        expected: ObjectMetadata,
+        reservation: Option<Arc<PublicationReservation>>,
+    ) -> TelemetryResult<ObjectMetadata> {
+        let key = key.to_owned();
+        self.execute(move |store| {
+            Box::pin(async move {
+                match provider!(Get, store.get(&path)).await {
+                    Ok(existing) => {
+                        if existing.meta.size != expected.bytes
+                            || existing_digest(&existing.attributes).as_deref()
+                                != Some(&expected.content_digest)
+                        {
+                            return Err(TelemetryError::ObjectStore(format!(
+                                "immutable S3 object key {key} already contains different bytes"
+                            )));
+                        }
+                        return Ok(metadata_from_meta(&existing.meta, expected.content_digest));
+                    }
+                    Err(CloudError::NotFound { .. }) => {}
+                    Err(error) => return Err(cloud_error("inspect immutable", &key, error)),
+                }
+                upload_multipart(
+                    store.as_ref(),
+                    &path,
+                    source,
+                    expected.bytes,
+                    &expected.content_digest,
+                    &key,
+                    reservation,
+                )
+                .await
+            })
+        })
+    }
+
     fn put_immutable(
         &self,
         key: &str,
         path: ObjectPath,
-        bytes: Bytes,
+        body: Body,
+        digest: String,
         reservation: Option<Arc<PublicationReservation>>,
     ) -> TelemetryResult<ObjectMetadata> {
         let key = key.to_owned();
-        let digest = blake3::hash(&bytes).to_hex().to_string();
         self.execute(move |store| {
             Box::pin(async move {
                 let _reservation = reservation;
@@ -442,9 +484,12 @@ impl S3ObjectStore {
                     attributes: digest_attributes(&digest),
                     ..PutOptions::default()
                 };
-                let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                match provider!(Put, store.put_opts(&path, PutPayload::from(bytes), options)).await
-                {
+                let size = u64::try_from(body.payload.content_length()).unwrap_or(u64::MAX);
+                let result = provider!(Put, store.put_opts(&path, body.payload, options)).await;
+                if let Some(released) = body.released {
+                    let _ = released.await;
+                }
+                match result {
                     Ok(result) => Ok(metadata_from_put(size, result, digest)),
                     Err(CloudError::AlreadyExists { .. }) => {
                         let existing = provider!(Get, store.get(&path))
@@ -473,7 +518,8 @@ impl TelemetryObjectStore for S3ObjectStore {
         self.put_immutable(
             key,
             path,
-            copy_upload_payload(bytes, reservation.as_ref()),
+            copy_upload_payload(bytes, reservation.as_ref()).into(),
+            blake3::hash(bytes).to_hex().to_string(),
             reservation,
         )
     }
@@ -496,7 +542,8 @@ impl TelemetryObjectStore for S3ObjectStore {
                 Some(permit) => permit.retain_payload(buffer, None),
                 None => Bytes::from(buffer),
             };
-            return self.put_immutable(key, path, bytes, reservation);
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            return self.put_immutable(key, path, bytes.into(), digest, reservation);
         }
         drop(file);
         if let Some(permit) = &reservation
@@ -504,38 +551,13 @@ impl TelemetryObjectStore for S3ObjectStore {
         {
             permit.discard_buffer();
         }
-        let expected = hash_file(source)?;
-        let key = key.to_owned();
-        let source = source.to_path_buf();
-        self.execute(move |store| {
-            Box::pin(async move {
-                match provider!(Get, store.get(&path)).await {
-                    Ok(existing) => {
-                        if existing.meta.size != expected.bytes
-                            || existing_digest(&existing.attributes).as_deref()
-                                != Some(&expected.content_digest)
-                        {
-                            return Err(TelemetryError::ObjectStore(format!(
-                                "immutable S3 object key {key} already contains different bytes"
-                            )));
-                        }
-                        return Ok(metadata_from_meta(&existing.meta, expected.content_digest));
-                    }
-                    Err(CloudError::NotFound { .. }) => {}
-                    Err(error) => return Err(cloud_error("inspect immutable", &key, error)),
-                }
-                upload_file(
-                    store.as_ref(),
-                    &path,
-                    &source,
-                    expected.bytes,
-                    &expected.content_digest,
-                    &key,
-                    reservation,
-                )
-                .await
-            })
-        })
+        self.put_large(
+            key,
+            path,
+            MultipartSource::File(source.to_path_buf()),
+            hash_file(source)?,
+            reservation,
+        )
     }
 
     fn get(&self, key: &str, max_bytes: u64) -> TelemetryResult<Vec<u8>> {
@@ -669,10 +691,10 @@ fn copy_upload_payload(bytes: &[u8], reservation: Option<&Arc<PublicationReserva
     }
 }
 
-async fn upload_file(
+async fn upload_multipart(
     store: &DynObjectStore,
     path: &ObjectPath,
-    source: &Path,
+    mut source: MultipartSource,
     expected_bytes: u64,
     digest: &str,
     key: &str,
@@ -685,26 +707,28 @@ async fn upload_file(
     let mut upload = provider!(MultipartStart, store.put_multipart_opts(path, options))
         .await
         .map_err(|error| cloud_error("start multipart upload", key, error))?;
-    let window = match &reservation {
-        Some(permit) if permit.serial_parts() => MultipartWindow {
-            in_flight: 1,
-            queued: 1,
-        },
-        Some(permit) => permit.multipart_window(),
-        None => MultipartWindow::LEGACY,
+    let sent = match &mut source {
+        MultipartSource::File(source) => {
+            send_file_parts(
+                upload.as_mut(),
+                source,
+                expected_bytes,
+                reservation.as_ref(),
+                key,
+            )
+            .await
+        }
+        MultipartSource::Sealed(chunks) => {
+            sealed::send_parts(
+                upload.as_mut(),
+                std::mem::take(chunks),
+                reservation.as_ref(),
+                key,
+            )
+            .await
+        }
     };
-    let (sender, receiver) = tokio::sync::mpsc::channel(window.queued);
-    let reader_source = source.to_path_buf();
-    let reader_reservation = reservation.clone();
-    let reader = tokio::task::spawn_blocking(move || {
-        read_file_chunks(reader_source, expected_bytes, sender, reader_reservation)
-    });
-    let parts_result = upload_parts(upload.as_mut(), receiver, window.in_flight, key).await;
-    let reader_result = reader
-        .await
-        .map_err(|error| TelemetryError::StorageIo(format!("join S3 file reader: {error}")))
-        .and_then(std::convert::identity);
-    if let Err(error) = parts_result.and(reader_result) {
+    if let Err(error) = sent {
         return Err(abort_upload(upload.as_mut(), error, key).await);
     }
     let result = match provider!(MultipartComplete, upload.complete()).await {
@@ -714,14 +738,45 @@ async fn upload_file(
             return Err(abort_upload(upload.as_mut(), error, key).await);
         }
     };
-    let observed = hash_file(source)?;
-    if observed.bytes != expected_bytes || observed.content_digest != digest {
-        let _ = provider!(Delete, store.delete(path)).await;
-        return Err(TelemetryError::CorruptTier(
-            "S3 multipart source changed while it was uploaded".into(),
-        ));
+    if let MultipartSource::File(path_on_disk) = source {
+        let observed = hash_file(&path_on_disk)?;
+        if observed.bytes != expected_bytes || observed.content_digest != digest {
+            let _ = provider!(Delete, store.delete(path)).await;
+            return Err(TelemetryError::CorruptTier(
+                "S3 multipart source changed while it was uploaded".into(),
+            ));
+        }
     }
     Ok(metadata_from_put(expected_bytes, result, digest.to_owned()))
+}
+
+async fn send_file_parts(
+    upload: &mut dyn object_store::MultipartUpload,
+    source: &Path,
+    expected_bytes: u64,
+    reservation: Option<&Arc<PublicationReservation>>,
+    key: &str,
+) -> TelemetryResult<()> {
+    let window = match reservation {
+        Some(permit) if permit.serial_parts() => MultipartWindow {
+            in_flight: 1,
+            queued: 1,
+        },
+        Some(permit) => permit.multipart_window(),
+        None => MultipartWindow::LEGACY,
+    };
+    let (sender, receiver) = tokio::sync::mpsc::channel(window.queued);
+    let reader_source = source.to_path_buf();
+    let reader_reservation = reservation.cloned();
+    let reader = tokio::task::spawn_blocking(move || {
+        read_file_chunks(reader_source, expected_bytes, sender, reader_reservation)
+    });
+    let parts_result = upload_parts(upload, receiver, window.in_flight, key).await;
+    let reader_result = reader
+        .await
+        .map_err(|error| TelemetryError::StorageIo(format!("join S3 file reader: {error}")))
+        .and_then(std::convert::identity);
+    parts_result.and(reader_result)
 }
 
 async fn upload_parts(

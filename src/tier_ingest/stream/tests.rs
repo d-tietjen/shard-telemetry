@@ -362,7 +362,7 @@ fn shared_templates_mix_legacy_frames_and_bound_both_readers() {
     }
     let prior = write_group(
         &appends,
-        Some((&payload, &ix)),
+        Some((&payload, &ix, None)),
         Some((work(), 4 << 20)),
         Layout::Pages,
         None,
@@ -586,7 +586,7 @@ fn page_index_mixes_frame_versions_and_ignores_stale_sizing_hints() {
     let grouping = Some((work(), 8 << 20));
     let prior = write_group(
         &appends,
-        Some((&payload, &ix)),
+        Some((&payload, &ix, None)),
         grouping,
         Layout::Pages,
         None,
@@ -687,6 +687,7 @@ fn page_index_mixes_frame_versions_and_ignores_stale_sizing_hints() {
 fn declared_page_savings_include_the_index_and_manifest_length_margin() {
     let group = |object_bytes, total| Group {
         blocks: Vec::new(),
+        payload: None,
         object_bytes,
         total,
         declared: true,

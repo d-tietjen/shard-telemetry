@@ -4,6 +4,10 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.32.2] - Unreleased
+
+- Placed embedded S3 writers can send compressed log, metric and trace chunks directly from memory. The exporter keeps each allocation through retries and spills to the existing file format when the handoff budget fills.
+
 ## [0.32.1] - Unreleased
 
 - Writers with core placement compact and stage groups on their owning

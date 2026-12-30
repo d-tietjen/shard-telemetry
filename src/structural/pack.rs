@@ -400,7 +400,7 @@ impl Packer {
         frame: &IndexedIngestFrame,
         structural: &[u8],
         single_frame: bool,
-    ) -> TelemetryResult<Option<&[u8]>> {
+    ) -> TelemetryResult<Option<&mut Vec<u8>>> {
         let mark = (self.templates.entries.len(), self.templates.bytes.len());
         self.expanded = frame.structural_bytes;
         if let Some(pages) = &mut self.pages {
@@ -411,7 +411,9 @@ impl Packer {
             {
                 self.expanded = expanded;
                 self.saved += frame.compressed.len() - pages.compressed.len();
-                return Ok(Some(&self.pages.as_deref().ok_or_else(invalid)?.compressed));
+                return Ok(Some(
+                    &mut self.pages.as_deref_mut().ok_or_else(invalid)?.compressed,
+                ));
             }
         }
         let slots = if self.slots_eligible(frame) && self.transpose(structural, &frame.index)? {
@@ -435,7 +437,7 @@ impl Packer {
         {
             self.expanded = expanded;
             self.saved += frame.compressed.len() - pages.compressed.len();
-            return Ok(Some(&pages.compressed));
+            return Ok(Some(&mut pages.compressed));
         }
         if slots {
             let saved = frame.compressed.len() - best;
@@ -448,7 +450,7 @@ impl Packer {
                 return Ok(None);
             }
             self.saved += saved;
-            return Ok(Some(&self.compressed));
+            return Ok(Some(&mut self.compressed));
         }
         Ok(None)
     }

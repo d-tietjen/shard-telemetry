@@ -453,17 +453,26 @@ cannot fund both publication and local storage before opening the store.
 
 An embedded S3 writer sends sealed groups to one pool shared by every shard.
 With `EmbeddedWriterConfig`, the selected core's index worker combines
-adjacent compatible log frames, compresses columns and stages its immutable
-log, metric and trace files. The uploader takes the resulting descriptors
-and publishes the files and catalog. Writers without placement continue to
-stage on the uploader. Both paths write the same format.
+adjacent compatible log frames, compresses columns and seals the payload.
+The exporter sends the ordered slices of a log, metric or trace pack as
+one request body. Original frames share their resident storage. Newly
+compressed frames transfer ownership of the encoder allocation. A pack
+that fits skips the local payload file, its checksum read and its upload
+read. The index and any recovery files are still staged on disk.
+
+The writer reserves space for the chunk handles and any retained encoder
+capacity before handing off a pack. If the next frame exceeds the grant,
+it writes the existing prefix and all remaining frames to the usual file
+in order. The same file path serves cache warming and custom stores.
+Writers without placement continue to stage on the uploader. These paths
+use the same wire format, checksums and catalog selection.
 
 When a partial log group comes due, the placed owner may process up to
 four ready apply commands first per timer turn. Each command can contain
 multiple appends. The owner leaves a blocked partition in its queue slot
 and never passes a flush barrier. It can seal one follow-up group per
 completion turn. Explicit flush and shutdown drain the remaining work.
-While a file is in flight the stripe can answer queries using the previous
+While a pack is in flight the stripe can answer queries using the previous
 catalog and the same resident bytes. Other partitions can make progress. The stripe installs
 each new catalog root before releasing its resident prefix. Only one job
 per partition can be outstanding on that stripe. Embedded S3 writers default
@@ -476,8 +485,9 @@ can still share a dispatcher. An explicit dispatcher count takes precedence
 for writers without placement.
 
 With a RAM limit, the pool uses the existing S3 reservation. Half pays for
-request bodies, one quarter for handoff bookkeeping, staged descriptors
-and metric checkpoints, and one quarter for packing scratch. Each uploader
+request bodies, one quarter for handoff bookkeeping, staged descriptors,
+retained compression output and metric checkpoints, and one quarter for
+packing scratch. Each uploader
 gets one transfer lane. Placed owners divide scratch by the maximum number
 of admitted jobs so all can seal concurrently within the same reservation.
 Other writers divide it by worker count. The worker count is limited by 24 MiB per
@@ -488,15 +498,19 @@ workers. The host must still budget for the rest of the process.
 - At startup, a placed writer checks that the handoff budget can cover
   one full group of block descriptors, handles and a metric checkpoint.
   If it cannot, lower `max_blocks_per_group` or increase the RAM limit.
-  The writer only charges the inputs of each admitted job.
+  Each job may use the rest of its share for the in-memory payload. It
+  releases any unused allowance when sealing finishes.
 - The shared queue admits up to two jobs per worker, including running jobs
   and completions waiting for their owner. Payloads stay charged to resident
   storage. A second cap limits the bytes referenced by those jobs to the
   larger of the maximum group size and half the S3 reservation.
-- A file fitting its transfer lane (up to 56 MiB) uses one create-only PUT.
-  Larger files use 8 MiB parts and a short final part. A worker waits for
-  the provider to release the part, including retry handles, before reusing
-  its buffer. A partially failed attempt retains the indexed boundary.
+- A payload fitting its transfer lane (up to 56 MiB) uses one create-only
+  PUT. Larger payloads use 8 MiB parts and a possibly shorter final part.
+  A part boundary may split a frame into two views of the same allocation.
+  The worker waits for the provider to release the request body, including
+  retry handles, before reusing its capacity. A partially failed attempt
+  retains the indexed boundary. Encoding, the WAL and network transport
+  each still have their own work and memory costs.
 - When capacity runs out the sink returns backpressure. The durable source
   retains the pending transaction. Once storage recovers the sink retries
   the same boundary without indexing it twice. A quiet log partition retries

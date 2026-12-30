@@ -161,6 +161,8 @@ fn explicit_transport_preserves_other_real_builder_options_and_legacy_none_path(
 
 #[path = "catalog_tests.rs"]
 mod catalog_tests;
+#[path = "sealed_tests.rs"]
+mod sealed_tests;
 
 #[derive(Clone, Copy)]
 enum Behavior {
@@ -173,6 +175,7 @@ enum Behavior {
     Stall,
     LateManifest(Instant),
     FailMultipartPart,
+    Multipart,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,7 +301,7 @@ impl Endpoint {
                     )?;
                     continue;
                 }
-                if matches!(behavior, Behavior::FailMultipartPart) {
+                if matches!(behavior, Behavior::FailMultipartPart | Behavior::Multipart) {
                     match request.method.as_str() {
                         "GET" => respond(
                             &mut stream,
@@ -312,6 +315,15 @@ impl Endpoint {
                             &[],
                             b"<InitiateMultipartUploadResult><UploadId>fixture-upload</UploadId></InitiateMultipartUploadResult>",
                         )?,
+                        "POST" if request.path.contains("uploadId=") => respond(
+                            &mut stream,
+                            "200 OK",
+                            &[],
+                            b"<CompleteMultipartUploadResult><ETag>final</ETag></CompleteMultipartUploadResult>",
+                        )?,
+                        "PUT" if matches!(behavior, Behavior::Multipart) && request.path.contains("partNumber=") => {
+                            respond(&mut stream, "200 OK", &[("ETag", "\"part\"")], b"")?;
+                        }
                         "PUT" if request.path.contains("partNumber=") => respond(
                             &mut stream,
                             "503 Service Unavailable",
