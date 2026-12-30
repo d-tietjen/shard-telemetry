@@ -28,6 +28,8 @@ from opentelemetry.proto.common.v1.common_pb2 import AnyValue, InstrumentationSc
 from opentelemetry.proto.logs.v1.logs_pb2 import ResourceLogs, ScopeLogs
 from opentelemetry.proto.resource.v1.resource_pb2 import Resource
 
+import otlp_wire
+
 
 HOST = os.environ.get("ST_HTTP_HOST", "127.0.0.1")
 PORT = int(os.environ.get("ST_HTTP_PORT", "32100"))
@@ -180,9 +182,9 @@ def request_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {TOKEN}", "X-Scope-OrgID": TENANT}
 
 
-def send_batch(batch: pa.RecordBatch) -> int:
+def send_batch(batch: pa.RecordBatch, wire=None) -> int:
     payload = make_otlp(batch)
-    with closing(http.client.HTTPConnection(HOST, OTLP_PORT, timeout=180)) as connection:
+    with otlp_wire.post(HOST, OTLP_PORT, 180, wire, len(payload)) as connection:
         connection.request(
             "POST",
             "/v1/logs",
@@ -191,8 +193,12 @@ def send_batch(batch: pa.RecordBatch) -> int:
         )
         response = connection.getresponse()
         if response.status != 200:
+            if wire is not None:
+                raise RuntimeError(f"OTLP load failed: HTTP {response.status}")
             raise RuntimeError(f"OTLP load failed: HTTP {response.status}: {response.read(1024)!r}")
         body = response.read(MAX_RECEIPT_BYTES + 1)
+        if wire is not None:
+            connection.response_body_bytes = len(body)
         if len(body) > MAX_RECEIPT_BYTES:
             raise RuntimeError("OTLP acceptance response exceeds 64 KiB")
         if response.length not in (None, 0):
@@ -200,24 +206,28 @@ def send_batch(batch: pa.RecordBatch) -> int:
         receipt = ExportLogsServiceResponse.FromString(body)
         partial = receipt.partial_success
         if partial.rejected_log_records:
+            if wire is not None:
+                raise RuntimeError(f"OTLP rejected {partial.rejected_log_records} rows")
             raise RuntimeError(f"OTLP rejected {partial.rejected_log_records} rows: {partial.error_message}")
         if partial.error_message:
-            print(f"OTLP warning: {partial.error_message}", file=sys.stderr)
+            print("OTLP warning" if wire else f"OTLP warning: {partial.error_message}", file=sys.stderr)
     return batch.num_rows
 
 
-def flush_store() -> None:
+def flush_store(wire=None) -> None:
     timeout = int(os.environ.get("ST_FLUSH_TIMEOUT_SECONDS", "600")) + 5
-    with closing(http.client.HTTPConnection(HOST, PORT, timeout=timeout)) as connection:
+    with otlp_wire.post(HOST, PORT, timeout, wire) as connection:
         connection.request("POST", "/flush", headers=request_headers())
         response = connection.getresponse()
         if response.status != 204:
+            if wire is not None:
+                raise RuntimeError(f"Store flush failed: HTTP {response.status}")
             raise RuntimeError(f"Store flush failed: HTTP {response.status}: {response.read(1024)!r}")
 
 
-def timed_send(batch: pa.RecordBatch) -> tuple[int, int]:
+def timed_send(batch: pa.RecordBatch, wire=None) -> tuple[int, int]:
     started = time.perf_counter_ns()
-    accepted = send_batch(batch)
+    accepted = send_batch(batch) if wire is None else send_batch(batch, wire)
     return accepted, time.perf_counter_ns() - started
 
 
@@ -267,6 +277,11 @@ def load(data_dir: str) -> None:
         expected = S3_DATASET_ROWS.get(dataset)
         if expected is None or source_rows != expected:
             raise SystemExit(f"{dataset or 'unnamed dataset'} has {source_rows} rows, expected {expected}")
+    with otlp_wire.recording(HOST, worker_count, inputs) as wire:
+        send_inputs(inputs, source_rows, s3, worker_count, batch_rows, arrow_bytes, request_bytes, wire)
+
+
+def send_inputs(inputs, source_rows, s3, worker_count, batch_rows, arrow_bytes, request_bytes, wire):
     summary = AcceptanceTimes()
     started = time.monotonic()
     pending = set()
@@ -274,7 +289,7 @@ def load(data_dir: str) -> None:
         for path in inputs:
             with pq.ParquetFile(path) as source:
                 for batch in source.iter_batches(batch_size=batch_rows, use_threads=True):
-                    pending.add(workers.submit(timed_send, batch))
+                    pending.add(workers.submit(timed_send, batch, wire))
                     if len(pending) >= worker_count * 2:
                         completed = next(as_completed(pending))
                         pending.remove(completed)
@@ -286,16 +301,21 @@ def load(data_dir: str) -> None:
     if total != source_rows:
         raise RuntimeError(f"OTLP accepted {total} rows, expected {source_rows}")
     # Accepted batches can still be pending when a scan starts, even locally.
-    flush_store()
+    flush_store(wire)
     destination = "S3" if s3 else "Local"
-    print(f"{destination} settlement elapsed seconds: {time.monotonic() - started:.6f}")
-    print(f"batch limits: {batch_rows} rows, {arrow_bytes} Arrow bytes, {request_bytes} OTLP bytes")
-    print(f"accepted batches: {sum(summary.buckets)}")
-    for percent in (50, 95, 99):
-        print(f"batch acceptance p{percent} upper ns: {summary.percentile_upper_ns(percent)}")
-    print(f"loaded rows: {total}")
-    print(f"load elapsed seconds: {elapsed:.6f}")
-    print(f"rows per second: {total / elapsed:.2f}")
+    receipt = "\n".join([
+        f"{destination} settlement elapsed seconds: {time.monotonic() - started:.6f}",
+        f"batch limits: {batch_rows} rows, {arrow_bytes} Arrow bytes, {request_bytes} OTLP bytes",
+        f"accepted batches: {sum(summary.buckets)}",
+        *(f"batch acceptance p{p} upper ns: {summary.percentile_upper_ns(p)}" for p in (50, 95, 99)),
+        f"loaded rows: {total}",
+        f"load elapsed seconds: {elapsed:.6f}",
+        f"rows per second: {total / elapsed:.2f}",
+    ]) + "\n"
+    print(receipt, end="")
+    if wire is not None:
+        sys.stdout.flush()
+        wire.finish(receipt)
 
 
 def normalize(sql: str) -> str:
