@@ -404,6 +404,14 @@ impl TelemetrySinkFactory {
         payload_limit: u64,
         lease: Option<Arc<crate::storage_format::DataDirectoryLease>>,
     ) -> TelemetryResult<Self> {
+        if self.writer.is_some()
+            && let Some(tier) = &self.config.object_tier
+            && Publisher::group_handoff_limit(tier.tier.max_blocks_per_group) > budget / 2
+        {
+            return Err(TelemetryError::InvalidConfig(
+                "max_blocks_per_group exceeds the placed writer handoff budget",
+            ));
+        }
         self.publisher = Some(Arc::new(Publisher::new(
             workers,
             budget,

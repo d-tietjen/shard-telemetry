@@ -439,8 +439,20 @@ fn bounded_outage(background: bool, placed: bool) {
             ));
         }
         if background {
+            let budget = if placed {
+                2 * Publisher::group_handoff_limit(
+                    config
+                        .object_tier
+                        .as_ref()
+                        .expect("tier")
+                        .tier
+                        .max_blocks_per_group,
+                )
+            } else {
+                4 << 20
+            };
             factory = factory
-                .with_background_publication(2, 4 << 20, 1024 * 1024, None)
+                .with_background_publication(2, budget, 1024 * 1024, None)
                 .expect("shared publisher");
         }
         let service = factory.service();

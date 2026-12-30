@@ -81,12 +81,14 @@ fn placed_shards_compact_independently_and_reopen_every_wal_offset_once() {
         4,
         4,
     ));
-    config
-        .object_tier
-        .as_mut()
-        .expect("tier")
-        .tier
-        .max_blocks_per_group = 8;
+    config.correlations = CorrelationConfig::disabled();
+    let tier = config.object_tier.as_mut().expect("tier");
+    tier.tier.max_blocks_per_group = 8;
+    for topic in [crate::TRACES_TOPIC_ID, crate::METRICS_TOPIC_ID] {
+        tier.partitions
+            .extend((0..4).map(|id| TopicPartition::new(topic, LogicalPartitionId::new(id))));
+    }
+    tier.partitions.sort_unstable();
     let mut stream = super::super::tests::engine_config(&dir.0.join("stream"));
     stream.shard_count = 2;
     stream.virtual_lane_count = 2;
@@ -200,6 +202,40 @@ fn placed_shards_compact_independently_and_reopen_every_wal_offset_once() {
 }
 
 #[test]
+fn placed_owner_rejects_unfunded_groups_before_wal_admission() {
+    let dir = TempDir::new("owner-admission");
+    let (mut config, _files) = fixture(&dir, 1 << 20);
+    let blocks = 1600;
+    config
+        .object_tier
+        .as_mut()
+        .expect("tier")
+        .tier
+        .max_blocks_per_group = blocks;
+    let open = |budget| {
+        let mut factory =
+            TelemetrySinkFactory::new([ShardId::new(0)], config.clone()).expect("factory");
+        factory.writer = Some(placement(&dir, 1));
+        factory.with_background_publication(1, budget, 2 << 20, None)
+    };
+    let needed = Publisher::group_handoff_limit(blocks);
+    assert!(needed > 512 * 1024 && needed < (6 << 20));
+    for budget in [1 << 20, 2 * needed - 1] {
+        assert!(matches!(
+            open(budget),
+            Err(TelemetryError::InvalidConfig(
+                "max_blocks_per_group exceeds the placed writer handoff budget"
+            ))
+        ));
+    }
+    let factory = open(2 * needed).expect("exact handoff budget");
+    let stats = factory.service().publication_stats().expect("admitted");
+    assert_eq!(stats.max_handoff_bytes, needed);
+    assert_eq!(stats.jobs, 0);
+    eprintln!("rejected one byte below the placed handoff limit, accepted {needed} handoff bytes");
+}
+
+#[test]
 fn placed_seal_failure_returns_the_prefix_before_upload_retry() {
     let dir = TempDir::new("placed-stage-retry");
     let (config, files) = fixture(&dir, 1);
@@ -207,11 +243,11 @@ fn placed_seal_failure_returns_the_prefix_before_upload_retry() {
         TelemetrySinkFactory::new([ShardId::new(0)], config.clone()).expect("factory");
     factory.writer = Some(placement(&dir, 1));
     let factory = factory
-        .with_background_publication(1, 4 << 20, 2 << 20, None)
+        .with_background_publication(1, 12 << 20, 2 << 20, None)
         .expect("publisher");
     let sink = factory.open_shard(ShardId::new(0)).expect("owner");
     let service = factory.service();
-    let spool = dir.0.join("spool");
+    let spool = dir.0.join("spool/shard-0");
     fs::create_dir_all(&spool).expect("spool parent");
     let obstacle = spool.join(format!("topic-{}-partition-0", crate::LOGS_TOPIC_ID.get()));
     fs::write(&obstacle, b"not a directory").expect("block first stage");

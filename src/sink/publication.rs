@@ -39,6 +39,9 @@ pub struct PublicationStats {
     pub failures: u64,
 }
 
+const JOB_BYTES: usize = 8192;
+const DESCRIPTOR_BYTES: usize = size_of::<crate::TierBlockEntry>() + 80;
+
 #[derive(Debug)]
 struct Admission {
     usage: Mutex<PublicationStats>,
@@ -63,7 +66,7 @@ impl Admission {
     ) -> TelemetryResult<Permit> {
         // Covers the fixed envelope, paths and channel bookkeeping. No frame
         // payloads are cloned. Signal handles and recovery are charged separately.
-        let handoff = extra.saturating_add(8192);
+        let handoff = extra.saturating_add(JOB_BYTES);
         let mut usage = self.usage.lock().unwrap_or_else(PoisonError::into_inner);
         if bytes > usage.max_payload_bytes || handoff > usage.max_handoff_bytes {
             return Err(TelemetryError::ObjectStore(
@@ -295,6 +298,17 @@ impl Publisher {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    // A complete signal boundary cannot be split during flush or retry.
+    // Ensure even an empty queue can take a full group before WAL admission.
+    // This is a startup check only. Each job pays for its actual inputs.
+    pub(super) fn group_handoff_limit(blocks: usize) -> usize {
+        let handles = size_of::<crate::stripe::IndexedFrameAppend>()
+            .max(size_of::<crate::SignalTierPayload>());
+        JOB_BYTES
+            .saturating_add(blocks.saturating_mul(handles + DESCRIPTOR_BYTES))
+            .saturating_add(crate::metric::CheckpointPlan::max_work_bytes())
+    }
+
     // The fixed handoff covers the two paths. The descriptor vector has
     // at most one entry per input frame. Each entry owns a 64-byte digest
     // and a codec name of at most 13 bytes. Signal filters are inline.
@@ -302,7 +316,7 @@ impl Publisher {
         if !self.owner_staging {
             return handles;
         }
-        handles.saturating_add(blocks.saturating_mul(size_of::<crate::TierBlockEntry>() + 80))
+        handles.saturating_add(blocks.saturating_mul(DESCRIPTOR_BYTES))
     }
 
     fn prepare(
