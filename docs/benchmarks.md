@@ -51,6 +51,12 @@ python3 scripts/bench-producers.py --output benchmark-results/bytes \
 python3 scripts/bench-producers.py --output benchmark-results/scaling \
   --batch-rows 512 --workers 1,2 --memory-mib 2048 --repeats 31
 
+# Compare the same spans before and after OTLP conversion
+python3 scripts/bench-producers.py --output benchmark-results/spans \
+  --stage span-protobuf --stage span-build --stage span-prepared-encode \
+  --stage span-build-encode --rows 8191 --batch-rows 1024,4096,8192 \
+  --batch-bytes 8388608 --warmup 3 --repeats 23
+
 # Short correctness check used by the all-target test suite
 cargo test --locked --all-features --bench producers --bench producer-allocations
 ~~~
@@ -73,7 +79,16 @@ Record the compiler and flags used for prebuilt artifacts separately.
 | `log-register`, `log-raw`, `log-format-raw`, `log-declared`, `log-declared-handoff` | Resolve an existing template, stage preformatted text, render and stage text, stage typed parameters or stage and submit. The receiver checks arguments, timestamp, level, audience and rendered text. |
 | `log-route` | Route by tenant and stream identity and compare the ordered partition sequence. |
 | `log-columns`, `log-zstd`, `log-encode` | Build structural columns and their index, compress a prepared block, or combine construction and Zstd level 1. Decode and compare all fields including typed attributes. Output includes the embedded index. |
-| `span-build`, `span-route`, `span-encode`, `span-build-encode` | Decode a typed OTLP request, partition the batch, encode trace blocks, or do all three with native envelope framing. Validate complete spans, offsets, partition order, block sort keys and envelope metadata. Add `-skewed` to route seven of every eight complete traces to one partition. |
+| `span-protobuf`, `span-build` | Parse the protobuf request alone or parse and convert it into typed events. Re-encode the parsed request for byte equality and compare typed events with independent single-span requests. |
+| `span-route`, `span-encode` | Partition typed events or encode trace blocks using already partitioned records. Check partition order, fields, offsets and block sort keys. |
+| `span-prepared-encode`, `span-build-encode` | Route owned events, encode blocks and frame the native envelopes. The second stage also parses and converts OTLP. Decode every envelope, including its metadata, and compare all spans. |
+
+Add `-skewed` to any span stage to route seven of every eight complete traces
+to one partition. The prepared comparison moves construction of the typed
+events outside the clock. It estimates the cost remaining for an application
+that already owns such events. It does not measure the cost of creating them.
+Both envelope paths consume the same logical spans. The short correctness
+check compares their input order and encoded sizes at each batch limit.
 
 Each case uses generated data. Checkout requests reuse the routes and status
 codes in the signal benchmark. Log request IDs are distinct and deterministic.

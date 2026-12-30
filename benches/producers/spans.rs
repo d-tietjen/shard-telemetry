@@ -1,5 +1,5 @@
-//! Typed OTLP construction, partition grouping, trace blocks and complete STEL frames.
-//! Building includes protobuf decoding. Block encoding includes PCO and Zstd compression.
+//! Isolate protobuf parsing, conversion to typed events, routing and trace encoding.
+//! The prepared path starts with owned events. The full path also builds them from OTLP.
 //! Input bytes and digests cover the OTLP spans, excluding the shared request wrapper.
 
 use std::collections::BTreeMap;
@@ -22,10 +22,14 @@ use shard_telemetry::{
 use super::{BResult, Prepared, Proof, Window, Work};
 
 pub(super) const STAGES: &[&str] = &[
+    "span-protobuf",
+    "span-prepared-encode",
     "span-build",
     "span-route",
     "span-encode",
     "span-build-encode",
+    "span-protobuf-skewed",
+    "span-prepared-encode-skewed",
     "span-build-skewed",
     "span-route-skewed",
     "span-encode-skewed",
@@ -146,6 +150,8 @@ fn request(spans: Vec<Span>) -> Vec<u8> {
 }
 
 enum Stage {
+    Protobuf,
+    PreparedEncode,
     Build,
     Route,
     Encode,
@@ -153,6 +159,7 @@ enum Stage {
 }
 
 enum Output {
+    Parsed(ExportTraceServiceRequest),
     Built(Vec<OtlpSpanEvent>),
     Routed(BTreeMap<TopicPartition, Vec<OtlpSpanEvent>>),
     Encoded(Vec<Vec<u8>>),
@@ -171,6 +178,8 @@ struct Spans {
 pub(super) fn prepare(stage: &str, window: Window) -> BResult<Prepared> {
     let skewed = stage.ends_with("-skewed");
     let stage = match stage.strip_suffix("-skewed").unwrap_or(stage) {
+        "span-protobuf" => Stage::Protobuf,
+        "span-prepared-encode" => Stage::PreparedEncode,
         "span-build" => Stage::Build,
         "span-route" => Stage::Route,
         "span-encode" => Stage::Encode,
@@ -188,7 +197,9 @@ pub(super) fn prepare(stage: &str, window: Window) -> BResult<Prepared> {
     let payload = request(rows.clone());
     // Compare batched construction with independent single-span requests. The
     // isolated stages start from a real batch with shared resource and scope.
-    let mut events = if matches!(stage, Stage::Build | Stage::BuildEncode) {
+    let mut events = if matches!(stage, Stage::Protobuf) {
+        Vec::new()
+    } else if matches!(stage, Stage::Build | Stage::BuildEncode) {
         let mut events = Vec::with_capacity(rows.len());
         for row in &rows {
             let mut one =
@@ -202,12 +213,21 @@ pub(super) fn prepare(stage: &str, window: Window) -> BResult<Prepared> {
     } else {
         OtlpTelemetryDecoder.decode_traces(TENANT, &payload)?
     };
-    if events.len() != rows.len() {
+    // The protobuf-only case checks the entire re-encoded request instead.
+    if !matches!(stage, Stage::Protobuf) && events.len() != rows.len() {
         return Err("span input count changed".into());
     }
     let mut blocks = BTreeMap::<_, Vec<DurableSpan>>::new();
-    if !matches!(stage, Stage::Build) {
-        let next = matches!(stage, Stage::Route).then(|| events.clone());
+    if !matches!(stage, Stage::Build | Stage::Protobuf) {
+        let next = if matches!(stage, Stage::PreparedEncode) {
+            // Prepare independent input so the reference blocks do not
+            // keep the timed worker's event allocations alive.
+            OtlpTelemetryDecoder.decode_traces(TENANT, &payload)?
+        } else if matches!(stage, Stage::Route) {
+            events.clone()
+        } else {
+            Vec::new()
+        };
         for (i, event) in events.into_iter().enumerate() {
             let key = partition(window.first + i, skewed);
             let block = blocks.entry(key).or_default();
@@ -217,7 +237,7 @@ pub(super) fn prepare(stage: &str, window: Window) -> BResult<Prepared> {
                 LogicalOffset::new(block.len() as u64),
             ));
         }
-        events = next.unwrap_or_default();
+        events = next;
     }
     let payload = if matches!(stage, Stage::Encode) {
         vec![]
@@ -242,6 +262,9 @@ pub(super) fn prepare(stage: &str, window: Window) -> BResult<Prepared> {
 impl Work for Spans {
     fn run(&mut self) -> BResult<()> {
         self.output = Some(match self.stage {
+            Stage::Protobuf => {
+                Output::Parsed(ExportTraceServiceRequest::decode(self.payload.as_slice())?)
+            }
             Stage::Build => {
                 Output::Built(OtlpTelemetryDecoder.decode_traces(TENANT, &self.payload)?)
             }
@@ -256,8 +279,12 @@ impl Work for Spans {
                 }
                 Output::Encoded(frames)
             }
-            Stage::BuildEncode => {
-                let events = OtlpTelemetryDecoder.decode_traces(TENANT, &self.payload)?;
+            Stage::BuildEncode | Stage::PreparedEncode => {
+                let events = if matches!(self.stage, Stage::PreparedEncode) {
+                    std::mem::take(&mut self.events)
+                } else {
+                    OtlpTelemetryDecoder.decode_traces(TENANT, &self.payload)?
+                };
                 let groups = OtlpTelemetryDecoder.partition_traces(&self.router, events);
                 let mut frames = Vec::with_capacity(groups.len());
                 for (key, group) in groups {
@@ -272,6 +299,11 @@ impl Work for Spans {
     fn check(&mut self, proof: &mut Proof) -> BResult<usize> {
         let mut bytes = 0;
         match self.output.take().ok_or("missing span output")? {
+            Output::Parsed(request) => {
+                if request.encode_to_vec() != self.payload {
+                    return Err("protobuf round trip changed the request".into());
+                }
+            }
             Output::Built(events) => {
                 if events != self.events {
                     return Err("batched spans differ from single-span requests".into());
@@ -298,20 +330,21 @@ impl Work for Spans {
                 }
                 for (frame, (key, block)) in frames.iter().zip(&self.blocks) {
                     bytes += frame.len();
-                    let decoded = if matches!(self.stage, Stage::BuildEncode) {
-                        let envelope = TelemetryEnvelope::decode(frame)?;
-                        if envelope.signal != TelemetrySignal::Traces
-                            || envelope.tenant.as_ref() != TENANT
-                            || envelope.item_count as usize != block.len()
-                            || envelope.routing_metadata.as_ref()
-                                != key.partition_id.get().to_le_bytes()
-                        {
-                            return Err("wrong trace envelope metadata".into());
-                        }
-                        decode_trace_block(&envelope.payload)?
-                    } else {
-                        decode_trace_block(frame)?
-                    };
+                    let decoded =
+                        if matches!(self.stage, Stage::BuildEncode | Stage::PreparedEncode) {
+                            let envelope = TelemetryEnvelope::decode(frame)?;
+                            if envelope.signal != TelemetrySignal::Traces
+                                || envelope.tenant.as_ref() != TENANT
+                                || envelope.item_count as usize != block.len()
+                                || envelope.routing_metadata.as_ref()
+                                    != key.partition_id.get().to_le_bytes()
+                            {
+                                return Err("wrong trace envelope metadata".into());
+                            }
+                            decode_trace_block(&envelope.payload)?
+                        } else {
+                            decode_trace_block(frame)?
+                        };
                     let mut expected = block.iter().collect::<Vec<_>>();
                     expected.sort_unstable_by_key(|span| {
                         (
@@ -325,6 +358,9 @@ impl Work for Spans {
                     }
                 }
             }
+        }
+        if matches!(self.stage, Stage::PreparedEncode) {
+            self.events = OtlpTelemetryDecoder.decode_traces(TENANT, &self.payload)?;
         }
         // The checked offsets are local to each frame. Hash only the original logical rows.
         for row in &self.rows {

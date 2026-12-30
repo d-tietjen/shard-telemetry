@@ -262,15 +262,23 @@ def main():
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
     write(args.output / "manifest.json", {**run, "stages": selected})
     summary = {}
+    span_inputs = {}
+    envelope_sizes = {}
     with (args.output / "samples.jsonl").open("x") as log:
         for stage in selected:
-            expected = {}
+            skewed = stage.endswith("-skewed")
+            expected = span_inputs.setdefault(skewed, {}) if stage.startswith("span-") else {}
             results = []
             for value in grid[axis]:
                 shape = {k: v[0] for k, v in grid.items()}
                 shape[axis] = value
                 try:
                     timed, counts = run_pair(args, stage, shape, binaries, expected)
+                    if stage.startswith(("span-prepared-encode", "span-build-encode")):
+                        sizes = tuple(w["output_bytes"] for w in timed["workers"])
+                        require(all(x > 0 for x in sizes)
+                                and envelope_sizes.setdefault((skewed, value), sizes) == sizes,
+                                "empty or different envelope sizes for the same spans")
                     result = summarize(shape, timed, counts)
                 except (ValueError, OSError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
                     write(args.output / "incomplete.json", {

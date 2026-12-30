@@ -158,6 +158,8 @@ struct Args {
 fn smoke(stages: &[&str]) -> BResult<()> {
     let mut seen = std::collections::BTreeSet::new();
     let mut log_digest = None;
+    let mut span_digests = [None, None];
+    let mut envelope_sizes = std::collections::BTreeMap::new();
     for &stage in stages {
         if !seen.insert(stage) {
             return Err(format!("duplicate stage {stage}").into());
@@ -168,11 +170,27 @@ fn smoke(stages: &[&str]) -> BResult<()> {
             let mut batches = runner::batches(stage, 0, 17, limit, 1 << 20)?;
             for _ in 0..2 {
                 runner::run(&mut batches)?;
-                let (proof, _) = runner::verify(&mut batches)?;
+                let (proof, bytes) = runner::verify(&mut batches)?;
                 assert_eq!(proof.rows, 17);
                 let digest = proof.hash.finalize();
                 if logs::STAGES.contains(&stage) && log_digest.get_or_insert(digest) != &digest {
                     return Err(format!("log stages received different events at {stage}").into());
+                }
+                if spans::STAGES.contains(&stage) {
+                    let skewed = stage.ends_with("-skewed");
+                    if span_digests[usize::from(skewed)].get_or_insert(digest) != &digest {
+                        return Err(
+                            format!("span stages received different events at {stage}").into()
+                        );
+                    }
+                    if stage.starts_with("span-prepared-encode")
+                        || stage.starts_with("span-build-encode")
+                    {
+                        let size = envelope_sizes.entry((skewed, limit)).or_insert(bytes);
+                        if bytes == 0 || *size != bytes {
+                            return Err("prepared and full span envelopes differ in size".into());
+                        }
+                    }
                 }
                 if expected.get_or_insert(digest) != &digest {
                     return Err(format!("logical rows changed after rebatching {stage}").into());
