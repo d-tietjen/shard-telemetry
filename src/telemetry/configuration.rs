@@ -73,6 +73,17 @@ impl Default for ShardTelemetryConfig {
 }
 
 impl ShardTelemetryConfig {
+    /// Shared ceiling for a normalized request and its encoded signal data.
+    pub(crate) fn maximum_ingest_bytes(
+        &self,
+        resident: Option<crate::NativeResidentLimits>,
+    ) -> usize {
+        resident.map_or(self.max_otlp_request_bytes, |limits| {
+            self.max_otlp_request_bytes
+                .min(limits.append_work.max_encoded_block_bytes)
+        })
+    }
+
     /// Validates all bounded production limits.
     pub fn validate(&self) -> TelemetryResult<()> {
         self.logs.validate(TelemetrySignal::Logs)?;

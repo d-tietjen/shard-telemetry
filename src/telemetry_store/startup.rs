@@ -1,6 +1,37 @@
 use super::*;
 use shard_stream_engine::{DurableAppendSinkFactory, PartitionWatermarks};
 
+// The stream opens only the requested shard directories and creates any
+// missing ones. Check the existing layout under the directory lease first,
+// before either a smaller mask can hide a shard or a larger one can add it.
+fn check_writer_shards(config: &DurableTelemetryConfig) -> Result<(), LokiApiError> {
+    let stream = config.data_directory.join("stream");
+    let shards = stream.join("shards");
+    let io = |error: std::io::Error| LokiApiError::internal(error.to_string());
+    if !shards.try_exists().map_err(io)?
+        && !stream.join("coordinator.ssj").try_exists().map_err(io)?
+    {
+        return Ok(());
+    }
+    let mut expected = (0..config.shard_count)
+        .map(|id| std::ffi::OsString::from(format!("shard-{}", ShardId::new(id))))
+        .collect::<BTreeSet<_>>();
+    for entry in std::fs::read_dir(shards).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        if !entry.file_type().map_err(io)?.is_dir() || !expected.remove(&entry.file_name()) {
+            return Err(LokiApiError::configuration(
+                "unexpected stream layout, reopen with the original writer shard count",
+            ));
+        }
+    }
+    if !expected.is_empty() {
+        return Err(LokiApiError::configuration(
+            "missing writer shards, reopen with the original layout",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum SourcePosition {
     Aligned,
@@ -268,6 +299,13 @@ impl DurableTelemetryStore {
         })?;
         let append_submission_pool =
             build_append_submission_pool(config.shard_count, limits.append_submission_threads)?;
+        if let Some(plan) = &startup.writer {
+            // Bind only this private pool. Neither the opening thread nor the
+            // global Rayon pool should inherit an owner's restricted mask.
+            for result in append_submission_pool.broadcast(|ctx| plan.bind(ctx.index())) {
+                result.map_err(LokiApiError::configuration)?;
+            }
+        }
         object_tier_config
             .validate()
             .map_err(|error| LokiApiError::configuration(error.to_string()))?;
@@ -330,6 +368,9 @@ impl DurableTelemetryStore {
             ));
         }
         let data_directory_lease = Arc::new(DataDirectoryLease::acquire(&config.data_directory)?);
+        if startup.writer.is_some() {
+            check_writer_shards(&config)?;
+        }
         let lifetime_rollups = max_lifetime_rollup_series
             .map(|max_series| {
                 MetricRollupCatalog::open(
@@ -463,6 +504,10 @@ impl DurableTelemetryStore {
             ),
             None => TelemetrySinkFactory::new(engine_config.shard_ids(), sink_config),
         }
+        .map(|mut factory| {
+            factory.writer = startup.writer.clone();
+            factory
+        })
         .and_then(|factory| match background {
             None => Ok(factory),
             Some((workers, budget)) => factory.with_background_publication(
@@ -496,6 +541,25 @@ impl DurableTelemetryStore {
             .map_err(engine_error)?,
         );
         let mut source_affine_topics = BTreeSet::new();
+        if startup.writer.is_some() {
+            for topic in [
+                LOKI_TOPIC_ID,
+                crate::TRACES_TOPIC_ID,
+                crate::METRICS_TOPIC_ID,
+            ] {
+                let recovered = engine.topic_partitions(topic);
+                if !recovered.is_empty()
+                    && (recovered.len() != config.tenant_partitions as usize
+                        || recovered
+                            .iter()
+                            .any(|id| id.get() >= config.tenant_partitions))
+                {
+                    return Err(LokiApiError::configuration(
+                        "writer partition count differs from the recovered stream",
+                    ));
+                }
+            }
+        }
         for topic_id in [
             LOKI_TOPIC_ID,
             crate::TRACES_TOPIC_ID,

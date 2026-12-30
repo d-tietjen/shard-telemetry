@@ -79,6 +79,7 @@ mod tests;
 
 /// Keep writer cache and refresh behavior independent of reader discovery.
 pub(crate) struct StoreStartup {
+    pub(crate) writer: Option<Arc<crate::EmbeddedWriterPlan>>,
     pub(crate) warm_on_publish: bool,
     pub(crate) start_refresh: bool,
     pub(crate) discovery: crate::s3_object_store::CatalogDiscovery,
@@ -86,6 +87,7 @@ pub(crate) struct StoreStartup {
 
 impl StoreStartup {
     const STANDALONE: Self = Self {
+        writer: None,
         warm_on_publish: true,
         start_refresh: true,
         discovery: crate::s3_object_store::CatalogDiscovery::DefaultEndpoint,

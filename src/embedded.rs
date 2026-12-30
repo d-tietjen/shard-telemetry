@@ -3,7 +3,11 @@ mod config;
 mod filesystem;
 mod repack;
 mod runtime;
+mod writer;
 use filesystem::*;
+pub use writer::{
+    EmbeddedWriterConfig, EmbeddedWriterOptions, EmbeddedWriterPlan, WriterPlacement,
+};
 #[cfg(test)]
 mod tests;
 
@@ -245,6 +249,7 @@ impl EmbeddedTelemetryState {
 #[derive(Debug)]
 pub struct EmbeddedTelemetryRuntime {
     store: Arc<DurableTelemetryStore>,
+    writer: Option<Arc<EmbeddedWriterPlan>>,
     data_directory: PathBuf,
     max_ssd_bytes: Option<u64>,
     max_lifetime_rollup_bytes: u64,

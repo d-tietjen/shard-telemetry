@@ -184,6 +184,70 @@ for the allocator, thread stacks, transport internals and caller-owned data.
 The default `Balanced` profile retains the prior split and leaves startup
 sizing to the host.
 
+## Core-local writers
+
+Use the writer entry point to assign one physical core per index owner. The
+following example admits up to four cores and 256 MiB of managed data in total.
+Use a fresh directory, or keep the original shard and partition counts.
+
+```rust
+use shard_telemetry::{
+    EmbeddedEvictionPolicy, EmbeddedWriterConfig, EmbeddedWriterOptions, WriterPlacement,
+};
+use std::time::Duration;
+
+fn main() -> Result<(), shard_telemetry::LokiApiError> {
+    let options = EmbeddedWriterOptions::new(
+        256 << 20,
+        WriterPlacement::Automatic { max_cores: 4 },
+    );
+    let config = EmbeddedWriterConfig::bounded(
+        "telemetry",
+        Duration::from_secs(3600),
+        EmbeddedEvictionPolicy::Delete,
+        options,
+    )?;
+    let plan = config.plan();
+    println!("owners {:?}, managed bytes {}", plan.owner_cpus, plan.charged_bytes());
+    let runtime = config.open()?;
+    runtime.mark_ready()?;
+    // Use the normal embedded append methods here.
+    runtime.drain()?;
+    Ok(())
+}
+```
+
+Use `EmbeddedEvictionPolicy::OffloadToS3(s3)` to publish immutable groups.
+The acknowledgement still covers the WAL and, when requested, local indexing.
+S3 publication runs independently. The standard embedded constructors keep
+their existing behavior.
+
+On Linux, automatic selection takes the lowest permitted CPU in each
+physical core, up to the requested limit of 1 to 64. With no verified
+topology it falls back to one core. Without affinity support it uses a single
+unpinned owner. To select specific logical CPUs use
+`WriterPlacement::Explicit(vec![2, 5])` on a host where those CPUs are
+permitted and belong to different cores. The list follows shard order. Each
+index worker and its corresponding submission pool thread run on the selected
+CPU. The submission pool can balance tasks across workers. The application's
+own threads and the shared WAL and network dispatchers keep their placement.
+
+The default reserve per owner is five times 256 KiB. Four slots cover filling,
+queued and outstanding data together. The fifth allowance covers encoder
+scratch. Four owners reserve 5 MiB, leaving 251 MiB for the Writer profile
+above, including its S3 buffers. These are budget reservations. Opening a
+writer does not preallocate 256 MiB. Check `writer_plan()` on the runtime
+for the applied limits. A single slab must fit the smallest of the WAL batch,
+signal request and encoded block limits after RAM and SSD sizing. Reduce
+`slab_bytes` if any of those limits is smaller than 256 KiB.
+
+For an existing layout use `EmbeddedWriterConfig::from_config(config, options)`
+with the original shard and tenant partition counts. CPU IDs can change on
+restart. Changing the partition count would change routing. A host with
+insufficient cores must use the ordinary runtime with the original topology
+or restore capacity. The core-local writer refuses a mismatch before it
+accepts data.
+
 ## Reading published logs
 
 For an unlimited log projection across multiple partitions, the store can

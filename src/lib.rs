@@ -91,7 +91,8 @@ pub use eden_logger::{
 pub use embedded::{
     EmbeddedEvictionPolicy, EmbeddedMaintenanceWorker, EmbeddedMemoryPlan, EmbeddedMemoryProfile,
     EmbeddedStorageHealth, EmbeddedTelemetryConfig, EmbeddedTelemetryRuntime,
-    EmbeddedTelemetryState,
+    EmbeddedTelemetryState, EmbeddedWriterConfig, EmbeddedWriterOptions, EmbeddedWriterPlan,
+    WriterPlacement,
 };
 pub use envelope::{MAX_TELEMETRY_ENVELOPE_BYTES, TelemetryEnvelope};
 pub use error::{TelemetryError, TelemetryResult};

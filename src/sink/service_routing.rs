@@ -1,6 +1,14 @@
 use super::*;
 
 impl TelemetryService {
+    #[cfg(test)]
+    pub(crate) fn visit_owner(&self, shard: u32, observe: impl FnOnce() + Send + 'static) {
+        self.worker_sender(ShardId::new(shard))
+            .expect("active owner")
+            .send(SinkCommand::VisitOwner(Box::new(observe)))
+            .expect("owner visit");
+    }
+
     pub(super) fn worker_senders(&self) -> TelemetryResult<Vec<(ShardId, SinkCommandSender)>> {
         let workers = self
             .workers

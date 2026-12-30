@@ -310,6 +310,7 @@ fn merge_recovered_checkpoint(
 /// indexing path.
 #[derive(Debug)]
 pub struct TelemetrySinkFactory {
+    pub(crate) writer: Option<Arc<crate::EmbeddedWriterPlan>>,
     config: OtlpSinkConfig,
     available: Mutex<HashMap<ShardId, TelemetryStripeState>>,
     checkpoints: Arc<Mutex<HashMap<TopicPartition, DurableSinkCheckpoint>>>,
@@ -713,6 +714,8 @@ struct SinkApplyCommand {
 
 #[allow(clippy::type_complexity)]
 enum SinkCommand {
+    #[cfg(test)]
+    VisitOwner(Box<dyn FnOnce() + Send>),
     Apply(SinkApplyCommand),
     Query {
         queries: Arc<[LogQuery]>,

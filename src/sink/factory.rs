@@ -381,6 +381,7 @@ impl TelemetrySinkFactory {
         Ok(Self {
             config,
             available: Mutex::new(available),
+            writer: None,
             checkpoints: Arc::new(Mutex::new(recovered_checkpoints)),
             journals: Mutex::new(journals),
             query_workers: Arc::new(RwLock::new(QueryWorkerRegistry::default())),
@@ -430,15 +431,10 @@ impl TelemetrySinkFactory {
                         self.config.native_query_work,
                     ))
                 }),
-            max_ingest_bytes: self.config.native_resident.map_or(
-                self.config.signals.max_otlp_request_bytes,
-                |resident| {
-                    self.config
-                        .signals
-                        .max_otlp_request_bytes
-                        .min(resident.append_work.max_encoded_block_bytes)
-                },
-            ),
+            max_ingest_bytes: self
+                .config
+                .signals
+                .maximum_ingest_bytes(self.config.native_resident),
             native_query_work: self.config.native_query_work,
             native_resident: self.config.native_resident,
             workers: Arc::clone(&self.query_workers),
@@ -629,9 +625,24 @@ impl DurableAppendSinkFactory for TelemetrySinkFactory {
         let active_log_partition_cache = self.active_log_partition_cache.clone();
         let validated_signal_cache = Arc::clone(&self.validated_signal_cache);
         let publisher = self.publisher.clone();
+        let (placement, ready) = self
+            .writer
+            .clone()
+            .map(|plan| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(0);
+                ((plan, tx), rx)
+            })
+            .unzip();
         let worker = thread::Builder::new()
             .name(format!("shard-telemetry-index-{shard_id}"))
             .spawn(move || {
+                if let Some((plan, started)) = placement {
+                    let result = plan.bind(shard_id.get() as usize);
+                    let ok = result.is_ok();
+                    if started.send(result).is_err() || !ok {
+                        return;
+                    }
+                }
                 run_sink_worker(
                     stripe,
                     checkpoints,
@@ -645,6 +656,14 @@ impl DurableAppendSinkFactory for TelemetrySinkFactory {
             .map_err(|error| {
                 EngineError::InvalidConfig(format!("failed to spawn shard-telemetry sink: {error}"))
             })?;
+        if let Some(rx) = ready
+            && let Err(error) = rx
+                .recv()
+                .unwrap_or_else(|_| Err("writer exited during placement".into()))
+        {
+            let _ = worker.join();
+            return Err(EngineError::InvalidConfig(error));
+        }
         self.query_workers
             .write()
             .map_err(|_| {
