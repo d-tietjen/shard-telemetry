@@ -452,7 +452,17 @@ cannot fund both publication and local storage before opening the store.
 ## Background S3 publication
 
 An embedded S3 writer sends sealed groups to one pool shared by every shard.
-The uploader builds log packs and stages immutable files. While a file is
+With `EmbeddedWriterConfig`, the selected core's index worker combines
+adjacent compatible log frames, compresses columns and stages its immutable
+log, metric and trace files. The uploader takes the resulting descriptors
+and publishes the files and catalog. Writers without placement continue to
+stage on the uploader. Both paths write the same format.
+
+When a partial log group comes due, the placed owner may process up to
+four ready appends first. It leaves a blocked partition in its queue slot
+and never passes a flush barrier. It can seal one follow-up group per
+completion turn. Explicit flush and shutdown drain the remaining work.
+While a file is
 in flight the stripe can answer queries from the previous catalog and the
 same resident bytes. Other partitions can make progress. The stripe installs
 each new catalog root before releasing its resident prefix. Only one job
@@ -462,9 +472,11 @@ independent signals. Partitions routed through the same dispatcher still
 serialize. An explicit dispatcher count takes precedence.
 
 With a RAM limit, the pool uses the existing S3 reservation. Half pays for
-request bodies, one quarter for handoff bookkeeping and metric checkpoints,
-and one quarter for packing scratch. Each worker gets one transfer lane and
-one share of the scratch space. The worker count is limited by 24 MiB per
+request bodies, one quarter for handoff bookkeeping, staged descriptors
+and metric checkpoints, and one quarter for packing scratch. Each uploader
+gets one transfer lane. Placed owners divide scratch by the maximum number
+of admitted jobs so all can seal concurrently within the same reservation.
+Other writers divide it by worker count. The worker count is limited by 24 MiB per
 worker, the partition count across signals and a ceiling of 16. Without a
 RAM limit the runtime defaults to 64 MiB per physical shard for up to four
 workers. The host must still budget for the rest of the process.

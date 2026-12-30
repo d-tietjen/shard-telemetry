@@ -360,15 +360,20 @@ fn uncovered_same_time_traces_replay_with_the_live_sealing_cadence() {
 
 #[test]
 fn bounded_native_partitions_plateau_during_outage_and_recover_exactly() {
-    bounded_outage(false);
+    bounded_outage(false, false);
 }
 
 #[test]
 fn background_publication_retains_metrics_and_spans_once_until_recovery() {
-    bounded_outage(true);
+    bounded_outage(true, false);
 }
 
-fn bounded_outage(background: bool) {
+#[test]
+fn placed_owner_retains_metrics_and_spans_during_an_outage() {
+    bounded_outage(true, true);
+}
+
+fn bounded_outage(background: bool, placed: bool) {
     let directory = TempDir::new("bounded-native-publication");
     let object_store = Arc::new(UnavailableImmutableStore {
         local: LocalObjectStore::open(directory.0.join("objects")).expect("real local tier"),
@@ -428,6 +433,11 @@ fn bounded_outage(background: bool) {
     {
         let mut factory = TelemetrySinkFactory::new([ShardId::new(0)], config.clone())
             .expect("bounded real factory");
+        if placed {
+            factory.writer = Some(super::publication_qualification::owners::placement(
+                &directory, 1,
+            ));
+        }
         if background {
             factory = factory
                 .with_background_publication(2, 4 << 20, 1024 * 1024, None)
@@ -536,6 +546,11 @@ fn bounded_outage(background: bool) {
         );
     }
     verify_bounded_signals(&service, active_partitions, counts);
+    if placed {
+        eprintln!(
+            "placed outage recovered traces and metrics on four partitions, counts {counts:?}"
+        );
+    }
 }
 
 fn bounded_signal_append(

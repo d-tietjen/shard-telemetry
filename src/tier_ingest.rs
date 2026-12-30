@@ -451,15 +451,21 @@ fn write_group(
     };
     let mut raw_index = Vec::new();
     let mut blocks = Vec::new();
+    // The publisher funds one descriptor per input frame. Grouping may
+    // shrink that count. Don't retain a geometric tail in the upload queue.
+    let max_blocks: usize = appends.iter().map(|a| a.frames.len()).sum();
+    if output.is_some() {
+        let expected = if grouping.is_none() {
+            max_blocks
+        } else {
+            hint.map_or(4, |prior| prior.blocks).min(max_blocks)
+        };
+        blocks
+            .try_reserve_exact(expected)
+            .map_err(|_| TelemetryError::RecordTooLarge)?;
+    }
     if let Some(previous) = hint {
-        // Clamp both reservations to the current append's paid limits.
-        // Failure to reuse a hint leaves the ordinary growth path intact.
-        let n = previous
-            .blocks
-            .min(appends.iter().map(|a| a.frames.len()).sum());
-        if output.is_some() {
-            let _ = blocks.try_reserve_exact(n);
-        }
+        let n = previous.blocks.min(max_blocks);
         let _ = raw_index.try_reserve_exact(n.saturating_mul(64));
         packer.prime(
             previous
@@ -576,6 +582,18 @@ fn write_group(
             )?;
             cost.add(append, frame, structural_bytes, payload_bytes);
             if let Some(payload_checksum) = payload_checksum {
+                if blocks.len() == blocks.capacity() {
+                    let extra = blocks
+                        .len()
+                        .max(1)
+                        .min(max_blocks.saturating_sub(blocks.len()));
+                    if extra == 0 {
+                        return Err(TelemetryError::RecordTooLarge);
+                    }
+                    blocks
+                        .try_reserve_exact(extra)
+                        .map_err(|_| TelemetryError::RecordTooLarge)?;
+                }
                 blocks.push(TierBlockEntry {
                     block_id: frame.frame_id,
                     source_compression_cohort: frame.cohort.get(),

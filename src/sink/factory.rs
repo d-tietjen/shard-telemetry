@@ -408,6 +408,7 @@ impl TelemetrySinkFactory {
             workers,
             budget,
             payload_limit,
+            self.writer.is_some(),
             lease,
         )?));
         Ok(self)

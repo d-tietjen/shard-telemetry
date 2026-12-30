@@ -299,6 +299,35 @@ impl ReservedCommands {
         Ok(())
     }
 
+    fn take_write(&self, state: &mut ReservedState, index: usize) -> OwnerCommand {
+        let command = state
+            .writes
+            .remove(index)
+            .expect("selected under the queue lock");
+        self.write_slot_available.notify_one();
+        OwnerCommand::unbudgeted(command)
+    }
+
+    // Only called when a timer is due. Never jump a fence or detach an
+    // apply behind its own outstanding publication.
+    fn take_ready_apply(&self, active: &ActivePublications) -> Option<OwnerCommand> {
+        let mut state = self.state.lock().ok()?;
+        if !state.completed.is_empty()
+            || state
+                .read
+                .as_ref()
+                .and_then(OwnerCommand::read_rejection)
+                .is_some()
+        {
+            return None;
+        }
+        let index = state.ready_write(Some(active))?;
+        if !matches!(state.writes.get(index), Some(SinkCommand::Apply(_))) {
+            return None;
+        }
+        Some(self.take_write(&mut state, index))
+    }
+
     fn recv(
         &self,
         timeout: Option<std::time::Duration>,
@@ -344,12 +373,7 @@ impl ReservedCommands {
             return state.read.take().ok_or(closed);
         }
         if let Some(index) = selected {
-            let command = state
-                .writes
-                .remove(index)
-                .expect("selected under the queue lock");
-            self.write_slot_available.notify_one();
-            return Ok(OwnerCommand::unbudgeted(command));
+            return Ok(self.take_write(&mut state, index));
         }
         state.read.take().ok_or(closed)
     }
@@ -398,8 +422,13 @@ type WaitingApply = (
 
 type ActivePublications = HashMap<TopicPartition, Option<WaitingApply>>;
 
+// An aged partial log group must still make progress with a permanently
+// runnable hot partition. A unit here is one fully bounded apply command.
+const MAX_APPLIES_BEFORE_SEAL: u8 = 4;
+
 pub(super) struct Background {
     publisher: Arc<Publisher>,
+    preferred_writes: u8,
     queue: CompletionQueue,
     // A deadline seal has no waiting apply. Both kinds of jobs fence writes
     // to their own partition, while the rest of the owner stays available.
@@ -416,6 +445,18 @@ fn publication_error(error: TelemetryError) -> EngineError {
 }
 
 impl Background {
+    fn before_timer(&mut self) -> Option<OwnerCommand> {
+        if self.publisher.owner_staging
+            && self.preferred_writes < MAX_APPLIES_BEFORE_SEAL
+            && let Some(write) = self.queue.0.take_ready_apply(&self.active)
+        {
+            self.preferred_writes += 1;
+            return Some(write);
+        }
+        self.preferred_writes = 0;
+        None
+    }
+
     // A synchronous recovery flush can require every publication permit.
     // Install completions before waiting on those permits, even on a full queue.
     pub(super) fn before_flush(
@@ -454,6 +495,9 @@ impl Background {
                     .publisher
                     .schedule(stripe, partition, next, &self.queue)
                 {
+                    // One follow-up group per ordinary turn. An explicit
+                    // flush or a disconnect still drains the entire prefix.
+                    Ok(true) if !wait && self.publisher.owner_staging => return,
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(error) => result = Err(error),
@@ -500,6 +544,7 @@ pub(super) fn run_sink_worker(
         };
         Background {
             publisher,
+            preferred_writes: 0,
             queue: CompletionQueue(Arc::clone(&receiver.0)),
             active: HashMap::new(),
         }
@@ -510,9 +555,10 @@ pub(super) fn run_sink_worker(
             owner.retire(&mut stripe, &checkpoints, journal.as_deref(), false);
         }
         let mut deadline = stripe.logs.next_log_seal();
-        // Check before dispatch too, so a hot partition cannot starve a quiet one.
-        if let Some((at, partition)) = deadline
-            && at <= Instant::now()
+        let due = deadline.filter(|(at, _)| *at <= Instant::now());
+        let priority = due.and_then(|_| background.as_mut().and_then(Background::before_timer));
+        if let Some((_, partition)) = due
+            && priority.is_none()
         {
             let result = if let Some(owner) = &mut background {
                 owner
@@ -539,10 +585,12 @@ pub(super) fn run_sink_worker(
             // Give queued work and disconnects a turn between timed seals.
             deadline = stripe.logs.next_log_seal();
         }
-        let pending = match receiver.recv_until(
-            deadline.map(|(at, _)| at),
-            background.as_ref().map(|owner| &owner.active),
-        ) {
+        let pending = match priority.map(Ok).unwrap_or_else(|| {
+            receiver.recv_until(
+                deadline.map(|(at, _)| at),
+                background.as_ref().map(|owner| &owner.active),
+            )
+        }) {
             Ok(command) => command,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => {
@@ -872,24 +920,59 @@ mod tests {
         receiver.recv().map(|pending| pending.command)
     }
 
+    fn partition(id: u32) -> TopicPartition {
+        TopicPartition::new(
+            crate::LOGS_TOPIC_ID,
+            shard_stream_core::LogicalPartitionId::new(id),
+        )
+    }
+
+    fn apply(id: u32) -> SinkCommand {
+        let (response, _) = sync_channel(1);
+        let checkpoint = DurableSinkCheckpoint::initial(partition(id));
+        SinkCommand::Apply(SinkApplyCommand {
+            expected: checkpoint,
+            next: checkpoint,
+            appends: vec![],
+            response,
+        })
+    }
+
+    #[test]
+    fn placed_owner_bounds_write_priority_before_due_seals_and_respects_flush() {
+        let (sender, rx) = sink_command_channel(8, true);
+        let CommandReceiver::Reserved(receiver) = &rx.0 else {
+            panic!("reserved owner queue required");
+        };
+        let mut owner = Background {
+            publisher: Arc::new(
+                Publisher::new(1, 4 << 20, 2 << 20, true, None).expect("publisher"),
+            ),
+            queue: CompletionQueue(Arc::clone(&receiver.0)),
+            active: ActivePublications::from([(partition(0), None)]),
+            preferred_writes: 0,
+        };
+        sender.send(apply(0)).expect("held");
+        for _ in 0..5 {
+            sender.send(apply(1)).expect("hot partition");
+        }
+        sender.send(flush()).expect("barrier");
+        sender.send(apply(2)).expect("after flush");
+        for _ in 0..4 {
+            assert!(matches!(owner.before_timer().map(|c| c.command),
+                Some(SinkCommand::Apply(c)) if c.next.topic_partition == partition(1)));
+        }
+        assert!(owner.before_timer().is_none());
+        assert_eq!(sender.queued_writes(), 4);
+        assert!(matches!(owner.before_timer().map(|c| c.command),
+            Some(SinkCommand::Apply(c)) if c.next.topic_partition == partition(1)));
+        assert!(owner.before_timer().is_none());
+        assert_eq!(sender.queued_writes(), 3);
+        eprintln!("four ready writes before a due seal, blocked partition and flush fence held");
+    }
+
     #[test]
     fn blocked_apply_keeps_its_slot_and_fences_flush_through_disconnect() {
-        let partition = |id| {
-            TopicPartition::new(
-                crate::LOGS_TOPIC_ID,
-                shard_stream_core::LogicalPartitionId::new(id),
-            )
-        };
-        let apply = |id| {
-            let (response, _) = sync_channel(1);
-            let checkpoint = DurableSinkCheckpoint::initial(partition(id));
-            SinkCommand::Apply(SinkApplyCommand {
-                expected: checkpoint,
-                next: checkpoint,
-                appends: vec![],
-                response,
-            })
-        };
         let (sender, receiver) = sink_command_channel(3, true);
         sender.send(apply(0)).expect("held");
         sender.send(flush()).expect("flush barrier");

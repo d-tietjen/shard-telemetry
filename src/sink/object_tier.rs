@@ -35,7 +35,7 @@ pub(super) struct SignalPlan {
     partition: TopicPartition,
     signal: TelemetrySignal,
     checkpoint: DurableSinkCheckpoint,
-    count: usize,
+    pub(super) count: usize,
     pub(super) bytes: u64,
     recovery: Option<crate::metric::CheckpointPlan>,
 }
@@ -255,13 +255,12 @@ pub(super) struct SignalPublication {
 }
 
 impl SignalPublication {
-    pub(super) fn publish(&mut self, spare: impl Fn() -> usize) -> TelemetryResult<usize> {
-        let tier = &mut self.tier;
+    pub(super) fn stage(&self) -> TelemetryResult<crate::TierGroupSource> {
         let signal = self.signal;
         let checkpoint = self.checkpoint;
         let group_sequence = self.group_sequence;
-        let first_block_id = tier.root().next_block_id;
-        let source = crate::tier::stage_signal_files(
+        let first_block_id = self.tier.root().next_block_id;
+        crate::tier::stage_signal_files(
             &self.group_directory,
             "signal",
             signal,
@@ -276,15 +275,23 @@ impl SignalPublication {
                 crate::tier::SignalRecovery::Inline(bytes) => Some(bytes.as_slice()),
                 crate::tier::SignalRecovery::Staged { .. } => None,
             },
-        )?;
-        let staged_paths = source
-            .artifacts
-            .iter()
-            .map(|artifact| artifact.path.clone())
-            .collect::<Vec<_>>();
-        let selected = tier.publish_sealed_group(
+        )
+    }
+
+    pub(super) fn publish(&mut self, spare: impl Fn() -> usize) -> TelemetryResult<usize> {
+        let source = self.stage()?;
+        self.publish_staged(source, spare)
+    }
+
+    pub(super) fn publish_staged(
+        &mut self,
+        source: crate::TierGroupSource,
+        spare: impl Fn() -> usize,
+    ) -> TelemetryResult<usize> {
+        let staged_paths = source.staged_paths()?;
+        let selected = self.tier.publish_sealed_group(
             source,
-            (signal == TelemetrySignal::Metrics).then_some(&self.recovery_state),
+            (self.signal == TelemetrySignal::Metrics).then_some(&self.recovery_state),
         )?;
         self.committed = true;
         if self.warm_local_cache_on_publish
