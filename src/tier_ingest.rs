@@ -429,8 +429,7 @@ fn write_group(
     }
     // One immutable frame can go straight to the file. Coalesce small
     // frames without reserving a full buffer for a sparse group.
-    let single_frame = appends.len() == 1 && appends[0].frames.len() == 1;
-    let buffer = if single_frame {
+    let buffer = if appends.len() == 1 && appends[0].frames.len() == 1 {
         0
     } else {
         let mut bytes = 0usize;
@@ -527,7 +526,11 @@ fn write_group(
                 if grouped.is_none() || append.frames.len() > 1 {
                     crate::ingest_pack::decompress_scan_frame(frame, &mut groups.structural)?;
                 }
-                packer.pack(frame, &groups.structural, single_frame)?
+                // Regrouping can leave a single output frame even with
+                // many inputs. It must pay for its own dictionary. If the
+                // dictionary loses, keep the compacted frame itself.
+                let sole = stored == 1 && remaining.is_empty() && append.frames.len() == 1;
+                packer.pack(frame, &groups.structural, sole)?
             } else {
                 None
             };

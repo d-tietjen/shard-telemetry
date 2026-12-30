@@ -468,8 +468,12 @@ catalog and the same resident bytes. Other partitions can make progress. The str
 each new catalog root before releasing its resident prefix. Only one job
 per partition can be outstanding on that stripe. Embedded S3 writers default
 to at least three durable sink dispatchers so a single shard can serve
-independent signals. Partitions routed through the same dispatcher still
-serialize. An explicit dispatcher count takes precedence.
+independent signals. With placement and multiple owners, the writer uses
+a power-of-two dispatcher count covering the selected cores (at least four
+for S3). This keeps the first partition of each owner on a distinct
+dispatcher within each signal. Additional partitions and different signals
+can still share a dispatcher. An explicit dispatcher count takes precedence
+for writers without placement.
 
 With a RAM limit, the pool uses the existing S3 reservation. Half pays for
 request bodies, one quarter for handoff bookkeeping, staged descriptors

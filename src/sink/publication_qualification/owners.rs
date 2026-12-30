@@ -7,6 +7,7 @@ pub(in crate::sink) struct StageObservation {
     thread: String,
     cpu: Option<usize>,
     blocks: usize,
+    payload_bytes: u64,
     rows: u32,
     release: SyncSender<()>,
 }
@@ -26,6 +27,7 @@ impl StageObservation {
             #[cfg(not(target_os = "linux"))]
             cpu: None,
             blocks: source.blocks.len(),
+            payload_bytes: source.blocks.iter().map(|b| b.payload_bytes).sum(),
             rows: source.blocks.iter().map(|b| b.record_count).sum(),
             release,
         };
@@ -111,7 +113,7 @@ fn placed_shards_compact_independently_and_reopen_every_wal_offset_once() {
     let engine = StreamEngine::open_with_durable_sink(
         stream.clone(),
         DurableSinkConfig::new(Arc::new(factory)).with_options(DurableSinkOptions {
-            worker_count: 3,
+            worker_count: crate::EmbeddedWriterPlan::dispatchers(plan.owner_cpus.len(), true),
             ..Default::default()
         }),
     )
@@ -131,10 +133,10 @@ fn placed_shards_compact_independently_and_reopen_every_wal_offset_once() {
         assert_eq!(seal.thread, format!("shard-telemetry-index-{id}"));
         assert_eq!(seal.cpu, plan.owner_cpus[id as usize]);
         assert_eq!(seal.rows, 8);
-        assert!(seal.blocks < 8 && seal.blocks > 0);
+        assert_eq!(seal.blocks, 1);
         eprintln!(
-            "owner {id} on CPU {:?}: {} appends in {} compacted blocks",
-            seal.cpu, seal.rows, seal.blocks
+            "owner {id} on CPU {:?}: {} appends in one block, {} payload bytes",
+            seal.cpu, seal.rows, seal.payload_bytes
         );
         (next, seal)
     };
