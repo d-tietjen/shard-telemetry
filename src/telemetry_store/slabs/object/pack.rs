@@ -129,6 +129,14 @@ impl Boundary {
                     count,
                 )?;
                 for frame in &mut frames {
+                    // Both typed events and borrowed logger frames are returned
+                    // by native queries as signed nanoseconds. Validate the
+                    // frame bound here without revisiting individual rows.
+                    if i64::try_from(frame.max_timestamp_unix_nanos).is_err() {
+                        return Err(TelemetryError::InvalidBlockEncoding(
+                            "log timestamp exceeds native query range",
+                        ));
+                    }
                     frame.frame_id = frame_id;
                     frame_id = frame_id
                         .checked_add(1)

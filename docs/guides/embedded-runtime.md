@@ -131,7 +131,9 @@ also include refusals at fill time.
 A receipt identifies a **physical offset range**. Within a single seal,
 duplicate spans with the same tenant, trace ID and span ID cause the trace
 partition to be refused, including when they arrive in separate slots.
-Conflicting typed and promoted log IDs cause the log partition to be refused.
+The native reader returns signed nanosecond timestamps. A timestamp above
+`i64::MAX` or conflicting typed and promoted log IDs cause the log partition
+to be refused. This also applies to records submitted through `eden-logger`.
 The uncompressed typed metadata for one log frame must fit within 64 MiB,
 including the encoded fields and dictionaries. A larger writer budget
 cannot raise this format limit. Reduce the batch size if a frame is too

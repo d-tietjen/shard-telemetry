@@ -334,7 +334,7 @@ fn object_writer_contract() -> Result<()> {
             conflicting_spans(now)?;
             promoted_ids(now)?;
             next_catalog_page(now)?;
-            typed_body_limit(now)?;
+            log_frame_limits(now)?;
             #[cfg(all(feature = "eden-logger", feature = "fast-telemetry"))]
             adapters(now)?;
         }
@@ -514,6 +514,23 @@ fn adapters(now: u64) -> Result<()> {
     let (sink, _consumer) = Sink::new(limits).expect("logger pool");
     let registered = sink.register(&ITEM).expect("declaration");
     for i in 0..2 {
+        if i == 1 {
+            let mut out_of_range = sink.batch(Source::default()).expect("logger slot");
+            let ctx = Context {
+                timestamp_unix_nanos: i64::MAX as u64 + 1,
+                ..Context::default()
+            };
+            assert_eq!(
+                out_of_range.push(&registered, ctx, &[Value::U64(99)]),
+                Ok(Outcome::Staged)
+            );
+            let refused = writer.submit_logger(&logger, 52, EdenLogGroup::from(&out_of_range))?;
+            drop(out_of_range);
+            writer.flush()?;
+            let outcomes = refused.wait();
+            assert_eq!(outcomes.len(), 1);
+            assert!(matches!(outcomes[0].outcome, ObjectDisposition::Refused(_)));
+        }
         let mut batch = sink.batch(Source::default()).expect("logger slot");
         let ctx = Context {
             timestamp_unix_nanos: now + i,
@@ -1032,8 +1049,30 @@ fn next_catalog_page(now: u64) -> Result<()> {
     Ok(())
 }
 
+fn mixed_log_refusal(receipt: ObjectReceipt, logs: u64, offset: u64) {
+    let outcomes = receipt.wait();
+    assert_eq!(outcomes.len(), 2);
+    assert!(
+        outcomes
+            .iter()
+            .any(|r| r.partition.topic_id == TelemetrySignal::Logs.topic_id()
+                && r.rows == logs
+                && matches!(r.outcome, ObjectDisposition::Refused(_))),
+        "{outcomes:?}"
+    );
+    assert!(outcomes.iter().any(
+        |r| r.partition.topic_id == TelemetrySignal::Metrics.topic_id()
+            && matches!(
+                r.outcome,
+                ObjectDisposition::Selected {
+                    first_offset, next_offset, ..
+                } if first_offset == offset && next_offset == offset + 1
+            )
+    ));
+}
+
 // Even a small compressed body must fit the reader's expanded metadata lane.
-fn typed_body_limit(now: u64) -> Result<()> {
+fn log_frame_limits(now: u64) -> Result<()> {
     let server = endpoint::Server::start(endpoint::Behavior::default())?;
     let mut cfg = config(server.config.clone());
     cfg.buffers.max_ram_bytes = 2 << 30;
@@ -1049,27 +1088,22 @@ fn typed_body_limit(now: u64) -> Result<()> {
         ..Default::default()
     })?;
     batch.push_metric(gauge(now, "queued", 42))?;
-    let outcomes = batch.submit()?.wait();
-    assert_eq!(outcomes.len(), 2);
-    assert!(
-        outcomes
-            .iter()
-            .any(|r| r.partition.topic_id == TelemetrySignal::Logs.topic_id()
-                && matches!(r.outcome, ObjectDisposition::Refused(_))),
-        "{outcomes:?}"
-    );
-    assert!(outcomes.iter().any(
-        |r| r.partition.topic_id == TelemetrySignal::Metrics.topic_id()
-            && matches!(
-                r.outcome,
-                ObjectDisposition::Selected {
-                    first_offset: 0,
-                    next_offset: 1,
-                    ..
-                }
-            )
-    ));
-    confirmed(one(&writer, now, 1), 0);
+    mixed_log_refusal(batch.submit()?, 1, 0);
+
+    // One timestamp beyond the signed limit rejects the log frame as a
+    // unit. The independent metric still advances its own offset.
+    let max = i64::MAX as u64;
+    let mut batch = writer.batch("demo")?;
+    for timestamp_unix_nanos in [now, max + 1] {
+        batch.push_log(OtlpLogEvent {
+            timestamp_unix_nanos,
+            message: "outside range".into(),
+            ..Default::default()
+        })?;
+    }
+    batch.push_metric(gauge(now + 1, "queued", 43))?;
+    mixed_log_refusal(batch.submit()?, 2, 1);
+    confirmed(one(&writer, max - 1, 1), 0);
     let status = writer.shutdown()?;
     assert_eq!(
         (
@@ -1078,9 +1112,9 @@ fn typed_body_limit(now: u64) -> Result<()> {
             status.pending,
             status.unknown
         ),
-        (2, 1, 0, 0)
+        (3, 3, 0, 0)
     );
-    assert_eq!(server.backend.snapshot()?.0.selections, 2);
+    assert_eq!(server.backend.snapshot()?.0.selections, 3);
     let (reader, path) = object_reader(server.config.clone(), now, "typed-limit")?;
     let rows = reader.query_native(&NativeQuery {
         tenant: "demo".into(),
@@ -1093,12 +1127,18 @@ fn typed_body_limit(now: u64) -> Result<()> {
     })?;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].line, "line 1");
-    let points = reader.query_metrics(&MetricQuery {
+    assert_eq!(rows[0].timestamp_unix_nanos, i64::MAX);
+    let mut points = reader.query_metrics(&MetricQuery {
         tenant: "demo".into(),
         limit: 2,
         ..Default::default()
     })?;
-    assert_eq!(points.len(), 1);
+    assert_eq!(points.len(), 2);
+    points.sort_by_key(|p| p.timestamp_unix_nanos);
+    assert_eq!(
+        points[1].value,
+        MetricValue::Gauge(NumberValue::Integer(43))
+    );
     assert_eq!(
         points[0].value,
         MetricValue::Gauge(NumberValue::Integer(42))
