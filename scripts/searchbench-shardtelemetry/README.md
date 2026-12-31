@@ -3,7 +3,9 @@
 The [Rust loader](rust/README.md) adds the public logger mapper, declared
 embedded batches, negotiated native transfer and a lossless typed control.
 It shares this adapter's Parquet reference and independent Arrow verifier.
-The original OTLP load hook and query definitions remain unchanged.
+The original OTLP hook keeps its default output and can optionally
+[measure HTTP exchanges](verification.md#measure-the-original-otlp-sender).
+Query definitions remain unchanged.
 
 Run the adapter from this directory with a pinned [SearchBench checkout](https://github.com/javisantana/searchbench)
 and the standalone release binary. The Python environment needs `pyarrow`,
@@ -23,6 +25,7 @@ For an S3 run, set these variables before invoking the harness.
 | `ST_LOAD_WORKERS`, `ST_LOAD_BATCH_ROWS` | Concurrent requests (1–4 for S3, 1–16 locally) and rows per batch (1–65,536) |
 | `ST_LOAD_ARROW_MIB` | Decoded Arrow limit per batch. Accepts 16 (default), 32 or 64 MiB |
 | `ST_LOAD_MAX_REQUEST_BYTES` | Client limit on each serialized OTLP body, 1–16,777,216 bytes. Defaults to 16 MiB |
+| `ST_OTLP_OBSERVATIONS` | Optional new private file for original HTTP counts. Requires one loopback sender, `ST_RUN_ID` and a dedicated S3 scope |
 | `SEARCHBENCH_QUERY_TIMEOUT`, `SEARCHBENCH_COLD_TIMEOUT`, `ST_FLUSH_TIMEOUT_SECONDS` | Warm and cold harness cutoffs and final flush deadline in seconds |
 
 Run `./benchmark.sh --index` for ingestion and queries. If the server omits
