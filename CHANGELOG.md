@@ -4,23 +4,29 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
-## [0.32.5] - Unreleased
+## [0.32.6] - Unreleased
 
 The [reader benchmarks](docs/benchmarks.md#reader-benchmarks) measure archive
 startup, query processing, cache use and delivery under pressure. They check
-each result against generated events and measure concurrent writer progress.
+each result against generated events and measure concurrent writer progress. ([#157](https://github.com/d-tietjen/shard-telemetry/pull/157))
 
-## [0.32.4] - Unreleased
+## [0.32.5] - Unreleased
 
 The [durability benchmarks](docs/benchmarks.md#durability-benchmarks) separate
 local acknowledgements, restart, maintenance and archive visibility. They use
-generated logs, temporary directories and a bounded local object store.
+generated logs, temporary directories and a bounded local object store. ([#156](https://github.com/d-tietjen/shard-telemetry/pull/156))
 
-## [0.32.3] - Unreleased
+## [0.32.4] - Unreleased
 
 The [producer benchmarks](docs/benchmarks.md#producer-benchmarks) measure recording,
 routing and encoding for logs, metrics and spans. They use generated inputs and
-check the decoded results. Storage formats and runtime defaults are unchanged.
+check the decoded results. Storage formats and runtime defaults are unchanged. ([#155](https://github.com/d-tietjen/shard-telemetry/pull/155))
+
+## [0.32.3] - Unreleased
+
+- The original SearchBench OTLP sender can report HTTP and body byte counts
+  for each local request and reply. An offline check combines these counts
+  with independent S3 observations before cost accounting.
 
 ## [0.32.2] - Unreleased
 

@@ -1,7 +1,7 @@
 # Independent verification and physical observations
 
 Start with the [pinned input and delivery procedure](rust/README.md).
-Keep every receipt tied to one `ST_RUN_ID`. Capture the unchanged OTLP hook's
+Keep every receipt tied to one `ST_RUN_ID`. Capture the original OTLP hook's
 standard output as `receipt.txt` and each Rust loader's JSON as `receipt.json`
 in separate directories. Retain stderr and process exit codes, including
 refusals and partial writes. Preserve the actual data directory and isolated
@@ -183,6 +183,62 @@ network overhead, later cache reuse, execution phase or charges. The report
 always sets `physical_comparison_complete` to false. Keep the independent
 physical observations and pricing described below.
 
+## Measure the original OTLP sender
+
+For the original Python sender on a dedicated S3 run, use a new private
+directory. Set the [adapter variables](README.md) and a unique `ST_RUN_ID`.
+Install the same `blake3` package used to pin the corpus.
+The following option records only this sender's own requests to the loopback
+server. Leave it unset for the ordinary load.
+
+~~~bash
+set -euo pipefail
+umask 077
+ST_LOAD_WORKERS=1 ST_OTLP_OBSERVATIONS="$PWD/http.jsonl" \
+  "$ST_ADAPTER_DIR/load" > receipt.txt
+~~~
+
+The sender hashes the input parts before the load timer starts. Include
+that pass when reporting setup time and cache conditions. HTTP counts add
+work inside the existing timers. Compare runs with the same settings.
+The exclusive file contains one ordinary `wire` row per POST, in order.
+It records actual serialized bytes written and HTTP bytes read into the
+reply buffer, including headers and chunk framing. It preserves these counts
+even if a later read times out or the connection resets. A successful
+exchange includes both body lengths. Accepted OTLP request bodies count
+as useful sender bytes. Loopback transfers
+incur no S3 requests or billable transfer. A short exchange retains partial
+counts and prevents completion. Keep incomplete files for diagnosis.
+Only a successful load and flush can produce the final `wire_end` record.
+It binds the ordered rows, source, run, destination and exact stdout receipt.
+
+Prepare independent [S3 observations and rates](#attribute-storage-and-transfer),
+[version pages](#measure-retained-files-and-object-versions) and the stopped
+writer's data directory. In `physical.jsonl` supply just the redacted `s3`
+attempts and their `end` record. Preserve each failure, retry, billing
+decision and actual inventory LIST. Include `useful_ranges` on each GET as
+ordered, disjoint half-open byte offsets into that response. For example,
+`[[0,13],[40,100]]` accounts for 73 useful bytes in a 100-byte reply.
+An empty list means no bytes were used. Add `versions_sha256` and
+`rates_sha256` to the trailer for the two exact files. Its `records`
+counts only the preceding S3 attempts. Mark it complete only after
+independently reconciling the observed requests, billing and inventory.
+
+~~~bash
+"$ST_PYTHON" -B "$ST_ADAPTER_DIR/join_otlp.py" pin.json receipt.txt http.jsonl \
+  physical.jsonl rates.json --s3-versions versions.jsonl \
+  --local-data "$writer_data_path" --output observations.jsonl
+"$ST_PYTHON" -B "$ST_ADAPTER_DIR/accounting.py" pin.json observations.jsonl rates.json \
+  --s3-versions versions.jsonl --local-data "$writer_data_path" > costs.json
+~~~
+
+The offline join creates a new file only after checking identities, counts,
+useful intervals, prices, current payload, upload, cold GET and both wire
+series. Keep all original inputs. Agreement cannot prove provider coverage.
+Missing observations leave the comparison incomplete. Continue with
+[independent readback and admission](#admit-query-results) using `--legacy`.
+Reserve `--wire-fragment` for the Rust senders.
+
 ## Attribute storage and transfer
 
 Keep the redacted physical observations from the request and billing
@@ -237,8 +293,9 @@ Both OTLP senders require one successful payload exchange per accepted
 batch. Preserve any additional attempts as diagnostics. These runs cannot
 establish an exact comparison. The Rust mapper also reports both body
 totals and, on current receipts, the request body peak. All must agree
-with the independent measurements. The unchanged legacy hook reports
-only the accepted count and configured limits for this check.
+with the independent measurements. The original hook's stdout reports only
+the accepted count and configured limits for this check. Its optional
+[HTTP counts](#measure-the-original-otlp-sender) go to a separate file.
 
 Measure native payloads at the [STNP frame boundary](../../docs/protocols/native.md#negotiated-log-columns).
 One submitted batch can split into several slices. Each successful slice
@@ -389,7 +446,7 @@ Both observed arms use `wire/flush/control/HTTP` for the final empty POST.
 Counts include application framing and HTTP headers, exclude TCP overhead,
 and keep any bytes transferred before an error. The independent native
 probe shares the file and index sequence on both arms. Recovery and the
-unchanged legacy hook need separate evidence.
+original Python sender need separate evidence.
 
 Keep the fragment byte for byte. In `observations.jsonl`, include one
 `sender` row per attempt in the same order, in place of each corresponding
@@ -448,7 +505,7 @@ pages. With capture enabled these rows contribute to the fragment count
 and SHA-256. `wire_capture.active_reads` reports their count and sent and
 received bytes separately from ingestion. Do not add a second wire log.
 Without capture, supply independent observations for both clients.
-Embedded reads use the local engine without wire exchanges. The unchanged
+Embedded reads use the local engine without wire exchanges. The original
 legacy hook has no probe. Compare it only with probing disabled.
 
 ## Admit query results
@@ -569,7 +626,7 @@ evidence if they lack the reconciled remote control counts or read counters.
 Both reports must include the same `pinned_ordered_digest` and each arm's
 `policy.row_order`. Rebuild saved admissions missing these fields from
 their original evidence. Rust checks the framed input digest and iterates
-in source order. The unchanged OTLP hook has only the source pin. Within
+in source order. The original OTLP hook has only the source pin. Within
 each request it groups records by resource and then scope, so contexts
 A, B, A can produce source indices 0, 2, 1 even with one worker.
 
