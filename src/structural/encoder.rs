@@ -495,8 +495,17 @@ pub(super) fn encode_typed_metadata<R: StructuralRecordView>(
         strings: strings.into_values(),
         rows,
     };
+    // The reader bounds the uncompressed MessagePack, even for writers with
+    // very large slabs. Charge the output against the remaining work budget.
+    let raw = crate::encoding_work::messagepack(&packed, limit.min(MAX_TYPED_METADATA_BYTES))?;
+    let available = crate::encoding_work::remaining(limit, raw.capacity())?;
     TYPED_METADATA_COMPRESSOR.with_borrow_mut(|codec| {
-        crate::encoding_work::packed(&packed, codec, limit, crate::encoding_work::Prefix::Length)
+        crate::encoding_work::compressed(
+            &raw,
+            codec,
+            available,
+            crate::encoding_work::Prefix::Length,
+        )
     })
 }
 

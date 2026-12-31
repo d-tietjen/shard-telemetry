@@ -42,6 +42,9 @@ fn typed_bytes(lane: &[u8]) -> TelemetryResult<usize> {
     let (word, bytes) = lane.split_first_chunk::<4>().ok_or_else(invalid)?;
     let word = u32::from_le_bytes(*word);
     let len = (word & !RAW_TYPED) as usize;
+    if len > MAX_TYPED_METADATA_BYTES {
+        return Err(invalid());
+    }
     if word & RAW_TYPED != 0 {
         if len != bytes.len() {
             return Err(invalid());

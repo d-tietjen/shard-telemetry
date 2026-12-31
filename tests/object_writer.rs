@@ -334,6 +334,7 @@ fn object_writer_contract() -> Result<()> {
             conflicting_spans(now)?;
             promoted_ids(now)?;
             next_catalog_page(now)?;
+            typed_body_limit(now)?;
             #[cfg(all(feature = "eden-logger", feature = "fast-telemetry"))]
             adapters(now)?;
         }
@@ -1026,6 +1027,82 @@ fn next_catalog_page(now: u64) -> Result<()> {
         Ok(())
     })?;
     assert_eq!(count, 130);
+    drop(reader);
+    std::fs::remove_dir_all(path)?;
+    Ok(())
+}
+
+// Even a small compressed body must fit the reader's expanded metadata lane.
+fn typed_body_limit(now: u64) -> Result<()> {
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    let mut cfg = config(server.config.clone());
+    cfg.buffers.max_ram_bytes = 2 << 30;
+    cfg.buffers.slabs_per_owner = 4;
+    cfg.buffers.slab_bytes = 66 << 20;
+    cfg.seal_bytes = 1;
+    let writer = cfg.open()?;
+    let mut batch = writer.batch("demo")?;
+    batch.push_log(OtlpLogEvent {
+        timestamp_unix_nanos: now,
+        message: "large body".into(),
+        body: Some(TelemetryValue::String("x".repeat(65 << 20).into())),
+        ..Default::default()
+    })?;
+    batch.push_metric(gauge(now, "queued", 42))?;
+    let outcomes = batch.submit()?.wait();
+    assert_eq!(outcomes.len(), 2);
+    assert!(
+        outcomes
+            .iter()
+            .any(|r| r.partition.topic_id == TelemetrySignal::Logs.topic_id()
+                && matches!(r.outcome, ObjectDisposition::Refused(_))),
+        "{outcomes:?}"
+    );
+    assert!(outcomes.iter().any(
+        |r| r.partition.topic_id == TelemetrySignal::Metrics.topic_id()
+            && matches!(
+                r.outcome,
+                ObjectDisposition::Selected {
+                    first_offset: 0,
+                    next_offset: 1,
+                    ..
+                }
+            )
+    ));
+    confirmed(one(&writer, now, 1), 0);
+    let status = writer.shutdown()?;
+    assert_eq!(
+        (
+            status.confirmed,
+            status.refused,
+            status.pending,
+            status.unknown
+        ),
+        (2, 1, 0, 0)
+    );
+    assert_eq!(server.backend.snapshot()?.0.selections, 2);
+    let (reader, path) = object_reader(server.config.clone(), now, "typed-limit")?;
+    let rows = reader.query_native(&NativeQuery {
+        tenant: "demo".into(),
+        labels: Default::default(),
+        terms: vec![],
+        start_timestamp_unix_nanos: None,
+        end_timestamp_unix_nanos: None,
+        limit: 2,
+        direction: NativeQueryDirection::OldestFirst,
+    })?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].line, "line 1");
+    let points = reader.query_metrics(&MetricQuery {
+        tenant: "demo".into(),
+        limit: 2,
+        ..Default::default()
+    })?;
+    assert_eq!(points.len(), 1);
+    assert_eq!(
+        points[0].value,
+        MetricValue::Gauge(NumberValue::Integer(42))
+    );
     drop(reader);
     std::fs::remove_dir_all(path)?;
     Ok(())

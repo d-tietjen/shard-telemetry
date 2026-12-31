@@ -983,7 +983,7 @@ pub(super) fn decode_packed_typed_metadata_with_size(
     }
     let header = u32::from_le_bytes(encoded[..4].try_into().expect("fixed range"));
     let raw_len = (header & !RAW_TYPED) as usize;
-    if raw_len > 64 * 1024 * 1024 {
+    if raw_len > MAX_TYPED_METADATA_BYTES {
         return Err(TelemetryError::InvalidBlockEncoding(
             "typed log metadata lane exceeds safety limit",
         ));

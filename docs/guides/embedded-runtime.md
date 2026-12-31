@@ -132,7 +132,11 @@ A receipt identifies a **physical offset range**. Within a single seal,
 duplicate spans with the same tenant, trace ID and span ID cause the trace
 partition to be refused, including when they arrive in separate slots.
 Conflicting typed and promoted log IDs cause the log partition to be refused.
-Other partitions report their own outcomes. Refused rows consume no offsets.
+The uncompressed typed metadata for one log frame must fit within 64 MiB,
+including the encoded fields and dictionaries. A larger writer budget
+cannot raise this format limit. Reduce the batch size if a frame is too
+large. Other partitions report their own outcomes. Refused rows consume no
+offsets.
 
 A later seal can publish a correction. The ordinary reader returns the
 highest matching offset for a span identity or a gauge series and timestamp.

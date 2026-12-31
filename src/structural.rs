@@ -68,6 +68,8 @@ const DIRECT_ATTRIBUTE_VALUE: u8 = 0;
 const DICTIONARY_ATTRIBUTE_VALUE: u8 = 1;
 const TIMESTAMP_PCO_LEVEL: usize = 8;
 const TYPED_METADATA_ZSTD_LEVEL: i32 = 1;
+// Bound the serialized lane before compression, independently of the pack budget.
+const MAX_TYPED_METADATA_BYTES: usize = 64 << 20;
 // Only in memory after expanding a compact page. WAL frames still carry a
 // compressed typed lane whose 64 MiB ceiling leaves the high bit available.
 const RAW_TYPED: u32 = 1 << 31;
