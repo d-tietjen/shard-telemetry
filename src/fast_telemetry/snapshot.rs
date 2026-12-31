@@ -7,8 +7,33 @@ use std::num::NonZeroU16;
 
 pub(super) struct Snapshot {
     registrations: usize,
-    scopes: Vec<(MetricScope, Arc<ScopeContext>)>,
+    scopes: Vec<(MetricScope, ExportScope)>,
     batch: Batch,
+}
+
+struct ExportScope {
+    base: Arc<ScopeContext>,
+    distribution: Option<Arc<ScopeContext>>,
+}
+
+impl ExportScope {
+    fn for_kind(&mut self, kind: &MetricKind) -> &Arc<ScopeContext> {
+        if !matches!(kind, MetricKind::ExponentialHistogram { .. }) {
+            return &self.base;
+        }
+        // The original visitor put 1 in bucket 0. Mixing it with the new
+        // index -1 can make a cumulative bucket go backwards after reopen.
+        // Share one marked scope across all distributions in this registry scope.
+        self.distribution.get_or_insert_with(|| {
+            Arc::new(ScopeContext {
+                attributes: Arc::new(vec![TelemetryAttribute::new(
+                    "fast_telemetry.distribution.layout",
+                    TelemetryValue::String(Arc::from("otlp-scale-0-v1")),
+                )]),
+                ..self.base.as_ref().clone()
+            })
+        })
+    }
 }
 
 struct Batch {
@@ -141,12 +166,18 @@ impl Snapshot {
                     version: Arc::clone(&config.scope_version),
                     ..ScopeContext::default()
                 });
-                (scope, context)
+                (
+                    scope,
+                    ExportScope {
+                        base: context,
+                        distribution: None,
+                    },
+                )
             }));
             self.registrations = registrations;
         }
         let mut report = FastTelemetryExportReport::default();
-        for (scope, context) in &self.scopes {
+        for (scope, context) in &mut self.scopes {
             runtime.visit_metrics_for_scope(
                 scope,
                 &mut Visitor {
@@ -233,7 +264,7 @@ impl Batch {
 pub(super) struct Visitor<'a> {
     batch: &'a mut Batch,
     pub(super) config: &'a FastTelemetryConfig,
-    scope: &'a Arc<ScopeContext>,
+    scope: &'a mut ExportScope,
     timestamp: u64,
     report: &'a mut FastTelemetryExportReport,
 }
@@ -253,10 +284,11 @@ impl Visitor<'_> {
             self.report.dropped_points += 1;
             return;
         }
+        let scope = self.scope.for_kind(&kind);
         if !batch
             .slots
             .get(position)
-            .is_some_and(|cached| cached.matches(self.scope, meta, labels, &kind))
+            .is_some_and(|cached| cached.matches(scope, meta, labels, &kind))
         {
             let attributes = labels
                 .iter()
@@ -270,7 +302,7 @@ impl Visitor<'_> {
             let identity = Arc::new(MetricIdentity {
                 tenant: Arc::clone(&self.config.tenant),
                 resource: Arc::clone(&batch.resource),
-                scope: Arc::clone(self.scope),
+                scope: Arc::clone(scope),
                 name: Arc::from(meta.name),
                 unit: Arc::from(meta.unit.unwrap_or_default()),
                 kind,

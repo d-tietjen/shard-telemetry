@@ -11,6 +11,13 @@ for logs, spans and metric snapshots. It uses bounded memory and reports
 catalog selection per partition. It requires a new archive prefix. Existing
 local WAL configurations and the archive format are unchanged.
 
+The optional snapshot bridge now takes a `fast-telemetry` 0.11.0 runtime.
+Update applications that pass a runtime to either writer to the same version.
+New snapshots preserve the upper-inclusive histogram buckets and leave
+unobserved distribution extrema unset. Distributions start separate series
+so earlier bucket definitions remain readable without mixing lifetime totals.
+Counters, gauges and explicit histograms keep their existing identities.
+
 ## [0.32.5] - Unreleased
 
 The [reader benchmarks](docs/benchmarks.md#reader-benchmarks) measure archive

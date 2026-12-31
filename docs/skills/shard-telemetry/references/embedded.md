@@ -1,10 +1,12 @@
-# Embedded Rust with ShardTelemetry 0.30.1
+# Embedded Rust with ShardTelemetry 0.33.0
 
 The [example](embedded-example.rs) writes a log, an integer gauge and a span
 to a new local directory. It closes the writer, reopens the same directory
 with a read-oriented memory budget and checks the values, timestamps, span
 IDs, typed attribute and acknowledged metric and span offsets. With the
 optional `fast-telemetry` feature it also exports and verifies a counter.
+Use fast-telemetry 0.11.0 on both sides of the snapshot bridge so the
+application and the exporter share the same Rust `Runtime` type.
 The program runs in one process without a server or cloud account.
 
 ## Run from source
@@ -27,7 +29,7 @@ The two directories contain disposable example data.
 
 The [standalone Cargo manifest](embedded-Cargo.toml.example) targets the
 registry package. First check that crates.io has both
-[shard-telemetry 0.30.1](https://crates.io/crates/shard-telemetry) and
+[shard-telemetry 0.33.0](https://crates.io/crates/shard-telemetry) and
 [shard-stream-core 0.4.5](https://crates.io/crates/shard-stream-core).
 Until both are available, use the source commands above.
 

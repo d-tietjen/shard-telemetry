@@ -455,15 +455,19 @@ fn adapters(now: u64) -> Result<()> {
     };
     use eden_logger::{LogAudience, LogLevel};
     use fast_telemetry::{
-        Counter, ExportMetrics, MetricKind as FastKind, MetricLabels, MetricMeta, MetricScope,
-        MetricVisitor, Runtime, RuntimeConfig,
+        Counter, Distribution, ExportMetrics, MetricKind as FastKind, MetricLabels, MetricMeta,
+        MetricScope, MetricVisitor, Runtime, RuntimeConfig,
     };
     use shard_telemetry::{
         EdenLogGroup, EdenLogValue, EdenLoggerConfig, FastTelemetryConfig,
-        FastTelemetryObjectSource,
+        FastTelemetryObjectSource, HistogramBucketSpan, HistogramCount,
     };
 
-    struct Items(Counter);
+    struct Items {
+        count: Counter,
+        bytes: Distribution,
+        extra: Counter,
+    }
     impl ExportMetrics for Items {
         fn visit_metrics<V: MetricVisitor + ?Sized>(&self, v: &mut V) {
             v.counter(
@@ -474,7 +478,27 @@ fn adapters(now: u64) -> Result<()> {
                     unit: Some("1"),
                 },
                 MetricLabels::none(),
-                self.0.sum() as i64,
+                self.count.sum() as i64,
+            );
+            v.distribution(
+                MetricMeta {
+                    name: "item_bytes",
+                    help: "Stored item sizes",
+                    kind: FastKind::Distribution,
+                    unit: Some("By"),
+                },
+                MetricLabels::none(),
+                &self.bytes,
+            );
+            v.counter(
+                MetricMeta {
+                    name: "extra",
+                    help: "Over the snapshot limit on the second tick",
+                    kind: FastKind::Counter,
+                    unit: Some("1"),
+                },
+                MetricLabels::none(),
+                self.extra.sum() as i64,
             );
         }
     }
@@ -494,9 +518,18 @@ fn adapters(now: u64) -> Result<()> {
     let server = endpoint::Server::start(endpoint::Behavior::default())?;
     let writer = config(server.config.clone()).open()?;
     let runtime = Runtime::new(RuntimeConfig::default());
-    let items = runtime.register_metrics(MetricScope::new("worker"), Items(Counter::new(1)));
-    let mut source =
-        FastTelemetryObjectSource::new(runtime, FastTelemetryConfig::new("demo", "worker"))?;
+    let items = runtime.register_metrics(
+        MetricScope::new("worker"),
+        Items {
+            count: Counter::new(1),
+            bytes: Distribution::new(1),
+            extra: Counter::new(1),
+        },
+    );
+    let mut source = FastTelemetryObjectSource::new(
+        runtime,
+        FastTelemetryConfig::new("demo", "worker").with_max_points_per_export(2),
+    )?;
     let limits = Limits {
         templates: 1,
         batches: 2,
@@ -557,7 +590,13 @@ fn adapters(now: u64) -> Result<()> {
         }
         let logs = writer.submit_logger(&logger, u128::from(i) + 1, EdenLogGroup::from(&batch))?;
         drop(batch);
-        items.0.inc();
+        items.count.inc();
+        if i == 0 {
+            items.bytes.record(1);
+        } else {
+            items.bytes.record((1_u64 << 63) + 1);
+            items.extra.inc();
+        }
         let metrics = source.submit_at(&writer, now + i)?;
         assert_eq!(
             (
@@ -565,13 +604,13 @@ fn adapters(now: u64) -> Result<()> {
                 metrics.dropped_points,
                 metrics.queued_points
             ),
-            (1, 0, 1)
+            (2 + i as usize, i as usize, 2)
         );
         writer.flush()?;
         confirmed(logs, i);
-        confirmed(metrics.receipt.expect("point receipt"), i);
+        confirmed(metrics.receipt.expect("point receipt"), 2 * i);
     }
-    assert_eq!(writer.shutdown()?.confirmed, 4);
+    assert_eq!(writer.shutdown()?.confirmed, 6);
     let root = std::env::temp_dir().join(format!("object-adapters-{}-{now}", std::process::id()));
     std::fs::create_dir(&root)?;
     let cfg = EmbeddedTelemetryConfig::bounded(
@@ -585,12 +624,14 @@ fn adapters(now: u64) -> Result<()> {
     assert!(reader.is_read_only());
     let mut points = reader.query_metrics(&MetricQuery {
         tenant: "demo".into(),
-        limit: 3,
+        limit: 5,
         ..Default::default()
     })?;
-    points.sort_by_key(|p| p.timestamp_unix_nanos);
-    assert_eq!(points.len(), 2);
-    for (ordinal, point) in points.iter().enumerate() {
+    points.sort_by_key(|p| (p.timestamp_unix_nanos, p.identity.name.as_ref() != "items"));
+    assert_eq!(points.len(), 4);
+    for (ordinal, pair) in points.chunks_exact(2).enumerate() {
+        let point = &pair[0];
+        assert_eq!(point.identity.name.as_ref(), "items");
         let i = ordinal as u64;
         let records = reader.query_eden_batch("demo", u128::from(i) + 1, 2)?;
         assert_eq!(records.len(), 1);
@@ -603,6 +644,40 @@ fn adapters(now: u64) -> Result<()> {
         );
         assert_eq!(point.timestamp_unix_nanos, now + i);
         assert_eq!(point.identity, points[0].identity);
+        let size = &pair[1];
+        assert_eq!(size.timestamp_unix_nanos, now + i);
+        assert_eq!(size.identity.name.as_ref(), "item_bytes");
+        assert!(point.identity.scope.attributes.is_empty());
+        assert_eq!(
+            size.identity.scope.attributes.as_slice(),
+            &[shard_telemetry::TelemetryAttribute::new(
+                "fast_telemetry.distribution.layout",
+                shard_telemetry::TelemetryValue::String("otlp-scale-0-v1".into()),
+            )]
+        );
+        let MetricValue::ExponentialHistogram(value) = &size.value else {
+            panic!("expected size distribution");
+        };
+        assert_eq!(value.scale, 0);
+        assert_eq!(value.count, HistogramCount::Integer(1 + i));
+        assert_eq!((value.min_bits, value.max_bits), (None, None));
+        let buckets = value.positive.as_ref().expect("positive buckets");
+        // The wire indices -1 and 63 leave 63 unoccupied buckets between them.
+        let spans = [
+            HistogramBucketSpan {
+                offset: -1,
+                length: 1,
+            },
+            HistogramBucketSpan {
+                offset: 63,
+                length: 1,
+            },
+        ];
+        assert_eq!(buckets.spans.as_slice(), &spans[..=ordinal]);
+        assert_eq!(
+            buckets.bucket_counts.as_slice(),
+            &[HistogramCount::Integer(1); 2][..=ordinal]
+        );
     }
     reader.drain()?;
     drop(reader);

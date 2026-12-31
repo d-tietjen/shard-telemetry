@@ -9,11 +9,11 @@ publish = false
 fast-telemetry = ["dep:fast-telemetry", "shard-telemetry/fast-telemetry"]
 
 [dependencies]
-fast-telemetry = { version = "=0.9.0", default-features = false, features = ["runtime"], optional = true }
+fast-telemetry = { version = "=0.11.0", default-features = false, features = ["runtime"], optional = true }
 opentelemetry-proto = { version = "=0.33.1", default-features = false, features = ["gen-tonic", "trace"] }
 prost = "=0.14.6"
 # Registry example. Use only once both exact versions are published.
 shard-stream-core = "=0.4.5"
-shard-telemetry = { version = "=0.30.1", default-features = false }
+shard-telemetry = { version = "=0.33.0", default-features = false }
 
 [workspace]

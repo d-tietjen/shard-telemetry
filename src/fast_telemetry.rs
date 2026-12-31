@@ -399,8 +399,9 @@ impl MetricVisitor for snapshot::Visitor<'_> {
                     zero_count: HistogramCount::Integer(distribution.zero_count()),
                     positive,
                     negative: None,
-                    min_bits: distribution.min().map(|value| (value as f64).to_bits()),
-                    max_bits: distribution.max().map(|value| (value as f64).to_bits()),
+                    // The visitor only reports bucket bounds. Exact sample extrema are unknown.
+                    min_bits: None,
+                    max_bits: None,
                     zero_threshold_bits: 0.0_f64.to_bits(),
                     reset_hint: 0,
                 })
@@ -518,9 +519,10 @@ mod tests {
         let registered = runtime.register_metrics(MetricScope::new("api"), TestMetrics::new());
         registered.requests.add(3);
         registered.in_flight.set(1);
-        registered.latency.record(5);
-        registered.payload.record(0);
-        registered.payload.record(16);
+        registered.latency.record(10);
+        for bytes in [0, 1, 2, 3, 4, 5, 16, 17] {
+            registered.payload.record(bytes);
+        }
 
         let exporter = embedded
             .attach(|| {
@@ -533,7 +535,7 @@ mod tests {
             .expect("exporter attachment");
         assert!(exporter.export_once().is_err());
         registered.in_flight.set(7);
-        registered.latency.record(50);
+        registered.latency.record(100);
         registered.latency.record(200);
         embedded.mark_ready().expect("ready");
         let report = exporter.export_once().expect("snapshot export");
@@ -577,7 +579,7 @@ mod tests {
             panic!("expected explicit histogram");
         };
         assert_eq!(value.count, HistogramCount::Integer(3));
-        assert_eq!(value.sum_bits, Some(255.0_f64.to_bits()));
+        assert_eq!(value.sum_bits, Some(310.0_f64.to_bits()));
         // The visitor exposes its final u64::MAX bucket. The stored layout
         // keeps that bound and the extra open-ended OTLP bucket for rollups.
         assert_eq!(
@@ -601,14 +603,26 @@ mod tests {
             .iter()
             .find(|point| point.identity.name.as_ref() == "payload_bytes")
             .expect("distribution");
-        assert!(matches!(
-            distribution.value,
-            MetricValue::ExponentialHistogram(ExponentialHistogramValue {
-                scale: 0,
-                zero_count: HistogramCount::Integer(1),
-                ..
-            })
-        ));
+        let MetricValue::ExponentialHistogram(value) = &distribution.value else {
+            panic!("expected exponential histogram");
+        };
+        assert_eq!(value.scale, 0);
+        assert_eq!(value.count, HistogramCount::Integer(8));
+        assert_eq!(value.sum_bits, Some(48.0_f64.to_bits()));
+        assert_eq!(value.zero_count, HistogramCount::Integer(1));
+        assert_eq!((value.min_bits, value.max_bits), (None, None));
+        let positive = value.positive.as_ref().expect("positive buckets");
+        assert_eq!(
+            positive.spans.as_slice(),
+            &[HistogramBucketSpan {
+                offset: -1,
+                length: 6,
+            }]
+        );
+        assert_eq!(
+            positive.bucket_counts.as_slice(),
+            &[1, 1, 2, 1, 1, 1].map(HistogramCount::Integer)
+        );
 
         registered.requests.add(2);
         registered.payload.record(4_096);

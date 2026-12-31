@@ -115,6 +115,9 @@ invalidates the complete fill and releases its slots. With `eden-logger`,
 `fast-telemetry`, call `FastTelemetryObjectSource::submit_at` from the
 host's export timer. The caller owns its metric registry and descriptor
 cache. Use the source's series and point limits to bound this separate cost.
+For each successful submission, `observed_points` equals `queued_points` plus
+`dropped_points`. The latter counts points excluded by the snapshot limits.
+Check the receipt for the fate of the queued points.
 
 ### Reading receipts
 
@@ -153,6 +156,11 @@ the allocator and provider internals require additional host memory.
 An outstanding upload or retry can delay selection. When the owner runs out
 of slots, producers get an error without waiting for S3. There is no spill.
 
+Batch rows within the latency budget. Frequent small flushes create more
+catalog versions per row. While old readers can still use those versions,
+their metadata can exhaust the writer's catalog allowance even when slots
+are free. Monitor refusals before using a sustained high flush rate.
+
 A separate reader can open the selected catalog on a fresh reader path with
 the same shard and logical partition counts. Check `is_read_only()` before
 querying. The [loopback test](../../tests/object_writer.rs) starts the reader
@@ -166,8 +174,20 @@ worker and reports local WAL or indexed delivery per submission.
 
 An embedded runtime can retain an exact recent window for local decisions while
 the central telemetry service continues to receive the normal durable stream.
-Enable the crate's `fast-telemetry` feature for the direct snapshot bridge. The
-local policy has independent RAM, SSD, and time bounds:
+Enable the crate's `fast-telemetry` feature for the direct snapshot bridge.
+Both the local and S3-only writers take a `fast-telemetry` 0.11.0 runtime.
+New distribution points use upper-inclusive scale-zero buckets. A value
+of 1 maps to index −1, 2 to index 0, and 3 and 4 to index 1. The source
+provides bucket bounds, so the bridge leaves the observed minimum and
+maximum unset.
+
+On upgrade, distributions start new series with the scope attribute
+`fast_telemetry.distribution.layout=otlp-scale-0-v1`. This keeps old and new
+bucket definitions in separate lifetime rollups. Both histories are queryable.
+Allow space for one additional lifetime series per existing distribution.
+Keep the two layouts separate when aggregating by bucket. Counters, gauges
+and explicit histograms keep their existing series identities. The local
+policy has independent RAM, SSD and time bounds.
 
 ~~~rust
 use std::sync::Arc;

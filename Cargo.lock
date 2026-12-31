@@ -1165,12 +1165,13 @@ dependencies = [
 
 [[package]]
 name = "fast-telemetry"
-version = "0.9.0"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a7e9cf7b3faad0a699cce0c23456bc3257f1630be02357057fca68be56d0719"
+checksum = "b7547ae2262e7c29e4cd81d9df4deb2029baec25daabc408c1049048701321c6"
 dependencies = [
  "crossbeam-utils",
  "itoa",
+ "libc",
  "parking_lot",
  "ryu",
  "uuid",
