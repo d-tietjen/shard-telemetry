@@ -128,6 +128,17 @@ archive before considering a replay. Blind retries can duplicate records.
 `unknown` and `pending` on the returned snapshot. Cumulative counters
 also include refusals at fill time.
 
+A receipt identifies a **physical offset range**. Within a single seal,
+duplicate spans with the same tenant, trace ID and span ID cause the trace
+partition to be refused, including when they arrive in separate slots.
+Conflicting typed and promoted log IDs cause the log partition to be refused.
+Other partitions report their own outcomes. Refused rows consume no offsets.
+
+A later seal can publish a correction. The ordinary reader returns the
+highest matching offset for a span identity or a gauge series and timestamp.
+Use distinct identities for distinct events. A confirmed earlier version
+can be superseded in those queries even though its physical range was stored.
+
 Use `plan()` to inspect the memory split. The budget covers the slots,
 sealing and catalog work, retained upload bodies and configured transfer
 windows across all owners. Caller data, completed receipts, thread stacks,

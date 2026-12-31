@@ -18,6 +18,45 @@ pub(super) struct Pack {
     pub recovery: Option<SignalRecovery>,
 }
 
+// The encoder can refer to a promoted field instead of writing an ID twice.
+// After normalization a typed ID always has a matching field. Check all
+// occurrences because a decoder can encounter a conflicting one first.
+fn validate_log_identity(tenant: &str, event: &OtlpLogEvent) -> TelemetryResult<()> {
+    if let Some(id) = event.trace_id {
+        crate::TraceId::from_bytes(*id.as_bytes())?;
+    }
+    if let Some(id) = event.span_id {
+        crate::SpanId::from_bytes(*id.as_bytes())?;
+    }
+    let mut trace: Option<&str> = None;
+    let mut span: Option<&str> = None;
+    for field in event.fields.iter() {
+        let seen = match field.key.as_ref() {
+            "otel.trace_id" if event.trace_id.is_some() => &mut trace,
+            "otel.span_id" if event.span_id.is_some() => &mut span,
+            crate::signal_ingest::TENANT_FIELD if field.value.as_ref() != tenant => {
+                return Err(TelemetryError::InvalidBlockEncoding(
+                    "conflicting log tenant",
+                ));
+            }
+            _ => continue,
+        };
+        if seen
+            .replace(field.value.as_ref())
+            .is_some_and(|prior| !prior.eq_ignore_ascii_case(&field.value))
+        {
+            return Err(TelemetryError::InvalidBlockEncoding(
+                "conflicting promoted log ID",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn span_key(s: &crate::DurableSpan) -> (crate::TraceId, crate::SpanId, &str) {
+    (s.trace_id, s.span_id, s.tenant.as_ref())
+}
+
 impl Boundary {
     pub fn build(
         self,
@@ -58,6 +97,9 @@ impl Boundary {
                 let (bytes, context, count) = match (rows, frame.take()) {
                     (Rows::Logs(events), None) => {
                         crate::signal_ingest::normalize_log_fields(&job.tenant, events)?;
+                        for event in events.iter() {
+                            validate_log_identity(&job.tenant, event)?;
+                        }
                         let mut payload = Vec::new();
                         let info =
                             crate::ingest_pack::append_ingest_pack(&mut payload, events, room)?;
@@ -124,7 +166,54 @@ impl Boundary {
         *offset += 1;
     }
 
+    // A single publication must not acknowledge two versions of the same
+    // span. Sort borrowed pointers across slots, preserving the source order.
+    // This scratch is released before the encoder uses the work allowance.
+    fn unique_spans(self, jobs: &mut [Job]) -> TelemetryResult<()> {
+        let count = usize::try_from(self.checkpoint.next_offset - self.first)
+            .map_err(|_| TelemetryError::RecordTooLarge)?;
+        if count < 2 {
+            return Ok(());
+        }
+        if count > self.budget.work / size_of::<&crate::DurableSpan>() {
+            return Err(TelemetryError::RecordTooLarge);
+        }
+        let mut ordered = Vec::new();
+        ordered
+            .try_reserve_exact(count)
+            .map_err(|_| TelemetryError::RecordTooLarge)?;
+        for job in jobs {
+            for (rows, _) in job.slot.for_topic(self.topic) {
+                let Rows::Spans(spans) = rows else {
+                    unreachable!()
+                };
+                if spans.len() > count - ordered.len() {
+                    return Err(TelemetryError::InvalidBlockEncoding(
+                        "unexpected span count",
+                    ));
+                }
+                ordered.extend(spans.iter());
+            }
+        }
+        if ordered.len() != count {
+            return Err(TelemetryError::InvalidBlockEncoding(
+                "unexpected span count",
+            ));
+        }
+        ordered.sort_unstable_by_key(|&span| span_key(span));
+        if ordered
+            .windows(2)
+            .any(|pair| span_key(pair[0]) == span_key(pair[1]))
+        {
+            return Err(TelemetryError::InvalidBlockEncoding(
+                "conflicting spans in object batch",
+            ));
+        }
+        Ok(())
+    }
+
     fn traces(self, jobs: &mut [Job], plan: PackPlan<'_>) -> TelemetryResult<StagedGroup> {
+        self.unique_spans(jobs)?;
         let mut offset = self.first;
         let mut blocks = Vec::new();
         let mut available = self.budget.pack;

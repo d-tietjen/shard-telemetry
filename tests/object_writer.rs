@@ -3,9 +3,9 @@
 use shard_stream_core::{LogicalOffset, LogicalPartitionId, ShardId, TopicPartition};
 use shard_telemetry::{
     DurableMetricPoint, DurableSpan, EmbeddedEvictionPolicy, EmbeddedMemoryProfile,
-    EmbeddedTelemetryConfig, EmbeddedTelemetryRuntime, EmbeddedWriterOptions, MetricIdentity,
-    MetricKind, MetricQuery, MetricValue, NativeQuery, NativeQueryDirection, NumberValue,
-    ObjectDisposition, ObjectReceipt, ObjectWriter, ObjectWriterConfig, OtlpLogEvent,
+    EmbeddedTelemetryConfig, EmbeddedTelemetryRuntime, EmbeddedWriterOptions, LokiStore,
+    MetricIdentity, MetricKind, MetricQuery, MetricValue, NativeQuery, NativeQueryDirection,
+    NumberValue, ObjectDisposition, ObjectReceipt, ObjectWriter, ObjectWriterConfig, OtlpLogEvent,
     OtlpSpanEvent, ResourceContext, S3ObjectStoreConfig, ScopeContext, SpanId, TelemetryAttribute,
     TelemetryRecordRef, TelemetrySignal, TelemetryValue, TraceId, TraceQuery, WriterPlacement,
 };
@@ -331,6 +331,9 @@ fn object_writer_contract() -> Result<()> {
             unresolved(now)?;
             abort_fill(now)?;
             partial_signals(now)?;
+            conflicting_spans(now)?;
+            promoted_ids(now)?;
+            next_catalog_page(now)?;
             #[cfg(all(feature = "eden-logger", feature = "fast-telemetry"))]
             adapters(now)?;
         }
@@ -770,5 +773,260 @@ fn partial_signals(now: u64) -> Result<()> {
     reader.drain()?;
     drop(reader);
     std::fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+// A reader resolves one span per identity and one gauge per series and time.
+// A seal must never confirm two conflicting winners for that same identity.
+fn conflicting_spans(now: u64) -> Result<()> {
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    let writer = config(server.config.clone()).open()?;
+    let mut changed = typed_span(now);
+    changed.name = "replacement".into();
+    let mut batch = writer.batch("demo")?;
+    batch.push_span(OtlpSpanEvent::from_durable(typed_span(now))?)?;
+    batch.push_span(OtlpSpanEvent::from_durable(changed.clone())?)?;
+    batch.push_log(OtlpLogEvent {
+        timestamp_unix_nanos: now,
+        message: "unrelated".into(),
+        ..Default::default()
+    })?;
+    let first = batch.submit()?;
+    let stats = writer.flush()?;
+    let outcomes = first.wait();
+    assert_eq!(outcomes.len(), 2);
+    assert!(
+        outcomes.iter().any(
+            |r| r.partition.topic_id == TelemetrySignal::Traces.topic_id()
+                && r.rows == 2
+                && matches!(r.outcome, ObjectDisposition::Refused(_))
+        ),
+        "{outcomes:?}"
+    );
+    assert!(
+        outcomes
+            .iter()
+            .any(|r| r.partition.topic_id == TelemetrySignal::Logs.topic_id()
+                && matches!(
+                    r.outcome,
+                    ObjectDisposition::Selected {
+                        first_offset: 0,
+                        next_offset: 1,
+                        ..
+                    }
+                ))
+    );
+    assert_eq!((stats.confirmed, stats.refused), (1, 2));
+
+    // A seal may combine slots. The check covers all of them.
+    let mut receipts = Vec::new();
+    for span in [typed_span(now), changed.clone()] {
+        let mut batch = writer.batch("demo")?;
+        batch.push_span(OtlpSpanEvent::from_durable(span)?)?;
+        receipts.push(batch.submit()?);
+    }
+    assert_eq!(writer.flush()?.refused, 4);
+    for receipt in receipts {
+        let rows = receipt.wait();
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(rows[0].outcome, ObjectDisposition::Refused(_)));
+    }
+
+    // Rejected rows consumed no offsets. A later publication can supersede
+    // an earlier version, with the usual reader semantics.
+    let initial = mixed(&writer, now);
+    writer.flush()?;
+    confirmed(initial, 0);
+    let mut batch = writer.batch("demo")?;
+    batch.push_span(OtlpSpanEvent::from_durable(changed)?)?;
+    batch.push_metric(gauge(now, "queued", 55))?;
+    let later = batch.submit()?;
+    let end = writer.shutdown()?;
+    confirmed(later, 1);
+    assert_eq!(
+        (end.confirmed, end.refused, end.unknown, end.pending),
+        (5, 4, 0, 0)
+    );
+    let (reader, path) = object_reader(server.config.clone(), now, "corrected")?;
+    let spans = reader.query_traces(&TraceQuery {
+        tenant: "demo".into(),
+        limit: 4,
+        ..Default::default()
+    })?;
+    assert_eq!(spans.len(), 1);
+    assert_eq!(spans[0].name.as_ref(), "replacement");
+    assert_eq!(spans[0].record_ref.offset.get(), 1);
+    let points = reader.query_metrics(&MetricQuery {
+        tenant: "demo".into(),
+        limit: 4,
+        ..Default::default()
+    })?;
+    assert_eq!(points.len(), 1);
+    assert_eq!(
+        points[0].value,
+        MetricValue::Gauge(NumberValue::Integer(55))
+    );
+    assert_eq!(points[0].record_ref.offset.get(), 1);
+    drop(reader);
+    std::fs::remove_dir_all(path)?;
+    Ok(())
+}
+
+fn object_reader(
+    s3: S3ObjectStoreConfig,
+    now: u64,
+    suffix: &str,
+) -> Result<(shard_telemetry::DurableTelemetryStore, std::path::PathBuf)> {
+    let path = std::env::temp_dir().join(format!("object-{suffix}-{}-{now}", std::process::id()));
+    std::fs::create_dir(&path)?;
+    let cfg = EmbeddedTelemetryConfig::bounded(
+        &path,
+        Duration::from_secs(3600),
+        EmbeddedEvictionPolicy::OffloadToS3(s3),
+    )
+    .with_memory_profile(EmbeddedMemoryProfile::Reader, 256 << 20);
+    let memory = cfg.memory_plan()?.ok_or("reader memory")?;
+    let store = shard_telemetry::DurableTelemetryStore::open_with_catalog_recovery_limit(
+        cfg.store,
+        cfg.object_tier,
+        cfg.local_limits,
+        Some(shard_telemetry::S3ObjectStorePublicationLimits {
+            max_upload_bytes: memory.publication as usize,
+            max_concurrent_uploads: 1,
+        }),
+        memory.catalog as usize,
+    )?;
+    assert!(store.is_read_only());
+    Ok((store, path))
+}
+
+fn promoted_ids(now: u64) -> Result<()> {
+    use shard_telemetry::{AnalyticsColumn, AnalyticsScanRequest, MetadataField};
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    let writer = config(server.config.clone()).open()?;
+    let trace = TraceId::from_bytes([7; 16])?;
+    let span = SpanId::from_bytes([8; 8])?;
+    let log = OtlpLogEvent {
+        timestamp_unix_nanos: now,
+        message: "linked".into(),
+        trace_id: Some(trace),
+        span_id: Some(span),
+        ..Default::default()
+    };
+    let fields = |key: &str, value: &str| Arc::new(vec![MetadataField::new(key, value)]);
+    let zero_trace: TraceId = serde_json::from_value(serde_json::to_value([0u8; 16])?)?;
+    let zero_span: SpanId = serde_json::from_value(serde_json::to_value([0u8; 8])?)?;
+    for bad in [
+        OtlpLogEvent {
+            fields: fields("otel.trace_id", &"01".repeat(16)),
+            ..log.clone()
+        },
+        OtlpLogEvent {
+            fields: fields("otel.span_id", &"00".repeat(8)),
+            ..log.clone()
+        },
+        OtlpLogEvent {
+            trace_id: Some(zero_trace),
+            ..log.clone()
+        },
+        OtlpLogEvent {
+            span_id: Some(zero_span),
+            ..log.clone()
+        },
+    ] {
+        let mut batch = writer.batch("demo")?;
+        batch.push_log(bad)?;
+        let receipt = batch.submit()?;
+        writer.flush()?;
+        let results = receipt.wait();
+        assert_eq!(results.len(), 1);
+        assert!(
+            matches!(results[0].outcome, ObjectDisposition::Refused(_)),
+            "{results:?}"
+        );
+    }
+    let mut batch = writer.batch("demo")?;
+    batch.push_log(OtlpLogEvent {
+        fields: Arc::new(vec![
+            MetadataField::new("otel.trace_id", trace.to_string()),
+            MetadataField::new("otel.span_id", span.to_string()),
+        ]),
+        ..log
+    })?;
+    let receipt = batch.submit()?;
+    let end = writer.shutdown()?;
+    confirmed(receipt, 0);
+    assert_eq!(
+        (end.confirmed, end.refused, end.pending, end.unknown),
+        (1, 4, 0, 0)
+    );
+    let (reader, path) = object_reader(server.config.clone(), now, "promoted")?;
+    let mut q = AnalyticsScanRequest::new("demo");
+    q.columns = vec![
+        AnalyticsColumn::Offset,
+        AnalyticsColumn::TraceId,
+        AnalyticsColumn::SpanId,
+    ];
+    let mut count = 0;
+    reader.scan_analytics(&q, &mut |rows| {
+        for row in rows {
+            assert_eq!(row.offset, 0);
+            assert_eq!(row.trace_id.as_deref(), Some(trace.to_string().as_str()));
+            assert_eq!(row.span_id.as_deref(), Some(span.to_string().as_str()));
+            count += 1;
+        }
+        Ok(())
+    })?;
+    assert_eq!(count, 1);
+    drop(reader);
+    std::fs::remove_dir_all(path)?;
+    Ok(())
+}
+
+fn next_catalog_page(now: u64) -> Result<()> {
+    use shard_telemetry::{AnalyticsColumn, AnalyticsScanOrder, AnalyticsScanRequest};
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    let mut cfg = config(server.config.clone());
+    cfg.buffers.max_ram_bytes = 48 << 20;
+    cfg.seal_bytes = 1;
+    let writer = cfg.open()?;
+    for i in 0..130 {
+        confirmed(one(&writer, now, i), i);
+    }
+    let end = writer.shutdown()?;
+    assert_eq!(
+        (
+            end.confirmed,
+            end.packs,
+            end.pending,
+            end.unknown,
+            end.refused
+        ),
+        (130, 130, 0, 0, 0)
+    );
+    let (reader, path) = object_reader(server.config.clone(), now, "rollover")?;
+    let mut q = AnalyticsScanRequest::new("demo");
+    q.columns = vec![
+        AnalyticsColumn::Offset,
+        AnalyticsColumn::Timestamp,
+        AnalyticsColumn::Message,
+    ];
+    q.order = Some(AnalyticsScanOrder::TimestampAscending);
+    q.limit = Some(131);
+    let mut count = 0;
+    reader.scan_analytics(&q, &mut |rows| {
+        for row in rows {
+            assert_eq!(row.offset, count);
+            assert_eq!(
+                row.message.as_deref(),
+                Some(format!("line {count}").as_str())
+            );
+            count += 1;
+        }
+        Ok(())
+    })?;
+    assert_eq!(count, 130);
+    drop(reader);
+    std::fs::remove_dir_all(path)?;
     Ok(())
 }
