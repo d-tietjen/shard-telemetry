@@ -4,6 +4,14 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.33.0] - Unreleased
+
+- Named projections now have a bounded forward cursor for reading a pinned
+  snapshot in append order. A failed page leaves the cursor at its prior
+  position. The existing storage and wire formats are unchanged.
+- Added an experimental ClickBench adapter with separate typed readback
+  and reference checks. No performance result is included.
+
 ## [0.32.3] - Unreleased
 
 - The original SearchBench OTLP sender can report HTTP and body byte counts

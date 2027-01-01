@@ -184,7 +184,42 @@ impl Storage {
 }
 
 impl ProjectionSnapshot<'_> {
+    // Signal catalogs may be sparse. Only use binary search once the selected
+    // projection has proven dense page ranges and generation continuity.
+    pub(super) fn validate_cursor_ranges(&self) -> TelemetryResult<()> {
+        let mut generation = self.tier.view_base_generation.unwrap_or_default();
+        let mut offset = 0;
+        for (index, page) in self.tier.root().pages.iter().enumerate() {
+            if page.page_sequence != index as u64
+                || page.first_offset != offset
+                || page.first_offset > page.last_offset
+                || page.group_count == 0
+                || generation.checked_add(1) != Some(page.first_group_sequence)
+                || generation.checked_add(u64::from(page.group_count))
+                    != Some(page.last_group_sequence)
+                || page.last_group_sequence != page.last_checkpoint.next_placement_sequence
+                || page.last_offset.checked_add(1) != Some(page.last_checkpoint.next_offset)
+            {
+                return Err(corrupt());
+            }
+            generation = page.last_group_sequence;
+            offset = page.last_checkpoint.next_offset;
+        }
+        if offset != self.version.rows || generation != self.version.generation {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+
     pub(super) fn scan(&self, query: &ProjectionQuery) -> TelemetryResult<ProjectionResult> {
+        self.scan_from(query, None)
+    }
+
+    pub(super) fn scan_from(
+        &self,
+        query: &ProjectionQuery,
+        first: Option<u64>,
+    ) -> TelemetryResult<ProjectionResult> {
         let work = self.storage.work;
         let plan = Plan::bind(&self.schema, query, work)?;
         let columns = plan.retained[..plan.width]
@@ -193,7 +228,12 @@ impl ProjectionSnapshot<'_> {
             .collect();
         let mut winners = Winners::new(&plan, work.max_winner_bytes);
         if query.limit != 0 && self.version.rows != 0 {
-            self.visit(&plan, |offset, cells| winners.offer(offset, cells))?;
+            self.visit_groups_from(
+                &plan,
+                first,
+                |_, _| Ok(()),
+                |offset, cells| winners.offer(offset, cells),
+            )?;
         }
         Ok(ProjectionResult {
             version: self.version,
@@ -213,16 +253,33 @@ impl ProjectionSnapshot<'_> {
     fn visit_groups(
         &self,
         plan: &Plan<'_>,
+        inspect: impl FnMut(&CatalogGroupEntry, &TierGroupManifest) -> TelemetryResult<()>,
+        offer: impl FnMut(u64, &[Cell<'_>]) -> TelemetryResult<bool>,
+    ) -> TelemetryResult<()> {
+        self.visit_groups_from(plan, None, inspect, offer)
+    }
+
+    fn visit_groups_from(
+        &self,
+        plan: &Plan<'_>,
+        first: Option<u64>,
         mut inspect: impl FnMut(&CatalogGroupEntry, &TierGroupManifest) -> TelemetryResult<()>,
         mut offer: impl FnMut(u64, &[Cell<'_>]) -> TelemetryResult<bool>,
     ) -> TelemetryResult<()> {
         let mut scratch = Scratch::new()?;
+        scratch.first = first;
         let mut next = ProjectionVersion {
             generation: self.tier.view_base_generation.unwrap_or_default(),
             rows: 0,
         };
         let pages = &self.tier.root().pages;
-        for (i, reference) in pages.iter().enumerate() {
+        let start = first.map_or(0, |row| pages.partition_point(|p| p.last_offset < row));
+        if start > 0 {
+            let previous = &pages[start - 1];
+            next.generation = previous.last_group_sequence;
+            next.rows = previous.last_checkpoint.next_offset;
+        }
+        for (i, reference) in pages.iter().enumerate().skip(start) {
             scratch.check()?;
             let page = if i + 1 == pages.len() {
                 Arc::clone(self.tail.as_ref().ok_or_else(corrupt)?)
@@ -230,23 +287,30 @@ impl ProjectionSnapshot<'_> {
                 self.tier
                     .load_page_cached(reference, &self.storage.control)?
             };
-            for entry in &page.groups {
-                scratch.check()?;
-                if next.generation.checked_add(1) != Some(entry.group_sequence)
-                    || entry.group_sequence != entry.checkpoint.next_placement_sequence
-                    || entry.first_offset != next.rows
-                    || entry.last_offset.checked_add(1) != Some(entry.checkpoint.next_offset)
-                    || entry.checkpoint.next_offset > self.version.rows
+            if first.is_some() {
+                // Validate even the part after a potential early stop. A second
+                // group must never be able to hide behind a full first group.
+                let mut position = next;
+                for entry in &page.groups {
+                    position = group_end(position, entry, self.version.rows)?;
+                }
+                if page.groups.len() != reference.group_count as usize
+                    || page.page_sequence != reference.page_sequence
+                    || position.generation != reference.last_group_sequence
+                    || position.rows != reference.last_checkpoint.next_offset
                 {
                     return Err(corrupt());
                 }
-                if self.group(entry, plan, &mut inspect, &mut offer, &mut scratch)? {
+            }
+            for entry in &page.groups {
+                scratch.check()?;
+                next = group_end(next, entry, self.version.rows)?;
+                if entry.last_offset >= first.unwrap_or_default()
+                    && self.group(entry, plan, &mut inspect, &mut offer, &mut scratch)?
+                {
+                    scratch.check()?;
                     return Ok(());
                 }
-                next = ProjectionVersion {
-                    generation: entry.group_sequence,
-                    rows: entry.checkpoint.next_offset,
-                };
             }
         }
         if next != self.version {
@@ -305,12 +369,16 @@ impl ProjectionSnapshot<'_> {
         let mut offset = entry.first_offset;
         let mut counts = [0u32; MAX_COLUMNS];
         let nulls = bytes[header..].chunks_exact(4 * width);
-        for (blocks, group) in manifest.blocks.chunks_exact(width).zip(nulls) {
+        let first = scratch.first.unwrap_or_default();
+        for (frame, (blocks, group)) in manifest.blocks.chunks_exact(width).zip(nulls).enumerate() {
             scratch.check()?;
             let rows = blocks[0].record_count;
-            work.rows(rows as usize)?;
             let end = offset.checked_add(u64::from(rows)).ok_or_else(corrupt)?;
-            if rows as usize > pack::ROWS || end > entry.checkpoint.next_offset {
+            if rows == 0
+                || rows as usize > pack::ROWS
+                || end > entry.checkpoint.next_offset
+                || (end == entry.checkpoint.next_offset) != (frame + 1 == count / width)
+            {
                 return Err(corrupt());
             }
             for (i, (block, n)) in blocks.iter().zip(group.chunks_exact(4)).enumerate() {
@@ -326,7 +394,10 @@ impl ProjectionSnapshot<'_> {
                     return Err(corrupt());
                 }
             }
-            if plan.possible(&counts, rows) {
+            if end > first {
+                work.rows(rows as usize)?;
+            }
+            if end > first && plan.possible(&counts, rows) {
                 let ranges = &mut scratch.ranges;
                 ranges.clear();
                 ranges.reserve_exact(plan.needed.len());
@@ -371,16 +442,25 @@ impl ProjectionSnapshot<'_> {
                     lanes[i] = dest;
                 }
                 let mut cells = [Cell::Null; MAX_COLUMNS];
+                let mut complete = false;
                 for position in offset..end {
                     for &i in &plan.needed {
                         cells[i] = Cell::decode(&mut lanes[i], &self.schema.columns[i])?;
                     }
-                    if offer(position, &cells)? {
-                        return Ok(true);
+                    if !complete && position >= first && offer(position, &cells)? {
+                        if scratch.first.is_none() {
+                            return Ok(true);
+                        }
+                        // Verify the complete decoded frame before advancing a
+                        // cursor, even if this row exactly filled the result.
+                        complete = true;
                     }
                 }
                 if lanes.iter().any(|lane| !lane.is_empty()) {
                     return Err(corrupt());
+                }
+                if complete {
+                    return Ok(true);
                 }
             }
             offset = end;
@@ -392,7 +472,39 @@ impl ProjectionSnapshot<'_> {
     }
 }
 
+fn group_end(
+    previous: ProjectionVersion,
+    entry: &CatalogGroupEntry,
+    total: u64,
+) -> TelemetryResult<ProjectionVersion> {
+    if previous.generation.checked_add(1) != Some(entry.group_sequence)
+        || entry.group_sequence != entry.checkpoint.next_placement_sequence
+        || entry.first_offset != previous.rows
+        || entry.first_offset > entry.last_offset
+        || entry.last_offset.checked_add(1) != Some(entry.checkpoint.next_offset)
+        || entry.checkpoint.next_offset > total
+    {
+        return Err(corrupt());
+    }
+    Ok(ProjectionVersion {
+        generation: entry.group_sequence,
+        rows: entry.checkpoint.next_offset,
+    })
+}
+
+pub(super) fn check_admission() -> TelemetryResult<()> {
+    check_read(ReadAdmission::current_deadline())
+}
+
+fn check_read(deadline: Option<Instant>) -> TelemetryResult<()> {
+    if deadline.is_some_and(|d| Instant::now() >= d) || ReadAdmission::scan_stopped() {
+        return Err(invalid("projection read cancelled or deadline exceeded"));
+    }
+    Ok(())
+}
+
 struct Scratch {
+    first: Option<u64>,
     ranges: Vec<std::ops::Range<u64>>,
     decoder: zstd::bulk::Decompressor<'static>,
     decoded: Vec<u8>,
@@ -402,6 +514,7 @@ struct Scratch {
 impl Scratch {
     fn new() -> TelemetryResult<Self> {
         Ok(Self {
+            first: None,
             ranges: Vec::new(),
             decoder: zstd::bulk::Decompressor::new().map_err(|_| corrupt())?,
             decoded: Vec::new(),
@@ -410,9 +523,6 @@ impl Scratch {
     }
 
     fn check(&self) -> TelemetryResult<()> {
-        if self.deadline.is_some_and(|d| Instant::now() >= d) || ReadAdmission::scan_stopped() {
-            return Err(invalid("projection read cancelled or deadline exceeded"));
-        }
-        Ok(())
+        check_read(self.deadline)
     }
 }
