@@ -89,6 +89,32 @@ for a single statement. `select_sql` on an existing snapshot only accepts that
 snapshot's name. Both paths return the same typed columns, rows and target
 position.
 
+### Read a snapshot in append order
+
+For a full export, keep the snapshot open and read one page at a time.
+The cursor uses published row offsets to skip earlier catalog pages,
+groups and column frames.
+
+~~~rust
+let mut cursor = snapshot.cursor(0)?;
+while let Some(page) = cursor.next_page(256)? {
+    consume(page)?;
+}
+~~~
+
+The start is a zero-based row position within this snapshot. Starting at
+the row count returns `None`. A later position or a zero page size fails.
+Each page contains all visible columns in schema order and identifies the
+pinned generation. Equal rows occupy separate positions. Gaps and overlapping
+ranges are invalid in a named projection.
+
+Each call acquires the normal reader slot and obeys the query row, byte and
+decoding limits. Failure leaves `position()` unchanged. Retry a capacity error
+with a smaller page if the individual row fits. A cursor holds no read slot or
+decoded rows between calls. The caller owns returned pages. Release a page
+before requesting the next one to limit memory. Only reuse a position on
+the same pinned snapshot, since a rewrite can change row positions.
+
 ~~~sql
 DESCRIBE TABLE Counts;
 SELECT service, hits FROM Counts ORDER BY hits DESC LIMIT 20;

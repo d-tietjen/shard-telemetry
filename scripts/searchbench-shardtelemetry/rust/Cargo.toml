@@ -33,3 +33,8 @@ tokio-util = { version = "0.7", features = ["io"] }
 
 [lints.rust]
 unsafe_code = "deny"
+
+# Reuse the loader's locked public SDK without adding a shipped dependency.
+[[example]]
+name = "clickbench"
+path = "../../clickbench-shardtelemetry/main.rs"

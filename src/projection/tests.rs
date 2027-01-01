@@ -35,6 +35,7 @@ fn validates_schema_identifiers_and_unambiguous_columns() {
 }
 
 mod aggregating;
+mod cursor;
 mod fixture;
 mod history;
 mod joins;

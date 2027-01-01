@@ -242,6 +242,81 @@ pub struct ProjectionSnapshot<'a> {
     _slot: SemaphorePermit<'a>,
 }
 
+/// Forward-only append order on a single immutable projection snapshot.
+/// A cursor holds no reader permit or decoded rows between calls.
+pub struct ProjectionCursor<'snapshot, 'storage> {
+    snapshot: &'snapshot ProjectionSnapshot<'storage>,
+    next: u64,
+}
+
+impl<'storage> ProjectionSnapshot<'storage> {
+    /// Start at a zero-based physical row position in this generation.
+    /// The end position is valid. Offsets are not transferable between generations.
+    pub fn cursor(&self, first: u64) -> Result<ProjectionCursor<'_, 'storage>, LokiApiError> {
+        if first > self.version.rows {
+            return Err(api_error(invalid("cursor starts past the snapshot")));
+        }
+        self.validate_cursor_ranges().map_err(api_error)?;
+        Ok(ProjectionCursor {
+            snapshot: self,
+            next: first,
+        })
+    }
+}
+
+impl ProjectionCursor<'_, '_> {
+    /// Position of the first unconsumed row, including after a failed read.
+    #[must_use]
+    pub fn position(&self) -> u64 {
+        self.next
+    }
+
+    /// Read up to `limit` complete visible rows, or None at the end.
+    /// A zero limit, cancellation, corrupt data or capacity error leaves the
+    /// cursor unchanged. Drop each page before fetching another to bound caller memory.
+    pub fn next_page(&mut self, limit: usize) -> Result<Option<ProjectionResult>, LokiApiError> {
+        if limit == 0 {
+            return Err(api_error(invalid("cursor page limit must be positive")));
+        }
+        if self.next == self.snapshot.version.rows {
+            return Ok(None);
+        }
+        let storage = self.snapshot.storage;
+        let _slot = storage.reader()?;
+        let query = ProjectionQuery {
+            columns: self
+                .snapshot
+                .schema()
+                .columns
+                .iter()
+                .map(|c| c.name.clone())
+                .collect(),
+            limit,
+            ..Default::default()
+        };
+        let result = self
+            .snapshot
+            .scan_from(&query, Some(self.next))
+            .map_err(api_error)?;
+        self.commit_page(limit, result)
+    }
+
+    fn commit_page(
+        &mut self,
+        limit: usize,
+        result: ProjectionResult,
+    ) -> Result<Option<ProjectionResult>, LokiApiError> {
+        let expected = (self.snapshot.version.rows - self.next).min(limit as u64);
+        if result.version != self.snapshot.version || result.rows.len() as u64 != expected {
+            return Err(api_error(corrupt()));
+        }
+        // The deadline can expire while the final winners are materialized.
+        read::check_admission().map_err(api_error)?;
+        self.next += expected;
+        Ok(Some(result))
+    }
+}
+
 impl ProjectionSnapshot<'_> {
     /// Stored columns and their original names.
     #[must_use]
