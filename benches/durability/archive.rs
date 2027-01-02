@@ -58,6 +58,9 @@ pub(super) fn run(args: &Args, case: Case, root: &Path) -> Result<Trial> {
             Duration::ZERO
         },
     })?;
+    if matches!(case, Case::WalPublish | Case::ObjectPublish) {
+        return super::matched::run(args, case, root, &server);
+    }
     let policy = EmbeddedEvictionPolicy::OffloadToS3(server.config.clone());
     let db = local::ready(local::plan(args, root, policy.clone())?)?;
     let mut trial = Trial::default();
@@ -184,22 +187,7 @@ pub(super) fn run(args: &Args, case: Case, root: &Path) -> Result<Trial> {
     if verified.puts != writes.puts || verified.deletes != writes.deletes {
         return Err("verification changed the archive".into());
     }
-    let empty = root.join("reader");
-    let cfg = EmbeddedTelemetryConfig::bounded(&empty, RETENTION, policy)
-        .with_memory_profile(EmbeddedMemoryProfile::Reader, WRITER_BYTES);
-    if empty.exists() {
-        return Err("reader directory already populated".into());
-    }
-    let reader = trial.stages.time("selected-open", args.rows, || {
-        EmbeddedTelemetryRuntime::open(cfg)
-    })?;
-    reader.mark_ready()?;
-    if !reader.is_read_only() {
-        return Err("fresh reader found no selected generation".into());
-    }
-    local::verify(&reader, args.rows)?;
-    reader.drain()?;
-    drop(reader);
+    verify_selected(args, root, policy, &mut trial)?;
     let (after, _) = server.backend.snapshot()?;
     if after.puts != writes.puts
         || after.deletes != writes.deletes
@@ -276,4 +264,29 @@ pub(super) fn run(args: &Args, case: Case, root: &Path) -> Result<Trial> {
         "backpressure":stats.backpressure,"handoff_limit":stats.max_handoff_bytes,"payload_limit":stats.max_payload_bytes
     });
     Ok(trial)
+}
+
+pub(super) fn verify_selected(
+    args: &Args,
+    root: &Path,
+    policy: EmbeddedEvictionPolicy,
+    trial: &mut Trial,
+) -> Result<()> {
+    let empty = root.join("reader");
+    let cfg = EmbeddedTelemetryConfig::bounded(&empty, RETENTION, policy)
+        .with_memory_profile(EmbeddedMemoryProfile::Reader, WRITER_BYTES);
+    if empty.exists() {
+        return Err("reader directory already populated".into());
+    }
+    let reader = trial.stages.time("selected-open", args.rows, || {
+        EmbeddedTelemetryRuntime::open(cfg)
+    })?;
+    reader.mark_ready()?;
+    if !reader.is_read_only() {
+        return Err("fresh reader found no selected generation".into());
+    }
+    local::verify(&reader, args.rows)?;
+    reader.drain()?;
+    drop(reader);
+    Ok(())
 }
