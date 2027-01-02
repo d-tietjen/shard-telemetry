@@ -17,7 +17,7 @@ use shard_telemetry::{
 use super::{Args, Case, Event, RETENTION, Result, TENANT, Trial, WRITER_BYTES, child, json, log};
 
 const INTERRUPTED: i32 = 73;
-const SLOTS: usize = 4;
+pub(super) const SLOTS: usize = 4;
 
 pub(super) fn plan(
     args: &Args,
@@ -25,6 +25,14 @@ pub(super) fn plan(
     policy: EmbeddedEvictionPolicy,
 ) -> Result<EmbeddedWriterConfig> {
     with_window(args, root, policy, RETENTION)
+}
+
+pub(super) fn options(args: &Args) -> EmbeddedWriterOptions {
+    let mut options =
+        EmbeddedWriterOptions::new(WRITER_BYTES, WriterPlacement::Automatic { max_cores: 1 });
+    options.slabs_per_owner = SLOTS;
+    options.slab_bytes = args.slab_kib << 10;
+    options
 }
 
 fn with_window(
@@ -35,10 +43,7 @@ fn with_window(
 ) -> Result<EmbeddedWriterConfig> {
     let mut cfg = EmbeddedTelemetryConfig::bounded(root.join("writer"), window, policy);
     cfg.store.append_linger = Duration::ZERO;
-    let mut options =
-        EmbeddedWriterOptions::new(WRITER_BYTES, WriterPlacement::Automatic { max_cores: 1 });
-    options.slabs_per_owner = SLOTS;
-    options.slab_bytes = args.slab_kib << 10;
+    let options = options(args);
     // A slot cannot exceed the configured per-shard append ceiling.
     // Larger benchmark slots still come out of the same managed budget.
     cfg.local_limits.max_batch_bytes = cfg.local_limits.max_batch_bytes.max(options.slab_bytes);

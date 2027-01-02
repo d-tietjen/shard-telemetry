@@ -22,6 +22,8 @@ mod checkout;
 mod endpoint;
 #[path = "local.rs"]
 mod local;
+#[path = "matched.rs"]
+mod matched;
 #[path = "../support/measure.rs"]
 mod measure;
 #[path = "storage.rs"]
@@ -46,6 +48,8 @@ enum Case {
     Interrupt,
     Retention,
     Archive,
+    WalPublish,
+    ObjectPublish,
     Delayed,
     Retry,
     Serial,
@@ -156,6 +160,8 @@ fn run(args: &Args, case: Case, path: &Path, counted: bool, cpu: usize) -> Resul
     }
     let trial = match case {
         Case::Archive
+        | Case::WalPublish
+        | Case::ObjectPublish
         | Case::Delayed
         | Case::Retry
         | Case::Serial
