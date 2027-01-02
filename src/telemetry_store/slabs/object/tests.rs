@@ -32,6 +32,52 @@ fn zero_or_impossible_object_writer_limits_are_refused() {
 }
 
 #[test]
+fn startup_configuration_and_live_capacity_have_distinct_outcomes() {
+    let mut cfg = writer_config();
+    let bytes = cfg.plan().expect("valid plan").charged_bytes();
+    cfg.capacity = ObjectWriterCapacity::new(bytes - 1);
+    let invalid = cfg.clone().open().err().expect("invalid capacity");
+    assert_eq!(
+        invalid.object_writer_startup_failure(),
+        Some(ObjectWriterStartupFailure::InvalidConfiguration)
+    );
+    assert!(invalid.is_bad_request());
+
+    cfg.capacity = ObjectWriterCapacity::new(bytes);
+    let reservation = cfg
+        .capacity
+        .reserve(&cfg.destination, bytes)
+        .expect("reserve live capacity");
+    let busy = cfg.open().err().expect("live destination");
+    assert_eq!(
+        busy.object_writer_startup_failure(),
+        Some(ObjectWriterStartupFailure::RetryablePreflight)
+    );
+    assert!(busy.is_backend_unavailable());
+    drop(reservation);
+}
+
+#[test]
+fn catalog_preflight_requires_reconciliation_for_invalid_ownership() {
+    let invalid = startup_preflight(TelemetryError::InvalidConfig("wrong owner count"));
+    assert_eq!(
+        invalid.object_writer_startup_failure(),
+        Some(ObjectWriterStartupFailure::InvalidConfiguration)
+    );
+    let offline = startup_preflight(TelemetryError::ObjectStoreUnavailable("offline".into()));
+    assert_eq!(
+        offline.object_writer_startup_failure(),
+        Some(ObjectWriterStartupFailure::RetryablePreflight)
+    );
+    let uncertain = startup_preflight(TelemetryError::CorruptTier("missing position".into()));
+    assert_eq!(
+        uncertain.object_writer_startup_failure(),
+        Some(ObjectWriterStartupFailure::ReconcileOwnership)
+    );
+    assert!(!uncertain.is_backend_unavailable());
+}
+
+#[test]
 fn worker_panic_waits_for_last_owner_before_reporting_failure() {
     let cfg = writer_config();
     let bytes = cfg.plan().expect("valid plan").charged_bytes();

@@ -487,6 +487,7 @@ impl TelemetryObjectStore for FaultingStore {
         bytes: &[u8],
     ) -> TelemetryResult<ObjectMetadata> {
         if key.ends_with("/CURRENT")
+            && memchr::memmem::find(bytes, br#""staged":"#).is_none()
             && self
                 .faults
                 .reject_current_compare
@@ -823,6 +824,108 @@ fn sealed_publication_reconciles_before_any_new_pending_lookup() {
     assert_eq!(tier.root().generation, 1);
     tier.publish_sealed_group(next, None).expect("second");
     assert_eq!(tier.root().generation, 2);
+}
+
+#[test]
+fn expired_object_compare_keeps_its_selected_objects() {
+    let directory = TestDirectory::new("object-expired-compare");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let config = ObjectTierConfig {
+        transaction_lease: std::time::Duration::from_nanos(1),
+        ..tier_config(2)
+    };
+    let mut tier = TelemetryObjectTier::open(store.clone(), ShardId::new(4), partition(), config)
+        .expect("tier");
+    tier.object_writer = Some(Box::new(object_writer::Cursor::initial("1".repeat(32), 1)));
+    tier.fence_object_writer(1).expect("empty fence");
+    let first = group_source(&directory.path, 0, 0, 1_000);
+    let checkpoint = first.checkpoint;
+    store
+        .faults
+        .reject_current_compare
+        .store(true, Ordering::Relaxed);
+    assert!(
+        tier.select_object_group(first.into(), None, checkpoint, std::iter::empty())
+            .is_err()
+    );
+    let candidate = tier.deferred_selection.clone().expect("unresolved CURRENT");
+    let token = tier.current_version.clone();
+    let result = tier.resolve_owned_selection(0, checkpoint);
+    // Deliver the original request after the lease has expired. An unchanged
+    // base is still eligible, so deleting even one staged key would corrupt it.
+    store
+        .compare_and_swap(
+            &format!("{}/CURRENT", tier.namespace),
+            token.as_deref(),
+            &candidate.encode().expect("selection"),
+        )
+        .expect("late compare");
+    assert!(
+        store
+            .head(&candidate.pointer.root_key)
+            .expect("root probe")
+            .is_some(),
+        "selected root was deleted during expiry"
+    );
+    assert!(result.is_err(), "expiry is not a definitive rejection");
+    assert!(
+        tier.resolve_owned_selection(0, checkpoint)
+            .expect("late selection")
+    );
+    let group = tier
+        .candidate_groups(TierQueryRange::default())
+        .expect("selected page");
+    let manifest = tier.load_group(&group[0]).expect("selected group");
+    for artifact in manifest.artifacts {
+        assert!(
+            store
+                .head(&artifact.object_key)
+                .expect("immutable probe")
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn interrupted_object_keys_consume_bounded_retirement_capacity() {
+    let directory = TestDirectory::new("object-retirement-capacity");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let config = ObjectTierConfig {
+        max_retired_objects: 10,
+        ..tier_config(2)
+    };
+    let mut tier = TelemetryObjectTier::open(store.clone(), ShardId::new(4), partition(), config)
+        .expect("tier");
+    tier.object_writer = Some(Box::new(object_writer::Cursor::initial("1".repeat(32), 1)));
+    tier.fence_object_writer(1).expect("empty fence");
+    let publish = |tier: &mut TelemetryObjectTier<FaultingStore>, sequence| {
+        let source = group_source(
+            &directory.path,
+            sequence,
+            sequence * 10,
+            1_000 + sequence * 100,
+        );
+        let checkpoint = source.checkpoint;
+        tier.select_object_group(source.into(), None, checkpoint, std::iter::empty())
+    };
+    store.faults.fail_page_put.store(true, Ordering::Relaxed);
+    publish(&mut tier, 0).expect_err("interrupted upload");
+    publish(&mut tier, 0).expect("replace unselected group");
+    assert_eq!(tier.pending_retired_objects(), 5);
+    let selected = tier.checked_current_metadata().expect("selected pointer");
+    let before = tier.durable_checkpoint();
+    publish(&mut tier, 1).expect_err("not enough room to retain five more objects");
+    assert_eq!(tier.checked_current_metadata().expect("no claim"), selected);
+    assert_eq!(tier.durable_checkpoint(), before);
+    assert_eq!(before.expect("selected").next_offset, 10);
+    // Three PUTs landed before the failure. A later owner can positively
+    // account for those keys, but cannot discard the missing page and root.
+    tier.fence_object_writer(2).expect("take over");
+    tier.reclaim_retired_objects().expect("known keys");
+    assert_eq!(tier.pending_retired_objects(), 2);
+    publish(&mut tier, 1).expect("resume at exact boundary");
+    assert_eq!(tier.durable_checkpoint().expect("next").next_offset, 20);
+    assert_eq!(tier.pending_retired_objects(), 4);
 }
 
 #[test]

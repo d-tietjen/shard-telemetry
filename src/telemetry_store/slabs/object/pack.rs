@@ -105,6 +105,9 @@ impl Boundary {
         let mut frame_id = self.first_block;
         let mut room = self.budget.pack;
         for job in jobs {
+            if job.remaining[0] == 0 {
+                continue;
+            }
             for (rows, frame) in job.slot.for_topic(self.topic) {
                 let (bytes, context, count) = match (rows, frame.take()) {
                     (Rows::Logs(events), None) => {
@@ -212,6 +215,9 @@ impl Boundary {
             .try_reserve_exact(count)
             .map_err(|_| TelemetryError::RecordTooLarge)?;
         for job in jobs {
+            if job.remaining[1] == 0 {
+                continue;
+            }
             for (rows, _) in job.slot.for_topic(self.topic) {
                 let Rows::Spans(spans) = rows else {
                     unreachable!()
@@ -252,6 +258,9 @@ impl Boundary {
         }
         let mut available = self.budget.pack;
         for job in jobs {
+            if job.remaining[1] == 0 {
+                continue;
+            }
             for (rows, _) in job.slot.for_topic(self.topic) {
                 let Rows::Spans(spans) = rows else {
                     unreachable!()
@@ -302,6 +311,9 @@ impl Boundary {
         let mut work = self.budget.work / 2;
         let mut samples = crate::encoding_work::object::reserve(count, &mut work)?;
         for job in jobs {
+            if job.remaining[2] == 0 {
+                continue;
+            }
             for (rows, _) in job.slot.for_topic(self.topic) {
                 let Rows::Metrics(series, points) = rows else {
                     unreachable!()

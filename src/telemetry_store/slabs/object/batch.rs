@@ -174,10 +174,29 @@ impl ObjectWriterBatch<'_> {
     /// Transfer the slots without waiting for a PUT. An error during fill
     /// invalidates the entire batch. Each partition reports its own outcome.
     pub fn submit(self) -> Result<ObjectReceipt, LokiApiError> {
+        self.transfer(None)
+    }
+
+    /// Submit a replayable batch. Use strictly increasing IDs per archive
+    /// across tenants. The most recent ID can be retried with identical
+    /// content after restart. Older IDs and changed payloads are refused.
+    /// The logger and metric adapters have separate ID sequences.
+    pub fn submit_with_id(self, id: u128) -> Result<ObjectReceipt, LokiApiError> {
+        self.transfer(Some((Source::Batch, id)))
+    }
+
+    fn transfer(self, key: Option<(Source, u128)>) -> Result<ObjectReceipt, LokiApiError> {
         let slots = self
             .slots
             .ok_or_else(|| LokiApiError::bad_request("object batch already rejected"))?;
-        self.writer.enqueue(Arc::from(self.tenant), slots)
+        let admission = slots.admission;
+        self.writer
+            .enqueue(Arc::from(self.tenant), slots, key, self.projection)
+            .inspect_err(|error| {
+                self.writer
+                    .stats
+                    .refuse(self.rows, Filtered::default(), admission, error)
+            })
     }
 }
 
@@ -236,7 +255,13 @@ impl ObjectWriter {
         })
     }
 
-    fn enqueue(&self, tenant: Arc<str>, slots: Batch<'_>) -> Result<ObjectReceipt, LokiApiError> {
+    fn enqueue(
+        &self,
+        tenant: Arc<str>,
+        slots: Batch<'_>,
+        key: Option<(Source, u128)>,
+        projection: Option<conversion::Grant<'_>>,
+    ) -> Result<ObjectReceipt, LokiApiError> {
         let rows = slots
             .leases()
             .flat_map(|lane| lane.slab.selected_rows())
@@ -245,6 +270,29 @@ impl ObjectWriter {
         if rows == 0 {
             return Err(LokiApiError::bad_request("empty object submission"));
         }
+        let claim = key
+            .map(|(kind, id)| {
+                // Reuse the fill's grant. A keyed batch needing no other
+                // conversion still charges its streaming hash scratch.
+                let _scratch = match projection {
+                    Some(grant) => grant,
+                    None => self.conversion.reserve(self.plan.slab_bytes, 0)?,
+                };
+                identity::claim(&slots, &tenant, kind, id)
+            })
+            .transpose()?;
+        // Serialize keyed dispatch across lanes. No producer holds this lock
+        // while hashing rows, sealing a pack, or waiting on the transport.
+        let _order = if let Some(claim) = claim {
+            let mut history = self
+                .history
+                .lock()
+                .map_err(|_| LokiApiError::unavailable("object writer history unavailable"))?;
+            history.admit(claim).map_err(LokiApiError::bad_request)?;
+            Some(history)
+        } else {
+            None
+        };
         let (tx, rx) = mpsc::sync_channel((1 + slots.rest.len()) * SIGNALS.len());
         let admitted = Instant::now();
         self.stats.admit(rows);
@@ -262,6 +310,7 @@ impl ObjectWriter {
             // No pool slot is returned until this job reaches its terminal state.
             lease.owner = None;
             let job = Job {
+                claim,
                 admitted,
                 best_effort: slots.admission.best_effort,
                 tenant: Arc::clone(&tenant),
@@ -285,18 +334,19 @@ impl ObjectWriter {
     }
 
     #[cfg(any(feature = "fast-telemetry", feature = "eden-logger"))]
-    fn submit_group(
-        &self,
+    fn submit_group<'a>(
+        &'a self,
         tenant: Arc<str>,
         rows: [u64; SIGNALS.len()],
         filtered: Filtered,
-        fill: impl FnOnce(&mut Batch<'_>) -> Result<(), LokiApiError>,
+        key: Option<(Source, u128)>,
+        fill: impl FnOnce(&mut Batch<'_>) -> Result<Option<conversion::Grant<'a>>, LokiApiError>,
     ) -> Result<ObjectReceipt, LokiApiError> {
         let mut admission = Admission::default();
         let submit = || {
             let mut slots = self.slots(&tenant)?;
-            fill(&mut slots).inspect_err(|_| admission = slots.admission)?;
-            self.enqueue(tenant, slots)
+            let projection = fill(&mut slots).inspect_err(|_| admission = slots.admission)?;
+            self.enqueue(tenant, slots, key, projection)
         };
         submit().inspect_err(|error| self.stats.refuse(rows, filtered, admission, error))
     }
@@ -362,21 +412,29 @@ impl ObjectWriter {
     pub(crate) fn submit_snapshot(
         &self,
         tenant: Arc<str>,
+        timestamp: u64,
         points: impl ExactSizeIterator<Item = (DurableMetricPoint, SeriesFingerprint)>,
         report: &crate::FastTelemetryExportReport,
     ) -> Result<ObjectReceipt, LokiApiError> {
         let rows = group_rows(TelemetrySignal::Metrics, points.len());
-        self.submit_group(tenant, rows, Filtered::snapshot(report), |slots| {
-            for (point, series) in points {
-                object_depth::metric(&point, traversal_room(slots))
-                    .map_err(|limit| reject(slots, limit))?;
-                slots.point(self.router, point, Some(series))?;
-            }
-            Ok(())
-        })
+        self.submit_group(
+            tenant,
+            rows,
+            Filtered::snapshot(report),
+            Some((Source::Snapshot, timestamp.into())),
+            |slots| {
+                for (point, series) in points {
+                    object_depth::metric(&point, traversal_room(slots))
+                        .map_err(|limit| reject(slots, limit))?;
+                    slots.point(self.router, point, Some(series))?;
+                }
+                Ok(None)
+            },
+        )
     }
 
     /// Borrow one logger group and encode it on the destination owners.
+    /// Use increasing IDs across tenants. The latest ID can be replayed with identical contents.
     /// The projection is consumed before return. Keep the receipt until
     /// selection if the producer needs durable confirmation.
     /// A competing projection can cause a retryable availability error.
@@ -391,53 +449,60 @@ impl ObjectWriter {
     ) -> Result<ObjectReceipt, LokiApiError> {
         let rows = group_rows(TelemetrySignal::Logs, input.record_count());
         let tenant = Arc::clone(&config.tenant);
-        self.submit_group(tenant, rows, Filtered::default(), |slots| {
-            input.validate_projection(config)?;
-            slots.admission.pressure = Some(Pressure::LoggerBatchLimit);
-            let mut projection = self.conversion.logger();
-            let mut failure = None;
-            let result = crate::eden_logger::with_bounded_rows(
-                self.router,
-                config,
-                id,
-                input,
-                |needed| projection.resize(needed, &mut failure),
-                |cohort, routed| {
-                    slots.admission.pressure = None;
-                    for (topic, projection) in &routed {
-                        slots
-                            .checkout(*topic)?
-                            .borrowed(*topic, projection.rows.len(), projection.retained())
-                            .inspect_err(|_| {
-                                slots.admission.pressure = Some(Pressure::SlotBytes)
-                            })?;
-                    }
-                    slots.run(|slot| {
-                        slot.encode(true, |topic, rows, limit| {
-                            let Rows::Borrowed(n) = rows else {
-                                unreachable!()
-                            };
-                            let index = routed
-                                .binary_search_by_key(&topic, |(t, _)| *t)
-                                .expect("checked out route");
-                            let records = &routed[index].1.rows;
-                            debug_assert_eq!(*n, records.len());
-                            Encoded::projected(records, cohort, limit)
+        self.submit_group(
+            tenant,
+            rows,
+            Filtered::default(),
+            Some((Source::Logger, id)),
+            |slots| {
+                input.validate_projection(config)?;
+                slots.admission.pressure = Some(Pressure::LoggerBatchLimit);
+                let mut projection = self.conversion.logger();
+                let mut failure = None;
+                let result = crate::eden_logger::with_bounded_rows(
+                    self.router,
+                    config,
+                    id,
+                    input,
+                    |needed| projection.resize(needed, &mut failure),
+                    |cohort, routed| {
+                        slots.admission.pressure = None;
+                        for (topic, projection) in &routed {
+                            slots
+                                .checkout(*topic)?
+                                .borrowed(*topic, projection.rows.len(), projection.retained())
+                                .inspect_err(|_| {
+                                    slots.admission.pressure = Some(Pressure::SlotBytes)
+                                })?;
+                        }
+                        slots.run(|slot| {
+                            slot.encode(true, |topic, rows, limit| {
+                                let Rows::Borrowed(n) = rows else {
+                                    unreachable!()
+                                };
+                                let index = routed
+                                    .binary_search_by_key(&topic, |(t, _)| *t)
+                                    .expect("checked out route");
+                                let records = &routed[index].1.rows;
+                                debug_assert_eq!(*n, records.len());
+                                Encoded::projected(records, cohort, limit)
+                            })
                         })
-                    })
-                },
-            );
-            if let Some(cause) = failure {
-                slots.admission.pressure = Some(cause);
-            } else if matches!(slots.admission.pressure, Some(Pressure::LoggerBatchLimit))
-                && result
-                    .as_ref()
-                    .is_err_and(|error| error.is_backend_unavailable())
-            {
-                // The allocator refused a charged projection before checkout.
-                slots.admission.pressure = Some(Pressure::Projection);
-            }
-            result
-        })
+                    },
+                );
+                if let Some(cause) = failure {
+                    slots.admission.pressure = Some(cause);
+                } else if matches!(slots.admission.pressure, Some(Pressure::LoggerBatchLimit))
+                    && result
+                        .as_ref()
+                        .is_err_and(|error| error.is_backend_unavailable())
+                {
+                    // The allocator refused a charged projection before checkout.
+                    slots.admission.pressure = Some(Pressure::Projection);
+                }
+                result?;
+                Ok(Some(projection))
+            },
+        )
     }
 }

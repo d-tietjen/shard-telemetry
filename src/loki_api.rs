@@ -505,8 +505,20 @@ struct BoundedLivePush {
 #[derive(Debug)]
 pub struct LokiApiError {
     committed_source: Option<Box<crate::NativePartitionAck>>,
+    object_writer_startup: Option<ObjectWriterStartupFailure>,
     status: StatusCode,
     message: String,
+}
+
+/// What an object writer caller can conclude after `open()` or `resume()` fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectWriterStartupFailure {
+    /// Correct the configuration or choose a fresh destination before retrying.
+    InvalidConfiguration,
+    /// No remote ownership mutation was attempted; retry after the transient failure clears.
+    RetryablePreflight,
+    /// Ownership may be partially changed or cannot be proven; inspect the archive before resume.
+    ReconcileOwnership,
 }
 
 impl std::fmt::Display for LokiApiError {
@@ -518,6 +530,30 @@ impl std::fmt::Display for LokiApiError {
 impl std::error::Error for LokiApiError {}
 
 impl LokiApiError {
+    /// Startup outcome for `ObjectWriterConfig::open()` and `resume()` failures.
+    /// Other APIs return `None`.
+    #[must_use]
+    pub fn object_writer_startup_failure(&self) -> Option<ObjectWriterStartupFailure> {
+        self.object_writer_startup
+    }
+
+    pub(crate) fn object_writer_startup(
+        message: impl Into<String>,
+        failure: ObjectWriterStartupFailure,
+    ) -> Self {
+        let status = match failure {
+            ObjectWriterStartupFailure::InvalidConfiguration => StatusCode::BAD_REQUEST,
+            ObjectWriterStartupFailure::RetryablePreflight => StatusCode::SERVICE_UNAVAILABLE,
+            ObjectWriterStartupFailure::ReconcileOwnership => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self {
+            committed_source: None,
+            object_writer_startup: Some(failure),
+            status,
+            message: message.into(),
+        }
+    }
+
     /// Source offsets already committed before a downstream view failed.
     /// Retrying with a new insert identity would append the source again.
     #[must_use]
@@ -551,6 +587,7 @@ impl LokiApiError {
     pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self {
             committed_source: None,
+            object_writer_startup: None,
             status: StatusCode::BAD_REQUEST,
             message: message.into(),
         }
@@ -559,6 +596,7 @@ impl LokiApiError {
     pub(crate) fn internal(message: impl Into<String>) -> Self {
         Self {
             committed_source: None,
+            object_writer_startup: None,
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: message.into(),
         }
@@ -567,6 +605,7 @@ impl LokiApiError {
     fn unauthorized(message: impl Into<String>) -> Self {
         Self {
             committed_source: None,
+            object_writer_startup: None,
             status: StatusCode::UNAUTHORIZED,
             message: message.into(),
         }
@@ -575,6 +614,7 @@ impl LokiApiError {
     pub(crate) fn forbidden(message: impl Into<String>) -> Self {
         Self {
             committed_source: None,
+            object_writer_startup: None,
             status: StatusCode::FORBIDDEN,
             message: message.into(),
         }
@@ -583,6 +623,7 @@ impl LokiApiError {
     pub(crate) fn too_many_requests(message: impl Into<String>) -> Self {
         Self {
             committed_source: None,
+            object_writer_startup: None,
             status: StatusCode::TOO_MANY_REQUESTS,
             message: message.into(),
         }
@@ -591,6 +632,7 @@ impl LokiApiError {
     pub(crate) fn unavailable(message: impl Into<String>) -> Self {
         Self {
             committed_source: None,
+            object_writer_startup: None,
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: message.into(),
         }
@@ -599,6 +641,7 @@ impl LokiApiError {
     fn timeout(message: impl Into<String>) -> Self {
         Self {
             committed_source: None,
+            object_writer_startup: None,
             status: StatusCode::GATEWAY_TIMEOUT,
             message: message.into(),
         }
@@ -607,6 +650,7 @@ impl LokiApiError {
     fn not_found(message: impl Into<String>) -> Self {
         Self {
             committed_source: None,
+            object_writer_startup: None,
             status: StatusCode::NOT_FOUND,
             message: message.into(),
         }

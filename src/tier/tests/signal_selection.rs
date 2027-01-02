@@ -1,5 +1,87 @@
 use super::*;
 
+#[test]
+fn lost_object_selection_fences_the_durable_cursor_and_allows_keyed_retry() {
+    let directory = TestDirectory::new("object-selection-loser");
+    let store = FaultingStore::open(&directory.path.join("objects"));
+    let topic = TopicPartition::new(TelemetrySignal::Logs.topic_id(), LogicalPartitionId::new(0));
+    let mut tier = TelemetryObjectTier::open(store.clone(), ShardId::new(4), topic, tier_config(2))
+        .expect("tier");
+    tier.object_writer = Some(Box::new(object_writer::Cursor::initial("1".repeat(32), 1)));
+    tier.fence_object_writer(1).expect("initial claim");
+
+    let claim = object_writer::Claim {
+        source: object_writer::Source::Batch,
+        key: object_writer::Key {
+            id: 71_u128.to_be_bytes(),
+            digest: [7; 32],
+        },
+    };
+    let range = object_writer::Selected {
+        sequence: 0,
+        first: 0,
+        next: 10,
+    };
+    let source = group_source(&directory.path, 0, 0, 1_000);
+    let checkpoint = source.checkpoint;
+    store
+        .faults
+        .reject_current_compare
+        .store(true, Ordering::Relaxed);
+    assert!(
+        tier.select_object_group(
+            source.into(),
+            None,
+            checkpoint,
+            std::iter::once((claim, range))
+        )
+        .is_err()
+    );
+    assert!(tier.deferred_selection.is_some());
+    assert!(
+        !tier
+            .recheck_owned_selection(0, checkpoint)
+            .expect("fence loser")
+    );
+    assert_eq!(tier.durable_checkpoint(), None);
+    assert_eq!(tier.replay_object(claim).expect("unselected key"), None);
+
+    let current = store
+        .get(&format!("{}/CURRENT", tier.namespace), POINTER_READ_LIMIT)
+        .expect("fenced claim");
+    let selection: serde_json::Value = serde_json::from_slice(&current).expect("selection");
+    assert_eq!(
+        selection["object_writer"]["entries"][0]["selected"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        selection["object_writer"]["staged"]
+            .as_array()
+            .expect("persisted staged keys")
+            .len(),
+        1
+    );
+
+    tier.select_object_group(
+        group_source(&directory.path, 0, 0, 1_000).into(),
+        None,
+        checkpoint,
+        std::iter::once((claim, range)),
+    )
+    .expect("same keyed retry");
+    assert_eq!(
+        tier.replay_object(claim).expect("selected key"),
+        Some(range)
+    );
+    assert_eq!(tier.durable_checkpoint(), Some(checkpoint));
+    let base = tier.checked_current_metadata().expect("selected CURRENT");
+    tier.object_base(
+        base.as_ref(),
+        tier.object_writer.as_deref().expect("active cursor"),
+    )
+    .expect("keyed retry leaves a resumable pointer");
+}
+
 // Re-deliver exactly the bytes and precondition of a dispatched selection,
 // moving only the lease clock. Exercise both a create and an update.
 #[test]

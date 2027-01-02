@@ -3,14 +3,19 @@
 //! the transport and catalog so a stalled endpoint cannot occupy a producer.
 use super::*;
 use crate::{
-    EmbeddedWriterOptions, EmbeddedWriterPlan, S3ObjectStorePublicationLimits,
-    S3ObjectStoreTransportLimits, TelemetryError, TelemetryObjectTier, TelemetryResult,
-    TelemetryRouter, TelemetrySignal, TierCheckpoint,
+    EmbeddedWriterOptions, EmbeddedWriterPlan, ObjectWriterStartupFailure,
+    S3ObjectStorePublicationLimits, S3ObjectStoreTransportLimits, TelemetryError,
+    TelemetryObjectTier, TelemetryResult, TelemetryRouter, TelemetrySignal, TierCheckpoint,
 };
 use std::sync::mpsc;
 
+use crate::tier::object_writer::{
+    Claim, History, Key, Recovery, Selected as SelectedRange, Source,
+};
+
 mod batch;
 mod conversion;
+mod identity;
 mod lifecycle;
 mod pack;
 mod plan;
@@ -45,6 +50,30 @@ fn signal_index(signal: TelemetrySignal) -> usize {
 
 type Tier = TelemetryObjectTier<SharedTelemetryObjectStore>;
 
+fn startup_preflight(error: TelemetryError) -> LokiApiError {
+    use ObjectWriterStartupFailure::{
+        InvalidConfiguration, ReconcileOwnership, RetryablePreflight,
+    };
+    let failure = match &error {
+        TelemetryError::InvalidConfig(_) | TelemetryError::InvalidConfiguration(_) => {
+            InvalidConfiguration
+        }
+        TelemetryError::ObjectStore(_) | TelemetryError::ObjectStoreUnavailable(_) => {
+            RetryablePreflight
+        }
+        // Corrupt or conflicting catalog state cannot establish a safe takeover.
+        _ => ReconcileOwnership,
+    };
+    LokiApiError::object_writer_startup(error.to_string(), failure)
+}
+
+fn startup_reconcile(error: impl std::fmt::Display) -> LokiApiError {
+    LokiApiError::object_writer_startup(
+        error.to_string(),
+        ObjectWriterStartupFailure::ReconcileOwnership,
+    )
+}
+
 /// Experimental S3-only embedded writer. Producers never wait for network I/O.
 /// Dropping the writer closes its lanes without waiting for publication.
 /// Call [Self::shutdown] to observe when the accepted work has finished.
@@ -56,6 +85,8 @@ pub struct ObjectWriter {
     lanes: Vec<mpsc::SyncSender<Command>>,
     stats: Arc<Stats>,
     flush: Mutex<()>,
+    history: Mutex<History>,
+    generation: u64,
     conversion: conversion::Pool,
     reservation: Arc<lifecycle::Reservation>,
 }
@@ -66,6 +97,7 @@ enum Command {
 }
 
 struct Job {
+    claim: Option<Claim>,
     admitted: Instant,
     best_effort: bool,
     tenant: Arc<str>,
@@ -126,16 +158,41 @@ impl ObjectWriter {
         plan: EmbeddedWriterPlan,
         budget: Budget,
         store: SharedTelemetryObjectStore,
+        resume: bool,
         reservation: Arc<lifecycle::Reservation>,
     ) -> Result<Self, LokiApiError> {
         let count = plan.owner_cpus.len();
-        let partitions = NonZeroU16::new(count as u16)
-            .ok_or_else(|| LokiApiError::configuration("missing object writer owner"))?;
-        let pool = Arc::new(Submissions::local_with_guard(
-            &plan,
-            Some(reservation.clone()),
-        )?);
+        let partitions = NonZeroU16::new(count as u16).ok_or_else(|| {
+            LokiApiError::object_writer_startup(
+                "missing object writer owner",
+                ObjectWriterStartupFailure::InvalidConfiguration,
+            )
+        })?;
+        let pool = Arc::new(
+            Submissions::local_with_guard(&plan, Some(reservation.clone())).map_err(|error| {
+                LokiApiError::object_writer_startup(
+                    error.to_string(),
+                    ObjectWriterStartupFailure::RetryablePreflight,
+                )
+            })?,
+        );
+        let mut recovery = Recovery::new(partitions.get(), resume);
+        let mut publishers = (0..count)
+            .map(|owner| publish::Publisher::open(owner, budget, &store, &mut recovery))
+            .collect::<TelemetryResult<Vec<_>>>()
+            .map_err(startup_preflight)?;
+        for publisher in &mut publishers {
+            publisher
+                .fence(recovery.generation)
+                .map_err(startup_reconcile)?;
+        }
+        for publisher in &publishers {
+            publisher.verify().map_err(startup_reconcile)?;
+        }
+        publishers[0].activate().map_err(startup_reconcile)?;
         let mut writer = Self {
+            generation: recovery.generation,
+            history: Mutex::new(recovery.history),
             router: TelemetryRouter::new(partitions),
             lanes: Vec::with_capacity(count),
             conversion: conversion::Pool::new(plan.slab_bytes * count),
@@ -145,8 +202,7 @@ impl ObjectWriter {
             plan,
             reservation,
         };
-        for owner in 0..count {
-            let publisher = publish::Publisher::open(owner, budget, &store).map_err(invalid)?;
+        for (owner, publisher) in publishers.into_iter().enumerate() {
             // At most one flush marker can be in each inbox. It has a
             // reserved position and cannot take a producer's last slot.
             let slots = writer.plan.slabs_per_owner;
@@ -163,10 +219,15 @@ impl ObjectWriter {
                     };
                     publisher.run(rx, &owners[owner].worker, slots);
                 })
-                .map_err(|e| LokiApiError::configuration(e.to_string()))?;
+                .map_err(startup_reconcile)?;
             writer.lanes.push(tx);
         }
         Ok(writer)
+    }
+
+    /// Fencing generation installed on every signal and partition at open.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// CPU ownership and byte limits, shared with the local writer planner.

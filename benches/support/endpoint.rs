@@ -5,7 +5,7 @@ use std::{
     net::TcpListener,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -48,6 +48,10 @@ pub(super) struct Traffic {
     pub get_bytes: usize,
     pub payload_puts: usize,
     pub payload_bytes: usize,
+    #[serde(skip)]
+    pub payload_gets: usize,
+    #[serde(skip)]
+    pub fences: usize,
     pub selections: usize,
     pub failed_bytes: usize,
     pub stored_bytes: usize,
@@ -67,9 +71,12 @@ struct Data {
     selection: Option<Instant>,
     retry: Option<(String, Bytes)>,
     deferred_selection: Option<(String, HeaderMap, Bytes)>,
+    deferred_fence: Option<(String, HeaderMap, Bytes)>,
     deferred_control: Option<(String, HeaderMap, Bytes)>,
     deferred_payload: Option<(String, HeaderMap, Bytes)>,
     failure: Option<&'static str>,
+    delayed_payload: Option<String>,
+    history: bool,
 }
 
 pub(super) struct Backend {
@@ -77,10 +84,20 @@ pub(super) struct Backend {
     permits: Semaphore,
     behavior: Behavior,
     pub hold_next_get: AtomicBool,
+    pub hold_before_select: AtomicBool,
+    pub hold_claim: AtomicBool,
+    pub hold_payload: AtomicBool,
+    pub delay_selection: AtomicUsize,
+    pub hold_after_select: AtomicBool,
+    pub hide_current: AtomicBool,
+    pub fail_fence: AtomicUsize,
+    pub fail_upload: AtomicBool,
     // Test controls for committed writes whose response is lost. These
     // stay off for every benchmark.
     pub lose_next_selection: AtomicBool,
+    pub lose_next_journal_ack: AtomicBool,
     pub defer_next_selection: AtomicBool,
+    pub defer_next_fence: AtomicBool,
     pub defer_next_control: AtomicBool,
     pub defer_next_payload: AtomicBool,
     pub disconnect_after_selection: AtomicBool,
@@ -90,6 +107,14 @@ pub(super) struct Backend {
 }
 
 impl Backend {
+    async fn rendezvous(&self) -> std::result::Result<(), &'static str> {
+        self.notice.try_send(()).map_err(|_| "fixture rendezvous")?;
+        tokio::time::timeout(Duration::from_secs(10), self.release.notified())
+            .await
+            .map_err(|_| "fixture gate timeout")?;
+        Ok(())
+    }
+
     // A client dropping its body may finish before the loopback handler sees
     // the close. Drain only the fixture work already in flight.
     #[allow(dead_code)]
@@ -102,6 +127,126 @@ impl Backend {
         Ok(())
     }
 
+    // Rewrite an isolated test fixture with consistent transport metadata.
+    // Recovery must reject the contradictory catalog, not just a torn body.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn rewrite_current(&self, edit: impl Fn(&mut serde_json::Value)) -> Result<()> {
+        let mut data = self.data.lock().expect("fixture state");
+        for (key, item) in &mut data.files {
+            if leaf(key) != "CURRENT" {
+                continue;
+            }
+            let mut pointer: serde_json::Value = serde_json::from_slice(&item.bytes)?;
+            edit(&mut pointer);
+            item.bytes = serde_json::to_vec(&pointer)?.into();
+            item.digest = blake3::hash(&item.bytes).to_hex().to_string();
+            item.etag = format!("\"{}\"", item.digest);
+        }
+        data.traffic.stored_bytes = data.files.values().map(|item| item.bytes.len()).sum();
+        Ok(())
+    }
+
+    // Historical catalog pages retained for the rollover test exceed
+    // the short benchmark's 32 MiB allowance. Keep separate, finite caps.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn allow_catalog_history(&self) {
+        self.data.lock().expect("fixture state").history = true;
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn unconfirmed(&self) -> Result<(usize, usize)> {
+        let data = self.data.lock().expect("fixture state");
+        let (mut keys, mut bytes) = (0, 0);
+        for (key, item) in &data.files {
+            if leaf(key) != "CURRENT" {
+                continue;
+            }
+            let pointer: serde_json::Value = serde_json::from_slice(&item.bytes)?;
+            let root = pointer["root_key"].as_str().ok_or("root key")?;
+            let body = data
+                .files
+                .get(&format!("/benchmark/fixture/{root}"))
+                .ok_or("selected root")?;
+            let decoded: serde_json::Value = serde_json::from_slice(&body.bytes)?;
+            if let Some(retired) = decoded["retired_objects"].as_array() {
+                for row in retired {
+                    if row["delete_after_unix_millis"].as_u64() == Some(u64::MAX - 1) {
+                        keys += 1;
+                        bytes += serde_json::to_vec(row)?.len();
+                    }
+                }
+            }
+        }
+        Ok((keys, bytes))
+    }
+
+    #[cfg(test)]
+    pub fn reserved_journal_claim(&self) -> Result<String> {
+        let data = self.data.lock().expect("fixture state");
+        for (key, current) in &data.files {
+            let Some(namespace) = key.strip_suffix("/CURRENT") else {
+                continue;
+            };
+            let pointer: serde_json::Value = serde_json::from_slice(&current.bytes)?;
+            let Some(staged) = pointer["object_writer"]["staged"].as_array() else {
+                continue;
+            };
+            let Some(unsettled) = pointer["object_writer"]["unsettled"].as_array() else {
+                continue;
+            };
+            for claim in staged {
+                let id = claim["transaction_id"].as_str().ok_or("claim ID")?;
+                if !unsettled.iter().any(|value| value == id) {
+                    continue;
+                }
+                let owned = claim["owned_objects"].as_array().ok_or("claimed keys")?;
+                if owned.len() != 5 {
+                    return Err("claim did not retain five keys".into());
+                }
+                let journal = data
+                    .files
+                    .get(&format!("{namespace}/transactions/{id}/UNSETTLED"))
+                    .ok_or("reserved journal is missing")?;
+                let body: serde_json::Value = serde_json::from_slice(&journal.bytes)?;
+                if body["owned_objects"] != claim["owned_objects"] {
+                    return Err("journal owns different keys".into());
+                }
+                return Ok(id.to_owned());
+            }
+        }
+        Err("missing reserved journal claim".into())
+    }
+
+    // Track a delayed object after its originator loses ownership.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn delayed_payload_accounted(&self) -> bool {
+        let data = self.data.lock().expect("fixture state");
+        let key = data.delayed_payload.as_ref().expect("delayed payload");
+        let relative = key
+            .strip_prefix("/benchmark/fixture/")
+            .expect("object path");
+        let contains = |value: &Item, name: &str| {
+            memchr::memmem::find(&value.bytes, name.as_bytes()).is_some()
+        };
+        !data.files.contains_key(key)
+            || data.files.iter().any(|(name, current)| {
+                leaf(name) == "CURRENT"
+                    && (contains(current, relative)
+                        || data.files.iter().any(|(path, value)| {
+                            leaf(path).starts_with("root-")
+                                && contains(
+                                    current,
+                                    path.strip_prefix("/benchmark/fixture/").expect("root path"),
+                                )
+                                && contains(value, relative)
+                        }))
+            })
+    }
+
     #[allow(dead_code, reason = "used only by tests/object_writer.rs")]
     pub fn deliver_deferred_selection(&self, wins: bool) -> Result<()> {
         let mut data = self.data.lock().expect("fixture state");
@@ -109,7 +254,23 @@ impl Backend {
             .deferred_selection
             .take()
             .ok_or("missing deferred selection")?;
-        let response = data.put(&key, &headers, bytes, false)?;
+        let response = data.put(&key, &headers, bytes, false, false, true)?;
+        assert_eq!(
+            response.status(),
+            if wins {
+                StatusCode::OK
+            } else {
+                StatusCode::PRECONDITION_FAILED
+            }
+        );
+        Ok(())
+    }
+
+    #[allow(dead_code, reason = "used only by tests/object_writer/resume.rs")]
+    pub fn deliver_deferred_fence(&self, wins: bool) -> Result<()> {
+        let mut data = self.data.lock().expect("fixture state");
+        let (key, headers, bytes) = data.deferred_fence.take().ok_or("missing deferred fence")?;
+        let response = data.put(&key, &headers, bytes, false, true, false)?;
         assert_eq!(
             response.status(),
             if wins {
@@ -145,7 +306,7 @@ impl Backend {
         assert_eq!(previous.bytes, bytes);
         data.traffic.stored_bytes -= previous.bytes.len();
         assert!(
-            data.put(&key, &headers, bytes, false)?
+            data.put(&key, &headers, bytes, false, false, false)?
                 .status()
                 .is_success()
         );
@@ -161,20 +322,51 @@ impl Backend {
             .take()
             .ok_or("missing deferred upload")?;
         let prefix = key.split_once("/groups/").ok_or("missing transaction")?.0;
-        let journal = data
-            .files
-            .get(&format!("{prefix}/UNSETTLED"))
-            .ok_or("lost upload ownership")?;
-        let marker: serde_json::Value = serde_json::from_slice(&journal.bytes)?;
         let relative = key.strip_prefix("/benchmark/fixture/").ok_or("prefix")?;
+        let owned = |data: &Data| -> Result<bool> {
+            if let Some(journal) = data.files.get(&format!("{prefix}/UNSETTLED")) {
+                let marker: serde_json::Value = serde_json::from_slice(&journal.bytes)?;
+                if marker["owned_objects"]
+                    .as_array()
+                    .is_some_and(|objects| objects.iter().any(|value| value == relative))
+                {
+                    return Ok(true);
+                }
+            }
+            for (path, current) in &data.files {
+                if leaf(path) != "CURRENT" {
+                    continue;
+                }
+                let pointer: serde_json::Value = serde_json::from_slice(&current.bytes)?;
+                let Some(root) = pointer["root_key"].as_str() else {
+                    continue;
+                };
+                let Some(body) = data.files.get(&format!("/benchmark/fixture/{root}")) else {
+                    continue;
+                };
+                let root: serde_json::Value = serde_json::from_slice(&body.bytes)?;
+                if root["retired_objects"].as_array().is_some_and(|retired| {
+                    retired.iter().any(|object| {
+                        object["object_key"] == relative
+                            && object["delete_after_unix_millis"].as_u64() == Some(u64::MAX - 1)
+                    })
+                }) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if !owned(&data)? {
+            return Err("lost upload ownership".into());
+        }
         assert!(
-            marker["owned_objects"]
-                .as_array()
-                .ok_or("owned objects")?
-                .iter()
-                .any(|value| value == relative)
+            data.put(&key, &headers, bytes, true, false, false)?
+                .status()
+                .is_success()
         );
-        assert!(data.put(&key, &headers, bytes, true)?.status().is_success());
+        if !owned(&data)? {
+            return Err("lost upload ownership after delayed PUT".into());
+        }
         Ok(())
     }
 
@@ -187,6 +379,25 @@ impl Backend {
             return Err("the failed payload was never retried".into());
         }
         Ok((data.traffic, data.selection))
+    }
+
+    // A read-only copy of the exact loopback objects for the live-inventory
+    // verifier's pure regression test. No fixture listing endpoint is added.
+    #[cfg(test)]
+    pub fn inventory_bodies(&self) -> Result<BTreeMap<String, (String, Vec<u8>)>> {
+        let data = self.data.lock().expect("fixture state");
+        if data.failure.is_some() || data.retry.is_some() {
+            return Err("fixture has unresolved writes".into());
+        }
+        data.files
+            .iter()
+            .map(|(key, item)| {
+                let key = key
+                    .strip_prefix("/benchmark/")
+                    .ok_or("foreign fixture object")?;
+                Ok((key.to_owned(), (item.etag.clone(), item.bytes.to_vec())))
+            })
+            .collect()
     }
 
     pub fn bodies(&self) -> Result<(String, Bytes, Bytes)> {
@@ -229,8 +440,18 @@ impl Server {
             permits: Semaphore::new(CONNECTIONS as usize),
             behavior,
             hold_next_get: AtomicBool::new(false),
+            hold_before_select: AtomicBool::new(false),
+            hold_claim: AtomicBool::new(false),
+            hold_payload: AtomicBool::new(false),
+            delay_selection: AtomicUsize::new(0),
+            hold_after_select: AtomicBool::new(false),
+            hide_current: AtomicBool::new(false),
+            fail_fence: AtomicUsize::new(0),
+            fail_upload: AtomicBool::new(false),
             lose_next_selection: AtomicBool::new(false),
+            lose_next_journal_ack: AtomicBool::new(false),
             defer_next_selection: AtomicBool::new(false),
+            defer_next_fence: AtomicBool::new(false),
             defer_next_control: AtomicBool::new(false),
             defer_next_payload: AtomicBool::new(false),
             disconnect_after_selection: AtomicBool::new(false),
@@ -306,13 +527,41 @@ async fn request_inner(
         .map_err(|_| "fixture body limit")?;
     let method = parts.method;
     let payload = method == Method::PUT && leaf(key).starts_with("payload-");
+    let current = method == Method::PUT && leaf(key) == "CURRENT";
+    let intent = current
+        && memchr::memmem::find(&body, br#""staged":"#).is_some()
+        && memchr::memmem::find(&body, br#""fence":"#).is_none();
+    let fence = current
+        && memchr::memmem::find(&body, br#""object_writer":"#).is_some()
+        && memchr::memmem::find(&body, br#""fence":"#).is_some();
+    let selection = current && !fence && !intent;
     let first_payload = {
         let mut data = server.data.lock().expect("fixture state");
         data.traffic.requests += 1;
-        if data.traffic.requests > 8192 {
+        let request_limit = if data.history { 16_384 } else { 8192 };
+        if data.traffic.requests > request_limit {
             return Err("fixture request cap");
         }
         if server.offline.load(Ordering::Acquire) {
+            return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        if method == Method::HEAD
+            && leaf(key) == "CURRENT"
+            && server.hide_current.swap(false, Ordering::AcqRel)
+        {
+            return Ok(status(StatusCode::NOT_FOUND));
+        }
+        if fence
+            && server
+                .fail_fence
+                .compare_exchange(
+                    data.traffic.fences + 1,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
             return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
         }
         if batch_delete {
@@ -321,16 +570,21 @@ async fn request_inner(
         // Charge arrival even if cancellation drops the future at the gate.
         if method == Method::GET {
             data.traffic.gets += 1;
+            if leaf(key).starts_with("payload-") {
+                data.traffic.payload_gets += 1;
+            }
         }
         if method == Method::PUT {
             data.traffic.puts += 1;
             data.traffic.put_bytes += body.len();
         }
-        if method == Method::PUT
-            && leaf(key) == "CURRENT"
-            && server.defer_next_selection.swap(false, Ordering::AcqRel)
-        {
+        if selection && server.defer_next_selection.swap(false, Ordering::AcqRel) {
             data.deferred_selection = Some((key.to_owned(), parts.headers.clone(), body));
+            server.offline.store(true, Ordering::Release);
+            return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        if fence && server.defer_next_fence.swap(false, Ordering::AcqRel) {
+            data.deferred_fence = Some((key.to_owned(), parts.headers.clone(), body));
             server.offline.store(true, Ordering::Release);
             return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
         }
@@ -343,6 +597,9 @@ async fn request_inner(
         }
         if payload {
             data.traffic.payload_puts += 1;
+            if server.fail_upload.swap(false, Ordering::AcqRel) {
+                return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
+            }
             if server.defer_next_payload.swap(false, Ordering::AcqRel) {
                 data.deferred_payload = Some((key.to_owned(), parts.headers.clone(), body));
                 server.offline.store(true, Ordering::Release);
@@ -362,25 +619,57 @@ async fn request_inner(
         }
         payload && data.traffic.payload_puts == 1
     };
+    if payload && server.hold_payload.swap(false, Ordering::AcqRel) {
+        server.data.lock().expect("fixture state").delayed_payload = Some(key.to_owned());
+        server.rendezvous().await?;
+    }
     if (first_payload && server.behavior.hold_upload)
+        || (method == Method::PUT
+            && (intent || leaf(key) == "PENDING")
+            && server.hold_claim.swap(false, Ordering::AcqRel))
         || (method == Method::GET && server.hold_next_get.swap(false, Ordering::AcqRel))
     {
-        server
-            .notice
-            .try_send(())
-            .map_err(|_| "fixture rendezvous")?;
-        tokio::time::timeout(Duration::from_secs(10), server.release.notified())
-            .await
-            .map_err(|_| "fixture gate timeout")?;
+        server.rendezvous().await?;
     }
     if first_payload && !server.behavior.upload_delay.is_zero() {
         tokio::time::sleep(server.behavior.upload_delay).await;
     }
-    let mut data = server.data.lock().expect("fixture state");
     match method {
         Method::PUT => {
-            let response = data.put(key, &parts.headers, body, payload)?;
-            if leaf(key) == "CURRENT"
+            if selection
+                && server
+                    .delay_selection
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    == Ok(1)
+            {
+                server.rendezvous().await?;
+            }
+            if selection && server.hold_before_select.swap(false, Ordering::AcqRel) {
+                server.rendezvous().await?;
+                return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
+            }
+            let response = server.data.lock().expect("fixture state").put(
+                key,
+                &parts.headers,
+                body,
+                payload,
+                fence,
+                selection,
+            )?;
+            if leaf(key) == "UNSETTLED"
+                && response.status().is_success()
+                && server.lose_next_journal_ack.swap(false, Ordering::AcqRel)
+            {
+                server.offline.store(true, Ordering::Release);
+                return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
+            }
+            if selection
+                && response.status().is_success()
+                && server.hold_after_select.swap(false, Ordering::AcqRel)
+            {
+                server.rendezvous().await?;
+            }
+            if selection
                 && response.status().is_success()
                 && server.lose_next_selection.swap(false, Ordering::AcqRel)
             {
@@ -391,8 +680,13 @@ async fn request_inner(
             }
             Ok(response)
         }
-        Method::HEAD | Method::GET => data.get(key, &parts.headers, method == Method::HEAD),
+        Method::HEAD | Method::GET => server.data.lock().expect("fixture state").get(
+            key,
+            &parts.headers,
+            method == Method::HEAD,
+        ),
         Method::DELETE => {
+            let mut data = server.data.lock().expect("fixture state");
             data.traffic.deletes += 1;
             if let Some(removed) = data.files.remove(key) {
                 data.traffic.stored_bytes -= removed.bytes.len();
@@ -446,7 +740,15 @@ impl Data {
         Ok(Response::new(Body::from(xml)))
     }
 
-    fn put(&mut self, key: &str, headers: &HeaderMap, bytes: Bytes, payload: bool) -> Reply {
+    fn put(
+        &mut self,
+        key: &str,
+        headers: &HeaderMap,
+        bytes: Bytes,
+        payload: bool,
+        fence: bool,
+        selection: bool,
+    ) -> Reply {
         let existing = self.files.get(key);
         if headers.get("if-none-match").is_some_and(|h| h == "*") {
             if existing.is_some() {
@@ -465,7 +767,8 @@ impl Data {
         }
         let stored =
             self.traffic.stored_bytes - existing.map_or(0, |f| f.bytes.len()) + bytes.len();
-        if stored > LIMIT || (existing.is_none() && self.files.len() >= 2048) {
+        let limit = if self.history { 4 * LIMIT } else { LIMIT };
+        if stored > limit || (existing.is_none() && self.files.len() >= 2048) {
             return Err("fixture object budget");
         }
         self.traffic.stored_bytes = stored;
@@ -473,7 +776,9 @@ impl Data {
         if payload {
             self.traffic.payload_bytes += bytes.len();
         }
-        if leaf(key) == "CURRENT" {
+        if fence {
+            self.traffic.fences += 1;
+        } else if selection {
             self.traffic.selections += 1;
             self.selection = Some(Instant::now());
         }

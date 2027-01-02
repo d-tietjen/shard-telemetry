@@ -360,6 +360,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             content_digest: root_checksum,
         };
         let selection = CatalogSelection {
+            object_writer: None,
             repacked: false,
             fence: None,
             pointer: CatalogPointer {

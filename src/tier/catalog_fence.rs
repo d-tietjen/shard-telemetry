@@ -21,6 +21,7 @@ impl CatalogSelection {
         )?;
         let namespace = catalog_namespace(shard_id, partition);
         let selection = Self {
+            object_writer: None,
             pointer: CatalogPointer {
                 format_version: TIER_FORMAT_VERSION,
                 generation: 0,
@@ -66,8 +67,10 @@ impl CatalogSelection {
     /// A first fence can create a synthetic EMPTY anchor. A view's existing
     /// generation-zero root instead owns its selected input positions.
     pub(super) fn selected_root_key(&self) -> Option<&str> {
-        (self.fence.is_none() || self.pointer.generation != 0 || self.view_positions.is_some())
-            .then_some(self.pointer.root_key.as_str())
+        ((self.fence.is_none() && self.object_writer.is_none())
+            || self.pointer.generation != 0
+            || self.view_positions.is_some())
+        .then_some(self.pointer.root_key.as_str())
     }
 }
 
@@ -97,7 +100,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     }
 
     pub(super) fn control_budget(&self) -> TelemetryResult<Option<CatalogRecoveryBudget>> {
-        if !self.signal_partition() {
+        if !self.signal_partition() && self.object_writer.is_none() {
             return Ok(None);
         }
         self.recovery_reservation
@@ -106,7 +109,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             .transpose()
     }
 
-    fn read_selection(
+    pub(super) fn read_selection(
         &self,
         key: &str,
         metadata: &ObjectMetadata,
@@ -138,13 +141,24 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// any staged keys. A competing selection can win or be fenced, never both.
     pub(super) fn fence_expired_signal(&mut self) -> TelemetryResult<()> {
         let base = self.checked_current_metadata()?;
-        self.fence_signal_or_empty(base.as_ref())
+        self.fence_signal_or_empty(base.as_ref(), true)
     }
 
-    fn fence_signal_or_empty(&mut self, base: Option<&ObjectMetadata>) -> TelemetryResult<()> {
+    pub(super) fn fence_log_or_empty(
+        &mut self,
+        base: Option<&ObjectMetadata>,
+    ) -> TelemetryResult<()> {
+        self.fence_signal_or_empty(base, false)
+    }
+
+    fn fence_signal_or_empty(
+        &mut self,
+        base: Option<&ObjectMetadata>,
+        restore_unselected_writer: bool,
+    ) -> TelemetryResult<()> {
         let key = format!("{}/CURRENT", self.namespace);
         let nonce = self.transaction_id(self.root.generation);
-        let (selection, empty_root) = if let Some(metadata) = base {
+        let (mut selection, empty_root) = if let Some(metadata) = base {
             let (mut current, _) =
                 self.read_selection(&key, metadata, self.control_budget()?.as_ref())?;
             if current.pointer.generation != self.root.generation
@@ -163,6 +177,20 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 CatalogSelection::empty_fence(self.shard_id, self.partition, nonce)?;
             (selection, Some(empty))
         };
+        let mut restored_writer = None;
+        if let Some(writer) = &self.object_writer {
+            // Older readers allow the top-level fence only on logs and
+            // projections. Keep our nonce inside the optional writer state.
+            if restore_unselected_writer {
+                restored_writer = Some(super::object_writer::Cursor::rotate_unselected(
+                    &mut selection,
+                    writer,
+                    &self.namespace,
+                )?);
+            } else {
+                writer.rotate(&mut selection)?;
+            }
+        }
         let bytes = selection.encode()?;
         if let Some(reservation) = &mut self.recovery_reservation {
             reservation.reserve_fence(published_root_charge(
@@ -185,6 +213,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             verify_bytes_metadata(&empty, &metadata, "empty catalog root")?;
         }
         self.install_fence(&key, &bytes)?;
+        if let Some(writer) = restored_writer {
+            self.object_writer = Some(Box::new(writer));
+        }
         if let Some(reservation) = &mut self.recovery_reservation {
             reservation.settle(false)?;
         }
@@ -209,7 +240,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             }
             // Never select the retry's provisional schema or cursor. Only a
             // conditional create of the canonical EMPTY root can win here.
-            return self.fence_signal_or_empty(None);
+            return self.fence_signal_or_empty(None, false);
         };
         let key = format!("{}/CURRENT", self.namespace);
         let budget = self
@@ -246,7 +277,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         Ok(())
     }
 
-    fn install_fence(&mut self, key: &str, bytes: &[u8]) -> TelemetryResult<()> {
+    pub(super) fn install_fence(&mut self, key: &str, bytes: &[u8]) -> TelemetryResult<()> {
         let metadata = self
             .store
             .compare_and_swap(key, self.current_version.as_deref(), bytes)?;
@@ -267,6 +298,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// the exact root whose acknowledgement was lost. A matching checkpoint
     /// alone cannot identify a selected append from a different publisher.
     pub(super) fn adopt_signal_selection(&mut self) -> TelemetryResult<Option<ObjectMetadata>> {
+        if self.object_writer.is_some() {
+            // A generation change is a takeover even when coverage is unchanged.
+            return Ok(None);
+        }
         let key = format!("{}/CURRENT", self.namespace);
         let Some(metadata) = self.store.head(&key)? else {
             return Ok(None);

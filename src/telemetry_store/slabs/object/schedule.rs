@@ -171,6 +171,7 @@ mod tests {
             // Dropped receipts must not affect the scheduler.
             let (results, _) = mpsc::sync_channel(1);
             let job = Job {
+                claim: None,
                 admitted: Instant::now(),
                 best_effort,
                 tenant: "test".into(),

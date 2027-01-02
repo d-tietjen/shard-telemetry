@@ -150,7 +150,7 @@ impl Snapshot {
                 .drain(..)
                 .enumerate()
                 .map(|(i, point)| (point, slots[i].fingerprint));
-            Some(writer.submit_snapshot(Arc::clone(&config.tenant), samples, &report)?)
+            Some(writer.submit_snapshot(Arc::clone(&config.tenant), timestamp, samples, &report)?)
         };
         // A failed tick already accounted for all observations as refused.
         writer.record_snapshot_drops(&report);

@@ -236,13 +236,20 @@ impl CatalogStartup {
                 tier.read_artifact_cached(artifact, tier.config.max_group_payload_bytes, cache)?;
             return decode_signal_recovery_state(&bytes, TelemetrySignal::Metrics).map(Some);
         };
+        Self::bounded_metric_state(tier, recovery)
+    }
+
+    pub(super) fn bounded_metric_state(
+        tier: &mut TelemetryObjectTier<SharedTelemetryObjectStore>,
+        recovery: &CatalogRecoveryBudget,
+    ) -> TelemetryResult<Option<Vec<u8>>> {
         let Some(reference) = tier.root.pages.last() else {
             return Ok(None);
         };
         let before = recovery.begin_catalog();
         let entry = {
             let bytes = recovery.read_control(
-                &self.store,
+                &tier.store,
                 &reference.page_key,
                 reference.page_bytes,
                 tier.config.max_control_object_bytes,
@@ -256,7 +263,7 @@ impl CatalogStartup {
         };
         let artifact = {
             let bytes = recovery.read_control(
-                &self.store,
+                &tier.store,
                 &entry.manifest_key,
                 entry.manifest_bytes,
                 tier.config.max_control_object_bytes,
@@ -284,7 +291,7 @@ impl CatalogStartup {
                 .ok_or_else(missing_metric_recovery_index)?
         };
         let bytes = recovery.read_control(
-            &self.store,
+            &tier.store,
             &artifact.object_key,
             artifact.bytes,
             tier.config.max_control_object_bytes,
@@ -440,6 +447,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     legacy_manifest_writes: false,
                     pending_on_open: false,
                     committed_marker: None,
+                    object_writer: None,
                     root: Arc::new(CatalogRoot::empty(shard_id, partition)),
                     current_root_key: None,
                     current_version: None,
@@ -501,6 +509,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             legacy_manifest_writes: false,
             pending_on_open: false,
             committed_marker: None,
+            object_writer: None,
             root: Arc::new(root),
             current_root_key,
             current_version: Some(current_metadata.version_token),
@@ -657,6 +666,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         };
         self.check_projection_snapshot(&self.root, &pointer)?;
         let selection = CatalogSelection {
+            object_writer: None,
             pointer,
             checkpoint_override: self.checkpoint_override,
             repacked: false,
@@ -775,6 +785,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             legacy_manifest_writes: self.legacy_manifest_writes,
             pending_on_open: false,
             committed_marker: None,
+            object_writer: None,
             root: Arc::clone(&self.root),
             current_root_key: None,
             current_version: None,
@@ -1003,35 +1014,50 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             // Retry only the identical compare while our immutable objects
             // are still covered by the transaction we staged.
             self.verify_current_pointer()?;
-            let key = self.pending_key();
-            let metadata = self.store.head(&key)?;
-            let Some(metadata) = metadata else {
-                if self.owned_stage.is_some() {
+            if self.object_writer.is_some() {
+                // The claim and its immutable keys still belong to CURRENT.
+                // Expiry cannot cancel a request that has already left the host.
+                if unix_time_millis() >= retry.reclaim_after {
                     return Err(TelemetryError::ObjectStoreUnavailable(
-                        "owned selection lost its marker".into(),
+                        "object selection remains uncertain after lease expiry".into(),
                     ));
                 }
-                return self.restage_expired_selection(retry);
-            };
-            self.validate_pending_metadata(&metadata)?;
-            let transaction = self.read_transaction(&key, &metadata, None)?;
-            if transaction.target_root_key != selection.pointer.root_key
-                || transaction.target_generation != selection.pointer.generation
-                || retry.reclaim_after != transaction.reclaim_after_unix_millis
-            {
-                return Err(TelemetryError::ObjectStoreUnavailable(
-                    "sealed group no longer owns the pending transaction".into(),
-                ));
-            }
-            if unix_time_millis() >= retry.reclaim_after {
-                // The lease can expire during the PENDING read. Only the
-                // owner knows if this journal already consumed its slot.
-                if self.owned_stage.is_some() {
-                    return self.recheck_owned_selection(sequence, checkpoint);
+            } else {
+                let key = self.pending_key();
+                let metadata = self.store.head(&key)?;
+                let Some(metadata) = metadata else {
+                    if self.owned_stage.is_some() {
+                        return Err(TelemetryError::ObjectStoreUnavailable(
+                            "owned selection lost its marker".into(),
+                        ));
+                    }
+                    return self.restage_expired_selection(retry);
+                };
+                self.validate_pending_metadata(&metadata)?;
+                let transaction = self.read_transaction(&key, &metadata, None)?;
+                if transaction.target_root_key != selection.pointer.root_key
+                    || transaction.target_generation != selection.pointer.generation
+                    || retry.reclaim_after != transaction.reclaim_after_unix_millis
+                {
+                    return Err(TelemetryError::ObjectStoreUnavailable(
+                        "sealed group no longer owns the pending transaction".into(),
+                    ));
                 }
-                // Recovery must fence an outstanding compare before cleanup.
-                self.recover_pending_from_head(&key, Some(metadata), None, PendingAction::Recover)?;
-                return self.restage_expired_selection(retry);
+                if unix_time_millis() >= retry.reclaim_after {
+                    // The lease can expire during the PENDING read. Only the
+                    // owner knows if this journal already consumed its slot.
+                    if self.owned_stage.is_some() {
+                        return self.recheck_owned_selection(sequence, checkpoint);
+                    }
+                    // Recovery must fence an outstanding compare before cleanup.
+                    self.recover_pending_from_head(
+                        &key,
+                        Some(metadata),
+                        None,
+                        PendingAction::Recover,
+                    )?;
+                    return self.restage_expired_selection(retry);
+                }
             }
             let selection = selection.clone();
             self.select_current(&selection, &selection.encode()?)?;
