@@ -1,6 +1,6 @@
 [package]
 name = "shard-telemetry"
-version = "0.32.3"
+version = "0.32.4"
 edition = "2024"
 license = "Apache-2.0"
 description = "Signal-native, object-tiered observability storage for shard-stream"
@@ -108,8 +108,22 @@ zstd = { version = "0.14", features = ["zdict_builder"] }
 zrip = "0.8"
 
 [dev-dependencies]
+allocation-counter = "=0.8.1"
+rustix = { version = "1.1", features = ["time"] }
 # Applications choose their own logging levels and audiences.
 eden_logger = { workspace = true, features = ["log-info", "log-warn", "log-error", "log-internal"] }
+
+[[bench]]
+name = "producers"
+path = "benches/producers/timing.rs"
+harness = false
+required-features = ["fast-telemetry", "eden-logger", "declared-log-packs"]
+
+[[bench]]
+name = "producer-allocations"
+path = "benches/producers/allocations.rs"
+harness = false
+required-features = ["fast-telemetry", "eden-logger", "declared-log-packs"]
 
 [lints.rust]
 unsafe_code = "deny"

@@ -4,6 +4,12 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.32.4] - Unreleased
+
+The [producer benchmarks](docs/benchmarks.md#producer-benchmarks) measure recording,
+routing and encoding for logs, metrics and spans. They use generated inputs and
+check the decoded results. Storage formats and runtime defaults are unchanged. ([#155](https://github.com/d-tietjen/shard-telemetry/pull/155))
+
 ## [0.32.3] - Unreleased
 
 - The original SearchBench OTLP sender can report HTTP and body byte counts
