@@ -77,6 +77,7 @@ pub(super) struct Backend {
     permits: Semaphore,
     behavior: Behavior,
     pub hold_next_get: AtomicBool,
+    pub pause_uploads: AtomicBool,
     // Test controls for committed writes whose response is lost. These
     // stay off for every benchmark.
     pub lose_next_selection: AtomicBool,
@@ -229,6 +230,7 @@ impl Server {
             permits: Semaphore::new(CONNECTIONS as usize),
             behavior,
             hold_next_get: AtomicBool::new(false),
+            pause_uploads: AtomicBool::new(false),
             lose_next_selection: AtomicBool::new(false),
             defer_next_selection: AtomicBool::new(false),
             defer_next_control: AtomicBool::new(false),
@@ -363,13 +365,17 @@ async fn request_inner(
         payload && data.traffic.payload_puts == 1
     };
     if (first_payload && server.behavior.hold_upload)
+        || (payload && server.pause_uploads.load(Ordering::Acquire))
         || (method == Method::GET && server.hold_next_get.swap(false, Ordering::AcqRel))
     {
+        // Register before announcing arrival so a broadcast can release
+        // several paused owners even before the last future is polled.
+        let released = server.release.notified();
         server
             .notice
             .try_send(())
             .map_err(|_| "fixture rendezvous")?;
-        tokio::time::timeout(Duration::from_secs(10), server.release.notified())
+        tokio::time::timeout(Duration::from_secs(10), released)
             .await
             .map_err(|_| "fixture gate timeout")?;
     }
