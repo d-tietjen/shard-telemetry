@@ -49,7 +49,15 @@ pub(super) fn run(args: &Args, case: Case, root: &Path) -> Result<Trial> {
     {
         return Err("archive benchmark must use its isolated environment".into());
     }
-    let server = Server::start(case, args.delay_ms)?;
+    let server = Server::start(super::endpoint::Behavior {
+        retry: case == Case::Retry,
+        hold_upload: case.overlaps(),
+        upload_delay: if case.overlaps() || matches!(case, Case::Delayed | Case::Serial) {
+            Duration::from_millis(args.delay_ms)
+        } else {
+            Duration::ZERO
+        },
+    })?;
     let policy = EmbeddedEvictionPolicy::OffloadToS3(server.config.clone());
     let db = local::ready(local::plan(args, root, policy.clone())?)?;
     let mut trial = Trial::default();
@@ -203,7 +211,7 @@ pub(super) fn run(args: &Args, case: Case, root: &Path) -> Result<Trial> {
     if case == Case::Archive {
         // Replay the actual two object bodies on isolated keys. This times
         // one provider call each, excluding the job queue and pack assembly.
-        let (payload, pointer) = server.backend.bodies()?;
+        let (_, payload, pointer) = server.backend.bodies()?;
         let store = S3ObjectStore::open(server.config.clone())?;
         let data = "probe/frame";
         let next = "probe/selection";

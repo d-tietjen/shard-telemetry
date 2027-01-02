@@ -54,6 +54,17 @@ def pair():
 
 
 class ReaderTrace(unittest.TestCase):
+    def test_preserves_current_and_legacy_frame_counters(self):
+        client, trace = pair()
+        work = next(r["work"] for r in trace if r["kind"] == "work")
+        work.update(slp4=3, frames=3)
+        self.assertEqual(check(client, trace)["requests"][1]["work"]["slp4"], 3)
+        del work["slp4"]
+        self.assertNotIn("slp4", check(client, trace)["requests"][1]["work"])
+        del work["slp3"]
+        with self.assertRaises(ValueError):
+            check(client, trace)
+
     def test_distinguishes_empty_interrupted_and_resumed_bodies(self):
         result = check(*pair())
         phases = result["phases"]

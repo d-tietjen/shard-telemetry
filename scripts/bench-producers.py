@@ -61,9 +61,9 @@ def arguments():
     return args, grid, varying[0] if varying else "batch_rows"
 
 
-def cargo_binaries(names=("producers", "producer-allocations")):
+def cargo_binaries(names=("producers", "producer-allocations"), features=FEATURES):
     cmd = ["cargo", "build", "--release", "--locked", "--bench", names[0], "--bench", names[1],
-           "--message-format=json-render-diagnostics", "--features", FEATURES]
+           "--message-format=json-render-diagnostics", "--features", features]
     artifacts = {}
     with subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, text=True) as proc:
         for line in proc.stdout:
@@ -192,28 +192,34 @@ def summarize(shape, timed, counted):
     rows = sum(w["verified_rows"] for w in workers)
     # A sample only reaches this point after complete ordered reconciliation.
     # Rejected trials carry unknown counts in the separate failure record.
-    throughput = [rows * 1e9 / ns for ns in clocks]
     return {
         **shape, "rows": rows, "verified_rows": rows,
         "refused": 0, "pending": 0, "dropped": 0, "duplicates": 0, "missing": 0,
         "input_bytes": sum(w["source_bytes"] for w in workers),
         "encoded_bytes": sum(w["output_bytes"] for w in workers),
         "batches": sum(w["batches"] for w in workers),
+        **sample_stats(samples, clocks, allocs, rows, len(workers)),
+        "start_skew_fraction": statistics.median(s["start_skew_ns"] / s["wall_ns"] for s in samples),
+        "peak_rss_bytes": timed["process_peak_bytes"],
+    }
+
+
+def sample_stats(samples, clocks, allocs, rows, cores):
+    throughput = [rows * 1e9 / ns for ns in clocks]
+    return {
         "stream_wall_ns": percentiles(clocks),
         "stream_cpu_ns": percentiles([s["cpu_ns"] for s in samples]),
         "cpu_avg_cores": statistics.median(s["cpu_ns"] / s["wall_ns"] for s in samples),
         "stream_variance_ns2": statistics.variance(clocks),
         "rate_cv": statistics.stdev(throughput) / statistics.mean(throughput),
         "rows_s": statistics.median(throughput),
-        "rows_s_core": statistics.median(throughput) / len(workers),
+        "rows_s_core": statistics.median(throughput) / cores,
         "cpu_ns_row": statistics.median(s["cpu_ns"] for s in samples) / rows,
         "core_fraction": statistics.median(s["cpu_ns"] / s["wall_ns"] for s in samples)
-                         / len(workers),
-        "start_skew_fraction": statistics.median(s["start_skew_ns"] / s["wall_ns"] for s in samples),
+                         / cores,
         "allocations_row": statistics.median(a["count"] for a in allocs) / rows,
         "allocated_bytes_row": statistics.median(a["requested_bytes"] for a in allocs) / rows,
         "peak_net_thread_bytes": max(a["peak_thread_bytes"] for a in allocs),
-        "peak_rss_bytes": timed["process_peak_bytes"],
     }
 
 

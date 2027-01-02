@@ -239,6 +239,100 @@ measurements do not cover typed templates, metrics or spans.
   probes have their own counters. These are local measurements. Measure
   live S3 separately with an explicitly selected disposable fixture.
 
+## Reader benchmarks
+
+Run the [reader driver](../scripts/bench-readers.py) on Linux with Python 3.10+
+and a Rust release build. The benchmark generates checkout events, publishes
+them through the S3 adapter to a loopback server, and runs each trial in a fresh
+process. It needs no cloud account or external corpus. Use a new output path.
+
+~~~sh
+# Short correctness checks, including refusal and cancellation.
+cargo test --locked --all-features --bench readers --bench reader-allocations
+
+# One core, two query slots. Sweep through the first refused request.
+python3 scripts/bench-readers.py --output benchmark-results/reads \
+  --rows 1025 --clients 1,2,3,4 --slots 2 --cores 1 --profile
+
+# Change the core count on a host with at least two physical cores available.
+python3 scripts/bench-readers.py --output benchmark-results/pressure \
+  --rows 8192 --clients 1,2,4,5,8,16 --slots 4 --cores 2 \
+  --case dense --case sparse --case mixed --repeats 11
+~~~
+
+The driver builds both executables with `--locked --release` and features
+`fast-telemetry,eden-logger,declared-log-packs,s3-read-observations`.
+To reuse that build, pass both `--binary` and `--allocation-binary`. The
+measured process has a 2 GiB virtual address cap by default (`--memory-mib`).
+Each process, including the local server and transport, runs on 1–4 distinct
+physical cores chosen from its allowed CPUs. A parent cgroup can impose tighter
+limits. The embedded profile uses a 256 MiB plan. The router reserves 48 MiB
+per concurrent query with 1–4 slots. These are accounting limits inside the
+process. They do not cap the loopback fixture, allocator or process RSS.
+
+### Reader scenarios
+
+The seed contains 128–8,192 logs with unique timestamps. The writer publishes
+every 1,024 rows and at the end. A detached reader opens the pinned catalog
+in a new local directory. `catalog-open` includes creating the store and
+loading metadata. The next two requests share that reader. A fresh process
+can still benefit from host page caches.
+
+| Case | Work measured |
+| --- | --- |
+| `dense`, `sparse`, `window` | Match every message, every 1,024th message starting with the first, or the last eighth by time. Read timestamps and messages as Arrow IPC. |
+| `count`, `group` | Return the cardinality projection for payment events, or group all messages by severity and read JSON lines. |
+| `view` | Open a materialized projection of elevated severity events and read it twice. View creation and population precede measurement. |
+| `cache` | Read 1 KiB from the largest payload by direct GET, then through a local cache, RAM and a reopened disk cache. Verify the bytes and require an exact 1 KiB fetch on the cache miss. |
+| `index` | Decode a separate compressed query index. Time candidate blocks, postings, Zstd inflation, structural decoding and exact filtering on the same generated messages in 128-row blocks. |
+| `cancel` | Pause one GET, drop the consumer, release the GET and check that all leases drain. A subsequent query must return the complete result. |
+| `writer`, `mixed` | Append an indexed suffix alone and with dense reads holding leases. Then publish, reopen and verify the entire stream. Selecting `mixed` includes the writer baseline. |
+
+### Reading the reader report
+
+`samples.jsonl` separates warmups, uninstrumented timing and allocation passes.
+`metadata.json` records the workload, environment and hashes. Each cell of
+`summary.json` gives the source digest, exact row count, process peak RSS and
+per-stage statistics. Failed runs exit nonzero. Treat a partial file without
+a summary as incomplete. Tails use nearest ranks. Three to five repeats are
+useful for smoke checks. Use at least 100 for a meaningful p99.
+
+- A wave submits 1–16 requests in process and holds all accepted responses
+  until every admission decision is known. A 429 counts as a refusal. A full
+  stripe read queue can also end a response after the router has sent a 200.
+  `stripe_busy_total` counts these incomplete reads separately. The benchmark
+  discards their bytes and verifies a serial retry outside the timed pair.
+  A busy stripe can release its lease before the last client arrives.
+  `completed_s` and `completed_s_core` count only fully delivered responses.
+  `cpu_ns_completed` charges the full wave to those completions, including
+  writer work in a mixed wave. Each response must match the full result, checked
+  against a scan outside timing. `headers_ns` ends at the last header.
+  `delivery_ns` measures draining the bodies. `latency_ns` measures individual
+  completion from the start of the wave. Times include local scheduling.
+- `first` and `repeat` include admission and delivery. For request waves,
+  `units_s` counts all offered queries.
+  Stage `unit` identifies
+  the denominator for `units_s` and allocation rates. Direct calls time a
+  separate synchronous scan to include its allocations on the calling thread.
+  Never add those times or the isolated index costs to the route time.
+- CPU is process-wide. Caller CPU and off-CPU time help separate computing
+  from waiting and descheduling. Allocations count only the measured thread.
+  `io` contains object operation counts and body bytes over an interval.
+  Peak RSS includes setup and verification. The first observed refusal marks
+  an admission limit. It does not establish a CPU throughput plateau.
+- `writer_rate_ratio` compares median indexed rows per second against the
+  writer-only run. A value of 0.85 means 15% less throughput. The client holds
+  one response frame per completed query through the append. The harness
+  checks leases before and after the append. A worker can finish computing
+  before the insert starts. `delivery_overlap_ns` records only wall time
+  shared with draining replies. `overlapping_waves` counts nonzero overlaps.
+  `writer-indexed` is nested in `writer-wave`. Publication is outside both.
+- `--profile` runs separate single-client pairs for detached scans and
+  cancellation. Each profile joins the client ledger with the read trace,
+  including time to first byte, transfer, pruning and measured worker CPU.
+  Exact evaluation includes predicate checks. The ranking removes that overlap.
+  Loopback results exclude real S3 latency, pricing and service variability.
+
 ## Component benchmarks
 
 Build the release binaries first:

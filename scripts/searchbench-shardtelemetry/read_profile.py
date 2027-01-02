@@ -18,7 +18,7 @@ ATTEMPT = set("""kind index id queued_ns running_ns issue_ns headers_ns first_ns
 WORK = set("""index_cpu_ns selection_cpu_ns checksum_cpu_ns decompression_cpu_ns
               exact_cpu_ns predicate_cpu_ns predicates frames rows summaries count_eligible
               fully_resolved partially_resolved proven_rows selected_frames candidate_rows
-              unresolved_bytes slp2 slp3 other""".split())
+              unresolved_bytes slp2 slp3 slp4 other""".split())
 QUERY = {"query", "status", "abandoned", "settled"}
 BOUNDARIES = {"ready", "draining", "shutdown"}
 
@@ -164,7 +164,8 @@ def summarize(client, trace, client_sha, trace_sha):
             available = flag(row["thread_clock"])
             require(request.setdefault("thread_clock", available) == available)
             w = row["work"]
-            require(set(w) == WORK and all(natural(n) >= 0 for n in w.values()))
+            # Traces written before SLP4 lack exactly this counter.
+            require(set(w) in (WORK, WORK - {"slp4"}) and all(natural(n) >= 0 for n in w.values()))
             require(w["proven_rows"] <= w["rows"])
             require(w["count_eligible"] <= w["summaries"] <= w["frames"])
             require(w["fully_resolved"] + w["partially_resolved"] <= w["frames"])

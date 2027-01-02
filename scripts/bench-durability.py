@@ -54,13 +54,17 @@ def arguments():
 
 
 def measure(args, binary, case, rows, batch):
+    cmd = [binary, "--case", case, "--rows", str(rows), "--batch-rows", str(batch),
+           "--delay-ms", str(args.delay_ms), "--slab-kib", str(args.slab_kib)]
+    return isolated(args, cmd, case)
+
+
+def isolated(args, cmd, case):
     def cap():
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         resource.setrlimit(resource.RLIMIT_AS, (args.memory_mib << 20,) * 2)
 
-    cmd = [binary, "--case", case, "--rows", str(rows), "--batch-rows", str(batch),
-           "--delay-ms", str(args.delay_ms), "--slab-kib", str(args.slab_kib)]
-    # The writer can start a child for interruption and for the isolated loopback client.
+    # The benchmarks can start a child for interruption or a loopback client.
     # Give the entire process group one deadline and a disposable directory.
     with tempfile.TemporaryDirectory(dir=args.output.resolve()) as scratch:
         with subprocess.Popen(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
