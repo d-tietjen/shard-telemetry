@@ -188,6 +188,7 @@ impl Backend {
     }
 
     #[cfg(test)]
+    #[allow(dead_code, reason = "used only by tests/object_writer/resume.rs")]
     pub fn reserved_journal_claim(&self) -> Result<String> {
         let data = self.data.lock().expect("fixture state");
         for (key, current) in &data.files {
@@ -388,6 +389,7 @@ impl Backend {
     // A read-only copy of the exact loopback objects for the live-inventory
     // verifier's pure regression test. No fixture listing endpoint is added.
     #[cfg(test)]
+    #[allow(dead_code, reason = "used only by tests/object_writer/live_s3.rs")]
     pub fn inventory_bodies(&self) -> Result<BTreeMap<String, (String, Vec<u8>)>> {
         let data = self.data.lock().expect("fixture state");
         if data.failure.is_some() || data.retry.is_some() {
