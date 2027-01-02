@@ -492,7 +492,7 @@ after the writer exits and checks logs, spans and metric points.
 
 ### Checking a signed publication on Amazon S3
 
-The [opt-in Linux test](../../tests/object_writer/live_s3.rs) makes billable
+The [opt-in Linux tests](../../tests/object_writer/live_s3.rs) make billable
 HTTPS requests. Use an exclusive, disposable general-purpose bucket with a
 dot-free name, public access blocked, encryption at rest and versioning never
 enabled. Set `SHARD_TELEMETRY_S3_TEST_BUCKET` and
@@ -516,6 +516,22 @@ checks one selected group per signal with retries disabled on the writer.
 It verifies each log's partition, offset, timestamp, message and trace and
 span IDs, plus the complete span and gauge.
 It does not simulate an outage or measure throughput.
+
+To check restart and replay, keep the same disposable bucket settings and
+generate a **new prefix** for the [recovery test](../../tests/object_writer/live_s3/recovery.rs).
+
+```sh
+export SHARD_TELEMETRY_S3_TEST_PREFIX="object-writer/$(tr -d - </proc/sys/kernel/random/uuid)"
+cargo test --locked --all-features --test object_writer -- \
+  --ignored --exact live_s3::signed_recovery --nocapture --test-threads=1
+```
+
+The test verifies the selected objects in S3, then kills the writer before
+the application consumes its receipt. Two fresh processes resume in sequence.
+The latest owner rejects a changed batch and replays the original ID without
+creating new packs. The previous owner must refuse a stale submission. An
+independent reader checks all ten rows. Interrupted uploads and lost HTTP
+responses are separate fault cases covered by the loopback suite.
 
 Only a verified run with an exact inventory of settled transactions can
 start conditional deletion. The test deletes ownership markers last.
