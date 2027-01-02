@@ -18,7 +18,7 @@ pub(super) fn stalled(now: u64) -> Result<()> {
     Ok(())
 }
 
-fn await_release(capacity: &ObjectWriterCapacity) {
+pub(super) fn await_release(capacity: &ObjectWriterCapacity) {
     let start = Instant::now();
     while capacity.charged_bytes() != 0 {
         assert!(
@@ -56,7 +56,7 @@ fn admission_after_failed_startup() -> Result<()> {
             other.open()
         });
         start.wait();
-        (cfg.clone().open(), peer.join().expect("admission peer"))
+        (cfg.clone().resume(), peer.join().expect("admission peer"))
     });
     let (writer, rejected) = match (a, b) {
         (Ok(writer), Err(error)) | (Err(error), Ok(writer)) => (writer, error),
@@ -177,9 +177,9 @@ fn close_during_put(now: u64, action: Close) -> Result<()> {
         if offline { 1 } else { 4 }
     );
     server.backend.offline.store(false, Ordering::Release);
-    // A fresh prefix can now consume the retired charge. An empty archive
-    // can be reopened as soon as the previous writer reports completion.
+    // A fresh prefix can now consume the retired charge. Its initialized
+    // archive can be resumed as soon as the previous writer reports completion.
     next.clone().open()?.shutdown().wait()?;
-    next.open()?.shutdown().wait()?;
+    next.resume()?.shutdown().wait()?;
     Ok(())
 }

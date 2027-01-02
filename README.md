@@ -76,7 +76,8 @@ The [embedded runtime guide](docs/guides/embedded-runtime.md#bounded-embedded-re
 covers retention, object offload, and the Fast Telemetry snapshot bridge.
 For a dedicated writer, [select core-local owners](docs/guides/embedded-runtime.md#core-local-writers)
 and inspect their shared memory budget before startup. Devices without a local
-data directory can try the [experimental S3-only writer](docs/guides/embedded-runtime.md#writing-directly-to-s3-without-local-storage).
+data directory can use the [experimental S3-only writer](docs/guides/embedded-runtime.md#writing-directly-to-s3-without-local-storage)
+and [resume it](docs/guides/embedded-runtime.md#resuming-a-writer) from the selected catalogs.
 
 ### Hard-quota offline product usage
 

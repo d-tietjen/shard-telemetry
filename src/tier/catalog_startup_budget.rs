@@ -248,9 +248,47 @@ impl<'de> Deserialize<'de> for CountedArray {
     }
 }
 
+// A diskless writer embeds pending key arrays in CURRENT. Count both levels
+// before constructing transaction records, even for a malformed claim.
+#[derive(Default, Deserialize)]
+struct WriterArrays {
+    #[serde(default, deserialize_with = "staged_allocation")]
+    staged: usize,
+    #[serde(default)]
+    unsettled: CountedArray,
+}
+
+fn staged_allocation<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<usize, D::Error> {
+    #[derive(Deserialize)]
+    struct Keys {
+        #[serde(default)]
+        owned_objects: CountedArray,
+    }
+    struct Staged;
+    impl<'de> Visitor<'de> for Staged {
+        type Value = usize;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an array of staged catalog transactions")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<usize, A::Error> {
+            let mut transactions = 0;
+            let mut strings = 0usize;
+            while let Some(keys) = items.next_element::<Keys>()? {
+                transactions += 1;
+                strings = strings.saturating_add(allocation::<String>(keys.owned_objects));
+            }
+            Ok(strings.saturating_add(array_allocation::<CatalogTransaction>(transactions)))
+        }
+    }
+    decoder.deserialize_seq(Staged)
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct ControlArrays {
+    object_writer: Option<WriterArrays>,
     pages: CountedArray,
     retired_objects: CountedArray,
     owned_objects: CountedArray,
@@ -262,6 +300,12 @@ struct ControlArrays {
 impl ControlArrays {
     fn allocation_bytes(&self) -> usize {
         [
+            self.object_writer.as_ref().map_or(0, |state| {
+                state
+                    .staged
+                    .saturating_add(allocation::<String>(state.unsettled))
+                    .saturating_add(size_of::<object_writer::Cursor>())
+            }),
             allocation::<CatalogPageRef>(self.pages),
             allocation::<RetiredObject>(self.retired_objects),
             allocation::<String>(self.owned_objects),

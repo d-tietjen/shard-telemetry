@@ -58,6 +58,7 @@ impl PushExpansion {
             .checked_sub(bytes)
             .ok_or_else(|| LokiApiError {
                 committed_source: None,
+                object_writer_startup: None,
                 status: StatusCode::PAYLOAD_TOO_LARGE,
                 message: "expanded Loki push exceeds the configured request limit".into(),
             })?;

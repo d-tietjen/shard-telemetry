@@ -72,9 +72,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
 
     /// Publishes a complete immutable group and conditionally advances `CURRENT`.
     ///
-    /// A fixed `PENDING` ownership record is selected before any immutable
-    /// object is created. A crash or stale writer can therefore relinquish
-    /// every exact transaction key without object listing or tracing GC.
+    /// A fixed `PENDING` marker or object-writer `CURRENT` claim is selected
+    /// before any immutable object is created. A crash or stale writer can
+    /// therefore account for every exact transaction key without listing.
     pub fn publish_group(&mut self, source: TierGroupSource) -> TelemetryResult<TierGroupManifest> {
         let manifest = self
             .publish_transaction(source, None, false, None, Vec::new())?
@@ -224,13 +224,19 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             ));
         }
         self.reconcile_owned_stage()?;
+        let mut object_base = None;
         let append_marker = if replacement.is_none() {
             if before_select.is_none() {
                 self.reclaim_retired_objects()?;
             }
             self.reconcile_deferred_selection()?;
-            let _ = self.current_write_base()?;
-            self.recover_pending_transaction()?
+            let base = self.current_write_base()?;
+            if let Some(writer) = &self.object_writer {
+                object_base = Some(self.object_base(base.as_ref(), writer)?);
+                None
+            } else {
+                self.recover_pending_transaction()?
+            }
         } else {
             None
         };
@@ -505,6 +511,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 delete_after_unix_millis,
             }));
         }
+        if let Some(base) = &object_base {
+            base.carry_staged(&mut next_root);
+        }
         next_root
             .retired_objects
             .extend(newly_retired.iter().cloned());
@@ -536,7 +545,8 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             version_token: String::new(),
             content_digest: root_checksum,
         };
-        let selection = CatalogSelection {
+        let mut selection = CatalogSelection {
+            object_writer: self.object_writer.clone(),
             pointer: CatalogPointer {
                 format_version: TIER_FORMAT_VERSION,
                 generation: next_root.generation,
@@ -556,9 +566,21 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             view_rewrite_generation: self.view_rewrite_generation,
             projection_schema_revision: self.projection_schema_revision,
         };
+        if let Some(base) = &object_base {
+            let prior = base.object_writer.as_deref().ok_or_else(|| {
+                TelemetryError::CorruptTier("object writer claim has no cursor".into())
+            })?;
+            let writer = selection.object_writer.as_deref_mut().ok_or_else(|| {
+                TelemetryError::CorruptTier("object writer candidate has no cursor".into())
+            })?;
+            writer.reserve_journal(prior, &transaction_id, self.unsettled_limit())?;
+        }
+        if let Some(writer) = &mut selection.object_writer {
+            writer.seal(&selection.pointer)?;
+        }
         let pointer = &selection.pointer;
         self.check_projection_snapshot(&next_root, pointer)?;
-        let pointer_bytes = selection.encode()?;
+        let mut pointer_bytes = selection.encode()?;
         let mut owned_objects = artifact_objects
             .iter()
             .map(|(key, _, _)| key.clone())
@@ -576,7 +598,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             reclaim_after_unix_millis: deadline
                 .unwrap_or_else(|| unix_time_millis().saturating_add(lease)),
             owned_objects,
-            owned_uploads: index.is_some(),
+            owned_uploads: index.is_some() && object_base.is_none(),
             owned_settled: false,
             released: false,
         };
@@ -666,36 +688,66 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             return Ok(None);
         }
         let owned = transaction.owned_uploads;
+        let object_owned = object_base.is_some();
         let expires = transaction.reclaim_after_unix_millis;
         if owned {
             transaction.reclaim_after_unix_millis = u64::MAX;
         }
-        let marker = self.begin_transaction(&transaction, recovery, committed_version)?;
-        self.start_uploads();
+        let marker = if let Some(base) = object_base {
+            // The diskless writer retains every staged key in CURRENT. It
+            // must not leave a PENDING marker that would block restart.
+            self.reap_one_upload();
+            if self.unsettled_limit_reached() {
+                return Err(TelemetryError::ObjectStoreUnavailable(
+                    "unsettled upload ownership limit reached".into(),
+                ));
+            }
+            self.remember_claim(&transaction, None)?;
+            let claim = self.claim_object_group(
+                base,
+                &transaction,
+                recovery,
+                next_root.retired_objects.len(),
+            );
+            if claim.is_err() {
+                self.owned_stage = None;
+            }
+            claim?;
+            self.start_uploads();
+            None
+        } else {
+            let marker = self.begin_transaction(&transaction, recovery, committed_version)?;
+            self.start_uploads();
+            Some(marker)
+        };
 
         let mut uploads = owned_stage::Uploads::Settled;
         let staged = (|| -> TelemetryResult<()> {
             for (ordinal, (key, path, expected)) in artifact_objects.iter().enumerate() {
-                let stored = uploads.put(owned, ordinal, expected, || match payload.take() {
-                    Some(pack) => pack.upload(key, expected),
-                    None => match index.as_deref() {
-                        Some(bytes) => self.store.put_bytes_if_absent(key, bytes),
-                        None => self.store.put_file_if_absent(key, path),
-                    },
-                })?;
+                let stored =
+                    uploads.put(owned || object_owned, ordinal, expected, || {
+                        match payload.take() {
+                            Some(pack) => pack.upload(key, expected),
+                            None => match index.as_deref() {
+                                Some(bytes) => self.store.put_bytes_if_absent(key, bytes),
+                                None => self.store.put_file_if_absent(key, path),
+                            },
+                        }
+                    })?;
                 verify_object_metadata(&stored, expected, "group artifact")?;
             }
-            let stored_manifest = uploads.put(owned, 2, &manifest_metadata, || {
-                self.store
-                    .put_bytes_if_absent(&entry.manifest_key, &manifest_bytes)
-            })?;
+            let stored_manifest =
+                uploads.put(owned || object_owned, 2, &manifest_metadata, || {
+                    self.store
+                        .put_bytes_if_absent(&entry.manifest_key, &manifest_bytes)
+                })?;
             verify_object_metadata(&stored_manifest, &manifest_metadata, "group manifest")?;
-            let stored_page = uploads.put(owned, 3, &page_metadata, || {
+            let stored_page = uploads.put(owned || object_owned, 3, &page_metadata, || {
                 self.store
                     .put_bytes_if_absent(&page_ref.page_key, &page_bytes)
             })?;
             verify_object_metadata(&stored_page, &page_metadata, "catalog page")?;
-            let stored_root = uploads.put(owned, 4, &root_metadata, || {
+            let stored_root = uploads.put(owned || object_owned, 4, &root_metadata, || {
                 self.store
                     .put_bytes_if_absent(&pointer.root_key, &root_bytes)
             })?;
@@ -705,15 +757,48 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             }
             Ok(())
         })();
-        self.finish_uploads(&mut transaction, uploads, staged.is_ok())?;
+        if object_owned
+            && staged.is_ok()
+            && !matches!(uploads, owned_stage::Uploads::Settled)
+            && let Err(error) = self.reserve_claim_journal(&transaction.transaction_id)
+        {
+            self.owned_stage = None;
+            return Err(self.abandon_object_group(error));
+        }
+        let finished = self.finish_uploads(&mut transaction, uploads, staged.is_ok());
+        if object_owned {
+            // CURRENT owns failed uploads. Successful uncertain uploads have
+            // a durable UNSETTLED journal, so no PENDING reconciliation runs.
+            self.owned_stage = None;
+        }
+        if let Err(error) = finished {
+            return Err(if object_owned {
+                self.abandon_object_group(error)
+            } else {
+                error
+            });
+        }
+        if object_owned && matches!(uploads, owned_stage::Uploads::Settled) {
+            let writer = selection.object_writer.as_deref_mut().ok_or_else(|| {
+                TelemetryError::CorruptTier("object writer candidate has no cursor".into())
+            })?;
+            writer.settle_journal(&transaction.transaction_id)?;
+            writer.seal(&selection.pointer)?;
+            pointer_bytes = selection.encode()?;
+        }
         if let Err(error) = staged {
             if owned {
                 return Err(error);
             }
-            return Err(self.abort_transaction(&transaction, &marker, error));
+            return Err(match &marker {
+                Some(version) => self.abort_transaction(&transaction, version, error),
+                None => self.abandon_object_group(error),
+            });
         }
         transaction.reclaim_after_unix_millis = expires;
-        let marker = self.arm_selection(&transaction, marker)?;
+        let marker = marker
+            .map(|marker| self.arm_selection(&transaction, marker))
+            .transpose()?;
         if (self.signal_partition() || view_rewrite)
             && unix_time_millis() >= transaction.reclaim_after_unix_millis
         {
@@ -731,7 +816,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 self.reconcile_owned_stage()?;
                 return Err(error);
             }
-            return Err(self.abort_transaction(&transaction, &marker, error));
+            return Err(match &marker {
+                Some(version) => self.abort_transaction(&transaction, version, error),
+                None => self.abandon_object_group(error),
+            });
         }
         // From this point on, only selection recovery can decide the outcome.
         let current_metadata = self
@@ -753,6 +841,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.root = Arc::new(next_root);
         self.current_root_key = Some(selection.pointer.root_key);
         self.current_version = Some(current_metadata.version_token);
+        if object_owned {
+            self.object_writer = selection.object_writer;
+        }
         self.checkpoint_override = selection.checkpoint_override;
         let retired_lease = Arc::downgrade(&retired_root);
         for retired in newly_retired {
@@ -760,7 +851,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 .insert(retired.object_key, Weak::clone(&retired_lease));
         }
         drop(retired_root);
-        self.complete_transaction(&marker);
+        if let Some(marker) = marker {
+            self.complete_transaction(&marker);
+        }
         Ok(Some(SelectedGroup {
             manifest,
             fresh: index.is_none().then_some(FreshObjects {

@@ -4,6 +4,15 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.34.0] - Unreleased
+
+The [S3-only writer](docs/guides/embedded-runtime.md#resuming-a-writer)
+can resume on an empty device, fence earlier exporters and return the selected
+offsets for a repeated batch. Readers keep the last selected generation during
+interrupted uploads. Recovery reads bounded remote metadata. Use a
+fresh archive when upgrading from the earlier experimental writer. Existing
+archives remain readable and local WAL behavior is unchanged.
+
 ## [0.33.0] - Unreleased
 
 Added an [experimental S3-only writer](docs/guides/embedded-runtime.md#writing-directly-to-s3-without-local-storage)

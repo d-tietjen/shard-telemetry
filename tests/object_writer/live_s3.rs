@@ -1,6 +1,6 @@
 //! Opt in only with an exclusive, disposable Amazon S3 bucket and a new run prefix.
-//! The positive path uses one group per signal so the three committed transaction
-//! markers account for the entire inventory. Never clean up on unwind.
+//! The positive path uses one group per signal. CURRENT, EMPTY, and the
+//! selected catalog account for the entire inventory. Never clean up on unwind.
 use super::*;
 use futures_util::TryStreamExt;
 use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, AwsAuthorizer};
@@ -9,19 +9,24 @@ use object_store::client::{
 };
 use object_store::path::Path;
 use object_store::{ClientOptions, GetOptions, ObjectStore};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use shard_telemetry::{
-    AnalyticsColumn, AnalyticsScanOrder, AnalyticsScanRequest, CatalogPointer, CatalogRoot,
+    AnalyticsColumn, AnalyticsScanOrder, AnalyticsScanRequest, CatalogPage, CatalogPointer,
+    CatalogRoot, TierCheckpoint,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+
+#[cfg(target_os = "linux")]
+#[path = "live_s3/recovery.rs"]
+mod recovery;
 
 const SIGNALS: [(TelemetrySignal, u64); 3] = [
     (TelemetrySignal::Logs, 8),
     (TelemetrySignal::Traces, 1),
     (TelemetrySignal::Metrics, 1),
 ];
-// Payload, index, manifest, page, root, CURRENT and PENDING for each signal.
+// Payload, index, manifest, page, root, CURRENT and EMPTY for each signal.
 const INVENTORY_SIZE: usize = 7 * SIGNALS.len();
 const MAX_KEYS: usize = INVENTORY_SIZE + 1;
 
@@ -100,22 +105,18 @@ fn destination() -> Result<S3ObjectStoreConfig> {
     })
 }
 
-fn publish(s3: S3ObjectStoreConfig, now: u64) -> Result<()> {
-    let writer = config(s3)
-        .open()
-        .map_err(|_| "could not open the signed S3 writer")?;
-    assert!(writer.plan().charged_bytes() <= 64 << 20);
+fn publication(writer: &ObjectWriter, now: u64) -> Result<shard_telemetry::ObjectWriterBatch<'_>> {
     let mut batch = writer.batch("demo")?;
     for i in 0..8 {
         batch.push_log(&line(now, i))?;
     }
     batch.push_span(OtlpSpanEvent::from_durable(&typed_span(now))?)?;
     batch.push_metric(&gauge(now, "queued", 42))?;
-    let receipt = batch.submit()?;
+    Ok(batch)
+}
+
+fn selected(receipt: ObjectReceipt) {
     assert_eq!(receipt.rows(), 10);
-    let status = writer.shutdown().wait()?;
-    assert_eq!((status.confirmed, status.packs), (10, 3));
-    assert_eq!((status.pending, status.refused, status.unknown), (0, 0, 0));
     let reports = receipt.wait();
     assert_eq!(reports.len(), SIGNALS.len());
     for (signal, rows) in SIGNALS {
@@ -129,6 +130,18 @@ fn publish(s3: S3ObjectStoreConfig, now: u64) -> Result<()> {
                     next_offset: rows
                 }));
     }
+}
+
+fn publish(s3: S3ObjectStoreConfig, now: u64) -> Result<()> {
+    let writer = config(s3)
+        .open()
+        .map_err(|_| "could not open the signed S3 writer")?;
+    assert!(writer.plan().charged_bytes() <= 64 << 20);
+    let receipt = publication(&writer, now)?.submit()?;
+    let status = writer.shutdown().wait()?;
+    assert_eq!((status.confirmed, status.packs), (10, 3));
+    assert_eq!((status.pending, status.refused, status.unknown), (0, 0, 0));
+    selected(receipt);
     Ok(())
 }
 
@@ -375,6 +388,590 @@ fn listing_requires_a_complete_run_inventory() -> Result<()> {
     Ok(())
 }
 
+// JSON object order matters for the cursor proof. Preserve the wire order of
+// the nested key and range fields. Only a non-null selected range is accepted.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayKey {
+    id: [u8; 16],
+    digest: [u8; 32],
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayRange {
+    sequence: u64,
+    first: u64,
+    next: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayEntry {
+    key: ReplayKey,
+    selected: ReplayRange,
+}
+
+// Mirror the private diskless cursor's serialized proof fields. The proof is
+// over this ordered tuple, not over CURRENT's JSON object or its S3 ETag.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriterCursor {
+    version: u8,
+    archive: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fence: Option<String>,
+    owners: u16,
+    generation: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    initializing: bool,
+    position: Option<TierCheckpoint>,
+    entries: [Option<ReplayEntry>; 3],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    staged: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    unsettled: Vec<String>,
+    proof: [u8; 32],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CurrentWire {
+    format_version: u8,
+    generation: u64,
+    root_key: String,
+    root_bytes: u64,
+    root_checksum: String,
+    object_writer: WriterCursor,
+}
+
+fn cursor_proof(pointer: &CatalogPointer, cursor: &WriterCursor) -> Result<[u8; 32]> {
+    let mut digest = blake3::Hasher::new();
+    let fields = (
+        pointer,
+        cursor.version,
+        &cursor.archive,
+        cursor.owners,
+        cursor.generation,
+        &cursor.fence,
+        cursor.position,
+        &cursor.entries,
+        &cursor.staged,
+    );
+    if !cursor.unsettled.is_empty() {
+        serde_json::to_writer(&mut digest, &(fields, &cursor.unsettled))?;
+    } else if cursor.initializing {
+        serde_json::to_writer(&mut digest, &(fields, true))?;
+    } else {
+        serde_json::to_writer(&mut digest, &fields)?;
+    }
+    Ok(*digest.finalize().as_bytes())
+}
+
+#[derive(Clone, Copy)]
+enum Submission {
+    Unkeyed,
+    Keyed { id: u128, generation: u64 },
+}
+
+impl Submission {
+    fn matches(self, cursor: &WriterCursor, rows: u64) -> bool {
+        match self {
+            Self::Unkeyed => {
+                cursor.generation == 1
+                    && cursor.fence.is_none()
+                    && cursor.entries.iter().all(Option::is_none)
+            }
+            Self::Keyed { id, generation } => {
+                let [Some(entry), None, None] = &cursor.entries else {
+                    return false;
+                };
+                let range = &entry.selected;
+                let fenced = if generation == 1 {
+                    cursor.fence.is_none()
+                } else {
+                    cursor.fence.as_ref().is_some_and(|fence| {
+                        fence.len() == 32 && fence.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                };
+                fenced
+                    && cursor.generation == generation
+                    && entry.key.id == id.to_be_bytes()
+                    && (range.sequence, range.first, range.next) == (0, 0, rows)
+            }
+        }
+    }
+}
+
+fn current(
+    bytes: &[u8],
+    submission: Submission,
+    rows: u64,
+) -> Result<(CatalogPointer, WriterCursor)> {
+    let wire: CurrentWire = serde_json::from_slice(bytes)?;
+    let pointer = CatalogPointer {
+        format_version: wire.format_version,
+        generation: wire.generation,
+        root_key: wire.root_key,
+        root_bytes: wire.root_bytes,
+        root_checksum: wire.root_checksum,
+    };
+    let cursor = wire.object_writer;
+    // Resuming rotates the writer generation. The selected root must remain
+    // generation one, with the original group and no outstanding claims.
+    if pointer.format_version != 1
+        || pointer.generation != 1
+        || pointer.root_bytes == 0
+        || cursor.version != 2
+        || cursor.archive.len() != 32
+        || !cursor.archive.bytes().all(|b| b.is_ascii_hexdigit())
+        || cursor.owners != 1
+        || cursor.initializing
+        || !submission.matches(&cursor, rows)
+        || !cursor.staged.is_empty()
+        || !cursor.unsettled.is_empty()
+        || cursor.proof != cursor_proof(&pointer, &cursor)?
+    {
+        return Err("CURRENT does not prove one settled selected group".into());
+    }
+    Ok((pointer, cursor))
+}
+
+fn checked_key(key: &str, namespace: &str, transaction: &str) -> Result<()> {
+    let prefix = format!("{namespace}/transactions/{transaction}/");
+    if !key.starts_with(&prefix)
+        || !key.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        })
+    {
+        return Err("selected object has an invalid transaction key".into());
+    }
+    Ok(())
+}
+
+fn checked_object(bytes: &[u8], length: u64, checksum: &str) -> Result<()> {
+    if length == 0
+        || bytes.len() as u64 != length
+        || blake3::hash(bytes).to_hex().as_str() != checksum
+    {
+        return Err("selected catalog object has incorrect length or checksum".into());
+    }
+    Ok(())
+}
+
+fn take<const N: usize>(bytes: &[u8], offset: &mut usize) -> Result<[u8; N]> {
+    let end = offset
+        .checked_add(N)
+        .ok_or("invalid compact manifest offset")?;
+    let slice = bytes.get(*offset..end).ok_or("short compact manifest")?;
+    *offset = end;
+    Ok(slice.try_into()?)
+}
+
+// The writer emits the compact STGM v2 manifest. Its two artifact records
+// carry the exact payload and index keys; the trailing block bytes are bound
+// by the manifest checksum and their declared length.
+fn artifact_keys(
+    bytes: &[u8],
+    group: &shard_telemetry::CatalogGroupEntry,
+    topic: u128,
+) -> Result<[String; 2]> {
+    let (path, name) = group
+        .manifest_key
+        .rsplit_once('/')
+        .ok_or("invalid manifest key")?;
+    if name != format!("manifest-{}.bin", group.manifest_checksum) {
+        return Err("unexpected manifest encoding".into());
+    }
+    let mut at = 0;
+    if take::<8>(bytes, &mut at)? != *b"STGM\x02\0\0\0" {
+        return Err("unexpected compact manifest magic".into());
+    }
+    let blocks = u32::from_le_bytes(take(bytes, &mut at)?);
+    let artifacts = u32::from_le_bytes(take(bytes, &mut at)?);
+    let block_bytes = u32::from_le_bytes(take(bytes, &mut at)?) as usize;
+    let profiles = take::<1>(bytes, &mut at)?[0];
+    let sequence = u64::from_le_bytes(take(bytes, &mut at)?);
+    let placement = u64::from_le_bytes(take(bytes, &mut at)?);
+    let offset = u64::from_le_bytes(take(bytes, &mut at)?);
+    let shard = u32::from_le_bytes(take(bytes, &mut at)?);
+    let partition = u32::from_le_bytes(take(bytes, &mut at)?);
+    let bound_topic = u128::from_le_bytes(take(bytes, &mut at)?);
+    let path_digest = take::<32>(bytes, &mut at)?;
+    if blocks != group.block_count
+        || artifacts != 2
+        || profiles == 0
+        || profiles as u32 > blocks
+        || block_bytes == 0
+        || sequence != group.group_sequence
+        || (placement, offset)
+            != (
+                group.checkpoint.next_placement_sequence,
+                group.checkpoint.next_offset,
+            )
+        || (shard, partition, bound_topic) != (0, 0, topic)
+        || path_digest != *blake3::hash(path.as_bytes()).as_bytes()
+    {
+        return Err("compact manifest does not bind the selected group".into());
+    }
+    let mut keys = [String::new(), String::new()];
+    let mut seen = [false; 2];
+    for _ in 0..2 {
+        let kind = take::<1>(bytes, &mut at)?[0];
+        let name_len = take::<1>(bytes, &mut at)?[0] as usize;
+        let length = u64::from_le_bytes(take(bytes, &mut at)?);
+        let digest = blake3::Hash::from_bytes(take(bytes, &mut at)?).to_hex();
+        let end = at
+            .checked_add(name_len)
+            .ok_or("invalid artifact name offset")?;
+        let name_bytes = bytes.get(at..end).ok_or("short artifact name")?;
+        at = end;
+        let artifact_name = std::str::from_utf8(name_bytes)?;
+        if kind > 1
+            || seen[kind as usize]
+            || length == 0
+            || artifact_name.is_empty()
+            || artifact_name.len() > 128
+            || !artifact_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return Err("invalid compact manifest artifact".into());
+        }
+        seen[kind as usize] = true;
+        let role = if kind == 0 { "payload" } else { "query-index" };
+        keys[kind as usize] = format!("{path}/{role}-{artifact_name}-{digest}");
+    }
+    for _ in 0..profiles {
+        let profile = take::<35>(bytes, &mut at)?;
+        match profile[34] {
+            0 => {}
+            1 => {
+                take::<16>(bytes, &mut at)?;
+            }
+            _ => return Err("invalid compact manifest profile".into()),
+        }
+    }
+    if at
+        .checked_add(block_bytes)
+        .is_none_or(|end| end != bytes.len())
+    {
+        return Err("compact manifest length is invalid".into());
+    }
+    Ok(keys)
+}
+
+struct PartitionObjects {
+    current: Vec<u8>,
+    empty: Vec<u8>,
+    root: Vec<u8>,
+    page: Vec<u8>,
+    manifest: Vec<u8>,
+}
+
+fn verify_partition(
+    files: &Inventory,
+    run: &str,
+    signal: TelemetrySignal,
+    rows: u64,
+    objects: &PartitionObjects,
+    submission: Submission,
+) -> Result<(BTreeSet<String>, String)> {
+    let topic = signal.topic_id().get();
+    let namespace = format!("catalog/shard-0/topic-{topic:032x}/partition-0");
+    let base = format!("{run}/{namespace}");
+    let current_key = format!("{base}/CURRENT");
+    let empty_key = format!("{base}/EMPTY");
+    let (pointer, cursor) = current(&objects.current, submission, rows)?;
+    let transaction = pointer
+        .root_key
+        .strip_prefix(&format!("{namespace}/transactions/"))
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(id, _)| id)
+        .ok_or("CURRENT root has no transaction")?;
+    if transaction.len() != 32 || !transaction.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid selected transaction ID".into());
+    }
+    checked_key(&pointer.root_key, &namespace, transaction)?;
+    checked_object(&objects.root, pointer.root_bytes, &pointer.root_checksum)?;
+    let empty: CatalogRoot = serde_json::from_slice(&objects.empty)?;
+    if empty.format_version != 1
+        || empty.generation != 0
+        || (empty.shard_id, empty.partition_id) != (0, 0)
+        || empty.topic_id != topic.to_string()
+        || empty.latest_checkpoint.is_some()
+        || empty.next_block_id != 0
+        || !empty.pages.is_empty()
+        || !empty.retired_objects.is_empty()
+        || objects.empty != serde_json::to_vec(&empty)?
+    {
+        return Err("noncanonical EMPTY root".into());
+    }
+    let root: CatalogRoot = serde_json::from_slice(&objects.root)?;
+    if root.format_version != 1
+        || root.generation != pointer.generation
+        || (root.shard_id, root.partition_id) != (0, 0)
+        || root.topic_id != topic.to_string()
+        || root.pages.len() != 1
+        || !root.retired_objects.is_empty()
+        || root.latest_checkpoint != cursor.position
+        || root.next_block_id == 0
+        || root.next_block_id > rows
+    {
+        return Err("selected root has unexpected ownership or position".into());
+    }
+    let page_ref = &root.pages[0];
+    checked_key(&page_ref.page_key, &namespace, transaction)?;
+    checked_object(&objects.page, page_ref.page_bytes, &page_ref.page_checksum)?;
+    if page_ref.page_sequence != 0
+        || page_ref.group_count != 1
+        || (page_ref.first_group_sequence, page_ref.last_group_sequence) != (0, 0)
+        || (page_ref.first_offset, page_ref.last_offset) != (0, rows - 1)
+        || page_ref.last_checkpoint
+            != (TierCheckpoint {
+                next_placement_sequence: 1,
+                next_offset: rows,
+            })
+        || root.latest_checkpoint != Some(page_ref.last_checkpoint)
+    {
+        return Err("selected page reference does not cover the group".into());
+    }
+    let page: CatalogPage = serde_json::from_slice(&objects.page)?;
+    if page.format_version != 1
+        || page.page_sequence != 0
+        || (page.shard_id, page.partition_id) != (0, 0)
+        || page.topic_id != topic.to_string()
+        || page.groups.len() != 1
+    {
+        return Err("selected page has unexpected groups".into());
+    }
+    let group = &page.groups[0];
+    if group.group_sequence != 0
+        || group.checkpoint != page_ref.last_checkpoint
+        || (group.first_offset, group.last_offset) != (0, rows - 1)
+        || group.block_count == 0
+        || group.payload_bytes == 0
+        || (
+            group.min_timestamp_unix_nanos,
+            group.max_timestamp_unix_nanos,
+        ) != (
+            page_ref.min_timestamp_unix_nanos,
+            page_ref.max_timestamp_unix_nanos,
+        )
+        || (group.min_signal_identity, group.max_signal_identity)
+            != (page_ref.min_signal_identity, page_ref.max_signal_identity)
+        || group.correlation_filter != page_ref.correlation_filter
+    {
+        return Err("selected group does not cover the expected rows".into());
+    }
+    checked_key(&group.manifest_key, &namespace, transaction)?;
+    checked_object(
+        &objects.manifest,
+        group.manifest_bytes,
+        &group.manifest_checksum,
+    )?;
+    let artifacts = artifact_keys(&objects.manifest, group, topic)?;
+    let mut owned = BTreeSet::new();
+    for key in [
+        &pointer.root_key,
+        &page_ref.page_key,
+        &group.manifest_key,
+        &artifacts[0],
+        &artifacts[1],
+    ] {
+        checked_key(key, &namespace, transaction)?;
+        owned.insert(format!("{run}/{key}"));
+    }
+    owned.insert(current_key.clone());
+    owned.insert(empty_key);
+    if owned.len() != 7 || !owned.iter().all(|key| files.contains_key(key)) {
+        return Err("selected objects are absent from inventory".into());
+    }
+    Ok((owned, cursor.archive))
+}
+
+type Snapshot = BTreeMap<String, (String, Vec<u8>)>;
+
+fn verify_snapshot(snapshot: &Snapshot, run: &str) -> Result<()> {
+    let files: Inventory = snapshot
+        .iter()
+        .map(|(key, (tag, _))| (key.clone(), tag.clone()))
+        .collect();
+    if files.len() != INVENTORY_SIZE {
+        return Err("unexpected run inventory size".into());
+    }
+    let body = |key: &str| -> Result<Vec<u8>> {
+        Ok(snapshot
+            .get(key)
+            .ok_or("catalog object absent from inventory")?
+            .1
+            .clone())
+    };
+    let mut owned = BTreeSet::new();
+    let mut archive = None;
+    for (signal, rows) in SIGNALS {
+        let topic = signal.topic_id().get();
+        let namespace = format!("catalog/shard-0/topic-{topic:032x}/partition-0");
+        let base = format!("{run}/{namespace}");
+        let current_body = body(&format!("{base}/CURRENT"))?;
+        let (pointer, _) = current(&current_body, Submission::Unkeyed, rows)?;
+        let empty = body(&format!("{base}/EMPTY"))?;
+        let root = body(&format!("{run}/{}", pointer.root_key))?;
+        let root_view: CatalogRoot = serde_json::from_slice(&root)?;
+        let page_key = &root_view
+            .pages
+            .first()
+            .ok_or("selected root has no page")?
+            .page_key;
+        let page = body(&format!("{run}/{page_key}"))?;
+        let page_view: CatalogPage = serde_json::from_slice(&page)?;
+        let manifest_key = &page_view
+            .groups
+            .first()
+            .ok_or("selected page has no group")?
+            .manifest_key;
+        let manifest = body(&format!("{run}/{manifest_key}"))?;
+        let objects = PartitionObjects {
+            current: current_body,
+            empty,
+            root,
+            page,
+            manifest,
+        };
+        let (keys, identity) =
+            verify_partition(&files, run, signal, rows, &objects, Submission::Unkeyed)?;
+        if archive.as_ref().is_some_and(|prior| prior != &identity) {
+            return Err("signal partitions belong to different writer archives".into());
+        }
+        archive = Some(identity);
+        if !keys.iter().all(|key| owned.insert(key.clone())) {
+            return Err("duplicate selected ownership".into());
+        }
+    }
+    if !owned.iter().eq(files.keys()) {
+        return Err("unexpected run inventory".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn settled_loopback_inventory_requires_exact_ownership() -> Result<()> {
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())?;
+    let output = Command::new(env::current_exe()?)
+        .env_clear()
+        .env("AWS_SKIP_SIGNATURE", "true")
+        .env(
+            "ST_LOOPBACK_ENDPOINT",
+            server
+                .config
+                .endpoint
+                .as_deref()
+                .ok_or("loopback endpoint")?,
+        )
+        .env("ST_LOOPBACK_NOW", now.to_string())
+        .args([
+            "--ignored",
+            "--exact",
+            "live_s3::loopback_publish_child",
+            "--nocapture",
+        ])
+        .output()?;
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout).contains("loopback publication completed"),
+        "loopback writer publication failed"
+    );
+    let snapshot = server.backend.inventory_bodies()?;
+    let run = &server.config.prefix;
+    verify_snapshot(&snapshot, run)?;
+
+    let mut foreign = snapshot.clone();
+    let selected = foreign
+        .keys()
+        .find(|key| key.ends_with("/EMPTY"))
+        .ok_or("missing EMPTY")?
+        .clone();
+    let object = foreign.remove(&selected).ok_or("missing EMPTY")?;
+    foreign.insert(format!("{run}/foreign/EMPTY"), object);
+    assert!(verify_snapshot(&foreign, run).is_err(), "foreign ownership");
+
+    let mut extra = snapshot.clone();
+    extra.insert(
+        format!("{run}/foreign/object"),
+        ("\"other\"".into(), vec![1]),
+    );
+    assert!(verify_snapshot(&extra, run).is_err(), "extra ownership");
+
+    let current_key = snapshot
+        .keys()
+        .find(|key| key.ends_with("/CURRENT"))
+        .ok_or("missing CURRENT")?
+        .clone();
+    for (field, value) in [
+        ("staged", serde_json::json!([{"owned_objects": []}])),
+        (
+            "unsettled",
+            serde_json::json!(["0123456789abcdef0123456789abcdef"]),
+        ),
+        ("initializing", serde_json::json!(true)),
+    ] {
+        let mut interrupted = snapshot.clone();
+        let body = &mut interrupted
+            .get_mut(&current_key)
+            .ok_or("missing CURRENT")?
+            .1;
+        let mut pointer: serde_json::Value = serde_json::from_slice(body)?;
+        pointer["object_writer"][field] = value;
+        *body = serde_json::to_vec(&pointer)?;
+        assert!(
+            verify_snapshot(&interrupted, run).is_err(),
+            "unfinished ownership"
+        );
+    }
+    let mut bad_proof = snapshot.clone();
+    let body = &mut bad_proof.get_mut(&current_key).ok_or("missing CURRENT")?.1;
+    let mut pointer: serde_json::Value = serde_json::from_slice(body)?;
+    let first = pointer["object_writer"]["proof"][0]
+        .as_u64()
+        .ok_or("proof byte")?;
+    pointer["object_writer"]["proof"][0] = serde_json::json!(first ^ 1);
+    *body = serde_json::to_vec(&pointer)?;
+    assert!(verify_snapshot(&bad_proof, run).is_err(), "unbound CURRENT");
+    Ok(())
+}
+
+#[test]
+#[ignore = "child process of live_s3::settled_loopback_inventory_requires_exact_ownership"]
+fn loopback_publish_child() -> Result<()> {
+    let endpoint = env::var("ST_LOOPBACK_ENDPOINT")?;
+    let now = env::var("ST_LOOPBACK_NOW")?.parse()?;
+    publish(
+        S3ObjectStoreConfig {
+            bucket: "benchmark".into(),
+            region: Some("us-east-1".into()),
+            prefix: "fixture".into(),
+            endpoint: Some(endpoint),
+            allow_http: true,
+            virtual_hosted_style: false,
+        },
+        now,
+    )?;
+    println!("loopback publication completed");
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+struct Verified {
+    files: Inventory,
+    archive: String,
+    digest: Option<[u8; 32]>,
+    fences: Vec<Option<String>>,
+}
+
 impl Fixture {
     fn open(s3: S3ObjectStoreConfig) -> Result<Self> {
         let store = AmazonS3Builder::from_env()
@@ -453,11 +1050,7 @@ impl Fixture {
         listing(&self.request(&query, None).await?, &self.s3.bucket, &prefix)
     }
 
-    async fn read<T: serde::de::DeserializeOwned>(
-        &self,
-        files: &Inventory,
-        key: &str,
-    ) -> Result<T> {
+    async fn read_bytes(&self, files: &Inventory, key: &str) -> Result<Vec<u8>> {
         let tag = files
             .get(key)
             .ok_or("catalog object absent from inventory")?;
@@ -473,83 +1066,97 @@ impl Fixture {
         if object.meta.version.is_some() || object.meta.e_tag.as_ref() != Some(tag) {
             return Err("catalog version changed during inspection".into());
         }
+        if object.meta.size > 128 << 10 {
+            return Err("oversized S3 catalog object".into());
+        }
         let body = object.bytes().await.map_err(|_| "catalog read failed")?;
-        serde_json::from_slice(&body).map_err(|_| "invalid catalog object".into())
+        Ok(body.to_vec())
     }
 
-    async fn cleanup(&self) -> Result<()> {
-        #[derive(Deserialize)]
-        struct Marker {
-            target_generation: u64,
-            target_root_key: String,
-            transaction_id: String,
-            owned_settled: bool,
-            #[serde(default)]
-            owned_uploads: bool,
-            #[serde(default)]
-            released: bool,
-            owned_objects: [String; 5],
-        }
-
-        // All checks precede the first delete. A successful publication can
-        // still have an unresolved retry, recorded under UNSETTLED.
+    async fn inspect(&self, submission: Submission) -> Result<Verified> {
+        // All checks precede the first delete. An unresolved retry or staged
+        // claim stays under CURRENT and is never safe to infer from listing.
         let files = self.inventory().await?;
         assert_eq!(files.len(), INVENTORY_SIZE, "unexpected run inventory");
         let mut owned = BTreeSet::new();
+        let mut archive = None;
+        let mut fences = Vec::new();
+        let mut digest = None;
         for (signal, rows) in SIGNALS {
             let topic = signal.topic_id().get();
             let ns = format!("catalog/shard-0/topic-{topic:032x}/partition-0");
             let base = format!("{}/{ns}", self.s3.prefix);
-            let current = format!("{base}/CURRENT");
-            let pending = format!("{base}/PENDING");
-            let pointer: CatalogPointer = self.read(&files, &current).await?;
-            let marker: Marker = self.read(&files, &pending).await?;
-            assert!(marker.owned_settled && !marker.owned_uploads && !marker.released);
-            assert!(
-                marker.transaction_id.len() == 32
-                    && marker.transaction_id.bytes().all(|b| b.is_ascii_hexdigit())
-            );
-            assert!(pointer.generation == 1 && pointer.generation == marker.target_generation);
-            assert!(pointer.root_key == marker.target_root_key);
-            assert!(marker.owned_objects.contains(&pointer.root_key));
-            let txn = format!("{ns}/transactions/{}/", marker.transaction_id);
-            for key in marker.owned_objects {
-                assert!(key.starts_with(&txn) && !key.ends_with("/UNSETTLED"));
-                assert!(key.split('/').all(|part| {
-                    !matches!(part, "" | "." | "..")
-                        && part
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
-                }));
-                assert!(owned.insert(format!("{}/{key}", self.s3.prefix)));
+            let current_body = self.read_bytes(&files, &format!("{base}/CURRENT")).await?;
+            let (pointer, cursor) = current(&current_body, submission, rows)?;
+            fences.push(cursor.fence);
+            if let Some(entry) = &cursor.entries[0]
+                && *digest.get_or_insert(entry.key.digest) != entry.key.digest
+            {
+                return Err("different replay digests across partitions".into());
             }
-            owned.extend([current, pending]);
-            let root: CatalogRoot = self
-                .read(&files, &format!("{}/{}", self.s3.prefix, pointer.root_key))
+            let empty = self.read_bytes(&files, &format!("{base}/EMPTY")).await?;
+            let root = self
+                .read_bytes(&files, &format!("{}/{}", self.s3.prefix, pointer.root_key))
                 .await?;
-            assert_eq!(root.generation, pointer.generation);
-            assert_eq!((root.shard_id, root.partition_id), (0, 0));
-            assert_eq!(root.topic_id, topic.to_string());
-            assert_eq!(root.pages.len(), 1);
-            let page = &root.pages[0];
-            assert_eq!(page.group_count, 1);
-            assert_eq!((page.first_offset, page.last_offset), (0, rows - 1));
-            assert_eq!(page.last_checkpoint.next_offset, rows);
-            assert_eq!(
-                (page.first_group_sequence, page.last_group_sequence),
-                (0, 0)
-            );
+            checked_object(&root, pointer.root_bytes, &pointer.root_checksum)?;
+            let root_view: CatalogRoot = serde_json::from_slice(&root)?;
+            let page_ref = root_view.pages.first().ok_or("selected root has no page")?;
+            let page = self
+                .read_bytes(&files, &format!("{}/{}", self.s3.prefix, page_ref.page_key))
+                .await?;
+            checked_object(&page, page_ref.page_bytes, &page_ref.page_checksum)?;
+            let page_view: CatalogPage = serde_json::from_slice(&page)?;
+            let group = page_view
+                .groups
+                .first()
+                .ok_or("selected page has no group")?;
+            let manifest = self
+                .read_bytes(
+                    &files,
+                    &format!("{}/{}", self.s3.prefix, group.manifest_key),
+                )
+                .await?;
+            let objects = PartitionObjects {
+                current: current_body,
+                empty,
+                root,
+                page,
+                manifest,
+            };
+            let (keys, identity) =
+                verify_partition(&files, &self.s3.prefix, signal, rows, &objects, submission)?;
+            if archive.as_ref().is_some_and(|prior| prior != &identity) {
+                return Err("signal partitions belong to different writer archives".into());
+            }
+            archive = Some(identity);
+            if !keys.iter().all(|key| owned.insert(key.clone())) {
+                return Err("duplicate selected ownership".into());
+            }
         }
         assert!(owned.iter().eq(files.keys()), "unexpected run inventory");
         assert!(
             self.inventory().await? == files,
             "run changed during verification"
         );
-        // Stop on the first failed delete. Keep every PENDING record until all
-        // its immutable objects are gone so a partial cleanup retains ownership.
-        for markers in [false, true] {
+        Ok(Verified {
+            files,
+            archive: archive.ok_or("missing archive")?,
+            digest,
+            fences,
+        })
+    }
+
+    async fn cleanup(&self, verified: Verified) -> Result<()> {
+        let files = verified.files;
+        assert!(
+            self.inventory().await? == files,
+            "run changed before cleanup"
+        );
+        // Stop on the first failed conditional delete. CURRENT is the final
+        // ownership record removed from each namespace.
+        for current in [false, true] {
             for (key, tag) in &files {
-                if key.ends_with("/PENDING") == markers {
+                if key.ends_with("/CURRENT") == current {
                     self.request(key, Some(tag)).await?;
                 }
             }
@@ -560,6 +1167,7 @@ impl Fixture {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 #[ignore = "child process of live_s3::signed_roundtrip"]
 fn signed_child() -> Result<()> {
     let s3 = destination()?;
@@ -584,8 +1192,21 @@ fn signed_child() -> Result<()> {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 #[ignore = "requires explicit disposable Amazon S3 bucket, region, run prefix and workload identity"]
 fn signed_roundtrip() -> Result<()> {
+    signed_run(false)
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires explicit disposable Amazon S3 bucket, region, run prefix and workload identity"]
+fn signed_recovery() -> Result<()> {
+    signed_run(true)
+}
+
+#[cfg(target_os = "linux")]
+fn signed_run(recover: bool) -> Result<()> {
     if env::var_os("ST_S3_PUBLISH_TIME").is_some() || env::var_os("ST_S3_VERIFY_TIME").is_some() {
         return Err(
             "unset ST_S3_PUBLISH_TIME and ST_S3_VERIFY_TIME before starting the test".into(),
@@ -600,7 +1221,7 @@ fn signed_roundtrip() -> Result<()> {
         "run prefix must be empty"
     );
     // Keep provider errors, request details and environment values out of logs.
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())?;
     let child = || -> Result<Command> {
         let mut c = Command::new(env::current_exe()?);
         c.args([
@@ -615,16 +1236,22 @@ fn signed_roundtrip() -> Result<()> {
         output.status.success()
             && String::from_utf8_lossy(&output.stdout).contains("signed S3 child completed")
     };
-    let writer = child()?
-        .current_dir("/proc/self")
-        .env("HOME", "/proc/self")
-        .env("TMPDIR", "/proc/self")
-        .env("ST_S3_PUBLISH_TIME", now.to_string())
-        .output()?;
-    assert!(
-        completed(&writer),
-        "signed publication failed. Preserve the run prefix for reconciliation"
-    );
+    let (submission, prior) = if recover {
+        let verified = recovery::exercise(&fixture, &runtime, now)?;
+        (recovery::FINAL, Some(verified))
+    } else {
+        let writer = child()?
+            .current_dir("/proc/self")
+            .env("HOME", "/proc/self")
+            .env("TMPDIR", "/proc/self")
+            .env("ST_S3_PUBLISH_TIME", now.to_string())
+            .output()?;
+        assert!(
+            completed(&writer),
+            "signed publication failed. Preserve the run prefix for reconciliation"
+        );
+        (Submission::Unkeyed, None)
+    };
     let tmp = env::temp_dir().join(format!("s3-reader-{}-{now}", std::process::id()));
     std::fs::create_dir(&tmp)?;
     let reader = child()?
@@ -636,7 +1263,12 @@ fn signed_roundtrip() -> Result<()> {
         completed(&reader?),
         "fresh reader failed. Preserve the run prefix"
     );
-    runtime.block_on(fixture.cleanup())?;
+    let verified = runtime.block_on(fixture.inspect(submission))?;
+    assert!(
+        prior.is_none_or(|before| before == verified),
+        "inventory changed during readback. Preserve the run prefix"
+    );
+    runtime.block_on(fixture.cleanup(verified))?;
     eprintln!(
         "Amazon S3 verified 8 logs, 1 span and 1 gauge in 3 selected groups. Run prefix empty."
     );

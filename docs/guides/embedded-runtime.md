@@ -62,12 +62,16 @@ object-storage and recovery guidance in [Security](../../SECURITY.md) and
 ## Writing directly to S3 without local storage
 
 Use the experimental `ObjectWriter` on a device that can buffer telemetry in
-memory and lose unconfirmed work on a crash. Each writer needs a fresh,
-dedicated S3 prefix. Keep exactly one writer and a stable partition count per
-prefix. The writer refuses to open a prefix with `CURRENT` or `PENDING` in
-any of its partitions, including an interrupted first publication. Reusing
-a prefix after restart, automatic failover, and replay of unknown outcomes
-are unsupported.
+memory and lose unconfirmed work on a crash. Initialize a dedicated S3 prefix
+with `ObjectWriterConfig::open()` once. Keep one writer and a stable owner
+count per prefix. [Resume the writer](#resuming-a-writer) explicitly after a
+restart. `open()` is for a fresh prefix and refuses an active archive or a
+pending transaction. If the first opening is interrupted, use `resume()` to
+recover it. A missing partition is accepted only when the anchor proves that
+initialization has not activated; a missing partition in an active archive
+fails closed.
+Keep the previous host stopped during recovery. Automatic failover and S3 high
+availability are not qualified.
 
 The writer takes no filesystem path. It keeps typed rows in per-core slots
 until an exporter seals them by size, age, flush or shutdown. The exporter
@@ -142,41 +146,125 @@ whose fingerprint failed. The next tick collects a fresh snapshot.
 ### Interrupted publications
 
 Use the same release for readers and writers. Before upgrading a writer,
-upgrade all readers that access its prefix. Trace and metric catalogs now
-use the same versioned transaction markers and selection fences as logs.
-Older readers can reject a released marker or a fenced selection.
+upgrade all readers that access its prefix. Older readers can reject a
+versioned transaction marker or a fenced selection.
 
-An upload owns its exact keys through `PENDING` until staging finishes.
-The next seal after a failed upload can resume on reconnect without
-replaying refused rows. If an immutable PUT could still arrive, the writer
-first saves the key list under `transactions/<id>/UNSETTLED`. A lost
-`CURRENT` reply requires either verification of the exact selected range
-or a successful conditional write that prevents the late compare from
-winning. Lease expiry alone cannot establish either outcome.
+The object-only writer claims five exact immutable keys with a conditional
+`CURRENT` update before uploading a group. A failed upload leaves the claim
+with the last selected root. A later selection or takeover carries those keys
+into bounded retirement. A delayed PUT can still arrive after a failed reply,
+so a missing object does not release its ownership. If a provider retry may
+still complete after an apparently successful upload, the writer preserves
+the exact keys in `transactions/<id>/UNSETTLED` before allowing selection.
+The selected `CURRENT` also carries that journal ID, so a resumed owner counts
+the same unresolved upload without listing objects. Successful ambiguous
+journals are not automatically reclaimed; their slots remain charged across
+resume because a successful retry alone does not settle the earlier attempt.
+The writer reserves that ID on its conditional `CURRENT` claim before sending
+the journal, so a lost journal reply cannot erase its restart accounting.
+The per-partition limit is the smaller of one slot per 4 KiB of configured
+control-object space and one slot per five retired-object entries. If those
+slots are full, later publications are refused before uploading while the
+selected prefix remains readable. An interrupted pre-selection claim keeps
+its exact keys in `CURRENT` and does not consume a second journal slot.
 
-A prior attempt can arrive even after a retry succeeds. The writer records
-those keys before allowing selection, so a delayed PUT that recreates a
-retired page or root still has an owner. The plan charges 4 KiB per signal
-partition for the interrupted stage, a bounded queue of verification
-records and one extra metric checkpoint per owner. Each partition can
-retain one unsettled transaction per 4 KiB of its control object allowance,
-up to one per five retired keys allowed by the catalog.
+A lost `CURRENT` selection reply requires verification of the exact selected
+range or a successful conditional update that fences the old compare. Until
+then, the partition refuses later rows. Lease expiry alone does not establish
+the outcome. If ownership bounds remain exhausted after safe reconciliation,
+preserve the prefix for reads and start a new archive on a dedicated prefix.
+Do not delete owned keys without proving that selected or leased generations
+and outstanding provider requests no longer need them.
 
-A rejection before dispatch or a definitive provider refusal consumes no
-permanent slot. For a failed upload with just one outstanding create and a
-confirmed journal write, the writer checks one journal per new seal. Once
-the unique key contains the exact expected bytes it can delete the abandoned
-objects and journal, then reuse that slot. Absence and timeout prove nothing.
-Overlapping requests, including retries of the journal itself, can leave
-records the writer cannot automatically reclaim. At capacity the partition
-refuses new publications with `unsettled upload ownership limit reached`.
-If the outstanding requests cannot be resolved, start a new dedicated prefix.
+`PENDING` belongs to the WAL-backed and legacy publication paths. An
+interrupted publication can leave a pinned `PENDING`;
+readers can still open its selected data. The object-only writer refuses to
+resume through another publisher's `PENDING` marker. Preserve that marker
+and its objects until its owner can reconcile the handoff.
 
-A crash before handoff can leave a pinned `PENDING`. Readers can still open
-selected signals. Restart the object-only writer on a new prefix. Keep
-pinned markers, journals and their objects until the provider confirms all
-earlier requests have settled. Before manual cleanup, verify that selected
-or leased generations no longer need the objects.
+### Resuming a writer
+
+Stop the old host, then call `ObjectWriterConfig::resume()` with the original
+bucket, prefix and owner count. Physical CPU labels may change. The writer
+recovers the next offsets and bounded retry records from each selected
+catalog. It reads the last metric page, manifest and accumulator index when
+present. It does not list the prefix or scan payloads. The writer starts
+exporters only after conditional updates fence all partitions, including
+ones with no data. `generation()` reports the resulting writer generation.
+
+A new archive needs two setup PUTs per signal per owner, for the empty root
+and its conditional `CURRENT` pointer, plus one conditional activation of the
+anchor after every partition is verified. Restart replaces the three pointers
+per owner without rewriting payloads. If rotation fails partway through,
+readers retain the same selected data. `open()` and `resume()` return
+`LokiApiError` with `object_writer_startup_failure()` set to one of three
+`ObjectWriterStartupFailure` values:
+
+- `InvalidConfiguration`: `is_bad_request()` is true. Correct the settings or
+  choose a fresh destination. This includes `open()` on an active archive.
+- `RetryablePreflight`: `is_backend_unavailable()` is true. This attempt did
+  not reach an ownership mutation. Retry after the local capacity or remote
+  availability problem clears. An earlier attempt may still need recovery.
+- `ReconcileOwnership`: the state is invalid, uncertain or may be partially
+  changed. Keep the old host stopped, verify the selected pointers and
+  ownership state, then use `resume()` only when that state permits it. If
+  verification cannot establish a safe takeover, preserve the prefix for
+  reads and use a new dedicated prefix.
+
+The startup classification applies only to these two methods. Other APIs
+return `None`. A generation can skip ahead following an interrupted rotation.
+
+Every group first claims the current pointer with a conditional PUT. The
+claim binds new retry IDs and all five immutable object keys while keeping
+the last selected root visible. A second conditional PUT selects the new
+root. Both compare against the same pointer that a takeover changes. Readers
+can open and drain the old selection even during a stalled upload. They
+never need to recover a writer claim. Expiry alone cannot prove that a late
+selection failed.
+
+An interrupted upload can leave five exact keys per group. The next
+selection carries them into the root's retirement queue. Only takeover
+probes those keys with HEAD. An object that has arrived can be reclaimed
+on the next append. An absent one retains its slot because a delayed PUT
+may still arrive. The catalog permits up to 4,096 retired objects per
+partition, including replaced roots and pages. The 64 KiB pointer and
+configured recovery budget also bound unselected claims. If the next group
+cannot fit, publication is refused before upload. The previous selection
+remains readable. Stop the old writer and resume to reconcile any newly
+arrived keys. If capacity remains exhausted, preserve that prefix for reads
+and initialize a separate archive.
+
+After activation, an absent pointer, missing ownership data or an uncertain
+checkpoint prevents resume. Before first activation, a missing partition can
+be initialized only when the anchor proves that opening was interrupted.
+Never silently fall back to creating a fresh writer. For archives
+created before 0.34.0, keep the existing reader on its original prefix and
+initialize a new dedicated prefix. To roll back, stop and drain the new
+writer and use a separate prefix for the previous writer. Never mix a
+WAL-backed writer, repacker or second publisher into an active archive.
+
+### Replaying an uncertain batch
+
+Use `batch.submit_with_id(id)` with increasing `u128` IDs. Keep each ID and
+its exact input until every partition confirms selection. If the reply is
+lost, resume and submit the same batch with its original ID before sending a
+newer one. Each already selected partition returns its original group and
+offset interval. Only missing partitions need to upload. A retry counts as a
+confirmed submission in the new receipt statistics. It adds no second copy
+of a selected pack.
+
+The writer keeps the latest ID per API for the entire archive, across tenants
+and owners. Older IDs and changed content under a retained ID are refused.
+Once a newer ID is admitted, retry of a previous one is no longer guaranteed.
+IDs become recoverable once a remote transaction has recorded them. A crash
+while data exists only in RAM can lose both the ID and the batch. Callers
+that require replay must retain their own exact inputs.
+
+Eden Logger uses its existing batch ID. Fast Telemetry uses the supplied
+snapshot timestamp. Keep each sequence increasing, including across
+restarts. Retrying a snapshot requires the original timestamp, descriptors
+and values. If a counter has changed, resampling it is a different operation.
+The original `batch.submit()` remains available for unkeyed traffic.
 
 ### Reading receipts
 
@@ -184,10 +272,12 @@ Admission is volatile. Only `Selected` confirms that the partition's exact
 range is in the selected catalog. A batch touching multiple partitions can
 have different outcomes. Read every result. `Refused` means this writer
 did not select those rows. `Unknown` means selection may have succeeded.
-The next seal checks that exact selection or fences its old compare before
-publishing fresh rows. While the result is unresolved, later rows on that
-partition are refused. The original receipt and counters keep their reported
-outcome. Inspect the archive before replaying to avoid duplicates.
+The affected partition cannot publish fresh rows until it verifies that exact
+selection or fences the old compare. A later seal may make that check; while
+the result is unresolved, later rows on the partition are refused. Preserve
+the original receipt and follow the [retry procedure](#replaying-an-uncertain-batch)
+for keyed batches. Its reported outcome and counters do not change. Inspect
+the archive before replaying unkeyed data; a blind retry can duplicate records.
 `flush()` waits for earlier submissions. Check `confirmed`, `refused`,
 `unknown` and `pending` on the returned snapshot. Cumulative counters
 also include refusals at fill time.
@@ -389,14 +479,20 @@ catalog versions per row. While old readers can still use those versions,
 their metadata can exhaust the writer's catalog allowance even when slots
 are free. Monitor refusals before using a sustained high flush rate.
 
-A separate reader can open the selected catalog on a fresh reader path with
-the same shard and logical partition counts. Check `is_read_only()` before
-querying. The [loopback test](../../tests/object_writer.rs) starts the reader
+Open a separate reader on a fresh path with the same shard and logical
+partition counts. The `Reader` profile controls memory use.
+[`is_read_only()`](#resuming-an-archived-writer) reports whether the local
+source must stay read-only to preserve selected checkpoints. A newly initialized
+archive has no rows, so its zero offsets match an empty local source and
+the flag can be `false`. Once any partition has selected data, a fresh source
+is behind the archive and the flag becomes `true`. In both cases keep the
+reader dedicated to queries and leave producers and retention maintenance
+disabled. The [loopback test](../../tests/object_writer.rs) starts the reader
 after the writer exits and checks logs, spans and metric points.
 
 ### Checking a signed publication on Amazon S3
 
-The [opt-in Linux test](../../tests/object_writer/live_s3.rs) makes billable
+The [opt-in Linux tests](../../tests/object_writer/live_s3.rs) make billable
 HTTPS requests. Use an exclusive, disposable general-purpose bucket with a
 dot-free name, public access blocked, encryption at rest and versioning never
 enabled. Set `SHARD_TELEMETRY_S3_TEST_BUCKET` and
@@ -420,6 +516,22 @@ checks one selected group per signal with retries disabled on the writer.
 It verifies each log's partition, offset, timestamp, message and trace and
 span IDs, plus the complete span and gauge.
 It does not simulate an outage or measure throughput.
+
+To check restart and replay, keep the same disposable bucket settings and
+generate a **new prefix** for the [recovery test](../../tests/object_writer/live_s3/recovery.rs).
+
+```sh
+export SHARD_TELEMETRY_S3_TEST_PREFIX="object-writer/$(tr -d - </proc/sys/kernel/random/uuid)"
+cargo test --locked --all-features --test object_writer -- \
+  --ignored --exact live_s3::signed_recovery --nocapture --test-threads=1
+```
+
+The test verifies the selected objects in S3, then kills the writer before
+the application consumes its receipt. Two fresh processes resume in sequence.
+The latest owner rejects a changed batch and replays the original ID without
+creating new packs. The previous owner must refuse a stale submission. An
+independent reader checks all ten rows. Interrupted uploads and lost HTTP
+responses are separate fault cases covered by the loopback suite.
 
 Only a verified run with an exact inventory of settled transactions can
 start conditional deletion. The test deletes ownership markers last.

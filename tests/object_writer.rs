@@ -22,11 +22,13 @@ mod depth;
 #[path = "../benches/support/endpoint.rs"]
 #[allow(dead_code)]
 mod endpoint;
-#[cfg(target_os = "linux")]
 #[path = "object_writer/live_s3.rs"]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 mod live_s3;
 #[path = "object_writer/priority.rs"]
 mod priority;
+#[path = "object_writer/resume.rs"]
+mod resume;
 
 fn config(s3: S3ObjectStoreConfig) -> ObjectWriterConfig {
     let mut cfg = ObjectWriterConfig::new(
@@ -172,14 +174,24 @@ fn gauge(now: u64, name: &str, value: i64) -> DurableMetricPoint {
 }
 
 fn mixed(writer: &ObjectWriter, now: u64) -> ObjectReceipt {
+    mixed_batch(writer, now, 8).submit().expect("signals")
+}
+
+fn mixed_batch(
+    writer: &ObjectWriter,
+    now: u64,
+    span_id: u8,
+) -> shard_telemetry::ObjectWriterBatch<'_> {
     let point = gauge(now, "queued", 42);
+    let mut span = typed_span(now);
+    span.span_id = SpanId::from_bytes([span_id; 8]).expect("span");
 
     let mut batch = writer.batch("demo").expect("batch");
     batch
-        .push_span(OtlpSpanEvent::from_durable(&typed_span(now)).expect("typed span"))
+        .push_span(OtlpSpanEvent::from_durable(&span).expect("typed span"))
         .expect("span");
     batch.push_metric(&point).expect("gauge");
-    batch.submit().expect("signals")
+    batch
 }
 
 fn write(s3: S3ObjectStoreConfig, now: u64) {
@@ -290,9 +302,8 @@ fn child(case: &str) -> Command {
     cmd
 }
 
-fn roundtrip(now: u64) -> Result<()> {
-    let server = endpoint::Server::start(endpoint::Behavior::default())?;
-    let mut writer = child("write");
+fn restricted(case: &str, server: &endpoint::Server, now: u64) -> Command {
+    let mut writer = child(case);
     writer
         .env(
             "ARCHIVE_URL",
@@ -306,7 +317,12 @@ fn roundtrip(now: u64) -> Result<()> {
         .current_dir("/proc/self")
         .env("HOME", "/proc/self")
         .env("TMPDIR", "/proc/self");
-    assert!(writer.status()?.success());
+    writer
+}
+
+fn roundtrip(now: u64) -> Result<()> {
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    assert!(restricted("write", &server, now).status()?.success());
     let (old, _) = server.backend.snapshot()?;
     assert_eq!((old.payload_puts, old.selections), (5, 5));
     verify(server.config.clone(), now);
@@ -319,7 +335,7 @@ fn roundtrip(now: u64) -> Result<()> {
 #[test]
 fn object_writer_contract() -> Result<()> {
     match std::env::var("ARCHIVE_CASE").as_deref() {
-        Ok("write") => {
+        Ok(case @ ("write" | "initialize" | "interrupt" | "replay")) => {
             let endpoint = std::env::var("ARCHIVE_URL")?;
             let port = endpoint
                 .strip_prefix("http://127.0.0.1:")
@@ -333,11 +349,17 @@ fn object_writer_contract() -> Result<()> {
                 allow_http: true,
                 virtual_hosted_style: false,
             };
-            write(s3, std::env::var("ARCHIVE_TIME")?.parse()?);
+            let now = std::env::var("ARCHIVE_TIME")?.parse()?;
+            if case == "write" {
+                write(s3, now);
+            } else {
+                resume::restricted_writer(case, s3, now)?;
+            }
         }
         Ok("loopback") => {
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
             roundtrip(now)?;
+            resume::exercise(now)?;
             stalled(now)?;
             priority::stalled(now)?;
             closing::stalled(now)?;
@@ -583,7 +605,7 @@ fn adapters(now: u64) -> Result<()> {
         }],
     };
     let server = endpoint::Server::start(endpoint::Behavior::default())?;
-    let writer = config(server.config.clone()).open()?;
+    let mut writer = config(server.config.clone()).open()?;
     let runtime = Runtime::new(RuntimeConfig::default());
     let items = runtime.register_metrics(
         MetricScope::new("worker"),
@@ -613,7 +635,10 @@ fn adapters(now: u64) -> Result<()> {
     };
     let (sink, _consumer) = Sink::new(limits).expect("logger pool");
     let registered = sink.register(&ITEM).expect("declaration");
-    for i in 0..2 {
+    // The second submission reaches the encoder before its invalid frame
+    // is refused. Keep the following logger ID above that admission.
+    let admitted_ids = [1_u128, 3];
+    for (i, id) in (0..2).zip(admitted_ids) {
         if i == 1 {
             let mut out_of_range = sink.batch(Source::default()).expect("logger slot");
             let ctx = Context {
@@ -624,7 +649,7 @@ fn adapters(now: u64) -> Result<()> {
                 out_of_range.push(&registered, ctx, &[Value::U64(99)]),
                 Ok(Outcome::Staged)
             );
-            let refused = writer.submit_logger(&logger, 52, EdenLogGroup::from(&out_of_range))?;
+            let refused = writer.submit_logger(&logger, 2, EdenLogGroup::from(&out_of_range))?;
             drop(out_of_range);
             writer.flush()?;
             let outcomes = refused.wait();
@@ -673,8 +698,7 @@ fn adapters(now: u64) -> Result<()> {
             );
             assert_eq!((writer.stats().refused, writer.stats().pending), (1, 0));
         }
-        let logs = writer.submit_logger(&logger, u128::from(i) + 1, EdenLogGroup::from(&batch))?;
-        drop(batch);
+        let logs = writer.submit_logger(&logger, id, EdenLogGroup::from(&batch))?;
         items.count.inc();
         if i == 0 {
             items.bytes.record(1);
@@ -697,6 +721,28 @@ fn adapters(now: u64) -> Result<()> {
         writer.flush()?;
         confirmed(logs, i);
         confirmed(metrics.receipt.expect("point receipt"), 2 * i);
+        if i == 0 {
+            assert_eq!(writer.shutdown().wait()?.confirmed, 3);
+            writer = config(server.config.clone()).resume()?;
+            let payload_puts = server.backend.snapshot()?.0.payload_puts;
+            let logs = writer.submit_logger(&logger, 1, EdenLogGroup::from(&batch))?;
+            let points = source
+                .submit_at(&writer, now)?
+                .receipt
+                .expect("point retry");
+            writer.flush()?;
+            confirmed(logs, 0);
+            confirmed(points, 0);
+            assert_eq!(server.backend.snapshot()?.0.payload_puts, payload_puts);
+        } else {
+            assert!(source.submit_at(&writer, now).is_err());
+            assert!(
+                writer
+                    .submit_logger(&logger, 1, EdenLogGroup::from(&batch))
+                    .is_err()
+            );
+        }
+        drop(batch);
     }
     assert_eq!(writer.shutdown().wait()?.confirmed, 6);
     let root = std::env::temp_dir().join(format!("object-adapters-{}-{now}", std::process::id()));
@@ -721,7 +767,7 @@ fn adapters(now: u64) -> Result<()> {
         let point = &pair[0];
         assert_eq!(point.identity.name.as_ref(), "items");
         let i = ordinal as u64;
-        let records = reader.query_eden_batch("demo", u128::from(i) + 1, 2)?;
+        let records = reader.query_eden_batch("demo", admitted_ids[ordinal], 2)?;
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].arguments, [EdenLogValue::U64(i)]);
         assert_eq!(*records[0].log.trace_id.expect("trace").as_bytes(), [7; 16]);
@@ -819,6 +865,7 @@ fn late_selection(now: u64, wins: bool) -> Result<()> {
     let mut cfg = config(server.config.clone());
     cfg.seal_bytes = 1;
     let writer = cfg.open()?;
+    let baseline_fences = server.backend.snapshot()?.0.fences;
     server
         .backend
         .defer_next_selection
@@ -842,7 +889,14 @@ fn late_selection(now: u64, wins: bool) -> Result<()> {
     assert_eq!(original[0].outcome, ObjectDisposition::Unknown);
     let traffic = server.backend.snapshot()?.0;
     // One selected first batch or one EMPTY fence. No replay.
-    assert_eq!((traffic.payload_puts, traffic.selections), (3, 3));
+    assert_eq!(
+        (
+            traffic.payload_puts,
+            traffic.selections,
+            traffic.fences - baseline_fences,
+        ),
+        (3, 2 + usize::from(wins), usize::from(!wins))
+    );
     assert_eq!(writer.shutdown().wait()?, stats);
     let (reader, path) = object_reader(
         server.config.clone(),
@@ -971,6 +1025,7 @@ fn late_page(now: u64) -> Result<()> {
 fn abort_fill(now: u64) -> Result<()> {
     let server = endpoint::Server::start(endpoint::Behavior::default())?;
     let writer = config(server.config.clone()).open()?;
+    let before = server.backend.snapshot()?.0.puts;
     let mut batch = writer.batch("demo")?;
     batch.push_log(&OtlpLogEvent {
         timestamp_unix_nanos: now,
@@ -984,7 +1039,7 @@ fn abort_fill(now: u64) -> Result<()> {
     assert!(batch.submit().is_err());
     let r = writer.flush()?;
     assert_eq!((r.refused, r.pending, r.confirmed), (2, 0, 0));
-    assert_eq!(server.backend.snapshot()?.0.puts, 0);
+    assert_eq!(server.backend.snapshot()?.0.puts, before);
     let last = one(&writer, now, 0);
     assert_eq!(writer.shutdown().wait()?.confirmed, 1);
     confirmed(last, 0);

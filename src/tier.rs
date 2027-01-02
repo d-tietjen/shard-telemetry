@@ -35,6 +35,7 @@ mod legacy_catalog;
 mod legacy_control;
 mod legacy_json;
 mod object_store;
+pub(crate) mod object_writer;
 mod owned;
 mod owned_stage;
 pub(crate) use owned::{PackPlan, SealedPack, StagedGroup};
@@ -1071,9 +1072,13 @@ pub struct RetiredObject {
     pub object_key: String,
     /// Earliest wall-clock millisecond when cross-process readers cannot remain.
     /// An object-only candidate keeps this at `u64::MAX` until its selection
-    /// is verified and the stored grace interval can start.
+    /// is verified and the stored grace interval can start. An unconfirmed
+    /// writer upload uses `u64::MAX - 1` until a later fence sees it.
     pub delete_after_unix_millis: u64,
 }
+
+// Distinct from MAX, which means a normal owned retirement awaits selection.
+pub(super) const UNCONFIRMED_RETIREMENT: u64 = u64::MAX - 1;
 
 /// Result of one bounded exact-key object-tier retention transaction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1199,6 +1204,8 @@ struct CatalogSelection {
     #[serde(flatten)]
     pointer: CatalogPointer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    object_writer: Option<Box<object_writer::Cursor>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     checkpoint_override: Option<TierCheckpoint>,
     // Enables an attached writer to recognize a physical-only replacement.
     // Older readers ignore this optional field and retain the same frontier.
@@ -1289,10 +1296,11 @@ impl CatalogSelection {
 
 /// Crash-replayable ownership of every object prepared before `CURRENT` moves.
 ///
-/// Each catalog namespace has exactly one fixed `PENDING` key. A publisher
-/// conditionally acquires it before creating any transaction object. Recovery
-/// can therefore delete the recorded exact keys when the target root was not
-/// selected, without listing storage or tracing reachability.
+/// WAL publishers use one fixed `PENDING` key per namespace. The diskless
+/// writer embeds the same record directly in its selected pointer. A publisher
+/// conditionally acquires it before creating any transaction object. Exact
+/// ownership survives takeover without a listing. Unselected uploads remain
+/// accounted for until recovery has evidence that each PUT has landed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CatalogTransaction {
     format_version: u8,
@@ -1607,6 +1615,8 @@ pub struct TelemetryObjectTier<S> {
     pending_on_open: bool,
     // Warm publications can reuse a matching committed log marker after HEAD.
     committed_marker: Option<blake3::Hash>,
+    // Installed only by the diskless writer. WAL owners and readers stay independent.
+    object_writer: Option<Box<object_writer::Cursor>>,
     root: Arc<CatalogRoot>,
     current_root_key: Option<String>,
     current_version: Option<String>,

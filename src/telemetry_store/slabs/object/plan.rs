@@ -101,17 +101,21 @@ impl ObjectWriterConfig {
         // A projection can allocate before routing is known. Charge a shared
         // pool independently of the slots and per-owner encoder. Each
         // owner contributes one slab for retained rows and sort scratch.
+        let owned = SIGNALS
+            .len()
+            .checked_mul(
+                crate::tier::OWNED_STAGE_BYTES
+                    .checked_add(crate::tier::delayed_bytes(
+                        ObjectTierConfig::default().max_retired_objects,
+                    ))
+                    .ok_or_else(invalid)?,
+            )
+            .ok_or_else(invalid)?;
         let queue = size
             .checked_add(MESSAGE_BUDGET * (slots + 1))
-            .and_then(|v| {
-                v.checked_add(
-                    SIGNALS.len()
-                        * (crate::tier::OWNED_STAGE_BYTES
-                            + crate::tier::delayed_bytes(
-                                ObjectTierConfig::default().max_retired_objects,
-                            )),
-                )
-            })
+            .and_then(|v| v.checked_add(size_of::<Option<Claim>>() * slots))
+            .and_then(|v| v.checked_add(crate::tier::object_writer::REPLAY_BYTES_PER_OWNER))
+            .and_then(|v| v.checked_add(owned))
             .ok_or_else(invalid)?;
         let remaining = per_owner
             .checked_sub(held)
@@ -176,11 +180,36 @@ impl ObjectWriterConfig {
     /// Capacity and duplicate destinations are checked before contacting S3.
     /// Opening a fresh writer performs synchronous catalog reads.
     pub fn open(self) -> Result<ObjectWriter, LokiApiError> {
-        let (plan, budget) = self.resolve()?;
+        self.start(false)
+    }
+
+    /// Resume an initialized object archive and fence prior exporters.
+    ///
+    /// Use the original owner count and a dedicated prefix. Validation reads
+    /// bounded catalog metadata and the latest metric recovery index. A missing
+    /// position or an older archive without ownership records fails closed.
+    /// Retry a failed rotation with this method, never with a fresh open.
+    pub fn resume(self) -> Result<ObjectWriter, LokiApiError> {
+        self.start(true)
+    }
+
+    fn start(self, resume: bool) -> Result<ObjectWriter, LokiApiError> {
+        let (plan, budget) = self.resolve().map_err(|error| {
+            LokiApiError::object_writer_startup(
+                error.to_string(),
+                ObjectWriterStartupFailure::InvalidConfiguration,
+            )
+        })?;
         let threads = plan.owner_cpus.len();
         let reservation = self
             .capacity
-            .reserve(&self.destination, plan.charged_bytes())?;
+            .reserve(&self.destination, plan.charged_bytes())
+            .map_err(|error| {
+                LokiApiError::object_writer_startup(
+                    error.to_string(),
+                    ObjectWriterStartupFailure::RetryablePreflight,
+                )
+            })?;
         let client = S3ObjectStore::open_with_publication_guard(
             self.destination,
             threads,
@@ -191,11 +220,12 @@ impl ObjectWriterConfig {
             },
             reservation.worker(),
         )
-        .map_err(invalid)?;
+        .map_err(startup_preflight)?;
         ObjectWriter::start(
             plan,
             budget,
             SharedTelemetryObjectStore::for_s3(client),
+            resume,
             reservation,
         )
     }

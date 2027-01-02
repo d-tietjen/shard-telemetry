@@ -1,5 +1,6 @@
 use super::pack::Boundary;
 use super::*;
+use crate::MetricStripe;
 use crate::tier::SignalRecovery;
 
 pub(super) struct Publisher {
@@ -12,6 +13,7 @@ struct Partition {
     tier: Tier,
     previous: Vec<u8>,
     deferred: Option<Deferred>,
+    stopped: bool,
 }
 
 // Never retain the producer's rows, receipt, pack or index across seals.
@@ -26,26 +28,29 @@ impl Publisher {
         owner: usize,
         budget: Budget,
         store: &SharedTelemetryObjectStore,
+        recovery: &mut Recovery,
     ) -> TelemetryResult<Self> {
         let mut partitions = Vec::with_capacity(SIGNALS.len());
         for signal in SIGNALS {
             let topic = partition(owner, signal);
-            let (tier, _) = Tier::open_bounded(
+            let (mut tier, _) = Tier::open_bounded(
                 store.clone(),
                 ShardId::new(owner as u32),
                 topic,
                 budget.tier,
                 budget.catalog,
             )?;
-            if tier.has_writer_marker()? {
-                return Err(TelemetryError::InvalidConfig(
-                    "object writer requires a fresh archive without catalog markers",
-                ));
+            let previous = recovery.discover(&mut tier)?;
+            if !previous.is_empty() {
+                // An unusable accumulator index must fail before takeover.
+                let mut stripe = MetricStripe::new(budget.work / 4)?;
+                stripe.restore_accumulator_checkpoints(&previous)?;
             }
             partitions.push(Partition {
                 tier,
-                previous: Vec::new(),
+                previous,
                 deferred: None,
+                stopped: false,
             });
         }
         Ok(Self {
@@ -55,6 +60,24 @@ impl Publisher {
         })
     }
 
+    pub fn fence(&mut self, generation: u64) -> TelemetryResult<()> {
+        for partition in &mut self.partitions {
+            partition.tier.fence_object_writer(generation)?;
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self) -> TelemetryResult<()> {
+        for partition in &self.partitions {
+            partition.tier.check_object_writer()?;
+        }
+        Ok(())
+    }
+
+    pub fn activate(&mut self) -> TelemetryResult<()> {
+        self.partitions[0].tier.activate_object_writer()
+    }
+
     pub fn run(mut self, rx: mpsc::Receiver<Command>, worker: &ThreadPool, slots: usize) {
         schedule::run(rx, slots, self.budget.seal, self.budget.age, |i, jobs| {
             self.publish(worker, i, jobs);
@@ -62,9 +85,84 @@ impl Publisher {
     }
 
     fn publish(&mut self, worker: &ThreadPool, i: usize, jobs: &mut [Job]) {
+        // Keep an exact retry out of the same pack as its predecessor. The
+        // scheduler will present the remaining jobs again after this prefix
+        // reaches a terminal selection or refusal.
+        let mut latest = [None; SIGNALS.len()];
+        let mut end = jobs.len();
+        for (index, job) in jobs.iter().enumerate() {
+            if job.remaining[i] == 0 {
+                continue;
+            }
+            if let Some(claim) = job.claim {
+                let slot = &mut latest[claim.source as usize];
+                if *slot == Some(claim.key) {
+                    end = index;
+                    break;
+                }
+                *slot = Some(claim.key);
+            }
+        }
+        let jobs = &mut jobs[..end];
         let state = &mut self.partitions[i];
+        if state.stopped || state.resume().is_err() {
+            for job in jobs.iter_mut() {
+                if job.remaining[i] != 0 {
+                    job.finish(
+                        i,
+                        if job.claim.is_some() {
+                            Publication::Unknown
+                        } else {
+                            Publication::Refused(Refusal::PreviousUnresolved)
+                        },
+                    );
+                }
+            }
+            return;
+        }
+        for job in jobs.iter_mut() {
+            let Some(claim) = job.claim else { continue };
+            if job.remaining[i] == 0 {
+                continue;
+            }
+            match state.tier.replay_object(claim) {
+                Ok(None) => {}
+                Ok(Some(range))
+                    if range.next.checked_sub(range.first) == Some(job.remaining[i]) =>
+                {
+                    job.finish(
+                        i,
+                        Publication::Selected {
+                            group_sequence: range.sequence,
+                            first_offset: range.first,
+                        },
+                    );
+                }
+                _ => {
+                    state.stopped = true;
+                    job.finish(i, Publication::Unknown);
+                }
+            }
+        }
+        if state.stopped {
+            for job in jobs.iter_mut() {
+                if job.remaining[i] != 0 {
+                    job.finish(
+                        i,
+                        if job.claim.is_some() {
+                            Publication::Unknown
+                        } else {
+                            Publication::Refused(Refusal::PreviousUnresolved)
+                        },
+                    );
+                }
+            }
+            return;
+        }
         let rows = jobs.iter().map(|job| job.remaining[i]).sum::<u64>();
-        debug_assert_ne!(rows, 0);
+        if rows == 0 {
+            return;
+        }
         let topic = partition(self.owner, SIGNALS[i]);
         let mut outcome = state.submit(worker, jobs, SIGNALS[i], topic, rows, self.budget);
         if matches!(outcome, Publication::Selected { .. }) {
@@ -142,9 +240,6 @@ impl Partition {
         budget: Budget,
     ) -> Publication {
         use Publication::{Refused, Selected, Unknown};
-        if self.resume().is_err() {
-            return Refused(Refusal::PreviousUnresolved);
-        }
         let Some(bounds) = self.boundary(topic, rows, budget) else {
             return Refused(Refusal::OffsetExhausted);
         };
@@ -162,9 +257,27 @@ impl Partition {
         };
         let seq = bounds.sequence;
         let checkpoint = bounds.checkpoint;
-        let published = self
-            .tier
-            .publish_sealed_group(pack.group, pack.recovery.as_ref());
+        let mut first = bounds.first;
+        let lane = SIGNALS
+            .iter()
+            .position(|s| *s == signal)
+            .expect("writer signal");
+        let entries = jobs.iter().filter_map(|job| {
+            let count = job.remaining[lane];
+            if count == 0 {
+                return None;
+            }
+            let range = SelectedRange {
+                sequence: seq,
+                first,
+                next: first + count,
+            };
+            first += count;
+            job.claim.map(|claim| (claim, range))
+        });
+        let published =
+            self.tier
+                .select_object_group(pack.group, pack.recovery.as_ref(), checkpoint, entries);
         if published.is_err() {
             // A failed artifact upload precedes selection. Only a conditional
             // update with an uncertain reply can require selection recovery.

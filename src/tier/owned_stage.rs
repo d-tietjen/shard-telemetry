@@ -143,16 +143,20 @@ fn version(token: Option<&str>) -> Option<blake3::Hash> {
 impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     // A pinned or released marker can survive a crash before the first
     // selection. Never reset this writer's handoff budget on such a prefix.
+    #[cfg(test)]
     pub(crate) fn has_writer_marker(&self) -> TelemetryResult<bool> {
         Ok(self.current_version.is_some() || self.store.head(&self.pending_key())?.is_some())
     }
 
     // Reserve room for a handoff before sending the first PUT. Use the same
     // per-partition catalog control allowance as the writer's other metadata.
+    pub(crate) fn unsettled_limit(&self) -> u64 {
+        (self.config.max_control_object_bytes / OWNED_STAGE_BYTES as u64)
+            .min((self.config.max_retired_objects / 5) as u64)
+    }
+
     pub(crate) fn unsettled_limit_reached(&self) -> bool {
-        self.unsettled_stages
-            >= (self.config.max_control_object_bytes / OWNED_STAGE_BYTES as u64)
-                .min((self.config.max_retired_objects / 5) as u64)
+        self.unsettled_stages >= self.unsettled_limit()
     }
 
     // Only the fixed five-key in-memory group enters this path. Its marker
@@ -420,5 +424,59 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             reservation.settle(false)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmed_grace_preserves_unconfirmed_writer_keys_across_appends() {
+        let topic = TopicPartition::new(
+            TelemetrySignal::Logs.topic_id(),
+            shard_stream_core::LogicalPartitionId::new(0),
+        );
+        let shard = ShardId::new(0);
+        let namespace = catalog_namespace(shard, topic);
+        let mut root = CatalogRoot::empty(shard, topic);
+        root.retired_objects = vec![
+            RetiredObject {
+                object_key: format!("{namespace}/late-upload"),
+                delete_after_unix_millis: UNCONFIRMED_RETIREMENT,
+            },
+            RetiredObject {
+                object_key: format!("{namespace}/old-root"),
+                delete_after_unix_millis: u64::MAX,
+            },
+        ];
+        let candidate = root.encode_candidate(Some(500)).expect("candidate");
+        let mut reopened: CatalogRoot = decode_json(&candidate, "catalog root").expect("root");
+        let before = unix_time_millis();
+        reopened
+            .confirm_owned_retirements(&candidate)
+            .expect("confirmed grace");
+        reopened.validate(shard, topic).expect("selected root");
+        let deadline = reopened.retired_objects[1].delete_after_unix_millis;
+        assert_eq!(
+            reopened.retired_objects[0].delete_after_unix_millis,
+            UNCONFIRMED_RETIREMENT
+        );
+        assert!(deadline >= before + 501 && deadline < UNCONFIRMED_RETIREMENT);
+
+        reopened.retired_objects.push(RetiredObject {
+            object_key: format!("{namespace}/next-root"),
+            delete_after_unix_millis: u64::MAX,
+        });
+        reopened.start_retirement_grace(500);
+        assert_eq!(
+            reopened.retired_objects[0].delete_after_unix_millis,
+            UNCONFIRMED_RETIREMENT
+        );
+        assert_eq!(
+            reopened.retired_objects[1].delete_after_unix_millis,
+            deadline
+        );
+        assert!(reopened.retired_objects[2].delete_after_unix_millis >= before + 501);
     }
 }

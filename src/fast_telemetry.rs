@@ -202,6 +202,8 @@ impl FastTelemetryObjectSource {
         })
     }
 
+    /// Use an increasing timestamp across all metric sources in this archive.
+    /// Replay the latest timestamp only with the same snapshot values.
     /// Visit once on the host's export tick. The object writer has no local
     /// index, so the caller uses the returned receipt for durable completion.
     /// On admission failure the writer counts every observed point as refused,
