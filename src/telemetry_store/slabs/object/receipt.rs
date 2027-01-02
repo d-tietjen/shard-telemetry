@@ -136,8 +136,17 @@ pub struct ObjectLossStats {
     pub dropped_series_limit: u64,
 }
 
-#[derive(Default)]
 pub(super) struct Stats(Mutex<Counters>);
+
+impl Default for Stats {
+    fn default() -> Self {
+        let stats = Self(Mutex::new(Counters::default()));
+        // On macOS the first lock allocates native mutex storage. Initialize
+        // it here so the first producer can record a refusal without allocating.
+        drop(stats.lock());
+        stats
+    }
+}
 
 #[derive(Default)]
 struct Counters {
