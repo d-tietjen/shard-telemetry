@@ -134,6 +134,7 @@ One lazy worker per owned store serializes refresh attempts. It rotates
 between ready views. Multiple pending requests for a given view coalesce
 into one. A writer restart resumes from the selected attempt. New embedded
 owners resume on readiness and stop their worker on drain.
+Drain wakes and joins an idle refresh worker before releasing the writer's directory lease.
 
 If the object store loses a CREATE reply, the scheduler checks the selected
 directory before running the initial SELECT. On temporary discovery errors

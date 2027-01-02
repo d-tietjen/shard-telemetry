@@ -5,12 +5,29 @@
 use super::*;
 use crate::{ProjectionVersion, RefreshSchedule, ViewSource};
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(in crate::telemetry_store) struct Worker {
     stopping: Arc<AtomicBool>,
+    wake: SyncSender<()>,
     thread: Option<JoinHandle<()>>,
+}
+
+// A thread's park permit can be consumed by unrelated blocking code in a
+// refresh. Keep scheduler notifications in their own single-slot channel.
+fn wait_for_wake(stopping: &AtomicBool, wake: &Receiver<()>, delay: Option<Duration>) -> bool {
+    if stopping.load(Ordering::Acquire) {
+        return false;
+    }
+    match delay {
+        Some(delay) => !matches!(
+            wake.recv_timeout(delay),
+            Err(RecvTimeoutError::Disconnected)
+        ),
+        None => wake.recv().is_ok(),
+    }
 }
 
 // Release WAIT callers even if an object-store adapter unwinds or the
@@ -39,6 +56,7 @@ impl Worker {
         };
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopping);
+        let (wake, waiting) = mpsc::sync_channel(1);
         let handle = thread::Builder::new()
             .name("telemetry-view-refresh".into())
             .spawn(move || {
@@ -56,30 +74,32 @@ impl Worker {
                     if next.is_ok() {
                         retries = 0;
                     }
-                    // unpark keeps one permit, including notifications between
-                    // comparing deadlines and actually falling asleep.
-                    match next {
+                    let delay = match next {
                         Ok(Some(0)) => continue,
                         Ok(Some(at)) => {
                             let now = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
                                 .unwrap_or_default();
                             let delay = Duration::from_millis(at).saturating_sub(now);
-                            thread::park_timeout(delay.min(Duration::from_secs(60)));
+                            Some(delay.min(Duration::from_secs(60)))
                         }
-                        Ok(None) => thread::park(),
+                        Ok(None) => None,
                         // An ambiguous DDL may need another directory read.
                         // SELECT failures already settle their own tasks.
                         // Bound retries so an outage also releases existing
-                        // WAIT callers. Shutdown interrupts the park.
+                        // WAIT callers. Shutdown interrupts the channel wait.
                         Err(error) if error.is_backend_unavailable() && retries < 6 => {
-                            thread::park_timeout(Duration::from_millis(100 << retries));
+                            let delay = Duration::from_millis(100 << retries);
                             retries += 1;
+                            Some(delay)
                         }
                         Err(error) => {
                             eprintln!("view refresh scheduler failed: {error}");
                             break;
                         }
+                    };
+                    if !wait_for_wake(&stop, &waiting, delay) {
+                        break;
                     }
                 }
             })
@@ -88,28 +108,35 @@ impl Worker {
             })?;
         Ok(Self {
             stopping,
+            wake,
             thread: Some(handle),
         })
     }
 
     fn wake(&self) -> Result<(), LokiApiError> {
-        let Some(handle) = self
+        if self
             .thread
             .as_ref()
-            .filter(|thread| !self.stopping.load(Ordering::Acquire) && !thread.is_finished())
-        else {
+            .is_none_or(|thread| self.stopping.load(Ordering::Acquire) || thread.is_finished())
+        {
             return Err(LokiApiError::backend_unavailable(
                 "refresh scheduler stopped, reopen the writer",
             ));
-        };
-        handle.thread().unpark();
-        Ok(())
+        }
+        match self.wake.try_send(()) {
+            Ok(()) | Err(TrySendError::Full(())) => Ok(()),
+            Err(TrySendError::Disconnected(())) => Err(LokiApiError::backend_unavailable(
+                "refresh scheduler stopped, reopen the writer",
+            )),
+        }
     }
 
     fn stop(&mut self) -> Result<(), LokiApiError> {
         if let Some(handle) = self.thread.take() {
             self.stopping.store(true, Ordering::Release);
-            handle.thread().unpark();
+            // A full channel already has a wake pending. Either way the
+            // worker observes stopping before its next indefinite wait.
+            let _ = self.wake.try_send(());
             handle
                 .join()
                 .map_err(|_| LokiApiError::internal("view refresh worker panicked"))?;
@@ -243,5 +270,132 @@ impl DurableTelemetryStore {
     ) -> Result<crate::ProjectionResult, LokiApiError> {
         let (storage, detached) = self.projection_reader()?;
         storage.view_refreshes(tenant, query, detached)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn idle_wake_survives_consumed_thread_park_token() {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stopping);
+        let (wake, waiting) = mpsc::sync_channel(1);
+        let (proceed, proceed_rx) = mpsc::sync_channel(1);
+        let (done, done_rx) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            proceed_rx.recv().expect("proceed notification");
+            // Simulate blocking work inside run_refresh consuming an unrelated
+            // thread unpark token before the scheduler's idle wait.
+            thread::current().unpark();
+            thread::park();
+            let woke = wait_for_wake(&worker_stop, &waiting, None);
+            let coalesced = matches!(waiting.try_recv(), Err(mpsc::TryRecvError::Empty));
+            done.send((woke, coalesced)).expect("idle result");
+        });
+        let recovery_thread = handle.thread().clone();
+        let mut worker = Worker {
+            stopping,
+            wake,
+            thread: Some(handle),
+        };
+        worker.wake().expect("first scheduler wake");
+        worker.wake().expect("coalesced scheduler wake");
+        proceed.send(()).expect("proceed after wake");
+        let result = done_rx.recv_timeout(Duration::from_secs(5));
+        if result.is_err() {
+            worker.stopping.store(true, Ordering::Release);
+            let _ = worker.wake.try_send(());
+            recovery_thread.unpark();
+        }
+        worker.stop().expect("worker completed");
+        assert_eq!(result.expect("scheduler wake was retained"), (true, true));
+    }
+
+    #[test]
+    fn timed_wake_timeout_stop_and_disconnect() {
+        let (timed_wake, timed_waiting) = mpsc::sync_channel(1);
+        let (ready, ready_rx) = mpsc::sync_channel(0);
+        let (done, done_rx) = mpsc::sync_channel(1);
+        let timed = thread::spawn(move || {
+            let stopping = AtomicBool::new(false);
+            ready.send(()).expect("timed worker ready");
+            done.send(wait_for_wake(
+                &stopping,
+                &timed_waiting,
+                Some(Duration::from_secs(60)),
+            ))
+            .expect("timed result");
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("timed worker ready");
+        timed_wake.try_send(()).expect("queued timed wake");
+        let result = done_rx.recv_timeout(Duration::from_secs(5));
+        if result.is_err() {
+            let _ = timed_wake.try_send(());
+            timed.thread().unpark();
+        }
+        timed.join().expect("timed worker completed");
+        assert!(result.expect("timed wake completed"));
+
+        let stopping = AtomicBool::new(false);
+        let (wake, waiting) = mpsc::sync_channel(1);
+        assert!(wait_for_wake(&stopping, &waiting, Some(Duration::ZERO)));
+        stopping.store(true, Ordering::Release);
+        assert!(!wait_for_wake(&stopping, &waiting, None));
+        drop(wake);
+        assert!(!wait_for_wake(&AtomicBool::new(false), &waiting, None));
+    }
+
+    #[test]
+    fn stop_joins_in_flight_worker_before_idle_wait() {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stopping);
+        let (wake, waiting) = mpsc::sync_channel(1);
+        let recovery_wake = wake.clone();
+        let release_stop = Arc::clone(&stopping);
+        let (entered, entered_rx) = mpsc::sync_channel(1);
+        let (proceed, proceed_rx) = mpsc::sync_channel(1);
+        let (done, done_rx) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || {
+            // The refresh is still in flight when stop begins. Its unrelated
+            // blocking work has already consumed the native park token.
+            thread::current().unpark();
+            thread::park();
+            entered.send(()).expect("refresh in flight");
+            proceed_rx.recv().expect("finish in-flight refresh");
+            done.send(wait_for_wake(&worker_stop, &waiting, None))
+                .expect("stop result");
+        });
+        let mut worker = Worker {
+            stopping,
+            wake,
+            thread: Some(handle),
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("refresh is in flight");
+        let releaser = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !release_stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            let observed_stop = release_stop.load(Ordering::Acquire);
+            if !observed_stop {
+                let _ = recovery_wake.try_send(());
+            }
+            proceed.send(()).expect("finish refresh");
+            observed_stop
+        });
+        worker.stop().expect("stop joins in-flight worker");
+        assert!(releaser.join().expect("in-flight refresh released"));
+        assert!(
+            !done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("worker skipped idle wait after stop")
+        );
     }
 }
