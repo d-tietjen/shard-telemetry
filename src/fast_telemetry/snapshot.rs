@@ -106,7 +106,7 @@ impl Snapshot {
         config: &FastTelemetryConfig,
         timestamp: u64,
     ) -> Result<FastTelemetryExportReport, LokiApiError> {
-        let mut report = self.collect(runtime, config, timestamp);
+        let mut report = self.collect(runtime, config, timestamp, None, &mut None);
         let count = self.batch.points.len();
         // Drop sampled values on both paths. A failed export must never
         // leak stale point values into the next cumulative snapshot.
@@ -124,19 +124,41 @@ impl Snapshot {
         config: &FastTelemetryConfig,
         timestamp: u64,
     ) -> Result<ObjectMetricSubmission, LokiApiError> {
-        let report = self.collect(runtime, config, timestamp);
+        // Source construction did not know this writer's slot size. A small
+        // resource DAG can expand past it before the first descriptor exists.
+        let mut failure = crate::telemetry::object_depth::snapshot_resource(
+            &self.batch.resource,
+            writer.plan().slab_bytes,
+        )
+        .err()
+        .map(|_| SnapshotLimit::Slot);
+        let report = self.collect(runtime, config, timestamp, Some(writer), &mut failure);
+        if report.observed_points != 0
+            && let Some(limit) = failure
+        {
+            self.batch.points.clear();
+            return Err(writer.refuse_snapshot(
+                report.observed_points,
+                report.dropped_points,
+                limit,
+            ));
+        }
         let queued_points = self.batch.points.len();
         let receipt = if queued_points == 0 {
             None
         } else {
             let slots = &self.batch.slots;
-            let points = self
+            let samples = self
                 .batch
                 .points
                 .drain(..)
                 .enumerate()
                 .map(|(i, point)| (point, slots[i].fingerprint));
-            Some(writer.submit_snapshot(Arc::clone(&config.tenant), points)?)
+            Some(writer.submit_snapshot(
+                Arc::clone(&config.tenant),
+                samples,
+                report.dropped_points,
+            )?)
         };
         Ok(ObjectMetricSubmission {
             observed_points: report.observed_points,
@@ -151,6 +173,8 @@ impl Snapshot {
         runtime: &Runtime,
         config: &FastTelemetryConfig,
         timestamp: u64,
+        writer: Option<&crate::ObjectWriter>,
+        failure: &mut Option<SnapshotLimit>,
     ) -> FastTelemetryExportReport {
         // Registration is append-only. Take the count first so a concurrent
         // registration is either seen now or forces a refresh on the next tick.
@@ -183,6 +207,8 @@ impl Snapshot {
                 &mut Visitor {
                     batch: &mut self.batch,
                     config,
+                    writer,
+                    failure,
                     scope: context,
                     timestamp,
                     report: &mut report,
@@ -267,6 +293,34 @@ pub(super) struct Visitor<'a> {
     scope: &'a mut ExportScope,
     timestamp: u64,
     report: &'a mut FastTelemetryExportReport,
+    writer: Option<&'a crate::ObjectWriter>,
+    failure: &'a mut Option<SnapshotLimit>,
+}
+
+// Check borrowed label lengths before copying them into a new descriptor.
+// Slot accounting also includes Arc layouts and capacity after construction.
+fn labels_fit(meta: MetricMeta<'_>, labels: MetricLabels<'_>, mut left: usize) -> bool {
+    for bytes in [
+        meta.name.len(),
+        meta.help.len(),
+        meta.unit.unwrap_or_default().len(),
+    ] {
+        let Some(rest) = left.checked_sub(bytes) else {
+            return false;
+        };
+        left = rest;
+    }
+    for label in labels.iter() {
+        let Some(rest) = left
+            .checked_sub(size_of::<TelemetryAttribute>())
+            .and_then(|n| n.checked_sub(label.name.len()))
+            .and_then(|n| n.checked_sub(label.value.len()))
+        else {
+            return false;
+        };
+        left = rest;
+    }
+    true
 }
 
 impl Visitor<'_> {
@@ -280,8 +334,24 @@ impl Visitor<'_> {
         let batch = &mut self.batch;
         self.report.observed_points += 1;
         let position = batch.points.len();
+        // Continue counting observations and point-cap exclusions on a
+        // failed tick, without materializing more descriptors or samples.
+        if self.failure.is_some() {
+            if self.report.observed_points - self.report.dropped_points
+                > self.config.max_points_per_export
+            {
+                self.report.dropped_points += 1;
+            }
+            return;
+        }
         if position >= self.config.max_points_per_export {
             self.report.dropped_points += 1;
+            return;
+        }
+        if let Some(writer) = self.writer
+            && !labels_fit(meta, labels, writer.plan().slab_bytes)
+        {
+            *self.failure = Some(SnapshotLimit::Slot);
             return;
         }
         let scope = self.scope.for_kind(&kind);
@@ -308,7 +378,16 @@ impl Visitor<'_> {
                 kind,
                 point_attributes: Arc::new(attributes),
             });
-            let fingerprint = identity.fingerprint();
+            let fingerprint = match self.writer {
+                None => identity.fingerprint(),
+                Some(writer) => match writer.snapshot_fingerprint(&identity) {
+                    Ok(fingerprint) => fingerprint,
+                    Err(limit) => {
+                        *self.failure = Some(limit);
+                        return;
+                    }
+                },
+            };
             if batch.admitted.len() >= self.config.max_series
                 && !batch.admitted.contains(&fingerprint)
             {

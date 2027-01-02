@@ -23,6 +23,7 @@ use crate::{
 
 mod checkpoint;
 mod codec;
+pub(crate) mod object;
 mod query_bounded;
 mod query_helpers;
 pub(crate) use checkpoint::CheckpointPlan;
@@ -30,6 +31,8 @@ mod stripe;
 #[cfg(test)]
 mod tests;
 use codec::*;
+#[cfg(feature = "fast-telemetry")]
+pub(crate) use codec::{MAX_METRIC_DECODED_BYTES, estimated_metric_identity_bytes};
 pub(crate) use codec::{append_metric_chunk, decode_metric_chunk_with_work_limits};
 pub use codec::{decode_metric_chunk, encode_metric_chunk};
 pub use query_helpers::prometheus_string_labels;
@@ -260,30 +263,31 @@ impl MetricIdentity {
     /// Computes the process-independent canonical series fingerprint.
     #[must_use]
     pub fn fingerprint(&self) -> SeriesFingerprint {
+        self.try_fingerprint(usize::MAX)
+            .expect("in-memory metric identity fits")
+    }
+
+    pub(crate) fn try_fingerprint(&self, scratch: usize) -> Option<SeriesFingerprint> {
         // Only unordered attribute keys need temporary backing. A large
         // tenant should never be copied into a concatenated routing key.
         let mut canonical = blake3::Hasher::new();
         append_bytes(&mut canonical, self.tenant.as_bytes());
-        self.resource.append_identity(&mut canonical);
-        self.scope.append_identity(&mut canonical);
+        self.resource.try_append_identity(&mut canonical, scratch)?;
+        self.scope.try_append_identity(&mut canonical, scratch)?;
         append_bytes(&mut canonical, self.name.as_bytes());
         append_bytes(&mut canonical, self.unit.as_bytes());
-        let kind = rmp_serde::to_vec(&self.kind).expect("in-memory metric kind serializes");
-        append_bytes(&mut canonical, &kind);
-        let mut attributes = self
-            .point_attributes
-            .iter()
-            .map(|attribute| {
-                let mut bytes = Vec::new();
-                attribute.append_canonical(&mut bytes);
-                bytes
-            })
-            .collect::<Vec<_>>();
-        attributes.sort_unstable();
+        // MetricKind contains a fixed variant name and at most an i32 and
+        // a bool. The longest MessagePack representation fits on the stack.
+        let mut kind = [0u8; 64];
+        let mut cursor = std::io::Cursor::new(&mut kind[..]);
+        rmp_serde::encode::write(&mut cursor, &self.kind).ok()?;
+        let len = cursor.position() as usize;
+        append_bytes(&mut canonical, &kind[..len]);
+        let attributes = crate::telemetry::sorted_attributes(&self.point_attributes, scratch)?;
         for attribute in attributes {
             append_bytes(&mut canonical, &attribute);
         }
-        SeriesFingerprint::from_digest(canonical.finalize())
+        Some(SeriesFingerprint::from_digest(canonical.finalize()))
     }
 }
 
@@ -403,21 +407,12 @@ struct SeriesHead {
     conflicts: u64,
 }
 
-// Only the short-lived object writer stripe owns one logical partition.
-// Sealed chunks are never released and re-added during this stripe's life.
-#[derive(Debug)]
-struct ObjectSeal {
-    available: usize,
-    scratch: usize,
-}
-
 /// Bounded single-writer metric head and immutable raw chunk collection.
 #[derive(Debug)]
 pub struct MetricStripe {
     head_budget_bytes: usize,
     query_work_limits: Option<crate::NativeQueryWorkLimits>,
     resident_payload_limit: Option<u64>,
-    object_seal: Option<ObjectSeal>,
     head_bytes: usize,
     out_of_order_nanos: u64,
     chunk_bytes: usize,

@@ -343,7 +343,16 @@ pub(super) fn checksum_bytes(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static CATALOG_TEST_TIME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 pub(super) fn unix_time_millis() -> u64 {
+    #[cfg(test)]
+    if let Some(time) = CATALOG_TEST_TIME.get() {
+        return time;
+    }
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

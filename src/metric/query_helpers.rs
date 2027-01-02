@@ -1,6 +1,14 @@
 use super::*;
 
 pub(super) fn update_accumulator(head: &mut SeriesHead, point: &DurableMetricPoint) {
+    accumulate(&mut head.cumulative, &mut head.reset_generation, point);
+}
+
+pub(super) fn accumulate(
+    cumulative: &mut Option<NumberValue>,
+    reset_generation: &mut u64,
+    point: &DurableMetricPoint,
+) {
     let MetricKind::Sum {
         temporality,
         monotonic: _,
@@ -12,7 +20,7 @@ pub(super) fn update_accumulator(head: &mut SeriesHead, point: &DurableMetricPoi
         return;
     };
     if temporality == 1 {
-        head.cumulative = match (head.cumulative, value) {
+        *cumulative = match (*cumulative, value) {
             (Some(NumberValue::Integer(left)), NumberValue::Integer(right)) => {
                 left.checked_add(right).map(NumberValue::Integer)
             }
@@ -21,12 +29,12 @@ pub(super) fn update_accumulator(head: &mut SeriesHead, point: &DurableMetricPoi
             ),
             (None, value) => Some(value),
             _ => {
-                head.reset_generation = head.reset_generation.saturating_add(1);
+                *reset_generation = reset_generation.saturating_add(1);
                 Some(value)
             }
         };
     } else {
-        head.cumulative = Some(value);
+        *cumulative = Some(value);
     }
 }
 

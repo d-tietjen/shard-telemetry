@@ -702,3 +702,215 @@ fn mixed_typed_routes_preserve_signals_and_relative_offsets() {
         });
     }
 }
+
+#[test]
+fn metric_slot_covers_independent_allocations_and_refuses_at_boundary() {
+    // Allocate fresh resource, scope and series objects for every row. Empty
+    // shared contexts or reused identities can hide missing Arc headers.
+    let point = |n, nested| {
+        let resource = Arc::new(ResourceContext {
+            schema_url: "resource".into(),
+            ..Default::default()
+        });
+        let scope = Arc::new(ScopeContext {
+            schema_url: "scope".into(),
+            name: "name".into(),
+            version: "version".into(),
+            ..Default::default()
+        });
+        let mut sample = navigation_metric(
+            "tenant",
+            n,
+            TraceId::from_bytes([1; 16]).expect("trace"),
+            &TelemetryAttribute::new("k", TelemetryValue::Empty),
+            &resource,
+            &scope,
+        );
+        sample.exemplars = Arc::new(Vec::new());
+        sample.description = "description".into();
+        if nested {
+            Arc::make_mut(&mut sample.identity).point_attributes =
+                Arc::new(vec![TelemetryAttribute::new(
+                    "array",
+                    TelemetryValue::Array(Arc::new(vec![
+                        TelemetryValue::Map(Arc::new(vec![TelemetryAttribute::new(
+                            "binary",
+                            TelemetryValue::Bytes(vec![7; 123].into()),
+                        )])),
+                        TelemetryValue::String("unaligned".into()),
+                    ])),
+                )]);
+        }
+        sample
+    };
+    for nested in [false, true] {
+        let fill = |slot: &mut Slab| -> Result<(), LokiApiError> {
+            for n in 0..256 {
+                let sample = point(n, nested);
+                let topic = sample.record_ref.topic_partition;
+                let bytes = sample.estimated_head_bytes() - size_of::<DurableMetricPoint>();
+                let event = crate::OtlpMetricEvent::from_durable(sample).expect("gauge");
+                slot.point(topic, event, bytes)?;
+            }
+            Ok(())
+        };
+        let mut slot = Slab::default();
+        slot.begin(1 << 20);
+        let observed = allocation_counter::measure(|| fill(&mut slot).expect("generous slot"));
+        let retained = usize::try_from(observed.bytes_current).expect("positive allocation");
+        let charge = slot.charge();
+        assert!(retained > 256 * size_of::<DurableMetricPoint>());
+        assert!(charge >= retained, "charged {charge}, retained {retained}");
+        for limit in [retained - 1, charge - 1, charge] {
+            let mut bounded = Slab::default();
+            bounded.begin(limit);
+            assert_eq!(fill(&mut bounded).is_ok(), limit == charge, "limit {limit}");
+            assert!(bounded.charge() <= limit);
+        }
+    }
+}
+
+#[test]
+fn metric_sort_scratch_matches_canonical_bytes_and_peak_allocation() {
+    let nested = TelemetryAttribute::new(
+        "outer",
+        TelemetryValue::Map(Arc::new(vec![TelemetryAttribute::new(
+            "inner",
+            TelemetryValue::Array(Arc::new(vec![
+                TelemetryValue::String("unusual".into()),
+                TelemetryValue::Bytes(vec![7; 16381].into()),
+            ])),
+        )])),
+    );
+    let attributes = Arc::new(vec![
+        nested.clone(),
+        TelemetryAttribute::new("a", TelemetryValue::Empty),
+    ]);
+    let mut sample = navigation_metric(
+        "tenant",
+        1,
+        TraceId::from_bytes([1; 16]).expect("trace"),
+        &nested,
+        &Arc::new(ResourceContext {
+            attributes: Arc::clone(&attributes),
+            ..Default::default()
+        }),
+        &Arc::new(ScopeContext {
+            attributes: Arc::clone(&attributes),
+            ..Default::default()
+        }),
+    );
+    Arc::make_mut(&mut sample.identity).point_attributes = Arc::clone(&attributes);
+    let expected = sample.series_fingerprint();
+    let scratch = attributes
+        .iter()
+        .map(|attribute| {
+            let mut bytes = Vec::new();
+            attribute.append_canonical(&mut bytes);
+            bytes.len() + size_of::<Vec<u8>>()
+        })
+        .sum::<usize>();
+    for bytes in [scratch - 1, scratch] {
+        let mut result = None;
+        let observed = allocation_counter::measure(|| {
+            result = sample.identity.try_fingerprint(bytes);
+        });
+        assert_eq!(result, (bytes == scratch).then_some(expected));
+        assert!(observed.bytes_max <= bytes as u64, "{observed:?}");
+        assert_eq!(observed.bytes_current, 0);
+    }
+}
+
+#[cfg(feature = "eden-logger")]
+#[test]
+fn logger_worker_distinguishes_retained_frame_pressure_from_invalid_rows() {
+    use crate::{EdenLogGroup, EdenLogOrigin, EdenLoggerConfig};
+    use ::eden_logger::declared::{Context, Limits, Outcome, Sink, Source};
+    use ::eden_logger::{LogAudience, LogLevel};
+
+    let limits = Limits {
+        templates: 1,
+        batches: 1,
+        records: 2,
+        values: 2,
+        bytes: 256,
+    };
+    let config = EdenLoggerConfig {
+        tenant: "demo".into(),
+        limits,
+        max_batch_bytes: 256 << 10,
+        max_buffer_bytes: EdenLoggerConfig::buffer_bytes(limits).expect("pool"),
+        wait_for_index: false,
+    };
+    let router = crate::TelemetryRouter::new(NonZeroU16::MIN);
+    let (sink, _consumer) = Sink::new(limits).expect("sink");
+    let mut input = sink.batch(Source::default()).expect("logger slot");
+    // Retain many unused source descriptors while encoding a tiny valid row.
+    // Size the owner precisely to the projection, without guessing layouts.
+    let sources: Vec<_> = (0..256).map(|_| Source::default()).collect();
+    let origin = EdenLogOrigin {
+        source: 0,
+        severity: None,
+    };
+    let mut origins = Vec::new();
+    for invalid_order in [false, true] {
+        assert_eq!(
+            input.push_raw(
+                LogLevel::Info,
+                LogAudience::Internal,
+                Context {
+                    timestamp_unix_nanos: 42,
+                    ..Default::default()
+                },
+                "ok"
+            ),
+            Ok(Outcome::Staged)
+        );
+        origins.push(origin);
+        let group = EdenLogGroup::new(&input, &sources, &origins).expect("sources");
+        crate::eden_logger::with_rows(router, &config, 1, group, |cohort, routed| {
+            let (topic, mut projection) = routed.into_iter().next().expect("route");
+            let count = projection.rows.len();
+            let retained = projection.retained();
+            let mut probe = Slab::default();
+            probe.begin(usize::MAX);
+            probe.borrowed(topic, count, retained)?;
+            let limit = probe.charge();
+            let frame = Encoded::projected(&projection.rows, cohort, limit)
+                .expect("frame fits without the retained projection");
+            assert!(frame.bytes() > 0);
+            drop(frame);
+
+            let pool = Submissions::Local(Box::new([Owner {
+                worker: ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .expect("encoder"),
+                free: Mutex::new(vec![Slab::default()]),
+                bytes: limit,
+            }]));
+            let mut batch = pool.batch().expect("owners");
+            let slot = batch.checkout(topic)?;
+            slot.borrowed(topic, count, retained)?;
+            assert_eq!(slot.charge(), limit);
+            if invalid_order {
+                // Reversed offsets must fail validation before the space check.
+                projection.rows.reverse();
+            }
+            let failure = batch
+                .run(|slot| {
+                    slot.encode(true, |_, _, bytes| {
+                        Encoded::projected(&projection.rows, cohort, bytes)
+                    })
+                })
+                .expect_err("rejected during encoding");
+            assert!(failure.is_bad_request());
+            assert!(matches!(
+                (invalid_order, batch.admission.pressure),
+                (false, Some(Pressure::SlotBytes)) | (true, None)
+            ));
+            Ok(())
+        })
+        .expect("projection");
+    }
+}

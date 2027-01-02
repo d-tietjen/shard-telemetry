@@ -119,6 +119,23 @@ pub(crate) fn append_trace_block(
     records: &[DurableSpan],
     limit: usize,
 ) -> TelemetryResult<()> {
+    append_block(encoded, records, limit, false)
+}
+
+pub(crate) fn append_object_block(
+    encoded: &mut Vec<u8>,
+    records: &[DurableSpan],
+    limit: usize,
+) -> TelemetryResult<()> {
+    append_block(encoded, records, limit, true)
+}
+
+fn append_block(
+    encoded: &mut Vec<u8>,
+    records: &[DurableSpan],
+    limit: usize,
+    object: bool,
+) -> TelemetryResult<()> {
     let Some(first) = records.first() else {
         return Err(TelemetryError::InvalidBlockEncoding(
             "trace block must contain at least one span",
@@ -135,6 +152,15 @@ pub(crate) fn append_trace_block(
             "trace block records do not share a trace partition and owner",
         ));
     }
+    if object {
+        for span in records {
+            TraceId::from_bytes(*span.trace_id.as_bytes())?;
+            SpanId::from_bytes(*span.span_id.as_bytes())?;
+            if let Some(parent) = span.parent_span_id {
+                SpanId::from_bytes(*parent.as_bytes())?;
+            }
+        }
+    }
     // Prepay sorted references, numeric lanes, packed row IDs and
     // interning tables before creating any of the per-row intermediates.
     // The tenant and routing header are already live in the destination.
@@ -145,7 +171,17 @@ pub(crate) fn append_trace_block(
             .capacity()
             .saturating_add(records.len().saturating_mul(2048)),
     )?;
-    let mut sorted = records.iter().collect::<Vec<_>>();
+    // For object blocks 2048 bytes/row covers a pointer, three u64
+    // columns, up to 27 + 19 ID bytes and the combined lane, nine
+    // Arc/status handles, the fixed-width packed row and three Pco pages
+    // (8 bytes/row each plus 27 bytes per singleton file).
+    let mut prepaid = records
+        .len()
+        .checked_mul(2048)
+        .ok_or(TelemetryError::RecordTooLarge)?;
+    let mut sorted =
+        crate::encoding_work::object::reserve::<&DurableSpan>(records.len(), &mut prepaid)?;
+    sorted.extend(records);
     sorted.sort_unstable_by_key(|record| {
         (
             record.trace_id,
@@ -165,22 +201,37 @@ pub(crate) fn append_trace_block(
         .iter()
         .map(|record| record.duration_nanos)
         .collect::<Vec<_>>();
-    let id_lane = encode_span_ids(&sorted)?;
-    let sidecars = encode_trace_sidecars(&sorted)?;
+    let id_lane = encode_span_ids(&sorted, object)?;
+    let sidecars = encode_trace_sidecars(&sorted, object)?;
     let available = crate::encoding_work::remaining(work, id_lane.capacity())?;
-    let compressed_sidecars = TRACE_COMPRESSOR.with_borrow_mut(|codec| {
-        crate::encoding_work::packed(
+    let compressed_sidecars = if object {
+        let size = crate::encoding_work::object::measure(
             &sidecars,
-            codec,
-            available,
-            crate::encoding_work::Prefix::None,
-        )
-    })?;
+            available.min(MAX_TRACE_SIDECAR_BYTES),
+        )?;
+        crate::encoding_work::object::packed(&sidecars, size, &[], available)?
+    } else {
+        TRACE_COMPRESSOR.with_borrow_mut(|codec| {
+            crate::encoding_work::packed(
+                &sidecars,
+                codec,
+                available,
+                crate::encoding_work::Prefix::None,
+            )
+        })?
+    };
     drop(sidecars);
+    let lane = |values: &[u64]| {
+        if object {
+            crate::encoding_work::object::numbers(values, records.len().saturating_mul(35))
+        } else {
+            compress_u64(values)
+        }
+    };
     let sections = [
-        compress_u64(&offsets)?,
-        compress_u64(&starts)?,
-        compress_u64(&durations)?,
+        lane(&offsets)?,
+        lane(&starts)?,
+        lane(&durations)?,
         id_lane,
         compressed_sidecars,
     ];
@@ -414,16 +465,19 @@ pub(crate) fn decode_trace_block_with_work_limits(
     Ok(decoded)
 }
 
-fn encode_trace_sidecars(records: &[&DurableSpan]) -> TelemetryResult<TraceBlockSidecars> {
-    let mut tenants = SidecarInterner::new(records.len());
-    let mut resources = SidecarInterner::new(records.len());
-    let mut scopes = SidecarInterner::new(records.len());
-    let mut trace_states = SidecarInterner::new(records.len());
-    let mut names = SidecarInterner::new(records.len());
-    let mut attribute_sets = SidecarInterner::new(records.len());
-    let mut event_sets = SidecarInterner::new(records.len());
-    let mut link_sets = SidecarInterner::new(records.len());
-    let mut statuses = SidecarInterner::new(records.len());
+fn encode_trace_sidecars(
+    records: &[&DurableSpan],
+    object: bool,
+) -> TelemetryResult<TraceBlockSidecars> {
+    let mut tenants = SidecarInterner::new(records.len(), object);
+    let mut resources = SidecarInterner::new(records.len(), object);
+    let mut scopes = SidecarInterner::new(records.len(), object);
+    let mut trace_states = SidecarInterner::new(records.len(), object);
+    let mut names = SidecarInterner::new(records.len(), object);
+    let mut attribute_sets = SidecarInterner::new(records.len(), object);
+    let mut event_sets = SidecarInterner::new(records.len(), object);
+    let mut link_sets = SidecarInterner::new(records.len(), object);
+    let mut statuses = SidecarInterner::new(records.len(), object);
     let mut spans = Vec::with_capacity(records.len());
     for span in records {
         spans.push(PackedSpanSidecar {
@@ -461,18 +515,33 @@ struct SidecarInterner<T> {
     values: Vec<T>,
     ids: Option<HashMap<T, u32>>,
     capacity: usize,
+    object: bool,
 }
 
 impl<T: Clone + Eq + Hash> SidecarInterner<T> {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, object: bool) -> Self {
         Self {
-            values: Vec::new(),
+            values: if object {
+                Vec::with_capacity(capacity)
+            } else {
+                Vec::new()
+            },
             ids: None,
             capacity,
+            object,
         }
     }
 
     fn intern(&mut self, value: &T) -> TelemetryResult<u32> {
+        // Diskless sidecars prepay one fixed-width handle per row. Only
+        // adjacent repeats share a handle. No hash table grows during a seal.
+        if self.object {
+            if self.values.last() != Some(value) {
+                self.values.push(value.clone());
+            }
+            return u32::try_from(self.values.len() - 1)
+                .map_err(|_| TelemetryError::RecordTooLarge);
+        }
         if let Some(ids) = &self.ids {
             if let Some(index) = ids.get(value) {
                 return Ok(*index);
@@ -544,8 +613,8 @@ pub(super) fn trace_sidecar<'a, T>(
         }))
 }
 
-pub(super) fn encode_span_ids(records: &[&DurableSpan]) -> TelemetryResult<Vec<u8>> {
-    let mut trace_groups = Vec::with_capacity(records.len());
+pub(super) fn encode_span_ids(records: &[&DurableSpan], object: bool) -> TelemetryResult<Vec<u8>> {
+    let mut trace_groups = Vec::with_capacity(records.len() * if object { 27 } else { 1 });
     let mut previous_group_trace = [0; 16];
     let mut group_start = 0usize;
     while group_start < records.len() {
@@ -567,7 +636,8 @@ pub(super) fn encode_span_ids(records: &[&DurableSpan]) -> TelemetryResult<Vec<u
         group_start = group_end;
     }
 
-    let mut span_lane = Vec::with_capacity(records.len().saturating_mul(10));
+    let mut span_lane =
+        Vec::with_capacity(records.len().saturating_mul(if object { 19 } else { 10 }));
     let mut previous_trace = [0; 16];
     let mut previous_span = [0; 8];
     let mut previous_parent = [0; 8];

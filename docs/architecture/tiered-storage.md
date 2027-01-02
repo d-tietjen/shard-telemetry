@@ -188,9 +188,8 @@ The owning shard worker is the only normal publisher for a
 7. Put a new immutable catalog root that references the new page generation.
 8. Compare-and-swap `CURRENT` from the writer's observed object version token to the new root
    pointer.
-9. In log catalogs, keep the committed `PENDING` record. The next publisher
-   replaces it using its exact version. Other signals delete the marker after
-   selection.
+9. Keep the committed `PENDING` record for logs, traces and metrics.
+   The next publisher replaces it using its exact version.
 10. Call `mark_group_offloaded` only after step 8 succeeds. This records object
    ranges and releases staged block payloads.
 
@@ -199,7 +198,7 @@ different content is corruption. The fixed `PENDING` key serializes conforming
 publishers for one catalog, and conditional `CURRENT` replacement fences stale
 catalog generations.
 
-For an uncontended log append or timestamp retention, the publisher
+For an uncontended signal append or timestamp retention, the publisher
 checks `PENDING` once and carries that version into the conditional write.
 It checks `CURRENT` before preparing the update and again while holding
 the marker. If another publisher advanced the marker, the conditional
@@ -207,7 +206,7 @@ claim fails before uploading any immutable objects. Recovery and stale
 writers may need additional requests.
 
 A crash before `CURRENT` moves leaves an exact ownership record. Once the
-writer lease expires, log recovery first replaces `CURRENT` conditionally,
+selection lease expires, signal recovery first replaces `CURRENT` conditionally,
 keeping its pointer and checkpoint and adding a fresh fence value. Changing
 the body changes the precondition even on stores with content-derived
 version tokens. Recovery of an interrupted first publication writes a
@@ -216,8 +215,8 @@ standard generation-zero root with no pages or checkpoint at the fixed
 before the conditional create or repeated takeovers still use one object.
 Readers that only understand the original catalog pointer can follow it.
 Regular publications never create this extra control. A publisher whose
-log lease expires during upload cleans up its exact staging keys before
-attempting a new selection.
+lease expires during upload must resolve its staging keys before attempting
+a new selection.
 A delayed selection then loses its original
 compare, including a create-if-absent. If selection wins the race, recovery
 cannot install the fence and preserves the staged keys.
@@ -225,9 +224,23 @@ cannot install the fence and preserves the staged keys.
 After fencing, recovery deletes only the abandoned transaction's exact keys
 and conditionally replaces its marker with a released record. A delayed
 cleanup cannot remove a newer publisher's marker. A live lease prevents
-takeover. A selected log root remains readable throughout staging. Other
-signals retain their single-writer cleanup protocol. No recovery path needs
-bucket listing or a reachability scan.
+takeover. Selected roots remain readable throughout staging. No recovery
+path needs bucket listing or a reachability scan.
+
+For the [experimental object-only writer](../guides/embedded-runtime.md#interrupted-publications),
+a pinned `PENDING` owns the five transaction keys while uploads are in
+progress. Staging advances that marker by version before dispatching
+`CURRENT`. Outstanding immutable creates require a durable exact key list
+in `transactions/<id>/UNSETTLED` before relinquishing the marker or selecting
+a retried upload. A selection fence cannot cancel a delayed immutable PUT.
+An interrupted stage may require retaining the entire prefix. This mode
+has no local replay source and always restarts on a fresh prefix.
+
+Upgrade readers and recovery hosts before deploying 0.33 writers. Stop
+older writers on the affected prefixes before switching over. Existing
+trace and metric catalogs without a committed marker can reopen and acquire
+one on their next append. Older clients can reject released markers or
+fenced selections. The legacy manifest setting does not change this protocol.
 
 `LocalObjectStore` implements these rules with synchronized temporary writes,
 atomic rename, parent-directory synchronization, BLAKE3 verification, and a
@@ -479,13 +492,14 @@ exact read still fails startup. Cancellation stops the outstanding request.
 On embedded or standalone restart:
 
 1. Discover and open known catalogs without mutating the bucket.
-   A selected log root can serve reads immediately. The writer validates
+   A selected signal root can serve reads immediately. The writer validates
    the latest `PENDING` record before mutating the archive.
 2. Check the local source against the selected checkpoints. Keep detached
    sources read-only. Replay a matching local tail through the writer.
 3. On writer flush, publication or retention, recheck any pending work.
-   Preserve a selected transaction and remove only the exact keys of an
-   expired, uncommitted transaction. Respect retirement grace and live readers.
+   Preserve a selected transaction. Fence an expired, uncommitted signal
+   selection before removing its exact keys. Preserve outstanding upload
+   ownership and respect retirement grace and live readers.
 4. Reconcile synchronized local spool groups against the selected root.
 5. Retry unpublished groups idempotently.
 6. Remove a local spool group and advance shard-stream's batch-aligned log start
@@ -530,6 +544,15 @@ Retention is metadata first:
    by exact key during bounded maintenance passes.
 6. Evict matching SSD cache chunks opportunistically; correctness does not
    depend on immediate eviction.
+
+An object-only append can spend longer than the reader grace in flight.
+The immutable candidate records `owned_retirement_grace_millis` and leaves
+each newly retired deadline at `u64::MAX`. The owner starts that interval
+when it confirms selection. A cold opener starts it on observing the
+selected root, even if its own cleanup policy has a shorter interval.
+A subsequent publication carries forward the absolute deadlines for those
+keys. Reopening before that publication can extend their protection.
+Older readers that ignore the optional field leave those keys protected.
 
 For embedded local-delete mode, the same catalog transaction also runs when a
 partition exceeds its configured payload capacity, selecting the oldest

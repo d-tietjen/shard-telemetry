@@ -27,6 +27,7 @@ pub(crate) use bounded_index::{
 };
 pub(crate) use decoder::*;
 mod encoder;
+pub(crate) mod object;
 use encoder::*;
 mod index;
 use index::*;
@@ -59,7 +60,7 @@ pub(crate) use wire::{varint_length, write_varint};
 
 use crate::{
     DurableLog, MetadataField, ResourceContext, ScopeContext, SpanId, TelemetryAttribute,
-    TelemetryError, TelemetryResult, TelemetryValue, TraceId,
+    TelemetryError, TelemetryResult, TelemetryValue, TraceId, encoding_work::EncodeError,
 };
 
 /// Canonical frame marker shared with bounded structural-section admission.
@@ -858,13 +859,13 @@ pub fn encode_structural_records<R: StructuralRecordView>(
 pub fn encode_indexed_structural_records<R: StructuralRecordView>(
     records: &[R],
 ) -> TelemetryResult<IndexedStructuralBlock> {
-    encode_indexed_records_with_limit(records, usize::MAX)
+    encode_indexed_records_with_limit(records, usize::MAX).map_err(EncodeError::into_telemetry)
 }
 
 pub(crate) fn encode_indexed_records_with_limit<R: StructuralRecordView>(
     records: &[R],
     limit: usize,
-) -> TelemetryResult<IndexedStructuralBlock> {
+) -> Result<IndexedStructuralBlock, EncodeError> {
     let work = encoder::metadata_room(records, limit)?;
     let parsed_messages = parse_messages(records)?;
     let (templates, template_ids) = select_templates(&parsed_messages)?;
@@ -925,12 +926,12 @@ pub(crate) fn encode_indexed_records_with_limit<R: StructuralRecordView>(
         .chain([&embedded_index])
         .fold(0_usize, |n, v| n.saturating_add(v.capacity()));
     if required.saturating_add(live) > limit {
-        return Err(TelemetryError::RecordTooLarge);
+        return Err(EncodeError::Capacity);
     }
     let mut encoded = Vec::new();
     encoded
         .try_reserve_exact(required)
-        .map_err(|_| TelemetryError::RecordTooLarge)?;
+        .map_err(|_| EncodeError::Capacity)?;
     encoded.extend_from_slice(STRUCTURAL_BLOCK_MAGIC);
     write_varint(
         u64::try_from(records.len()).map_err(|_| TelemetryError::RecordTooLarge)?,

@@ -216,6 +216,7 @@ impl Endpoint {
                     }
                     Err(error) => return Err(error.to_string()),
                 };
+                stream.set_nonblocking(false).map_err(|e| e.to_string())?;
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .map_err(|e| e.to_string())?;
@@ -470,7 +471,10 @@ impl Endpoint {
         });
         S3ObjectStore::start_with_builder(
             config,
-            1,
+            super::RuntimeOptions {
+                threads: 1,
+                guard: None,
+            },
             builder,
             publication,
             self.fresh_catalog,
@@ -979,6 +983,14 @@ fn budgeted_read_deadline_refuses_expired_reads_and_still_permits_writes() {
     let requests = endpoint.snapshot();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].method, "PUT");
+}
+
+// Keep the actual sealed payload path available to catalog race tests.
+// They inject faults separately on the catalog's conditional control keys.
+pub(crate) fn loopback_pack_store() -> (impl Drop, crate::SharedTelemetryObjectStore) {
+    let endpoint = Endpoint::new(Behavior::Immutable);
+    let store = endpoint.store_with_publication(limits(), Some(publication_limits()));
+    (endpoint, crate::SharedTelemetryObjectStore::for_s3(store))
 }
 
 fn publication_limits() -> S3ObjectStorePublicationLimits {

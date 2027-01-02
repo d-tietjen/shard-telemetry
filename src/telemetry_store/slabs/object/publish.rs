@@ -11,7 +11,14 @@ pub(super) struct Publisher {
 struct Partition {
     tier: Tier,
     previous: Vec<u8>,
-    stopped: bool,
+    deferred: Option<Deferred>,
+}
+
+// Never retain the producer's rows, receipt, pack or index across seals.
+struct Deferred {
+    sequence: u64,
+    checkpoint: TierCheckpoint,
+    recovery: Option<SignalRecovery>,
 }
 
 impl Publisher {
@@ -30,15 +37,15 @@ impl Publisher {
                 budget.tier,
                 budget.catalog,
             )?;
-            if tier.has_selected_root() || tier.durable_checkpoint().is_some() {
+            if tier.has_writer_marker()? {
                 return Err(TelemetryError::InvalidConfig(
-                    "object writer requires an empty selected archive",
+                    "object writer requires a fresh archive without catalog markers",
                 ));
             }
             partitions.push(Partition {
                 tier,
                 previous: Vec::new(),
-                stopped: false,
+                deferred: None,
             });
         }
         Ok(Self {
@@ -49,88 +56,81 @@ impl Publisher {
     }
 
     pub fn run(mut self, rx: mpsc::Receiver<Command>, worker: &ThreadPool, slots: usize) {
-        let mut pending = Vec::<Job>::with_capacity(slots);
-        let mut charge = 0;
-        loop {
-            // A busy owner must honor the same age bound as a quiet owner.
-            // Use the oldest admission, even when it waited behind a PUT.
-            let next = if let Some(oldest) = pending.first() {
-                let left = self.budget.age.saturating_sub(oldest.admitted.elapsed());
-                if charge >= self.budget.seal || pending.len() >= slots || left.is_zero() {
-                    Err(mpsc::RecvTimeoutError::Timeout)
-                } else {
-                    rx.recv_timeout(left)
-                }
-            } else {
-                rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-            };
-            match next {
-                Ok(Command::Slot(job)) => {
-                    charge += job.slot.charge();
-                    pending.push(job);
-                }
-                other => {
-                    if !pending.is_empty() {
-                        self.publish(worker, &mut pending);
-                        pending.clear();
-                        charge = 0;
-                    }
-                    match other {
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                        Ok(Command::Flush(tx)) => {
-                            let _ = tx.try_send(());
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
+        schedule::run(rx, slots, self.budget.seal, self.budget.age, |i, jobs| {
+            self.publish(worker, i, jobs);
+        });
     }
 
-    fn publish(&mut self, worker: &ThreadPool, jobs: &mut [Job]) {
-        for (i, state) in self.partitions.iter_mut().enumerate() {
-            let rows = jobs.iter().map(|job| job.remaining[i]).sum::<u64>();
-            if rows == 0 {
+    fn publish(&mut self, worker: &ThreadPool, i: usize, jobs: &mut [Job]) {
+        let state = &mut self.partitions[i];
+        let rows = jobs.iter().map(|job| job.remaining[i]).sum::<u64>();
+        debug_assert_ne!(rows, 0);
+        let topic = partition(self.owner, SIGNALS[i]);
+        let mut outcome = state.submit(worker, jobs, SIGNALS[i], topic, rows, self.budget);
+        if matches!(outcome, ObjectDisposition::Selected { .. }) {
+            jobs[0].stats.pack();
+        }
+        for job in jobs.iter_mut() {
+            if job.remaining[i] == 0 {
                 continue;
             }
-            let topic = partition(self.owner, SIGNALS[i]);
-            let mut outcome = state.submit(worker, jobs, SIGNALS[i], topic, rows, self.budget);
-            if matches!(outcome, ObjectDisposition::Selected { .. }) {
-                jobs[0].stats.pack();
-            }
-            for job in jobs.iter_mut() {
-                if job.remaining[i] == 0 {
-                    continue;
-                }
-                if let ObjectDisposition::Selected {
-                    group_sequence,
-                    first_offset,
-                    ..
-                } = outcome
-                {
-                    let next_offset = first_offset + job.remaining[i];
-                    job.finish(
-                        i,
-                        ObjectDisposition::Selected {
-                            group_sequence,
-                            first_offset,
-                            next_offset,
-                        },
-                    );
-                    outcome = ObjectDisposition::Selected {
+            if let ObjectDisposition::Selected {
+                group_sequence,
+                first_offset,
+                ..
+            } = outcome
+            {
+                let next_offset = first_offset + job.remaining[i];
+                job.finish(
+                    i,
+                    ObjectDisposition::Selected {
                         group_sequence,
-                        first_offset: next_offset,
+                        first_offset,
                         next_offset,
-                    };
-                } else {
-                    job.finish(i, outcome);
-                }
+                    },
+                );
+                outcome = ObjectDisposition::Selected {
+                    group_sequence,
+                    first_offset: next_offset,
+                    next_offset,
+                };
+            } else {
+                job.finish(i, outcome);
             }
         }
     }
 }
 
 impl Partition {
+    fn selected(&self, sequence: u64, checkpoint: TierCheckpoint) -> bool {
+        self.tier.durable_checkpoint() == Some(checkpoint)
+            && self
+                .tier
+                .root()
+                .pages
+                .last()
+                .is_some_and(|p| p.last_group_sequence == sequence)
+    }
+
+    fn resume(&mut self) -> TelemetryResult<()> {
+        let Some(prior) = &self.deferred else {
+            return Ok(());
+        };
+        let selected = self
+            .tier
+            .recheck_owned_selection(prior.sequence, prior.checkpoint)?;
+        if selected && !self.selected(prior.sequence, prior.checkpoint) {
+            return Err(TelemetryError::CorruptTier(
+                "deferred selection changed its boundary".into(),
+            ));
+        }
+        let prior = self.deferred.take().expect("one prior seal");
+        if selected && let Some(SignalRecovery::Inline(bytes)) = prior.recovery {
+            self.previous = bytes;
+        }
+        Ok(())
+    }
+
     fn boundary(&self, topic: TopicPartition, rows: u64, budget: Budget) -> Option<Boundary> {
         let prior = self.tier.durable_checkpoint().unwrap_or(TierCheckpoint {
             next_offset: 0,
@@ -163,7 +163,7 @@ impl Partition {
         budget: Budget,
     ) -> ObjectDisposition {
         use ObjectDisposition::{Refused, Selected, Unknown};
-        if self.stopped {
+        if self.resume().is_err() {
             return Refused("previous selection unresolved");
         }
         let Some(bounds) = self.boundary(topic, rows, budget) else {
@@ -190,22 +190,30 @@ impl Partition {
             // A failed artifact upload precedes selection. Only a conditional
             // update with an uncertain reply can require selection recovery.
             if self.tier.sealed_retry_checkpoint().is_none() {
+                if self.tier.unsettled_limit_reached() {
+                    return Refused("unsettled upload ownership limit reached");
+                }
                 return Refused("publication failed before selection");
             }
-            if !matches!(self.tier.resolve_owned_selection(seq, checkpoint), Ok(true)) {
-                self.stopped = true;
-                return Unknown;
+            match self.tier.resolve_owned_selection(seq, checkpoint) {
+                Ok(true) => {}
+                Ok(false) => return Refused("catalog selection was fenced"),
+                Err(_) => {
+                    self.deferred = Some(Deferred {
+                        sequence: seq,
+                        checkpoint,
+                        recovery: pack.recovery,
+                    });
+                    return Unknown;
+                }
             }
         }
-        if self.tier.durable_checkpoint() != Some(checkpoint)
-            || self
-                .tier
-                .root()
-                .pages
-                .last()
-                .is_none_or(|p| p.last_group_sequence != seq)
-        {
-            self.stopped = true;
+        if !self.selected(seq, checkpoint) {
+            self.deferred = Some(Deferred {
+                sequence: seq,
+                checkpoint,
+                recovery: pack.recovery,
+            });
             return Unknown;
         }
         if let Some(SignalRecovery::Inline(bytes)) = pack.recovery {

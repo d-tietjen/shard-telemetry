@@ -276,12 +276,20 @@ pub(crate) fn seal_log_memory(
     plan: crate::tier::PackPlan<'_>,
 ) -> TelemetryResult<crate::tier::StagedGroup> {
     check_appends(appends)?;
-    let group = select_group(
+    // The diskless writer has already paid for literal frames. The optional
+    // layouts would decompress them and invoke the unbounded codecs again.
+    let group = write_group(
         appends,
         Some(Destination::Memory(plan)),
         Some((limits, scratch)),
+        Layout::Plain,
         None,
-    )?;
+        &mut Attempt {
+            memory: true,
+            ..Attempt::default()
+        },
+    )?
+    .ok_or(TelemetryError::RecordTooLarge)?;
     let payload = group.payload.ok_or(TelemetryError::RecordTooLarge)?;
     let index = group.index.ok_or(TelemetryError::RecordTooLarge)?;
     Ok(crate::tier::StagedGroup::in_memory(
@@ -534,6 +542,22 @@ fn write_group(
         bytes.min(64 * 1024)
     };
     let mut raw_index = Vec::new();
+    if matches!(output, Some(Destination::Memory(_))) {
+        // The literal index has two zero-width columns, one residual ID,
+        // one membership word and no postings. Include both envelope headers.
+        let bytes = appends.iter().fold(4usize, |bytes, append| {
+            bytes
+                .saturating_add(28 + append.tenant.len())
+                .saturating_add(append.frames.len().saturating_mul(64 + 32))
+        });
+        let (_, scratch) = memory_limits.ok_or(TelemetryError::RecordTooLarge)?;
+        if bytes > scratch / 3 {
+            return Ok(None);
+        }
+        raw_index
+            .try_reserve_exact(bytes)
+            .map_err(|_| TelemetryError::RecordTooLarge)?;
+    }
     let mut blocks = Vec::new();
     // The publisher funds one descriptor per input frame. Grouping may
     // shrink that count. Don't retain a geometric tail in the upload queue.
@@ -725,7 +749,11 @@ fn write_group(
                     placement_id: frame.cohort.get(),
                     dictionary_id: None,
                     compression_codec: "zstd".into(),
-                    compression_level: 1,
+                    compression_level: if matches!(output, Some(Destination::Memory(_))) {
+                        0
+                    } else {
+                        1
+                    },
                     first_offset: append.first_offset.get(),
                     last_offset: append.last_offset.get(),
                     record_count: frame.record_count(),
@@ -816,8 +844,13 @@ fn write_group(
     drop(packer);
     drop(groups);
     let raw_len = raw_index.len();
-    let compressed_index = zstd::bulk::compress(&raw_index, QUERY_INDEX_LEVEL)
-        .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))?;
+    let compressed_index = if matches!(output, Some(Destination::Memory(_))) {
+        let (_, scratch) = memory_limits.ok_or(TelemetryError::RecordTooLarge)?;
+        crate::encoding_work::object::frame(&raw_index, scratch / 3)?
+    } else {
+        zstd::bulk::compress(&raw_index, QUERY_INDEX_LEVEL)
+            .map_err(|error| TelemetryError::CompressionFailed(error.to_string()))?
+    };
     if index_limits.is_some_and(|(work, _)| {
         compressed_index.len() + QUERY_INDEX_HEADER_BYTES > work.max_control_object_bytes
     }) {

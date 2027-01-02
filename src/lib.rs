@@ -61,6 +61,7 @@ mod stripe;
 mod structural;
 mod telemetry;
 mod telemetry_store;
+pub use telemetry_store::ObjectAdmissionStats;
 mod tempo_api;
 mod tempo_protocol;
 mod tier;
@@ -267,9 +268,9 @@ pub(crate) use telemetry::{
 pub use telemetry_store::{
     DurableTelemetryConfig, DurableTelemetryLimits, DurableTelemetryStore, FetchedTelemetryBatch,
     LifetimeRollupReport, ObjectDisposition, ObjectPartitionResult, ObjectReceipt, ObjectWriter,
-    ObjectWriterBatch, ObjectWriterConfig, ObjectWriterStats, RetentionReport,
-    TelemetryAppendDurability, TelemetryAppendGate, TelemetryEngineAttachment,
-    TelemetryHostAttachment, TelemetryRecoveredCatalogs,
+    ObjectWriterBatch, ObjectWriterCapacity, ObjectWriterConfig, ObjectWriterShutdown,
+    ObjectWriterStats, RetentionReport, TelemetryAppendDurability, TelemetryAppendGate,
+    TelemetryEngineAttachment, TelemetryHostAttachment, TelemetryRecoveredCatalogs,
 };
 pub use tempo_api::{TempoApiConfig, TempoService, tempo_router};
 pub use tier::repack::{LogRepackPolicy, LogRepackStats};

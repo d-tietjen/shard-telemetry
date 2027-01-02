@@ -66,6 +66,9 @@ struct Data {
     traffic: Traffic,
     selection: Option<Instant>,
     retry: Option<(String, Bytes)>,
+    deferred_selection: Option<(String, HeaderMap, Bytes)>,
+    deferred_control: Option<(String, HeaderMap, Bytes)>,
+    deferred_payload: Option<(String, HeaderMap, Bytes)>,
     failure: Option<&'static str>,
 }
 
@@ -77,6 +80,9 @@ pub(super) struct Backend {
     // Test controls for committed writes whose response is lost. These
     // stay off for every benchmark.
     pub lose_next_selection: AtomicBool,
+    pub defer_next_selection: AtomicBool,
+    pub defer_next_control: AtomicBool,
+    pub defer_next_payload: AtomicBool,
     pub disconnect_after_selection: AtomicBool,
     pub offline: AtomicBool,
     notice: mpsc::SyncSender<()>,
@@ -93,6 +99,79 @@ impl Backend {
             self.permits.acquire_many(CONNECTIONS),
         )
         .await??;
+        Ok(())
+    }
+
+    pub fn deliver_deferred_selection(&self, wins: bool) -> Result<()> {
+        let mut data = self.data.lock().expect("fixture state");
+        let (key, headers, bytes) = data
+            .deferred_selection
+            .take()
+            .ok_or("missing deferred selection")?;
+        let response = data.put(&key, &headers, bytes, false)?;
+        assert_eq!(
+            response.status(),
+            if wins {
+                StatusCode::OK
+            } else {
+                StatusCode::PRECONDITION_FAILED
+            }
+        );
+        Ok(())
+    }
+
+    pub fn deliver_after_retirement(&self) -> Result<()> {
+        let mut data = self.data.lock().expect("fixture state");
+        let (key, headers, bytes) = data
+            .deferred_control
+            .take()
+            .ok_or("missing deferred page")?;
+        let prefix = key.split_once("/pages/").ok_or("missing transaction")?.0;
+        let journal = format!("{prefix}/UNSETTLED");
+        let marker: serde_json::Value =
+            serde_json::from_slice(&data.files.get(&journal).ok_or("missing ownership")?.bytes)?;
+        let relative = key.strip_prefix("/benchmark/fixture/").ok_or("prefix")?;
+        assert!(
+            marker["owned_objects"]
+                .as_array()
+                .ok_or("owned objects")?
+                .iter()
+                .any(|v| v == relative)
+        );
+        // Advance the fixture beyond the page's retirement grace and GC.
+        let previous = data.files.remove(&key).ok_or("retry never selected")?;
+        assert_eq!(previous.bytes, bytes);
+        data.traffic.stored_bytes -= previous.bytes.len();
+        assert!(
+            data.put(&key, &headers, bytes, false)?
+                .status()
+                .is_success()
+        );
+        assert!(data.files.contains_key(&journal));
+        Ok(())
+    }
+
+    pub fn deliver_deferred_payload(&self) -> Result<()> {
+        let mut data = self.data.lock().expect("fixture state");
+        let (key, headers, bytes) = data
+            .deferred_payload
+            .take()
+            .ok_or("missing deferred upload")?;
+        let prefix = key.split_once("/groups/").ok_or("missing transaction")?.0;
+        let journal = data
+            .files
+            .get(&format!("{prefix}/UNSETTLED"))
+            .ok_or("lost upload ownership")?;
+        let marker: serde_json::Value = serde_json::from_slice(&journal.bytes)?;
+        let relative = key.strip_prefix("/benchmark/fixture/").ok_or("prefix")?;
+        assert!(
+            marker["owned_objects"]
+                .as_array()
+                .ok_or("owned objects")?
+                .iter()
+                .any(|value| value == relative)
+        );
+        assert!(data.put(&key, &headers, bytes, true)?.status().is_success());
         Ok(())
     }
 
@@ -148,6 +227,9 @@ impl Server {
             behavior,
             hold_next_get: AtomicBool::new(false),
             lose_next_selection: AtomicBool::new(false),
+            defer_next_selection: AtomicBool::new(false),
+            defer_next_control: AtomicBool::new(false),
+            defer_next_payload: AtomicBool::new(false),
             disconnect_after_selection: AtomicBool::new(false),
             offline: AtomicBool::new(false),
             notice,
@@ -241,8 +323,28 @@ async fn request_inner(
             data.traffic.puts += 1;
             data.traffic.put_bytes += body.len();
         }
+        if method == Method::PUT
+            && leaf(key) == "CURRENT"
+            && server.defer_next_selection.swap(false, Ordering::AcqRel)
+        {
+            data.deferred_selection = Some((key.to_owned(), parts.headers.clone(), body));
+            server.offline.store(true, Ordering::Release);
+            return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        if method == Method::PUT
+            && leaf(key).starts_with("page-")
+            && server.defer_next_control.swap(false, Ordering::AcqRel)
+        {
+            data.deferred_control = Some((key.to_owned(), parts.headers.clone(), body));
+            return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
+        }
         if payload {
             data.traffic.payload_puts += 1;
+            if server.defer_next_payload.swap(false, Ordering::AcqRel) {
+                data.deferred_payload = Some((key.to_owned(), parts.headers.clone(), body));
+                server.offline.store(true, Ordering::Release);
+                return Ok(status(StatusCode::SERVICE_UNAVAILABLE));
+            }
             if server.behavior.retry && data.traffic.payload_puts == 1 {
                 data.traffic.failed_bytes += body.len();
                 data.retry = Some((key.to_owned(), body));

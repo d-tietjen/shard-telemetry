@@ -103,6 +103,15 @@ fn reserve<T>(v: &mut Vec<T>, room: usize) -> Result<usize, LokiApiError> {
 }
 
 impl Slab {
+    // Empty capacity can be reclaimed by compact(). Only active row heaps
+    // are certain to remain live through the next append.
+    pub(super) fn heap_room(&self) -> usize {
+        self.groups[..self.active]
+            .iter()
+            .try_fold(self.limit, |left, group| left.checked_sub(group.heap))
+            .unwrap_or(0)
+    }
+
     pub(super) fn charge(&self) -> usize {
         self.used
     }
@@ -157,18 +166,36 @@ impl Slab {
                 .sum::<usize>()
     }
 
+    fn compact(&mut self) {
+        self.groups.truncate(self.active);
+        self.groups.shrink_to_fit();
+        for group in &mut self.groups {
+            group.rows.trim();
+        }
+        self.used = self.storage();
+    }
+
+    // The sort buffers are gone before the point itself is moved into the
+    // slot. Retry after dropping spare capacity left by an earlier shape.
+    pub(super) fn fingerprint(
+        &mut self,
+        identity: &crate::MetricIdentity,
+    ) -> Option<SeriesFingerprint> {
+        identity
+            .try_fingerprint(self.limit.saturating_sub(self.used))
+            .or_else(|| {
+                self.compact();
+                identity.try_fingerprint(self.limit.saturating_sub(self.used))
+            })
+    }
+
     // A previous, differently shaped batch cannot take capacity from this one.
     fn room(&mut self, bytes: usize) -> Result<(), LokiApiError> {
         if bytes > self.limit {
             return Err(full());
         }
         if self.used.saturating_add(bytes) > self.limit {
-            self.groups.truncate(self.active);
-            self.groups.shrink_to_fit();
-            for group in &mut self.groups {
-                group.rows.trim();
-            }
-            self.used = self.storage();
+            self.compact();
         }
         if self.used.saturating_add(bytes) > self.limit {
             return Err(full());
@@ -324,14 +351,15 @@ impl Slab {
         Ok(())
     }
 
-    pub(super) fn encode(
+    pub(super) fn encode<E: Into<WorkerError>>(
         &mut self,
         keep_projection: bool,
-        encode: impl Fn(TopicPartition, &mut Rows, usize) -> Result<Encoded, LokiApiError>,
-    ) -> Result<(), LokiApiError> {
+        encode: impl Fn(TopicPartition, &mut Rows, usize) -> Result<Encoded, E>,
+    ) -> Result<(), WorkerError> {
         for i in 0..self.active {
             let group = &mut self.groups[i];
-            let frame = encode(group.topic, &mut group.rows, self.limit)?;
+            let frame = encode(group.topic, &mut group.rows, self.limit)
+                .map_err(Into::<WorkerError>::into)?;
             group.rows.clear();
             // Borrowed projections stay live across the admission barrier.
             // Keep their charge alongside each encoded frame until release.
@@ -339,7 +367,7 @@ impl Slab {
                 self.used -= std::mem::take(&mut group.heap);
             }
             let size = frame.bytes();
-            self.room(size)?;
+            self.room(size).map_err(WorkerError::SlotBytes)?;
             self.groups[i].frame = Some(frame);
             self.groups[i].heap += size;
             self.used += size;

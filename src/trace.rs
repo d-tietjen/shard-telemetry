@@ -29,7 +29,8 @@ mod stripe;
 mod tests;
 use codec::*;
 pub(crate) use codec::{
-    MAX_TRACE_SIDECAR_BYTES, append_trace_block, decode_trace_block_with_work_limits,
+    MAX_TRACE_SIDECAR_BYTES, append_object_block, append_trace_block,
+    decode_trace_block_with_work_limits,
 };
 pub(crate) use codec::{TraceProjection, decode_trace_block_matching};
 pub use codec::{decode_trace_block, encode_trace_block};

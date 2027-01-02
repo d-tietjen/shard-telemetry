@@ -15,6 +15,10 @@ pub struct ObjectWriterConfig {
     pub destination: S3ObjectStoreConfig,
     /// Total memory allowance, CPU placement and producer slots.
     pub buffers: EmbeddedWriterOptions,
+    /// Clones share admission through the end of shutdown. By default one
+    /// plan can be live at a time. Supply a shared [ObjectWriterCapacity]
+    /// to budget several writers together.
+    pub capacity: ObjectWriterCapacity,
     /// Start sealing an owner's pending batch once this many charged bytes
     /// accumulate. A single slot can cross this threshold.
     pub seal_bytes: usize,
@@ -39,6 +43,7 @@ impl ObjectWriterConfig {
     pub fn new(destination: S3ObjectStoreConfig, buffers: EmbeddedWriterOptions) -> Self {
         Self {
             destination,
+            capacity: ObjectWriterCapacity::default(),
             seal_bytes: buffers
                 .slab_bytes
                 .saturating_mul(buffers.slabs_per_owner.saturating_sub(1)),
@@ -88,11 +93,19 @@ impl ObjectWriterConfig {
         let publication = S3ObjectStorePublicationLimits::MIN_UPLOAD_BYTES.max(total / 6);
         let per_owner = total.checked_sub(publication).ok_or_else(invalid)? / count;
         // A projection can allocate before routing is known. Charge a shared
-        // pool independently of the slots and per-owner encoder. Include
-        // temporary canonical keys, retained rows and vector growth.
+        // pool independently of the slots and per-owner encoder. Each
+        // owner contributes one slab for retained rows and sort scratch.
         let queue = size
-            .checked_mul(super::conversion::EXPANSION)
-            .and_then(|v| v.checked_add(MESSAGE_BUDGET * (slots + 1)))
+            .checked_add(MESSAGE_BUDGET * (slots + 1))
+            .and_then(|v| {
+                v.checked_add(
+                    SIGNALS.len()
+                        * (crate::tier::OWNED_STAGE_BYTES
+                            + crate::tier::delayed_bytes(
+                                ObjectTierConfig::default().max_retired_objects,
+                            )),
+                )
+            })
             .ok_or_else(invalid)?;
         let remaining = per_owner
             .checked_sub(held)
@@ -102,6 +115,11 @@ impl ObjectWriterConfig {
         let catalog = remaining / 9;
         let pack = (remaining - 3 * catalog) / 4;
         let work = remaining - 3 * catalog - pack;
+        // A later seal may need both the current and the unconfirmed metric
+        // checkpoint. Only the metrics partition retains an extra snapshot.
+        let deferred_metric = work / 32;
+        let queue = queue + deferred_metric;
+        let work = work - deferred_metric;
         if catalog < MIN_CATALOG || pack < wave.saturating_mul(2) || work < 8 * MIB {
             return Err(invalid());
         }
@@ -123,6 +141,7 @@ impl ObjectWriterConfig {
             },
         };
         debug_assert!(plan.charged_bytes() <= self.buffers.max_ram_bytes);
+        self.capacity.check(plan.charged_bytes())?;
         // Bound every fetched control object before deserialization. Older
         // readers can still open the resulting small standard catalog pages.
         let tier = ObjectTierConfig {
@@ -148,19 +167,30 @@ impl ObjectWriterConfig {
 
     /// Open an empty archive. Existing publications are never overwritten.
     /// An unconfirmed admission is volatile until the catalog selects its pack.
+    /// Capacity and duplicate destinations are checked before contacting S3.
+    /// Opening a fresh writer performs synchronous catalog reads.
     pub fn open(self) -> Result<ObjectWriter, LokiApiError> {
         let (plan, budget) = self.resolve()?;
         let threads = plan.owner_cpus.len();
-        let client = S3ObjectStore::open_with_publication_limits(
+        let reservation = self
+            .capacity
+            .reserve(&self.destination, plan.charged_bytes())?;
+        let client = S3ObjectStore::open_with_publication_guard(
             self.destination,
-            Some(threads),
-            Some(self.transport),
+            threads,
+            self.transport,
             S3ObjectStorePublicationLimits {
                 max_upload_bytes: plan.store.publication as usize,
                 max_concurrent_uploads: threads,
             },
+            reservation.worker(),
         )
         .map_err(invalid)?;
-        ObjectWriter::start(plan, budget, SharedTelemetryObjectStore::for_s3(client))
+        ObjectWriter::start(
+            plan,
+            budget,
+            SharedTelemetryObjectStore::for_s3(client),
+            reservation,
+        )
     }
 }

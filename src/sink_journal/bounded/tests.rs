@@ -221,7 +221,6 @@ fn retained_directory_fd_anchors_creation_after_ancestor_name_replacement() {
 
 #[test]
 fn nofollow_nonblocking_and_single_link_checks_refuse_real_special_sources() {
-    use rustix::fs::{CWD, Mode, makedev, mknodat};
     let directory = Directory::new();
     let target = directory.0.join("target");
     fs::write(&target, MAGIC).expect("actual target");
@@ -232,14 +231,27 @@ fn nofollow_nonblocking_and_single_link_checks_refuse_real_special_sources() {
     assert_eq!(fs::read(&target).expect("target intact"), MAGIC);
     drop(error);
     fs::remove_file(directory.journal()).expect("remove fixture symlink");
-    mknodat(
-        CWD,
-        directory.journal(),
-        FileType::Fifo,
-        Mode::RUSR | Mode::WUSR,
-        makedev(0, 0),
-    )
-    .expect("actual FIFO");
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("/usr/bin/mkfifo")
+            .args(["-m", "600"])
+            .arg(directory.journal())
+            .status()
+            .expect("actual FIFO command");
+        assert!(status.success(), "actual FIFO");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use rustix::fs::{CWD, Mode, makedev, mknodat};
+        mknodat(
+            CWD,
+            directory.journal(),
+            FileType::Fifo,
+            Mode::RUSR | Mode::WUSR,
+            makedev(0, 0),
+        )
+        .expect("actual FIFO");
+    }
     let start = Instant::now();
     let error =
         open(&directory, limits(), &mut budget()).expect_err("nonblocking opens then rejects FIFO");

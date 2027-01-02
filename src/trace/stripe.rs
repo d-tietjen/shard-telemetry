@@ -482,8 +482,12 @@ impl TraceStripe {
             }
         }
         let payload = Arc::<[u8]>::from(block.clone());
-        self.pending_blocks
-            .push(Self::block_payload(&spans, block_id, Arc::clone(&payload))?);
+        self.pending_blocks.push(Self::block_payload(
+            &spans,
+            block_id,
+            Arc::clone(&payload),
+            CorrelationBlockFilter::for_spans(&spans),
+        )?);
         self.sealed_blocks.insert(block_id, payload);
         Ok(block)
     }
@@ -894,6 +898,7 @@ impl TraceStripe {
         spans: &[DurableSpan],
         block_id: u64,
         payload: Arc<[u8]>,
+        correlation_filter: CorrelationBlockFilter,
     ) -> TelemetryResult<SignalTierPayload> {
         if spans.is_empty() {
             return Err(TelemetryError::InvalidBlockEncoding("empty trace payload"));
@@ -939,7 +944,7 @@ impl TraceStripe {
             min_timestamp_unix_nanos,
             max_timestamp_unix_nanos,
             payload,
-            correlation_filter: CorrelationBlockFilter::for_spans(spans),
+            correlation_filter,
         })
     }
 }

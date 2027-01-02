@@ -64,9 +64,10 @@ object-storage and recovery guidance in [Security](../../SECURITY.md) and
 Use the experimental `ObjectWriter` on a device that can buffer telemetry in
 memory and lose unconfirmed work on a crash. Each writer needs a fresh,
 dedicated S3 prefix. Keep exactly one writer and a stable partition count per
-prefix. This release refuses to open a prefix that already has a selected
-catalog for one of its partitions. Reusing a prefix after restart, automatic
-failover, and replay of unknown outcomes are unsupported.
+prefix. The writer refuses to open a prefix with `CURRENT` or `PENDING` in
+any of its partitions, including an interrupted first publication. Reusing
+a prefix after restart, automatic failover, and replay of unknown outcomes
+are unsupported.
 
 The writer takes no filesystem path. It keeps typed rows in per-core slots
 until an exporter seals them by size, age, flush or shutdown. The exporter
@@ -81,7 +82,7 @@ use shard_telemetry::{
     S3ObjectStoreConfig, WriterPlacement,
 };
 
-fn publish(destination: S3ObjectStoreConfig, log: OtlpLogEvent)
+fn publish(destination: S3ObjectStoreConfig, log: &OtlpLogEvent)
     -> Result<(), Box<dyn std::error::Error>>
 {
     let buffers = EmbeddedWriterOptions::new(
@@ -93,8 +94,8 @@ fn publish(destination: S3ObjectStoreConfig, log: OtlpLogEvent)
     batch.push_log(log)?;
     let receipt = batch.submit()?;
 
-    // In a service, return the receipt to an exporter and keep collecting.
-    let status = writer.shutdown()?;
+    // This one-shot example chooses to block until all workers finish.
+    let status = writer.shutdown().wait()?;
     let reports = receipt.wait();
     if reports.len() != 1
         || !matches!(reports[0].outcome, ObjectDisposition::Selected { .. })
@@ -106,18 +107,72 @@ fn publish(destination: S3ObjectStoreConfig, log: OtlpLogEvent)
 }
 ```
 
-`push_span` and `push_metric` can share the same batch. Native producers can
-pass a `DurableSpan` through `OtlpSpanEvent::from_durable` without encoding
-an OTLP request. The writer preserves the typed fields and trace identity and
+Calls to `push_log(&log)`, `push_metric(&point)` and
+`push_span(OtlpSpanEvent::from_durable(&span)?)` can share a batch.
+The experimental writer borrows unvalidated records and keeps shared
+handles to accepted fields. Producers keep ownership of their input and
+can release valid records after each call. Native spans need no OTLP
+round trip. The writer preserves the typed fields and trace identity and
 assigns a new shard, partition and offset. A failed push
 invalidates the complete fill and releases its slots. With `eden-logger`,
 `submit_logger` borrows an `EdenLogGroup` only through encoding. With
-`fast-telemetry`, call `FastTelemetryObjectSource::submit_at` from the
-host's export timer. The caller owns its metric registry and descriptor
-cache. Use the source's series and point limits to bound this separate cost.
+`fast-telemetry`, initialize `FastTelemetryObjectSource::new(runtime, &config)`
+and call `submit_at` from the host's export timer. The caller owns its
+metric registry and descriptor cache. Use the source's series and point
+limits to bound this separate cost.
 For each successful submission, `observed_points` equals `queued_points` plus
 `dropped_points`. The latter counts points excluded by the snapshot limits.
-Check the receipt for the fate of the queued points.
+Check the receipt for the fate of the queued points. If admission fails,
+`submit_at` returns an error and the writer counts **all** observed points as
+refused. Only points that reached the writer count toward admission pressure.
+A successful report accounts for its dropped points separately.
+
+An object snapshot checks the shared resource against the current writer's
+slot size on every tick. New series borrow one slot's worth of projection
+space while sorting their keys. A competing fill can make this unavailable.
+If conversion fails, the source continues counting observations and point
+limit exclusions without building more samples. Series exclusions already
+identified remain filtered. It cannot determine the identity of a series
+whose fingerprint failed. The next tick collects a fresh snapshot.
+
+### Interrupted publications
+
+Use the same release for readers and writers. Before upgrading a writer,
+upgrade all readers that access its prefix. Trace and metric catalogs now
+use the same versioned transaction markers and selection fences as logs.
+Older readers can reject a released marker or a fenced selection.
+
+An upload owns its exact keys through `PENDING` until staging finishes.
+The next seal after a failed upload can resume on reconnect without
+replaying refused rows. If an immutable PUT could still arrive, the writer
+first saves the key list under `transactions/<id>/UNSETTLED`. A lost
+`CURRENT` reply requires either verification of the exact selected range
+or a successful conditional write that prevents the late compare from
+winning. Lease expiry alone cannot establish either outcome.
+
+A prior attempt can arrive even after a retry succeeds. The writer records
+those keys before allowing selection, so a delayed PUT that recreates a
+retired page or root still has an owner. The plan charges 4 KiB per signal
+partition for the interrupted stage, a bounded queue of verification
+records and one extra metric checkpoint per owner. Each partition can
+retain one unsettled transaction per 4 KiB of its control object allowance,
+up to one per five retired keys allowed by the catalog.
+
+A rejection before dispatch or a definitive provider refusal consumes no
+permanent slot. For a failed upload with just one outstanding create and a
+confirmed journal write, the writer checks one journal per new seal. Once
+the unique key contains the exact expected bytes it can delete the abandoned
+objects and journal, then reuse that slot. Absence and timeout prove nothing.
+Overlapping requests, including retries of the journal itself, can leave
+records the writer cannot automatically reclaim. At capacity the partition
+refuses new publications with `unsettled upload ownership limit reached`.
+If the outstanding requests cannot be resolved, start a new dedicated prefix.
+
+A crash before handoff can leave a pinned `PENDING`. Readers can still open
+selected signals. Restart the object-only writer on a new prefix. Keep
+pinned markers, journals and their objects until the provider confirms all
+earlier requests have settled. Before manual cleanup, verify that selected
+or leased generations no longer need the objects.
 
 ### Reading receipts
 
@@ -125,11 +180,59 @@ Admission is volatile. Only `Selected` confirms that the partition's exact
 range is in the selected catalog. A batch touching multiple partitions can
 have different outcomes. Read every result. `Refused` means this writer
 did not select those rows. `Unknown` means selection may have succeeded.
-The affected lane stops publishing. Preserve its receipt and inspect the
-archive before considering a replay. Blind retries can duplicate records.
+The next seal checks that exact selection or fences its old compare before
+publishing fresh rows. While the result is unresolved, later rows on that
+partition are refused. The original receipt and counters keep their reported
+outcome. Inspect the archive before replaying to avoid duplicates.
 `flush()` waits for earlier submissions. Check `confirmed`, `refused`,
 `unknown` and `pending` on the returned snapshot. Cumulative counters
 also include refusals at fill time.
+
+### Stopping a writer
+
+Dropping the writer or calling `shutdown()` closes admission immediately.
+The existing exporters finish accepted work in the background. Retain each
+receipt and poll `try_next()` through disconnection. The shutdown handle
+also offers `stats()` during the drain and `try_finish()` for final counters.
+Dropping either handle leaves publication running. Process exit can lose
+unconfirmed work. Keep synchronous startup, `flush()` and both `wait()`
+methods off host threads that cannot wait for storage.
+
+Clones of `ObjectWriterConfig` share capacity for one live writer by default.
+Keep the config or a clone of its `capacity` when rotating prefixes.
+`capacity.charged_bytes()` includes the entire plan from startup until the
+exporters, core-local workers and S3 runtime retire. For multiple writers,
+create one `ObjectWriterCapacity::new(total_bytes)` and assign a clone to
+each config's `capacity` field. Each writer still has its own buffer limit.
+Creating fresh configs creates independent budgets. Hosts must bound their
+combined use, including worker stacks, provider overhead and retained receipts.
+
+If one writer's plan exceeds the entire shared budget, `plan()` and `open()`
+return a configuration error. Reduce the plan or raise the budget. If other
+writers hold the required capacity or the destination is still in use,
+`open()` returns a retryable availability error. Both checks happen before
+contacting S3. The duplicate check compares the exact endpoint, bucket and
+prefix within this process. Hosts still own exclusive access across endpoint
+aliases and processes.
+
+### Encoding without local storage
+
+The object writer uses standard Zstandard raw blocks, single-bin Pco number
+pages and the existing direct-value log and metric layouts. This avoids
+reserving native compressor workspaces on top of the configured buffers.
+Expect larger objects. The log index can return more candidate rows and
+signal correlation queries check the original records. All readers use the
+ordinary formats. Local WAL writers keep their existing compression choices.
+
+Each owner encodes one logger group at a time within its extra slab. At
+publication the owner uses its pack allowance for retained payloads and its
+append-work allowance for sorting, block descriptors, encoding and indexes.
+A partition that cannot fit is refused before upload and consumes no offsets.
+A metric seal checks every timestamp for duplicates in that series, even
+across slots and chunk boundaries. A conflict refuses the metric partition.
+The writer updates cumulative sums in submission order.
+
+### Interpreting selected ranges
 
 A receipt identifies a **physical offset range**. Within a single seal,
 duplicate spans with the same tenant, trace ID and span ID cause the trace
@@ -155,6 +258,110 @@ the allocator and provider internals require additional host memory.
 `max_age` defaults to five seconds and measures the oldest admission.
 An outstanding upload or retry can delay selection. When the owner runs out
 of slots, producers get an error without waiting for S3. There is no spill.
+
+Use `best_effort_batch()` for lower-priority logs, spans and metrics. Keep
+important rows in a separate `batch()`. The caller chooses the priority of
+the entire fill. Best-effort fills leave one slot per owner and one slab of
+shared routing space for ordinary batches, logger groups and metric snapshots.
+On a single owner, best-effort metric routing sorts canonical attribute keys
+in the remaining slot space. Logger groups can borrow up to the currently
+available projection space. A small group can fit even when its configured
+maximum exceeds the available bytes. The configured budget stays fixed.
+For object submissions the logger checks the requested heap layouts of
+the routing table, rows, declarations and context data before allocating.
+It counts rendered bytes before reserving strings and reuses the remaining
+space for temporary identity keys. `max_batch_bytes` limits logical input.
+The heap reservation can grow beyond that size within the fixed projection
+pool. The writer releases spare space after conversion and keeps the
+remaining reservation while owners borrow the rows. Structural encoding also
+uses dictionary buffers and compression workspace that can consume
+additional host memory.
+
+The exporter seals the two classes separately. A malformed best-effort batch
+cannot invalidate a priority seal. Each partition keeps submission order
+so a delayed gauge or span cannot overwrite its correction. Among ready
+partitions, each owner favors priority work for up to three competing seals,
+enough for one submission with all three signals. The oldest eligible
+best-effort partition then gets a turn. Failed attempts count toward this
+limit. Neither class can pass a flush marker.
+
+When submitted work occupies every owner slot, including a finishing upload,
+a priority turn can refuse older queued best-effort rows on the same
+partition before sealing. Check each receipt for `Refused`. These rows take
+no offsets. Other partitions in the same submission keep their own outcomes.
+`writer.stats().best_effort_preempted` counts these rows within `refused`,
+separately from fill-time refusals. An upload in progress cannot be preempted.
+Both classes share storage, catalog limits and selection recovery. Priority
+cannot guarantee delivery or a time bound.
+
+Check `writer.admission_stats()` for row counts by priority and cause.
+`best_effort_reserved` counts rows refused to protect the last slot.
+`best_effort_full` and `priority_full` count refusals when no slot remained.
+`best_effort_projection` and `priority_projection` count refusals for lack of
+temporary routing or projection space. When another fill holds space
+needed by a logger group, the error's `is_backend_unavailable()` method
+returns true. The caller can retry that group after the competing fill
+releases its reservation.
+
+`priority_logger_batch_limit` counts logger rows rejected at the configured
+logical limit. `priority_logger_heap_limit` counts rows whose conversion
+would exceed the entire projection pool. In either case, the error's
+`is_bad_request()` method returns true.
+Reduce the group or adjust the corresponding limit before retrying.
+
+`best_effort_slot_bytes` and
+`priority_slot_bytes` count rows refused for lack of slot space. The
+priority count also includes logger groups that exhaust encoder space or
+cannot fit both the projection and its encoded frame in the slot.
+
+`priority_format_limit` counts logger rows refused at a fixed encoding limit,
+including the 64 MiB ceiling on uncompressed typed metadata. A larger slot
+cannot raise a format limit. Split the group or reduce the oversized row.
+When a limit rejects a fill, the first reported cause counts every row in
+that fill, including the invalidated prefix. These counts are subsets of
+`writer.stats().refused`. Unrelated input errors affect only the total.
+
+Typed log and metric inputs follow the typed span limit of 64 nested
+arrays or maps per value. This includes the log body, all record, resource
+and scope attributes, metric metadata and filtered exemplar attributes.
+The outer attribute list does not count. A deeper value rejects the whole
+fill before size accounting or fingerprinting and consumes no offsets.
+`priority_nesting` and `best_effort_nesting` include any rejected prefix.
+The snapshot source checks its resource attributes at construction,
+before it can observe or count points.
+
+Repeated references count once per occurrence in the encoded record and
+in slot accounting. Before routing, the writer checks whether even the
+element storage and string bytes can fit. The check includes resource
+entity references and every identifying and descriptive key, even when
+entities share their key lists. It uses the largest potentially available
+slot, deducting heaps retained by earlier rows. Direct log and metric
+fills check retained capacity before reserving routing space or hashing.
+An oversized log without a trace ID therefore returns a bad request
+even when other fills hold every projection grant. The slot byte counter
+includes the rejected fill. A log that fits can still receive a retryable
+availability error until a grant is released. Final admission checks
+the actual owner and its other charges.
+
+The typed span and snapshot constructors run before a slot is known.
+They check a lower bound on the expanded MessagePack size against the
+uncompressed sidecar ceilings of 256 MiB for spans and 64 MiB for metrics.
+A constructor refusal has no associated writer or row counter.
+
+Check the depth while constructing native values, before wrapping another
+array or map. The writer borrows these inputs so it can refuse an invalid
+tree without dropping it. Rust drops the producer's original tree
+recursively, including a temporary passed by reference. For an already
+constructed, excessively deep tree, the producer needs a nonrecursive
+release path for its representation. Normal drop can overflow its stack.
+
+The limit bounds recursion in size accounting, routing and serialization on
+the producer and reader stacks. A byte limit alone permits long chains of
+small containers. The separate MessagePack decoder limit rejects the
+1,024th nested sequence. A map value adds a sequence for its entries and
+another for each nested attribute on the path. The surrounding record also
+uses sequences, so the wire limit varies by field. Increasing a slot size
+cannot make an excessively deep value readable.
 
 Batch rows within the latency budget. Frequent small flushes create more
 catalog versions per row. While old readers can still use those versions,

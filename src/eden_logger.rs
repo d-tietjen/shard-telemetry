@@ -16,7 +16,7 @@ mod model;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use encoding::{RoutedLogs, prepare, with_rows};
+pub(crate) use encoding::{RoutedLogs, prepare, with_bounded_rows, with_rows};
 pub(crate) use model::recover;
 pub use model::{EdenLogParameter, EdenLogRecord, EdenLogTemplate, EdenLogValue};
 
@@ -91,6 +91,21 @@ impl<'a> EdenLogGroup<'a> {
     pub(crate) fn record_count(self) -> usize {
         self.batch.records().len()
     }
+
+    // Separate invalid input from conversion pressure before taking a grant.
+    pub(crate) fn validate_projection(self, config: &EdenLoggerConfig) -> Result<(), LokiApiError> {
+        let count = self.record_count();
+        if count == 0
+            || count > config.limits.records
+            || count > u32::MAX as usize
+            || !config.valid()
+        {
+            return Err(LokiApiError::bad_request(
+                "invalid logger batch or buffer budget",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl<'a> From<&'a Batch> for EdenLogGroup<'a> {
@@ -115,6 +130,8 @@ pub struct EdenLoggerConfig {
     pub max_buffer_bytes: usize,
     /// Maximum logical input to the encoder, including expanded messages, context
     /// and declarations. Limits exceptionally large static literals and formats.
+    /// Object writers charge conversion allocations separately to their shared
+    /// projection pool. Heap usage may be larger than this logical size.
     pub max_batch_bytes: usize,
     /// Request visibility in the local index before reporting success.
     pub wait_for_index: bool,

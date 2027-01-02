@@ -77,7 +77,7 @@ use crate::{
     CompressionCohortId, DecodedStructuralRecord, EmbeddedFrameIndex, OtlpLogEvent,
     StructuralLogMetadataRef, StructuralRecordView, TelemetryError, TelemetryResult,
     decode_embedded_frame_index, decode_structural_block, decode_structural_records,
-    structural::decode_embedded_frame_index_section,
+    encoding_work::EncodeError, structural::decode_embedded_frame_index_section,
 };
 
 const INGEST_PACK_MAGIC: &[u8; 4] = b"SLW1";
@@ -227,8 +227,11 @@ pub(crate) fn append_ingest_pack(
         out,
         record_count,
         cohorts.iter().map(|(&id, rows)| (id, rows.as_slice())),
+        cohorts.len(),
         limit,
+        false,
     )
+    .map_err(EncodeError::into_telemetry)
 }
 
 pub(crate) fn prepare_single_cohort_ingest_pack<R: StructuralRecordView>(
@@ -250,9 +253,68 @@ pub(crate) fn append_single_cohort_ingest_pack<R: StructuralRecordView>(
     cohort: CompressionCohortId,
     limit: usize,
 ) -> TelemetryResult<Vec<u8>> {
+    append_single_cohort_with_cause(out, records, cohort, limit)
+        .map_err(EncodeError::into_telemetry)
+}
+
+pub(crate) fn append_single_cohort_with_cause<R: StructuralRecordView>(
+    out: &mut Vec<u8>,
+    records: &[R],
+    cohort: CompressionCohortId,
+    limit: usize,
+) -> Result<Vec<u8>, EncodeError> {
     let count = u32::try_from(records.len()).map_err(|_| TelemetryError::RecordTooLarge)?;
     let group = (!records.is_empty()).then_some((cohort, records));
-    append_groups(out, count, group.into_iter(), limit)
+    append_groups(
+        out,
+        count,
+        group.into_iter(),
+        usize::from(!records.is_empty()),
+        limit,
+        false,
+    )
+}
+
+#[cfg(feature = "eden-logger")]
+pub(crate) fn append_object_projection(
+    out: &mut Vec<u8>,
+    records: &[impl StructuralRecordView],
+    cohort: CompressionCohortId,
+    limit: usize,
+) -> Result<Vec<u8>, EncodeError> {
+    let count = u32::try_from(records.len()).map_err(|_| EncodeError::FormatLimit)?;
+    append_groups(out, count, [(cohort, records)].into_iter(), 1, limit, true)
+}
+
+// A single prepaid vector replaces the per-cohort tree and its growing
+// row lists. Original ordinals keep mixed-cohort reads in submission order.
+pub(crate) fn append_object_logs(
+    out: &mut Vec<u8>,
+    events: &[OtlpLogEvent],
+    mut limit: usize,
+) -> TelemetryResult<Vec<u8>> {
+    let count = u32::try_from(events.len()).map_err(|_| TelemetryError::RecordTooLarge)?;
+    let mut rows = crate::encoding_work::object::reserve(events.len(), &mut limit)?;
+    rows.extend(
+        events
+            .iter()
+            .enumerate()
+            .map(|(ordinal, event)| IngestRecordView {
+                ordinal: ordinal as u32,
+                event,
+            }),
+    );
+    rows.sort_unstable_by_key(|r| (r.event.compression_cohort, r.ordinal));
+    let groups = || rows.chunk_by(|a, b| a.event.compression_cohort == b.event.compression_cohort);
+    append_groups(
+        out,
+        count,
+        groups().map(|g| (g[0].event.compression_cohort, g)),
+        groups().count(),
+        limit,
+        true,
+    )
+    .map_err(EncodeError::into_telemetry)
 }
 
 // Both single and mixed cohorts append into the caller's final buffer.
@@ -260,14 +322,19 @@ pub(crate) fn append_single_cohort_ingest_pack<R: StructuralRecordView>(
 fn append_groups<'a, R: StructuralRecordView + 'a>(
     encoded: &mut Vec<u8>,
     record_count: u32,
-    groups: impl ExactSizeIterator<Item = (CompressionCohortId, &'a [R])>,
+    groups: impl Iterator<Item = (CompressionCohortId, &'a [R])>,
+    group_count: usize,
     limit: usize,
-) -> TelemetryResult<Vec<u8>> {
-    let group_count = u16::try_from(groups.len()).map_err(|_| TelemetryError::RecordTooLarge)?;
+    object: bool,
+) -> Result<Vec<u8>, EncodeError> {
+    let group_count = u16::try_from(group_count).map_err(|_| TelemetryError::RecordTooLarge)?;
+    if object && limit < INGEST_PACK_HEADER_BYTES + TRANSIENT_PACK_HEADER_BYTES {
+        return Err(EncodeError::Capacity);
+    }
     let start = encoded.len();
     encoded
         .try_reserve_exact(INGEST_PACK_HEADER_BYTES)
-        .map_err(|_| TelemetryError::RecordTooLarge)?;
+        .map_err(|_| EncodeError::Capacity)?;
     encoded.extend_from_slice(INGEST_PACK_MAGIC);
     encoded.extend_from_slice(&record_count.to_le_bytes());
     encoded.extend_from_slice(&group_count.to_le_bytes());
@@ -277,12 +344,20 @@ fn append_groups<'a, R: StructuralRecordView + 'a>(
     context.extend_from_slice(&group_count.to_le_bytes());
     context.extend_from_slice(&0_u16.to_le_bytes());
     for (cohort, rows) in groups {
-        append_ingest_group(encoded, &mut context, cohort, rows, limit, group_count == 1)?;
+        append_ingest_group(
+            encoded,
+            &mut context,
+            cohort,
+            rows,
+            limit,
+            group_count == 1,
+            object,
+        )?;
     }
     if encoded.len() - start > crate::native_protocol::MAX_NATIVE_FRAME_BYTES
         || context.len() > crate::native_protocol::MAX_NATIVE_FRAME_BYTES
     {
-        return Err(TelemetryError::RecordTooLarge);
+        return Err(EncodeError::FormatLimit);
     }
     Ok(context)
 }
@@ -317,34 +392,42 @@ fn append_ingest_group<R: StructuralRecordView>(
     records: &[R],
     limit: usize,
     single: bool,
-) -> TelemetryResult<()> {
+    object: bool,
+) -> Result<(), EncodeError> {
     let live = encoded
         .capacity()
         .saturating_add(transient_context.capacity());
-    let work = crate::encoding_work::remaining(limit, live)?;
-    let crate::IndexedStructuralBlock {
-        structural,
-        embedded_index: transient_index,
-        ..
-    } = crate::structural::encode_indexed_records_with_limit(records, work)?;
+    let work = crate::encoding_work::remaining(limit, live).map_err(EncodeError::workspace)?;
+    let (structural, transient_index) = if object {
+        crate::structural::object::encode(records, work)?
+    } else {
+        let block = crate::structural::encode_indexed_records_with_limit(records, work)?;
+        (block.structural, block.embedded_index)
+    };
     let structural_len = structural.len();
     if structural_len > MAX_INGEST_STRUCTURAL_BYTES {
-        return Err(TelemetryError::RecordTooLarge);
+        return Err(EncodeError::FormatLimit);
     }
     let room = crate::encoding_work::remaining(
         work,
         structural
             .capacity()
             .saturating_add(transient_index.capacity()),
-    )?;
-    let compressed = INGEST_COMPRESSOR.with_borrow_mut(|codec| {
-        crate::encoding_work::compressed(
-            &structural,
-            codec,
-            room,
-            crate::encoding_work::Prefix::None,
-        )
-    })?;
+    )
+    .map_err(EncodeError::workspace)?;
+    let compressed = if object {
+        crate::encoding_work::object::frame(&structural, room)
+    } else {
+        INGEST_COMPRESSOR.with_borrow_mut(|codec| {
+            crate::encoding_work::compressed(
+                &structural,
+                codec,
+                room,
+                crate::encoding_work::Prefix::None,
+            )
+        })
+    }
+    .map_err(EncodeError::workspace)?;
     drop(structural);
     let rows = u32::try_from(records.len()).map_err(|_| TelemetryError::RecordTooLarge)?;
     let payload_bytes = INGEST_GROUP_HEADER_BYTES.saturating_add(compressed.len());
@@ -357,15 +440,25 @@ fn append_ingest_group<R: StructuralRecordView>(
         .saturating_add(transient_context.len())
         .saturating_add(context_bytes);
     if total > limit {
-        return Err(TelemetryError::RecordTooLarge);
+        return Err(EncodeError::Capacity);
     }
-    if single || total > limit / 2 {
+    // During growth both old buffers and the two source slices are live.
+    if object
+        && total
+            .saturating_add(live)
+            .saturating_add(compressed.capacity())
+            .saturating_add(transient_index.capacity())
+            > limit
+    {
+        return Err(EncodeError::Capacity);
+    }
+    if object || single || total > limit / 2 {
         encoded
             .try_reserve_exact(payload_bytes)
-            .map_err(|_| TelemetryError::RecordTooLarge)?;
+            .map_err(|_| EncodeError::Capacity)?;
         transient_context
             .try_reserve_exact(context_bytes)
-            .map_err(|_| TelemetryError::RecordTooLarge)?;
+            .map_err(|_| EncodeError::Capacity)?;
     }
     append_transient_group(
         transient_context,
@@ -393,6 +486,7 @@ fn append_ingest_group<R: StructuralRecordView>(
         min_timestamp_unix_nanos,
         max_timestamp_unix_nanos,
     )
+    .map_err(EncodeError::from)
 }
 
 fn append_transient_group(
@@ -628,6 +722,16 @@ pub(crate) fn decode_ingest_pack(payload: &[u8]) -> TelemetryResult<Vec<OtlpLogE
         ));
     }
     Ok(events.into_iter().map(|(_, event)| event).collect())
+}
+
+pub(crate) fn object_frame_count(
+    payload: &[u8],
+    context: &[u8],
+    expected: u32,
+) -> TelemetryResult<usize> {
+    let cursor = IngestPackCursor::new(payload, expected)?;
+    TransientPackCursor::new(context, cursor.group_count)?;
+    Ok(cursor.group_count)
 }
 
 pub(crate) fn decode_indexed_ingest_frames(
@@ -987,6 +1091,75 @@ mod tests {
 
     use super::*;
     use crate::MetadataField;
+
+    #[test]
+    fn object_codec_round_trip_cold_index_and_exact_workspace_boundary() {
+        let events = (0..64)
+            .map(|i| OtlpLogEvent {
+                timestamp_unix_nanos: 1000 - i,
+                observed_timestamp_unix_nanos: i,
+                compression_cohort: CompressionCohortId::new(i % 2),
+                message: if i % 2 == 0 {
+                    "IMPORTANT token".into()
+                } else {
+                    "Delta Σ".into()
+                },
+                fields: Arc::new(vec![
+                    MetadataField::new("service", "first"),
+                    MetadataField::new("service", "second"),
+                ]),
+                body: Some(crate::TelemetryValue::Bytes(vec![0xff; 256].into())),
+                ..OtlpLogEvent::default()
+            })
+            .collect::<Vec<_>>();
+        let encode = |limit| {
+            let mut payload = Vec::new();
+            let context = append_object_logs(&mut payload, &events, limit)?;
+            Ok::<_, TelemetryError>((payload, context))
+        };
+        let (mut low, mut high) = (0, 1 << 20);
+        while high - low > 1 {
+            let mid = (low + high) / 2;
+            if encode(mid).is_ok() {
+                high = mid
+            } else {
+                low = mid
+            }
+        }
+        for limit in [low, high] {
+            let observed = allocation_counter::measure(|| {
+                assert_eq!(encode(limit).is_ok(), limit == high);
+            });
+            assert!(
+                observed.bytes_max <= limit as u64,
+                "{observed:?} limit={limit}"
+            );
+        }
+        let (mut payload, context) = encode(high).expect("exact allowance");
+        assert_eq!(
+            decode_ingest_pack(&payload).expect("ordinary reader"),
+            events
+        );
+        let cold = decode_indexed_ingest_frames(payload.clone().into(), None, 64).expect("cold");
+        let live =
+            decode_indexed_ingest_frames(payload.clone().into(), Some(&context), 64).expect("live");
+        assert_eq!(cold.len(), 2);
+        for (a, b) in cold.iter().zip(&live) {
+            assert_eq!(a.index, b.index);
+            assert_eq!(
+                a.index.field_candidate_ordinals("service", "second").len(),
+                32
+            );
+            let term = if a.cohort.get() == 0 {
+                "important"
+            } else {
+                "σ"
+            };
+            assert_eq!(a.index.term_candidate_ordinals(term).len(), 32);
+        }
+        payload.pop();
+        assert!(decode_ingest_pack(&payload).is_err());
+    }
 
     #[test]
     fn compressed_ingest_pack_preserves_order_cohorts_and_exact_records() {

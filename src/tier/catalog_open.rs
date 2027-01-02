@@ -188,10 +188,10 @@ impl CatalogStartup {
                     self.recovery.as_ref(),
                 )?;
                 if let Some(metadata) = pending {
-                    // A selected log root is sufficient to open a reader. A
-                    // concurrent repacker may own or replace PENDING while
-                    // discovery runs. Only a writer needs its current body.
-                    if tier.log_partition() && tier.current_root_key.is_some() {
+                    // A selected signal root is sufficient for a reader. The
+                    // publisher can still own or replace PENDING while discovery
+                    // runs. Only a writer needs its current body.
+                    if tier.signal_partition() && tier.current_root_key.is_some() {
                         tier.validate_pending_metadata(&metadata)?;
                     } else {
                         tier.recover_pending_from_head(
@@ -452,6 +452,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     view_cleanup: None,
                     deferred_selection: None,
                     sealed_retry: None,
+                    owned_stage: None,
+                    unsettled_stages: 0,
+                    delayed_uploads: Default::default(),
                     recovery_reservation: None,
                 };
                 if let Some(recovery) = recovery {
@@ -510,6 +513,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             view_cleanup: None,
             deferred_selection: None,
             sealed_retry: None,
+            owned_stage: None,
+            unsettled_stages: 0,
+            delayed_uploads: Default::default(),
             recovery_reservation: None,
         };
         if let Some(recovery) = recovery {
@@ -536,7 +542,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let pointer = &selection.pointer;
         if let Some(fence) = &selection.fence {
             let projection = selection.selected_projection(partition);
-            if (!projection && partition.topic_id != TelemetrySignal::Logs.topic_id())
+            if (!projection && !CatalogSelection::signal_partition(partition))
                 || fence.len() != 32
                 || !fence.bytes().all(|byte| byte.is_ascii_hexdigit())
             {
@@ -577,7 +583,8 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if let Some(recovery) = recovery {
             recovery.check_json(&root_bytes, "catalog root")?;
         }
-        let root: CatalogRoot = decode_json(&root_bytes, "catalog root")?;
+        let mut root: CatalogRoot = decode_json(&root_bytes, "catalog root")?;
+        root.confirm_owned_retirements(&root_bytes)?;
         drop(root_bytes);
         root.validate(shard_id, partition)?;
         if root.generation != pointer.generation {
@@ -681,7 +688,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         &mut self,
         checkpoint: TierCheckpoint,
     ) -> TelemetryResult<()> {
-        if self.log_partition() && self.sealed_retry.is_none() {
+        if self.signal_partition() && self.sealed_retry.is_none() {
             self.reconcile_deferred_selection()?;
             let _ = self.current_write_base()?;
         }
@@ -780,6 +787,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             view_cleanup: None,
             deferred_selection: None,
             sealed_retry: None,
+            owned_stage: None,
+            unsettled_stages: 0,
+            delayed_uploads: Default::default(),
             recovery_reservation: None,
         }
     }
@@ -810,7 +820,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             return Ok(());
         }
         if self.pending_on_open {
-            if self.log_partition() {
+            if self.signal_partition() {
                 let _ = self.current_write_base()?;
             }
             let key = self.pending_key();
@@ -906,9 +916,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     pub(super) fn current_write_base(&mut self) -> TelemetryResult<Option<ObjectMetadata>> {
         match self.checked_current_metadata() {
             Err(error @ TelemetryError::StaleCatalog { .. })
-                if self.log_partition() && self.deferred_selection.is_none() =>
+                if self.signal_partition() && self.deferred_selection.is_none() =>
             {
-                self.adopt_log_selection()?.map(Some).ok_or(error)
+                self.adopt_signal_selection()?.map(Some).ok_or(error)
             }
             result => result,
         }
@@ -996,6 +1006,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             let key = self.pending_key();
             let metadata = self.store.head(&key)?;
             let Some(metadata) = metadata else {
+                if self.owned_stage.is_some() {
+                    return Err(TelemetryError::ObjectStoreUnavailable(
+                        "owned selection lost its marker".into(),
+                    ));
+                }
                 return self.restage_expired_selection(retry);
             };
             self.validate_pending_metadata(&metadata)?;
@@ -1009,6 +1024,11 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 ));
             }
             if unix_time_millis() >= retry.reclaim_after {
+                // The lease can expire during the PENDING read. Only the
+                // owner knows if this journal already consumed its slot.
+                if self.owned_stage.is_some() {
+                    return self.recheck_owned_selection(sequence, checkpoint);
+                }
                 // Recovery must fence an outstanding compare before cleanup.
                 self.recover_pending_from_head(&key, Some(metadata), None, PendingAction::Recover)?;
                 return self.restage_expired_selection(retry);
@@ -1025,7 +1045,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         self.sealed_retry = None;
         // An expired transaction may have been fenced back to its original
         // base. Only the exact selected prefix can acknowledge this resident.
-        Ok(!self.log_partition() || self.durable_checkpoint() == Some(retry.checkpoint))
+        Ok(!self.signal_partition() || self.durable_checkpoint() == Some(retry.checkpoint))
     }
 
     fn restage_expired_selection(&mut self, retry: SealedRetry) -> TelemetryResult<bool> {
@@ -1034,9 +1054,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 "unconfirmed sealed group has no active transaction".into(),
             ));
         }
-        // After expiry a replacement opener may already have cleaned up.
-        // Only an unchanged CURRENT permits abandoning the old selection.
-        self.verify_current_pointer()?;
+        // A missing marker cannot prove that a dispatched compare lost.
+        // Recovery with a present marker already installed a fence.
+        if self.signal_partition() && self.deferred_selection.is_some() {
+            self.fence_expired_signal()?;
+        } else {
+            self.verify_current_pointer()?;
+        }
         if let Some(reservation) = &mut self.recovery_reservation {
             reservation.settle(false)?;
         }
@@ -1052,7 +1076,8 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let key = format!("{}/CURRENT", self.namespace);
         let candidate = selection.encode()?;
         let observed = self.read_selected_candidate(&key, &candidate)?;
-        if observed.is_none() && self.log_partition() && self.adopt_log_selection()?.is_some() {
+        if observed.is_none() && self.signal_partition() && self.adopt_signal_selection()?.is_some()
+        {
             return Ok(());
         }
         let selection = self
@@ -1194,7 +1219,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             None,
             PendingAction::Replace(receipt),
         )?;
-        if committed_version.is_none() || self.log_partition() {
+        if committed_version.is_none() || self.signal_partition() {
             self.pending_on_open = false;
             if self.deferred_selection.is_some() {
                 // Another opener may have removed PENDING after observing a
@@ -1214,13 +1239,16 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         Ok(committed_version)
     }
 
-    fn validate_pending_metadata(&self, metadata: &ObjectMetadata) -> TelemetryResult<()> {
+    pub(super) fn validate_pending_metadata(
+        &self,
+        metadata: &ObjectMetadata,
+    ) -> TelemetryResult<()> {
         if metadata.bytes > self.config.max_control_object_bytes {
             return Err(TelemetryError::CorruptTier(
                 "catalog PENDING transaction exceeds its read limit".into(),
             ));
         }
-        if self.log_partition() && metadata.version_token.is_empty() {
+        if self.signal_partition() && metadata.version_token.is_empty() {
             return Err(TelemetryError::CorruptTier(
                 "catalog PENDING has no version token".into(),
             ));
@@ -1242,7 +1270,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         )
     }
 
-    fn read_transaction(
+    pub(super) fn read_transaction(
         &self,
         pending_key: &str,
         metadata: &ObjectMetadata,
@@ -1262,7 +1290,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 self.config.max_control_object_bytes,
                 "catalog PENDING transaction",
             )?,
-            None if self.log_partition() => self.store.get(pending_key, metadata.bytes)?,
+            None if self.signal_partition() => self.store.get(pending_key, metadata.bytes)?,
             None => self
                 .store
                 .get(pending_key, self.config.max_control_object_bytes)?,
@@ -1275,9 +1303,16 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         drop(bytes);
         transaction.validate(&self.namespace, self.max_transaction_objects())?;
 
-        if transaction.released && !self.log_partition() {
+        if (transaction.owned_uploads || transaction.owned_settled)
+            && (!self.signal_partition() || metadata.bytes > OWNED_STAGE_BYTES as u64)
+        {
             return Err(TelemetryError::CorruptTier(
-                "released PENDING outside a log catalog".into(),
+                "invalid owned upload marker".into(),
+            ));
+        }
+        if transaction.released && !self.signal_partition() {
+            return Err(TelemetryError::CorruptTier(
+                "released PENDING outside a signal catalog".into(),
             ));
         }
         Ok(transaction)
@@ -1302,7 +1337,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         let committed = self.current_root_key.as_deref()
             == Some(transaction.target_root_key.as_str())
             && self.root.generation == transaction.target_generation;
-        if self.log_partition() && (committed || transaction.released) {
+        if self.signal_partition() && (committed || transaction.released) {
             // The selected marker is already safe to replace. No DELETE
             // can race the next PENDING compare-and-swap on this partition.
             self.committed_marker = Some(digest);
@@ -1321,6 +1356,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             }
             return Ok(Some(metadata.version_token));
         }
+        if matches!(action, PendingAction::Inspect)
+            && (transaction.owned_uploads || transaction.owned_settled)
+        {
+            // An interrupted first upload cannot hide other signals from a
+            // reader. A writer still has to acquire this marker before use.
+            return Ok(None);
+        }
         let base = if !committed {
             if unix_time_millis() < transaction.reclaim_after_unix_millis {
                 return Err(TelemetryError::ObjectStoreUnavailable(format!(
@@ -1338,13 +1380,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             return Ok(None);
         }
         if !committed {
-            if self.log_partition() {
+            if self.signal_partition() {
                 if self.store.head(pending_key)?.as_ref() != Some(&metadata) {
                     return Err(TelemetryError::ObjectStoreUnavailable(
-                        "log transaction changed during recovery".into(),
+                        "signal transaction changed during recovery".into(),
                     ));
                 }
-                self.fence_expired_log()?;
+                self.fence_expired_signal()?;
             } else if CatalogSelection::projection_partition(self.partition) {
                 if self.store.head(pending_key)?.as_ref() != Some(&metadata) {
                     return Err(TelemetryError::ObjectStoreUnavailable(
@@ -1357,10 +1399,18 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 };
                 self.fence_expired_projection(base.as_ref(), receipt)?;
             }
-            for key in &transaction.owned_objects {
-                self.store.delete(key)?;
+            if transaction.owned_uploads {
+                self.preserve_uploads(&transaction)?;
+            } else {
+                for key in &transaction.owned_objects {
+                    self.store.delete(key)?;
+                }
             }
-            return self.release_transaction(&transaction, &metadata.version_token);
+            let released = self.release_transaction(&transaction, &metadata.version_token)?;
+            if transaction.owned_uploads {
+                self.unsettled_stages += 1;
+            }
+            return Ok(released);
         }
         self.store.delete(pending_key)?;
         Ok(None)
@@ -1370,13 +1420,21 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         &mut self,
         transaction: &CatalogTransaction,
         recovery: Option<(RecoveryCharge, Option<RecoveryCharge>)>,
-        log_marker: Option<String>,
+        signal_marker: Option<String>,
     ) -> TelemetryResult<String> {
-        let logs = self.partition.topic_id == TelemetrySignal::Logs.topic_id();
-        let committed_version = if logs {
+        if transaction.owned_uploads {
+            self.reap_one_upload();
+        }
+        if transaction.owned_uploads && self.unsettled_limit_reached() {
+            return Err(TelemetryError::ObjectStoreUnavailable(
+                "unsettled upload ownership limit reached".into(),
+            ));
+        }
+        let signal = self.signal_partition();
+        let committed_version = if signal {
             // Claim exactly the inspected version. If a repacker or edge
             // writer won meanwhile, CAS fails before any immutable PUT.
-            log_marker
+            signal_marker
         } else {
             let version = self.recover_pending_transaction()?;
             self.verify_current_pointer()?;
@@ -1395,6 +1453,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             reservation.reserve(root.with_control_bytes(&bytes)?, metric)?;
         }
         self.committed_marker = None;
+        if transaction.owned_uploads {
+            self.remember_claim(transaction, committed_version.as_deref())?;
+        }
         let marker = self.store.compare_and_swap(
             &self.pending_key(),
             committed_version.as_deref(),
@@ -1409,7 +1470,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         // A maintenance reader and edge writer can each have observed an
         // absent marker. Check the base under exclusive ownership, closing
         // the gap in which a complete publication could otherwise intervene.
-        if logs && let Err(error) = self.verify_current_pointer() {
+        if signal && let Err(error) = self.verify_current_pointer() {
+            if transaction.owned_uploads {
+                return Err(error);
+            }
             return Err(self.abort_transaction(transaction, &marker.version_token, error));
         }
         Ok(marker.version_token)
@@ -1457,8 +1521,8 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     }
 
     pub(super) fn complete_transaction(&mut self, marker: &str) {
-        if self.log_partition() {
-            // A selected log transaction needs no further mutation. Its
+        if self.signal_partition() {
+            // A selected signal transaction needs no further mutation. Its
             // successor replaces this exact marker under a version check.
             self.committed_marker = Some(blake3::hash(marker.as_bytes()));
             return;

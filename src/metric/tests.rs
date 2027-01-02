@@ -132,6 +132,16 @@ fn homogeneous_integer_and_histogram_value_lanes_round_trip() {
         decode_metric_chunk(&encode_metric_chunk(&histograms).unwrap()).unwrap(),
         histograms
     );
+    let mut encoded = Vec::new();
+    let key = histograms[0].series_fingerprint();
+    let observed = allocation_counter::measure(|| {
+        codec::append_chunk(&mut encoded, &histograms, Some(key), 1 << 16, true).expect("object");
+    });
+    assert!(observed.bytes_max <= 1 << 16);
+    assert_eq!(
+        decode_metric_chunk(&encoded).expect("ordinary reader"),
+        histograms
+    );
 }
 
 #[test]
@@ -379,7 +389,7 @@ fn exact_series_offset_cursor_orders_pages_after_conflict_resolution() {
 #[test]
 fn timestamp_delta_of_delta_round_trips_wide_changes() {
     let timestamps = [1, 2, 1_000_000_000_000, 1_000_000_000_001];
-    let encoded = encode_timestamp_delta_of_delta(&timestamps).unwrap();
+    let encoded = encode_timestamp_delta_of_delta(&timestamps, false).unwrap();
     assert_eq!(
         decode_timestamp_delta_of_delta(&encoded, timestamps.len()).unwrap(),
         timestamps
@@ -388,7 +398,7 @@ fn timestamp_delta_of_delta_round_trips_wide_changes() {
     let periodic = (0..4_096)
         .map(|ordinal| 1_000_000_000 + ordinal * 15_000_000_000)
         .collect::<Vec<_>>();
-    let encoded = encode_timestamp_delta_of_delta(&periodic).unwrap();
+    let encoded = encode_timestamp_delta_of_delta(&periodic, false).unwrap();
     assert!(
         encoded.len() <= 20,
         "periodic timestamps use one bounded run"
@@ -476,4 +486,61 @@ fn delta_accumulator_restarts_before_accepting_the_next_point() {
     assert_eq!(checkpoints.len(), 1);
     assert_eq!(checkpoints[0].cumulative, Some(NumberValue::Integer(12)));
     assert_eq!(checkpoints[0].reset_generation, 0);
+}
+
+#[test]
+fn object_codec_checks_all_timestamps_and_accumulates_in_offset_order() {
+    let delta = |offset, time, value| {
+        let mut p = point(offset, time, NumberValue::Integer(value));
+        Arc::make_mut(&mut p.identity).kind = MetricKind::Sum {
+            temporality: 1,
+            monotonic: true,
+        };
+        p.value = MetricValue::Sum(NumberValue::Integer(value));
+        p
+    };
+    let input = [delta(1, 300, i64::MAX), delta(2, 100, 1), delta(3, 200, 3)];
+    let partition = input[0].record_ref.topic_partition;
+    let key = input[0].series_fingerprint();
+    let seal = |rows: &[DurableMetricPoint], state: &[u8], limit| {
+        let mut entries = rows.iter().map(|p| (key, p)).collect::<Vec<_>>();
+        object::seal(partition, &mut entries, state, limit, 1 << 20, 1 << 16)
+    };
+    let (blocks, state) = seal(&input, &[], 1 << 20).expect("first seal");
+    let mut ordinary = MetricStripe::new(1 << 20).expect("ordinary stripe");
+    for point in &input {
+        ordinary
+            .apply_ref(point, MetricIngestProtocol::Otlp)
+            .expect("apply");
+    }
+    assert_eq!(
+        state,
+        ordinary.accumulator_checkpoints().expect("checkpoint")
+    );
+    assert_eq!(blocks.len(), 1);
+    let points = decode_metric_chunk(&blocks[0].payload).expect("ordinary reader");
+    assert_eq!(
+        points,
+        [input[1].clone(), input[2].clone(), input[0].clone()]
+    );
+    let next = delta(4, 400, 7);
+    let (_, state) = seal(std::slice::from_ref(&next), &state, 1 << 20).expect("second seal");
+    ordinary
+        .apply_ref(&next, MetricIngestProtocol::Otlp)
+        .expect("next");
+    assert_eq!(
+        state,
+        ordinary.accumulator_checkpoints().expect("checkpoint")
+    );
+    assert!(matches!(
+        seal(&input, &[], 1),
+        Err(TelemetryError::RecordTooLarge)
+    ));
+    let mut conflict = input.to_vec();
+    conflict[0].description = "x".repeat(DEFAULT_CHUNK_BYTES + 1).into();
+    conflict.push(delta(4, 300, 5));
+    assert!(matches!(
+        seal(&conflict, &[], 1 << 20),
+        Err(TelemetryError::InvalidBlockEncoding(_))
+    ));
 }

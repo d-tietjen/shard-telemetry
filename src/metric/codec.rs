@@ -1,10 +1,10 @@
 use super::*;
 
 const FIXED_HEADER: usize = 52;
-pub(super) const MAX_METRIC_DECODED_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_METRIC_DECODED_BYTES: usize = 64 * 1024 * 1024;
 
-pub(super) fn estimated_metric_identity_bytes(identity: &Arc<MetricIdentity>) -> usize {
-    size_of::<MetricIdentity>()
+pub(crate) fn estimated_metric_identity_bytes(identity: &Arc<MetricIdentity>) -> usize {
+    crate::telemetry::arc_storage::<MetricIdentity>()
         .saturating_add(estimated_arc_str_bytes(&identity.tenant))
         .saturating_add(estimated_resource_context_bytes(&identity.resource))
         .saturating_add(estimated_scope_context_bytes(&identity.scope))
@@ -18,7 +18,7 @@ pub(super) fn estimated_metric_identity_bytes(identity: &Arc<MetricIdentity>) ->
                 .point_attributes
                 .iter()
                 .map(estimated_telemetry_attribute_bytes)
-                .sum(),
+                .fold(0, usize::saturating_add),
         )
 }
 
@@ -27,7 +27,7 @@ pub(super) fn estimated_arc_attributes_bytes(attributes: &Arc<Vec<TelemetryAttri
         attributes
             .iter()
             .map(estimated_telemetry_attribute_bytes)
-            .sum(),
+            .fold(0, usize::saturating_add),
     )
 }
 
@@ -40,7 +40,7 @@ pub(super) fn estimated_arc_exemplars_bytes(exemplars: &Arc<Vec<MetricExemplar>>
                     &exemplar.filtered_attributes,
                 ))
             })
-            .sum(),
+            .fold(0, usize::saturating_add),
     )
 }
 
@@ -118,6 +118,16 @@ pub(crate) fn append_metric_chunk(
     cached: Option<SeriesFingerprint>,
     limit: usize,
 ) -> TelemetryResult<()> {
+    append_chunk(encoded, points, cached, limit, false)
+}
+
+pub(super) fn append_chunk(
+    encoded: &mut Vec<u8>,
+    points: &[DurableMetricPoint],
+    cached: Option<SeriesFingerprint>,
+    limit: usize,
+    object: bool,
+) -> TelemetryResult<()> {
     let Some(first) = points.first() else {
         return Err(TelemetryError::InvalidBlockEncoding(
             "metric chunk must contain at least one point",
@@ -146,7 +156,16 @@ pub(crate) fn append_metric_chunk(
             .capacity()
             .saturating_add(points.len().saturating_mul(768)),
     )?;
-    let mut sorted = points.iter().collect::<Vec<_>>();
+    // The diskless 768-byte row charge includes a sorted reference, two
+    // u64 columns, three sidecar handles plus the packed row, the Pco lane
+    // (at most 35 bytes per row) and the timestamp varints (at most 11).
+    let mut prepaid = points
+        .len()
+        .checked_mul(768)
+        .ok_or(TelemetryError::RecordTooLarge)?;
+    let mut sorted =
+        crate::encoding_work::object::reserve::<&DurableMetricPoint>(points.len(), &mut prepaid)?;
+    sorted.extend(points);
     sorted.sort_unstable_by_key(|point| (point.timestamp_unix_nanos, point.record_ref.offset));
     let offsets = sorted
         .iter()
@@ -156,21 +175,37 @@ pub(crate) fn append_metric_chunk(
         .iter()
         .map(|point| point.timestamp_unix_nanos)
         .collect::<Vec<_>>();
-    let values = encode_metric_values(&sorted, work)?;
-    let sidecars = encode_metric_sidecars(&sorted)?;
+    let values = if object {
+        object_values(&sorted, work)?
+    } else {
+        encode_metric_values(&sorted, work)?
+    };
+    let sidecars = encode_metric_sidecars(&sorted, object)?;
     let available = crate::encoding_work::remaining(work, values.capacity())?;
-    let compressed_sidecars = METRIC_COMPRESSOR.with_borrow_mut(|codec| {
-        crate::encoding_work::packed(
+    let compressed_sidecars = if object {
+        let size = crate::encoding_work::object::measure(
             &sidecars,
-            codec,
-            available,
-            crate::encoding_work::Prefix::None,
-        )
-    })?;
+            available.min(MAX_METRIC_DECODED_BYTES),
+        )?;
+        crate::encoding_work::object::packed(&sidecars, size, &[], available)?
+    } else {
+        METRIC_COMPRESSOR.with_borrow_mut(|codec| {
+            crate::encoding_work::packed(
+                &sidecars,
+                codec,
+                available,
+                crate::encoding_work::Prefix::None,
+            )
+        })?
+    };
     drop(sidecars);
     let sections = [
-        compress_u64(&offsets)?,
-        encode_timestamp_delta_of_delta(&timestamps)?,
+        if object {
+            crate::encoding_work::object::numbers(&offsets, points.len().saturating_mul(35))?
+        } else {
+            compress_u64(&offsets)?
+        },
+        encode_timestamp_delta_of_delta(&timestamps, object)?,
         values,
         compressed_sidecars,
     ];
@@ -331,10 +366,13 @@ pub(crate) fn decode_metric_chunk_with_work_limits(
         .collect::<TelemetryResult<Vec<_>>>()
 }
 
-fn encode_metric_sidecars(points: &[&DurableMetricPoint]) -> TelemetryResult<MetricChunkSidecars> {
-    let mut descriptions = MetricSidecarInterner::new(points.len());
-    let mut metadata_sets = MetricSidecarInterner::new(points.len());
-    let mut exemplar_sets = MetricSidecarInterner::new(points.len());
+fn encode_metric_sidecars(
+    points: &[&DurableMetricPoint],
+    object: bool,
+) -> TelemetryResult<MetricChunkSidecars> {
+    let mut descriptions = MetricSidecarInterner::new(points.len(), object);
+    let mut metadata_sets = MetricSidecarInterner::new(points.len(), object);
+    let mut exemplar_sets = MetricSidecarInterner::new(points.len(), object);
     let mut packed = Vec::with_capacity(points.len());
     for point in points {
         let description_id = descriptions.intern(&point.description)?;
@@ -361,18 +399,33 @@ struct MetricSidecarInterner<T> {
     values: Vec<T>,
     ids: Option<HashMap<T, u32>>,
     capacity: usize,
+    object: bool,
 }
 
 impl<T: Clone + Eq + Hash> MetricSidecarInterner<T> {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, object: bool) -> Self {
         Self {
-            values: Vec::new(),
+            values: if object {
+                Vec::with_capacity(capacity)
+            } else {
+                Vec::new()
+            },
             ids: None,
             capacity,
+            object,
         }
     }
 
     fn intern(&mut self, value: &T) -> TelemetryResult<u32> {
+        // Diskless sidecars prepay one fixed-width handle per row. Only
+        // adjacent repeats share a handle. No hash table grows during a seal.
+        if self.object {
+            if self.values.last() != Some(value) {
+                self.values.push(value.clone());
+            }
+            return u32::try_from(self.values.len() - 1)
+                .map_err(|_| TelemetryError::RecordTooLarge);
+        }
         if let Some(ids) = &self.ids {
             if let Some(index) = ids.get(value) {
                 return Ok(*index);
@@ -487,7 +540,37 @@ pub(super) fn encode_metric_values(
         return encode_zstd_value_lane(7, &values, limit);
     }
 
-    let mut encoded = vec![0];
+    mixed_values(points, vec![0], limit, false)
+}
+
+// Codec zero is the existing lossless mixed-value stream. Measure nested
+// values first so neither the final buffer nor a temporary Vec can grow.
+fn object_values(points: &[&DurableMetricPoint], limit: usize) -> TelemetryResult<Vec<u8>> {
+    use crate::encoding_work::object::{measure, reserve};
+    let mut left = limit.checked_sub(1).ok_or(TelemetryError::RecordTooLarge)?;
+    for point in points {
+        let bytes = match &point.value {
+            MetricValue::Sum(_) | MetricValue::Gauge(_) => 12,
+            MetricValue::ExplicitHistogram(value) => 5 + measure(value, left)?,
+            MetricValue::ExponentialHistogram(value) => 5 + measure(value, left)?,
+            MetricValue::Summary(value) => 5 + measure(value, left)?,
+        };
+        left = left
+            .checked_sub(bytes)
+            .ok_or(TelemetryError::RecordTooLarge)?;
+    }
+    let mut available = limit;
+    let mut encoded = reserve(limit - left, &mut available)?;
+    encoded.push(0);
+    mixed_values(points, encoded, limit, true)
+}
+
+fn mixed_values(
+    points: &[&DurableMetricPoint],
+    mut encoded: Vec<u8>,
+    limit: usize,
+    object: bool,
+) -> TelemetryResult<Vec<u8>> {
     let mut previous_float = 0u64;
     for point in points {
         match &point.value {
@@ -501,15 +584,15 @@ pub(super) fn encode_metric_values(
             }
             MetricValue::ExplicitHistogram(value) => {
                 encoded.push(2);
-                append_messagepack(&mut encoded, value, limit)?;
+                append_messagepack(&mut encoded, value, limit, object)?;
             }
             MetricValue::ExponentialHistogram(value) => {
                 encoded.push(3);
-                append_messagepack(&mut encoded, value, limit)?;
+                append_messagepack(&mut encoded, value, limit, object)?;
             }
             MetricValue::Summary(value) => {
                 encoded.push(4);
-                append_messagepack(&mut encoded, value, limit)?;
+                append_messagepack(&mut encoded, value, limit, object)?;
             }
         }
     }
@@ -936,7 +1019,18 @@ pub(super) fn append_messagepack<T: Serialize>(
     encoded: &mut Vec<u8>,
     value: &T,
     limit: usize,
+    object: bool,
 ) -> TelemetryResult<()> {
+    if object {
+        let start = encoded.len();
+        encoded.extend_from_slice(&[0; 4]);
+        rmp_serde::encode::write(&mut *encoded, value)
+            .map_err(|_| TelemetryError::RecordTooLarge)?;
+        let size =
+            u32::try_from(encoded.len() - start - 4).map_err(|_| TelemetryError::RecordTooLarge)?;
+        encoded[start..start + 4].copy_from_slice(&size.to_le_bytes());
+        return Ok(());
+    }
     let room = crate::encoding_work::remaining(limit, encoded.capacity().saturating_add(4))?;
     let bytes = crate::encoding_work::messagepack(
         value,
@@ -957,8 +1051,15 @@ pub(super) fn read_messagepack<T: for<'de> Deserialize<'de>>(
         .map_err(|_| TelemetryError::InvalidBlockEncoding("invalid metric value payload"))
 }
 
-pub(super) fn encode_timestamp_delta_of_delta(timestamps: &[u64]) -> TelemetryResult<Vec<u8>> {
-    let mut encoded = Vec::new();
+pub(super) fn encode_timestamp_delta_of_delta(
+    timestamps: &[u64],
+    object: bool,
+) -> TelemetryResult<Vec<u8>> {
+    let mut encoded = if object {
+        Vec::with_capacity(timestamps.len() * 11)
+    } else {
+        Vec::new()
+    };
     let Some(&first) = timestamps.first() else {
         return Ok(encoded);
     };

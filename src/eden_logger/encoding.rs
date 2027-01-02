@@ -8,6 +8,9 @@ use std::ops::Range;
 use ::eden_logger::declared::{Attribute, Render};
 use shard_stream_core::{LogicalOffset, TopicPartition};
 
+mod bounded;
+use bounded::Definitions;
+pub(crate) use bounded::with_bounded_rows;
 #[cfg(test)]
 mod tests;
 
@@ -20,38 +23,79 @@ use crate::{
     TelemetryRouter, TelemetrySignal, TelemetryValue, TraceId,
 };
 
+const TOO_LARGE: &str = "Eden Logger batch exceeds conversion budget";
+
 fn too_large() -> LokiApiError {
-    LokiApiError::bad_request("Eden Logger batch exceeds conversion budget")
+    LokiApiError::bad_request(TOO_LARGE)
 }
 
-struct Budget(usize);
+struct Budget<'grant> {
+    remaining: usize,
+    heap: Option<bounded::Heap<'grant>>,
+}
 
-impl Budget {
+impl Budget<'_> {
+    fn logical(remaining: usize) -> Self {
+        Self {
+            remaining,
+            heap: None,
+        }
+    }
+
     fn charge(&mut self, bytes: usize) -> Result<(), LokiApiError> {
-        self.0 = self.0.checked_sub(bytes).ok_or_else(too_large)?;
+        self.remaining = self.remaining.checked_sub(bytes).ok_or_else(too_large)?;
         Ok(())
     }
 
-    fn attribute(&mut self, (key, value): Attribute<'_>) -> Result<(), LokiApiError> {
+    fn attribute(
+        &mut self,
+        (key, value): Attribute<'_>,
+        declared: bool,
+    ) -> Result<(), LokiApiError> {
         self.charge(size_of::<TelemetryAttribute>())?;
         self.charge(key.len())?;
+        if !declared {
+            self.arc(key.len())?;
+        }
         match value {
-            Value::Bytes(bytes) => self.charge(bytes.len()),
-            Value::Text(text) => self.charge(text.len()),
+            Value::Bytes(bytes) => {
+                self.charge(bytes.len())?;
+                self.arc(bytes.len())
+            }
+            Value::Text(text) => {
+                self.charge(text.len())?;
+                self.arc(text.len())
+            }
+            Value::U64(_) if !declared => {
+                self.heap(crate::telemetry::estimated_arc_vec_storage::<TelemetryValue>(1))
+            }
             _ => Ok(()),
         }
     }
 
     fn definition(&mut self, t: &Template) -> Result<(), LokiApiError> {
         self.charge(t.id.len())?;
+        let cells = t
+            .parameters
+            .len()
+            .checked_mul(model::SLOT_CELLS)
+            .and_then(|slots| slots.checked_add(1))
+            .ok_or_else(too_large)?;
+        self.array::<Arc<str>>(t.parameters.len())?;
+        self.heap(crate::telemetry::estimated_arc_vec_storage::<TelemetryValue>(cells))?;
         for literal in t.literals {
             self.charge(literal.len())?;
+            self.arc(literal.len())?;
         }
         for p in t.parameters {
             self.charge(p.name.len())?;
             self.charge(p.unit.map_or(0, str::len))?;
             self.charge(p.missing.map_or(0, str::len))?;
             self.charge(model::SLOT_CELLS * size_of::<TelemetryValue>())?;
+            self.arc(p.name.len())?;
+            for optional in [p.unit, p.missing].into_iter().flatten() {
+                self.arc(optional.len())?;
+            }
         }
         Ok(())
     }
@@ -59,21 +103,28 @@ impl Budget {
 
 // Charge first, including expansion from static literals, padding and escaping.
 // Keep the boundaries while producing the one searchable UTF-8 projection.
-struct Message<'a> {
+struct Message<'a, 'grant> {
     text: String,
-    budget: &'a mut Budget,
+    budget: &'a mut Budget<'grant>,
 }
 
-impl Write for Message<'_> {
+impl Write for Message<'_, '_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.budget.charge(s.len()).map_err(|_| fmt::Error)?;
+        if self.budget.heap.is_some() && s.len() > self.text.capacity() - self.text.len() {
+            return Err(fmt::Error);
+        }
+        self.budget.remaining = self
+            .budget
+            .remaining
+            .checked_sub(s.len())
+            .ok_or(fmt::Error)?;
         self.text.push_str(s);
         Ok(())
     }
 }
 
 fn write_value(
-    out: &mut Message<'_>,
+    out: &mut impl Write,
     render: Render,
     missing: Option<&str>,
     value: Value<'_>,
@@ -104,18 +155,27 @@ fn write_value(
 }
 
 fn attributes<'a>(
-    input: impl Iterator<Item = Attribute<'a>>,
+    input: impl ExactSizeIterator<Item = Attribute<'a>>,
     budget: &mut Budget,
 ) -> Result<Vec<TelemetryAttribute>, LokiApiError> {
-    input
-        .map(|(k, v)| {
-            budget.attribute((k, v))?;
-            Ok(TelemetryAttribute::new(k, model::cell(v, false)))
-        })
-        .collect()
+    if input.len() > budget.remaining / size_of::<TelemetryAttribute>() {
+        return Err(too_large());
+    }
+    let mut result = budget.vector(input.len())?;
+    for (key, value) in input {
+        budget.attribute((key, value), false)?;
+        result.push(TelemetryAttribute::new(key, model::cell(value, false)));
+    }
+    Ok(result)
 }
 
 const SERVICE_KEYS: [&str; 2] = ["resource.service.name", "service.name"];
+
+fn hex_id(id: u128) -> String {
+    let mut result = String::with_capacity(32);
+    write!(&mut result, "{id:032x}").expect("writing to String");
+    result
+}
 
 fn label_name(key: &str) -> String {
     let mut name = String::with_capacity(LABEL_PREFIX.len() + key.len());
@@ -135,32 +195,55 @@ struct OriginFields<'a> {
 }
 
 impl<'a> OriginFields<'a> {
-    fn new<R: Iterator<Item = Attribute<'a>>>(
+    fn new<R: ExactSizeIterator<Item = Attribute<'a>>>(
         resource_attrs: impl Fn() -> R,
-        scope_attrs: impl Iterator<Item = Attribute<'a>>,
+        scope_attrs: impl ExactSizeIterator<Item = Attribute<'a>>,
         [resource_url, name, version, scope_url]: [&str; 4],
         budget: &mut Budget,
     ) -> Result<Self, LokiApiError> {
         for part in [resource_url, name, version, scope_url] {
             budget.charge(part.len())?;
         }
+        budget.arc(resource_url.len())?;
+        budget.heap(crate::telemetry::arc_storage::<Vec<TelemetryAttribute>>())?;
+        budget.heap(crate::telemetry::arc_storage::<
+            Vec<crate::TelemetryEntityRef>,
+        >())?;
         let resource = ResourceContext {
             attributes: Arc::new(attributes(resource_attrs(), budget)?),
             schema_url: resource_url.into(),
-            ..ResourceContext::default()
+            dropped_attributes_count: 0,
+            entity_refs: Arc::new(Vec::new()),
         };
+        let scratch = budget.scratch(&resource.attributes)?;
+        let resource_id = resource
+            .try_id(scratch)
+            .ok_or_else(|| budget.allocation_failed())?;
+        for part in [name, version, scope_url] {
+            budget.arc(part.len())?;
+        }
+        budget.heap(crate::telemetry::arc_storage::<Vec<TelemetryAttribute>>())?;
         let scope = ScopeContext {
             name: name.into(),
             version: version.into(),
             attributes: Arc::new(attributes(scope_attrs, budget)?),
             schema_url: scope_url.into(),
-            ..ScopeContext::default()
+            dropped_attributes_count: 0,
         };
-        let resource_id = resource.id();
+        let scratch = budget.scratch(&scope.attributes)?;
+        let scope_id = scope
+            .try_id(scratch)
+            .ok_or_else(|| budget.allocation_failed())?;
         // Project both OTLP service keys from the original typed resource.
         // All rows borrow the batch's strings. A non-text service uses the
         // same scalar spelling as OTLP and is rendered once, including duplicates.
-        let mut services = Vec::new();
+        let count = resource_attrs()
+            .filter(|(key, _)| *key == "service.name")
+            .count();
+        if count > budget.remaining / size_of::<Cow<'_, str>>() {
+            return Err(too_large());
+        }
+        let mut services = budget.vector(count)?;
         let mut service_bytes = 0usize;
         for (_, value) in resource_attrs().filter(|(key, _)| *key == "service.name") {
             budget.charge(size_of::<Cow<'_, str>>())?;
@@ -171,6 +254,7 @@ impl<'a> OriginFields<'a> {
                     text: String::new(),
                     budget,
                 };
+                display.reserve_values(0, 1, 0, [(Render::Display, Some("null"), value)])?;
                 write_value(&mut display, Render::Display, Some("null"), value)
                     .map_err(|_| too_large())?;
                 Cow::Owned(display.text)
@@ -182,10 +266,11 @@ impl<'a> OriginFields<'a> {
             }
             services.push(name);
         }
+        budget.heap(2 * 32)?;
         Ok(Self {
             identity: resource_id.get(),
-            resource_id: resource_id.to_string(),
-            scope_id: scope.id().to_string(),
+            resource_id: hex_id(resource_id.get()),
+            scope_id: hex_id(scope_id.get()),
             services,
             service_bytes,
             resource,
@@ -236,10 +321,7 @@ impl<'a> SourceFields<'a> {
             // Both context IDs are 128-bit values rendered as 32 hex digits.
             let width = size_of::<OriginFields<'_>>() + 2 * 32;
             budget.charge(sources.len().saturating_mul(width))?;
-            let mut table = Vec::new();
-            table
-                .try_reserve_exact(sources.len())
-                .map_err(|_| too_large())?;
+            let mut table = budget.vector(sources.len())?;
             for src in sources {
                 table.push(OriginFields::new(
                     || src.resource.iter().copied(),
@@ -262,17 +344,17 @@ impl<'a> SourceFields<'a> {
         if let Some(first) = batch.records().next() {
             let entries = first.labels();
             budget.charge(entries.len().saturating_mul(size_of::<(&str, String)>()))?;
-            labels
-                .try_reserve_exact(entries.len())
-                .map_err(|_| too_large())?;
+            labels = budget.vector(entries.len())?;
             for (name, _) in entries {
                 budget.charge(LABEL_PREFIX.len().saturating_add(name.len()))?;
+                budget.heap(LABEL_PREFIX.len().saturating_add(name.len()))?;
                 labels.push((name, label_name(name)));
             }
         }
+        budget.heap(32)?;
         Ok(Self {
             origins,
-            batch_id: format!("{id:032x}"),
+            batch_id: hex_id(id),
             labels,
         })
     }
@@ -302,11 +384,12 @@ type Field<'a> = (Cow<'a, str>, Cow<'a, str>);
 
 // Only used for successfully decoded, nonzero hexadecimal IDs. Keep the
 // original field intact and normalize case only for the typed projection.
-fn canonical_hex(id: &str) -> Cow<'_, str> {
+fn canonical_hex<'a>(id: &'a str, budget: &mut Budget) -> Result<Cow<'a, str>, LokiApiError> {
     if id.bytes().any(|byte| byte.is_ascii_uppercase()) {
-        Cow::Owned(id.to_ascii_lowercase())
+        budget.heap(id.len())?;
+        Ok(Cow::Owned(id.to_ascii_lowercase()))
     } else {
-        Cow::Borrowed(id)
+        Ok(Cow::Borrowed(id))
     }
 }
 
@@ -370,7 +453,7 @@ impl<'a> Row<'a> {
         batch: &'a SourceFields<'a>,
         tenant: &'a str,
         position: usize,
-        definitions: &mut HashMap<&'static str, model::Declaration>,
+        definitions: &mut Definitions,
         budget: &mut Budget,
     ) -> Result<Self, LokiApiError> {
         budget.charge(size_of::<Self>())?;
@@ -400,7 +483,7 @@ impl<'a> Row<'a> {
                 .saturating_add(PREFIX_FIELDS)
                 .saturating_mul(size_of::<Field<'_>>()),
         )?;
-        let mut fields = Vec::with_capacity(field_count);
+        let mut fields = budget.vector(field_count)?;
         for (key, id) in [(TRACE, record.trace_id), (SPAN, record.span_id)] {
             if let Some(id) = id {
                 budget.charge(id.len())?;
@@ -408,10 +491,10 @@ impl<'a> Row<'a> {
             }
         }
         if let (Some(id), Some(_)) = (record.trace_id, trace_id) {
-            fields.push(("otel.trace_id".into(), canonical_hex(id)));
+            fields.push(("otel.trace_id".into(), canonical_hex(id, budget)?));
         }
         if let (Some(id), Some(_)) = (record.span_id, span_id) {
-            fields.push(("otel.span_id".into(), canonical_hex(id)));
+            fields.push(("otel.span_id".into(), canonical_hex(id, budget)?));
         }
         for (index, (key, value)) in record.labels().enumerate() {
             budget.charge(LABEL_PREFIX.len())?;
@@ -419,7 +502,10 @@ impl<'a> Row<'a> {
             budget.charge(value.len())?;
             let name = match batch.labels.get(index) {
                 Some((known, name)) if *known == key => Cow::Borrowed(name.as_str()),
-                _ => Cow::Owned(label_name(key)),
+                _ => {
+                    budget.heap(LABEL_PREFIX.len().saturating_add(key.len()))?;
+                    Cow::Owned(label_name(key))
+                }
             };
             fields.push((name, value.into()));
         }
@@ -435,44 +521,26 @@ impl<'a> Row<'a> {
         let minimum = attributes
             .saturating_mul(size_of::<TelemetryAttribute>())
             .saturating_add(arguments.saturating_mul(size_of::<Range<usize>>()));
-        if minimum > budget.0 {
+        if minimum > budget.remaining {
             return Err(too_large());
         }
-        let mut slots = Vec::with_capacity(arguments);
-        let mut attrs = Vec::with_capacity(attributes);
+        let mut slots = budget.vector(arguments)?;
+        let mut attrs = budget.vector(attributes)?;
         let mut message = Message {
             text: String::new(),
             budget,
         };
         let body = if let Some(t) = record.template() {
-            let definition = match definitions.entry(t.id) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    message.budget.definition(t)?;
-                    entry.insert(model::declaration(t))
-                }
-            };
-            // Reserve the literal portion once. Include the available space
-            // for short arguments so tiny fragments do not repeatedly grow
-            // the buffer. Never size a later row from an earlier outlier.
-            let room = message
-                .budget
-                .0
-                .checked_sub(minimum)
-                .ok_or_else(too_large)?;
-            if definition.literal_bytes > room {
-                return Err(too_large());
-            }
-            let capacity = definition
-                .literal_bytes
-                .saturating_add(arguments.saturating_mul(4));
-            message
-                .text
-                .try_reserve_exact(capacity.min(room))
-                .map_err(|_| too_large())?;
+            let definition = definitions.get(t, message.budget)?;
+            message.reserve_values(
+                definition.literal_bytes,
+                arguments,
+                minimum,
+                record.arguments().map(|(p, v)| (p.render, p.missing, v)),
+            )?;
             message.write_str(t.literals[0]).map_err(|_| too_large())?;
             for (i, ((p, value), literal)) in record.arguments().zip(&t.literals[1..]).enumerate() {
-                message.budget.attribute((p.name, value))?;
+                message.budget.attribute((p.name, value), true)?;
                 message.budget.charge(size_of::<Range<usize>>())?;
                 let start = message.text.len();
                 write_value(&mut message, p.render, p.missing, value).map_err(|_| too_large())?;
@@ -487,10 +555,11 @@ impl<'a> Row<'a> {
         } else {
             let raw = record.raw().expect("ordinary logger record");
             message.budget.charge(raw.len())?;
+            message.budget.arc(raw.len())?;
             TelemetryValue::String(raw.into())
         };
         for (key, value) in record.attributes() {
-            message.budget.attribute((key, value))?;
+            message.budget.attribute((key, value), false)?;
             attrs.push(TelemetryAttribute::new(key, model::cell(value, false)));
         }
         Ok(Self {
@@ -647,18 +716,13 @@ pub(crate) fn with_rows<T>(
         BTreeMap<TopicPartition, Projection<'_>>,
     ) -> Result<T, LokiApiError>,
 ) -> Result<T, LokiApiError> {
+    input.validate_projection(config)?;
     let batch = input.batch;
-    let count = batch.records().len();
-    if count == 0 || count > config.limits.records || count > u32::MAX as usize || !config.valid() {
-        return Err(LokiApiError::bad_request(
-            "invalid logger batch or buffer budget",
-        ));
-    }
-    let mut budget = Budget(config.max_batch_bytes);
+    let mut budget = Budget::logical(config.max_batch_bytes);
     let source = SourceFields::new(input, id, &mut budget)?;
     let cohort = source.cohort();
     let mut before = config.max_batch_bytes;
-    let mut definitions = HashMap::new();
+    let mut definitions = Definitions::Dynamic(HashMap::new());
     let mut routed = BTreeMap::<TopicPartition, Projection<'_>>::new();
     for (position, record) in batch.records().enumerate() {
         let mut row = Row::new(
@@ -675,8 +739,8 @@ pub(crate) fn with_rows<T>(
             &row.source().identity.to_le_bytes(),
         );
         let projection = routed.entry(partition).or_default();
-        projection.charge += before - budget.0;
-        before = budget.0;
+        projection.charge += before - budget.remaining;
+        before = budget.remaining;
         row.ordinal = LogicalOffset::new(projection.rows.len() as u64);
         projection.rows.push(row);
     }
@@ -702,7 +766,7 @@ impl<'a> RoutedLogs<'a> {
         maximum: usize,
     ) -> Result<Self, LokiApiError> {
         let input = input.into();
-        let mut budget = Budget(maximum);
+        let mut budget = Budget::logical(maximum);
         budget.charge(size_of::<Self>())?;
         let source = SourceFields::new(input, id, &mut budget)?;
         let count = input.record_count();
@@ -726,7 +790,7 @@ impl<'a> RoutedLogs<'a> {
             source,
             tenant,
             records,
-            retained: maximum - budget.0,
+            retained: maximum - budget.remaining,
         })
     }
 
@@ -747,7 +811,7 @@ impl<'a> RoutedLogs<'a> {
         range: Range<usize>,
         bytes: usize,
     ) -> Result<Vec<impl StructuralRecordView + '_>, LokiApiError> {
-        let mut budget = Budget(bytes);
+        let mut budget = Budget::logical(bytes);
         let mut count = range.len();
         let limit = bytes / size_of::<Row<'_>>();
         if limit == 0 || count == 0 {
@@ -756,7 +820,7 @@ impl<'a> RoutedLogs<'a> {
         while count > limit {
             count = count.div_ceil(2);
         }
-        let mut definitions = HashMap::new();
+        let mut definitions = Definitions::Dynamic(HashMap::new());
         let mut rows = Vec::new();
         rows.try_reserve_exact(count).map_err(|_| too_large())?;
         for (_, ordinal, record) in &self.records[range][..count] {

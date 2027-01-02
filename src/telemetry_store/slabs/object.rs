@@ -8,18 +8,20 @@ use crate::{
     TelemetryRouter, TelemetrySignal, TierCheckpoint,
 };
 use std::sync::mpsc;
-use std::thread::JoinHandle;
 
 mod batch;
 mod conversion;
+mod lifecycle;
 mod pack;
 mod plan;
 mod publish;
 mod receipt;
+mod schedule;
 #[cfg(test)]
 mod tests;
 
 pub use batch::ObjectWriterBatch;
+pub use lifecycle::{ObjectWriterCapacity, ObjectWriterShutdown};
 use plan::Budget;
 pub use plan::ObjectWriterConfig;
 use receipt::Stats;
@@ -33,17 +35,18 @@ const SIGNALS: [TelemetrySignal; 3] = [
 type Tier = TelemetryObjectTier<SharedTelemetryObjectStore>;
 
 /// Experimental S3-only embedded writer. Producers never wait for network I/O.
-/// Call [Self::shutdown] to finish admitted submissions before process exit.
+/// Dropping the writer closes its lanes without waiting for publication.
+/// Call [Self::shutdown] to observe when the accepted work has finished.
 /// Process loss can discard any row without a selected catalog receipt.
 pub struct ObjectWriter {
     plan: EmbeddedWriterPlan,
     pool: Arc<Submissions>,
     router: TelemetryRouter,
     lanes: Vec<mpsc::SyncSender<Command>>,
-    handles: Vec<JoinHandle<()>>,
     stats: Arc<Stats>,
     flush: Mutex<()>,
     conversion: conversion::Pool,
+    reservation: Arc<lifecycle::Reservation>,
 }
 
 enum Command {
@@ -53,6 +56,7 @@ enum Command {
 
 struct Job {
     admitted: Instant,
+    best_effort: bool,
     tenant: Arc<str>,
     owner: usize,
     pool: Arc<Submissions>,
@@ -68,6 +72,19 @@ fn partition(owner: usize, signal: TelemetrySignal) -> TopicPartition {
 
 impl Job {
     fn finish(&mut self, i: usize, outcome: ObjectDisposition) {
+        self.report(i, outcome, false);
+    }
+
+    fn preempt(&mut self, i: usize) {
+        debug_assert!(self.best_effort);
+        self.report(
+            i,
+            ObjectDisposition::Refused("best-effort partition preempted at capacity"),
+            true,
+        );
+    }
+
+    fn report(&mut self, i: usize, outcome: ObjectDisposition, preempted: bool) {
         let rows = std::mem::take(&mut self.remaining[i]);
         if rows == 0 {
             return;
@@ -77,7 +94,7 @@ impl Job {
             rows,
             outcome,
         };
-        self.stats.finish(&report);
+        self.stats.finish(&report, preempted);
         // The receiver may have been dropped. It has one entry per touched
         // signal and owner, and is never part of the durability decision.
         let _ = self.results.try_send(report);
@@ -107,20 +124,24 @@ impl ObjectWriter {
         plan: EmbeddedWriterPlan,
         budget: Budget,
         store: SharedTelemetryObjectStore,
+        reservation: Arc<lifecycle::Reservation>,
     ) -> Result<Self, LokiApiError> {
         let count = plan.owner_cpus.len();
         let partitions = NonZeroU16::new(count as u16)
             .ok_or_else(|| LokiApiError::configuration("missing object writer owner"))?;
-        let pool = Arc::new(Submissions::local(&plan)?);
+        let pool = Arc::new(Submissions::local_with_guard(
+            &plan,
+            Some(reservation.clone()),
+        )?);
         let mut writer = Self {
             router: TelemetryRouter::new(partitions),
             lanes: Vec::with_capacity(count),
-            handles: Vec::with_capacity(count),
             conversion: conversion::Pool::new(plan.slab_bytes * count),
             flush: Mutex::new(()),
             stats: Arc::new(Stats::default()),
             pool,
             plan,
+            reservation,
         };
         for owner in 0..count {
             let publisher = publish::Publisher::open(owner, budget, &store).map_err(invalid)?;
@@ -129,17 +150,19 @@ impl ObjectWriter {
             let slots = writer.plan.slabs_per_owner;
             let (tx, rx) = mpsc::sync_channel(slots + 1);
             let pool = Arc::clone(&writer.pool);
-            let handle = std::thread::Builder::new()
+            let worker = writer.reservation.worker();
+            std::thread::Builder::new()
                 .name(format!("shard-telemetry-object-{owner}"))
                 .spawn(move || {
-                    let Submissions::Local(owners) = &*pool else {
+                    let _worker = worker;
+                    let owner_pool = pool;
+                    let Submissions::Local(owners) = &*owner_pool else {
                         unreachable!()
                     };
                     publisher.run(rx, &owners[owner].worker, slots);
                 })
                 .map_err(|e| LokiApiError::configuration(e.to_string()))?;
             writer.lanes.push(tx);
-            writer.handles.push(handle);
         }
         Ok(writer)
     }
@@ -154,7 +177,8 @@ impl ObjectWriter {
         self.stats.snapshot()
     }
 
-    /// Seal queued partial batches and wait for every earlier command.
+    /// Explicit blocking barrier. Seal partial batches and wait for all
+    /// earlier commands, including transport retries.
     /// Check the counters or individual receipts for publication failures.
     pub fn flush(&self) -> Result<ObjectWriterStats, LokiApiError> {
         let stopped = || LokiApiError::unavailable("object exporter stopped");
@@ -171,29 +195,10 @@ impl ObjectWriter {
         Ok(self.stats())
     }
 
-    fn stop(&mut self) -> Result<ObjectWriterStats, LokiApiError> {
-        self.lanes.clear();
-        let mut failed = false;
-        for worker in self.handles.drain(..) {
-            failed |= worker.join().is_err();
-        }
-        if failed {
-            return Err(LokiApiError::internal(
-                "object exporter failed during shutdown",
-            ));
-        }
-        Ok(self.stats())
-    }
-
-    /// Stop admission, flush every partial batch and wait for all exporters.
-    /// This blocks through the configured transport retry window.
-    pub fn shutdown(mut self) -> Result<ObjectWriterStats, LokiApiError> {
-        self.stop()
-    }
-}
-
-impl Drop for ObjectWriter {
-    fn drop(&mut self) {
-        let _ = self.stop();
+    /// Stop admission and return immediately. Closing the senders wakes the
+    /// existing exporters to seal and drain all admitted work. Dropping the
+    /// writer has the same effect without returning a completion handle.
+    pub fn shutdown(self) -> ObjectWriterShutdown {
+        self.reservation.observe(&self.stats)
     }
 }

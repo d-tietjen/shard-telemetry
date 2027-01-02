@@ -16,14 +16,18 @@ pub use model::{
     TelemetryAttribute, TelemetryEntityRef, TelemetrySignal, TelemetryValue,
 };
 mod fingerprint;
+pub(crate) mod object_depth;
+#[cfg(feature = "eden-logger")]
+pub(crate) use fingerprint::attribute_sort_bytes;
 use fingerprint::*;
 pub use fingerprint::{
     AttributeFingerprint, ResourceContextId, ScopeContextId, SeriesFingerprint, SpanId, TraceId,
 };
 pub(crate) use fingerprint::{
-    estimated_arc_str_bytes, estimated_arc_vec_storage, estimated_resource_context_bytes,
-    estimated_scope_context_bytes, estimated_telemetry_attribute_bytes,
-    estimated_telemetry_attributes_bytes, estimated_telemetry_value_heap_bytes,
+    arc_slice_bytes, arc_storage, estimated_arc_str_bytes, estimated_arc_vec_storage,
+    estimated_resource_context_bytes, estimated_scope_context_bytes,
+    estimated_telemetry_attribute_bytes, estimated_telemetry_attributes_bytes,
+    estimated_telemetry_value_heap_bytes, sorted_attributes,
 };
 mod configuration;
 pub use configuration::{ShardTelemetryConfig, SignalConfig};

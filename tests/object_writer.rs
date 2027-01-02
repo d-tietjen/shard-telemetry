@@ -15,9 +15,15 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+#[path = "object_writer/closing.rs"]
+mod closing;
+#[path = "object_writer/depth.rs"]
+mod depth;
 #[path = "../benches/support/endpoint.rs"]
 #[allow(dead_code)]
 mod endpoint;
+#[path = "object_writer/priority.rs"]
+mod priority;
 
 fn config(s3: S3ObjectStoreConfig) -> ObjectWriterConfig {
     let mut cfg = ObjectWriterConfig::new(
@@ -30,7 +36,7 @@ fn config(s3: S3ObjectStoreConfig) -> ObjectWriterConfig {
 
 fn one(writer: &ObjectWriter, now: u64, n: u64) -> ObjectReceipt {
     let mut b = writer.batch("demo").expect("fill");
-    b.push_log(OtlpLogEvent {
+    b.push_log(&OtlpLogEvent {
         timestamp_unix_nanos: now + n,
         message: Arc::from(format!("line {n}")),
         trace_id: Some(TraceId::from_bytes([7; 16]).expect("trace")),
@@ -96,38 +102,38 @@ fn typed_span(now: u64) -> DurableSpan {
 #[test]
 fn typed_span_reuses_fields_and_validates_before_routing() -> Result<()> {
     let span = typed_span(23);
-    let event = OtlpSpanEvent::from_durable(span.clone())?;
+    let event = OtlpSpanEvent::from_durable(&span)?;
     let new_addr = reference(TelemetrySignal::Traces, 4, 11);
     let reassigned = event.into_durable(ShardId::new(2), new_addr.topic_partition, new_addr.offset);
     assert!(Arc::ptr_eq(&reassigned.attributes, &span.attributes));
     assert_eq!(reassigned.record_ref, new_addr);
     assert_eq!(reassigned.trace_id, span.trace_id);
-    assert!(OtlpSpanEvent::from_durable(typed_span(u64::MAX)).is_err());
+    assert!(OtlpSpanEvent::from_durable(&typed_span(u64::MAX)).is_err());
     let mut invalid = span.clone();
     invalid.record_ref = reference(TelemetrySignal::Metrics, 0, 0);
-    assert!(OtlpSpanEvent::from_durable(invalid).is_err());
+    assert!(OtlpSpanEvent::from_durable(&invalid).is_err());
     let mut invalid = span.clone();
     invalid.tenant = "".into();
-    assert!(OtlpSpanEvent::from_durable(invalid).is_err());
+    assert!(OtlpSpanEvent::from_durable(&invalid).is_err());
     let mut invalid = span.clone();
     invalid.name = "".into();
-    assert!(OtlpSpanEvent::from_durable(invalid).is_err());
+    assert!(OtlpSpanEvent::from_durable(&invalid).is_err());
     let nested = TelemetryValue::Array(Arc::new(vec![TelemetryValue::Map(Arc::new(
         vec![span.attributes[0].clone(); 2],
     ))]));
     let mut invalid = span.clone();
     invalid.attributes = Arc::new(vec![TelemetryAttribute::new("extra", nested)]);
-    assert!(OtlpSpanEvent::from_durable(invalid).is_err());
+    assert!(OtlpSpanEvent::from_durable(&invalid).is_err());
     let mut wide = span;
     wide.attributes = Arc::new(
         (0..32)
             .map(|i| TelemetryAttribute::new(format!("n{i}"), TelemetryValue::Integer(i)))
             .collect(),
     );
-    OtlpSpanEvent::from_durable(wide.clone())?;
+    OtlpSpanEvent::from_durable(&wide)?;
     let duplicate = wide.attributes[0].clone();
     Arc::make_mut(&mut wide.attributes).push(duplicate);
-    assert!(OtlpSpanEvent::from_durable(wide).is_err());
+    assert!(OtlpSpanEvent::from_durable(&wide).is_err());
     Ok(())
 }
 
@@ -164,9 +170,9 @@ fn mixed(writer: &ObjectWriter, now: u64) -> ObjectReceipt {
 
     let mut batch = writer.batch("demo").expect("batch");
     batch
-        .push_span(OtlpSpanEvent::from_durable(typed_span(now)).expect("typed span"))
+        .push_span(OtlpSpanEvent::from_durable(&typed_span(now)).expect("typed span"))
         .expect("span");
-    batch.push_metric(point).expect("gauge");
+    batch.push_metric(&point).expect("gauge");
     batch.submit().expect("signals")
 }
 
@@ -189,7 +195,7 @@ fn write(s3: S3ObjectStoreConfig, now: u64) {
             confirmed(r, 0);
         }
     }
-    let status = writer.shutdown().expect("closed");
+    let status = writer.shutdown().wait().expect("closed");
     assert_eq!(
         (
             status.confirmed,
@@ -327,12 +333,22 @@ fn object_writer_contract() -> Result<()> {
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
             roundtrip(now)?;
             stalled(now)?;
+            priority::stalled(now)?;
+            closing::stalled(now)?;
             replies(now)?;
             unresolved(now)?;
+            for wins in [true, false] {
+                late_selection(now, wins)?;
+                late_metric(now, wins)?;
+            }
+            late_page(now)?;
+            interrupted_other_signal(now)?;
             abort_fill(now)?;
             partial_signals(now)?;
+            delayed_payload(now)?;
             conflicting_spans(now)?;
             promoted_ids(now)?;
+            depth::roundtrip(now)?;
             next_catalog_page(now)?;
             log_frame_limits(now)?;
             #[cfg(all(feature = "eden-logger", feature = "fast-telemetry"))]
@@ -371,7 +387,7 @@ fn stalled(now: u64) -> Result<()> {
     let third = one(&writer, now, 2);
     for _ in 0..128 {
         let mut fill = writer.batch("demo")?;
-        assert!(fill.push_log(OtlpLogEvent::default()).is_err());
+        assert!(fill.push_log(&OtlpLogEvent::default()).is_err());
         assert!(fill.submit().is_err());
     }
     let waiting = writer.stats();
@@ -384,7 +400,7 @@ fn stalled(now: u64) -> Result<()> {
     confirmed(second, 1);
     confirmed(third, 2);
     let last = one(&writer, now, 3);
-    let status = writer.shutdown()?;
+    let status = writer.shutdown().wait()?;
     confirmed(last, 3);
     assert_eq!(
         (
@@ -418,7 +434,7 @@ fn replies(now: u64) -> Result<()> {
     assert!(matches!(failed[0].outcome, ObjectDisposition::Refused(_)));
     server.backend.offline.store(false, Ordering::Release);
     confirmed(one(&writer, now, 2), 1);
-    let status = writer.shutdown()?;
+    let status = writer.shutdown().wait()?;
     assert_eq!(
         (
             status.pending,
@@ -438,13 +454,58 @@ fn replies(now: u64) -> Result<()> {
     cfg.transport.max_retries = 2;
     let writer = cfg.open()?;
     let last = one(&writer, now, 0);
-    assert_eq!(writer.shutdown()?.confirmed, 1);
+    assert_eq!(writer.shutdown().wait()?.confirmed, 1);
     confirmed(last, 0);
     let traffic = server.backend.snapshot()?.0;
     assert_eq!(
         (traffic.selections, traffic.payload_puts, traffic.retries),
         (1, 2, 1)
     );
+    Ok(())
+}
+
+fn delayed_payload(now: u64) -> Result<()> {
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    let mut cfg = config(server.config.clone());
+    cfg.seal_bytes = 1;
+    let writer = cfg.open()?;
+    server
+        .backend
+        .defer_next_payload
+        .store(true, Ordering::Release);
+    let aborted = one(&writer, now, 0).wait();
+    assert!(matches!(aborted[0].outcome, ObjectDisposition::Refused(_)));
+    let stats = writer.stats();
+    assert_eq!((stats.refused, stats.confirmed, stats.pending), (1, 0, 0));
+    assert!(server.backend.offline.load(Ordering::Acquire));
+    server.backend.offline.store(false, Ordering::Release);
+    // Resume immediately, while the old payload is still absent. A HEAD
+    // miss and successful DELETE would both be unsafe settlement proofs.
+    confirmed(one(&writer, now, 1), 0);
+    server.backend.deliver_deferred_payload()?;
+    confirmed(one(&writer, now, 2), 1);
+    let stats = writer.flush()?;
+    assert_eq!(
+        (stats.refused, stats.confirmed, stats.unknown, stats.pending),
+        (1, 2, 0, 0)
+    );
+    assert_eq!(server.backend.snapshot()?.0.selections, 2);
+    assert_eq!(writer.shutdown().wait()?, stats);
+    let (reader, path) = object_reader(server.config.clone(), now, "delayed-payload")?;
+    let logs = reader.query_native(&NativeQuery {
+        tenant: "demo".into(),
+        labels: Default::default(),
+        terms: vec![],
+        start_timestamp_unix_nanos: None,
+        end_timestamp_unix_nanos: None,
+        limit: 10,
+        direction: NativeQueryDirection::OldestFirst,
+    })?;
+    assert_eq!(logs.len(), 2);
+    assert_eq!(logs[0].line, "line 1");
+    assert_eq!(logs[1].line, "line 2");
+    drop(reader);
+    std::fs::remove_dir_all(path)?;
     Ok(())
 }
 
@@ -528,7 +589,7 @@ fn adapters(now: u64) -> Result<()> {
     );
     let mut source = FastTelemetryObjectSource::new(
         runtime,
-        FastTelemetryConfig::new("demo", "worker").with_max_points_per_export(2),
+        &FastTelemetryConfig::new("demo", "worker").with_max_points_per_export(2),
     )?;
     let limits = Limits {
         templates: 1,
@@ -563,6 +624,24 @@ fn adapters(now: u64) -> Result<()> {
             let outcomes = refused.wait();
             assert_eq!(outcomes.len(), 1);
             assert!(matches!(outcomes[0].outcome, ObjectDisposition::Refused(_)));
+
+            // Three points are observed. The snapshot cap rejects one, then
+            // the full owner refuses both remaining points. No report escapes.
+            items.extra.inc();
+            let before = writer.stats();
+            let mut expected_pressure = writer.admission_stats();
+            let mut held = Vec::new();
+            for _ in 0..writer.plan().slabs_per_owner {
+                let mut fill = writer.batch("demo")?;
+                fill.push_log(&OtlpLogEvent::default())?;
+                held.push(fill);
+            }
+            assert!(source.submit_at(&writer, now + i).is_err());
+            let after = writer.stats();
+            assert_eq!(after.refused - before.refused, 3);
+            expected_pressure.priority_full += 2;
+            assert_eq!(writer.admission_stats(), expected_pressure);
+            assert_eq!((after.pending, after.confirmed, after.unknown), (0, 3, 0));
         }
         let mut batch = sink.batch(Source::default()).expect("logger slot");
         let ctx = Context {
@@ -580,7 +659,7 @@ fn adapters(now: u64) -> Result<()> {
             // logger must fail before materializing its projection and the
             // same group must remain usable after the fill is dropped.
             let mut hold = writer.batch("demo")?;
-            hold.push_metric(gauge(now, "busy", 1))?;
+            hold.push_metric(&gauge(now, "busy", 1))?;
             assert!(
                 writer
                     .submit_logger(&logger, 51, EdenLogGroup::from(&batch))
@@ -595,9 +674,12 @@ fn adapters(now: u64) -> Result<()> {
             items.bytes.record(1);
         } else {
             items.bytes.record((1_u64 << 63) + 1);
-            items.extra.inc();
         }
+        let before = writer.stats().refused;
+        let pressure = writer.admission_stats();
         let metrics = source.submit_at(&writer, now + i)?;
+        assert_eq!(writer.stats().refused, before);
+        assert_eq!(writer.admission_stats(), pressure);
         assert_eq!(
             (
                 metrics.observed_points,
@@ -610,7 +692,7 @@ fn adapters(now: u64) -> Result<()> {
         confirmed(logs, i);
         confirmed(metrics.receipt.expect("point receipt"), 2 * i);
     }
-    assert_eq!(writer.shutdown()?.confirmed, 6);
+    assert_eq!(writer.shutdown().wait()?.confirmed, 6);
     let root = std::env::temp_dir().join(format!("object-adapters-{}-{now}", std::process::id()));
     std::fs::create_dir(&root)?;
     let cfg = EmbeddedTelemetryConfig::bounded(
@@ -701,12 +783,13 @@ fn unresolved(now: u64) -> Result<()> {
     let r = one(&writer, now, 0).wait();
     assert_eq!(r.len(), 1);
     assert_eq!(r[0].outcome, ObjectDisposition::Unknown);
-    server.backend.offline.store(false, Ordering::Release);
     assert!(matches!(
         one(&writer, now, 1).wait()[0].outcome,
         ObjectDisposition::Refused(_)
     ));
-    let status = writer.shutdown()?;
+    server.backend.offline.store(false, Ordering::Release);
+    confirmed(one(&writer, now, 2), 1);
+    let status = writer.shutdown().wait()?;
     assert_eq!(
         (
             status.pending,
@@ -714,10 +797,164 @@ fn unresolved(now: u64) -> Result<()> {
             status.unknown,
             status.refused
         ),
-        (0, 0, 1, 1)
+        (0, 1, 1, 1)
     );
     let traffic = server.backend.snapshot()?.0;
-    assert_eq!((traffic.selections, traffic.payload_puts), (1, 1));
+    assert_eq!((traffic.selections, traffic.payload_puts), (2, 2));
+    Ok(())
+}
+
+fn late_selection(now: u64, wins: bool) -> Result<()> {
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    let mut cfg = config(server.config.clone());
+    cfg.seal_bytes = 1;
+    let writer = cfg.open()?;
+    server
+        .backend
+        .defer_next_selection
+        .store(true, Ordering::Release);
+    let original = one(&writer, now, 0).wait();
+    assert_eq!(original[0].outcome, ObjectDisposition::Unknown);
+    if wins {
+        server.backend.deliver_deferred_selection(true)?;
+    }
+    server.backend.offline.store(false, Ordering::Release);
+    confirmed(one(&writer, now, 1), u64::from(wins));
+    if !wins {
+        server.backend.deliver_deferred_selection(false)?;
+    }
+    confirmed(one(&writer, now, 2), 1 + u64::from(wins));
+    let stats = writer.flush()?;
+    assert_eq!(
+        (stats.unknown, stats.confirmed, stats.refused, stats.pending),
+        (1, 2, 0, 0)
+    );
+    assert_eq!(original[0].outcome, ObjectDisposition::Unknown);
+    let traffic = server.backend.snapshot()?.0;
+    // One selected first batch or one EMPTY fence. No replay.
+    assert_eq!((traffic.payload_puts, traffic.selections), (3, 3));
+    assert_eq!(writer.shutdown().wait()?, stats);
+    let (reader, path) = object_reader(
+        server.config.clone(),
+        now,
+        if wins { "won" } else { "fenced" },
+    )?;
+    let logs = reader.query_native(&NativeQuery {
+        tenant: "demo".into(),
+        labels: Default::default(),
+        terms: vec![],
+        start_timestamp_unix_nanos: None,
+        end_timestamp_unix_nanos: None,
+        limit: 10,
+        direction: NativeQueryDirection::OldestFirst,
+    })?;
+    assert_eq!(logs.len(), 2 + usize::from(wins));
+    for (i, row) in logs.iter().enumerate() {
+        assert_eq!(row.line, format!("line {}", i + usize::from(!wins)));
+    }
+    drop(reader);
+    std::fs::remove_dir_all(path)?;
+    Ok(())
+}
+
+fn late_metric(now: u64, wins: bool) -> Result<()> {
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    let mut cfg = config(server.config.clone());
+    cfg.seal_bytes = 1;
+    let writer = cfg.open()?;
+    let submit = |n: u64| -> Result<ObjectReceipt> {
+        let mut batch = writer.batch("demo")?;
+        batch.push_metric(&gauge(now + n, "queued", n as i64))?;
+        Ok(batch.submit()?)
+    };
+    confirmed(submit(0)?, 0);
+    server
+        .backend
+        .defer_next_selection
+        .store(true, Ordering::Release);
+    assert_eq!(submit(1)?.wait()[0].outcome, ObjectDisposition::Unknown);
+    if wins {
+        server.backend.deliver_deferred_selection(true)?;
+    }
+    server.backend.offline.store(false, Ordering::Release);
+    confirmed(submit(2)?, 1 + u64::from(wins));
+    if !wins {
+        server.backend.deliver_deferred_selection(false)?;
+    }
+    assert_eq!(writer.shutdown().wait()?.unknown, 1);
+    let (reader, path) = object_reader(
+        server.config.clone(),
+        now,
+        if wins { "metric-won" } else { "metric-fenced" },
+    )?;
+    let mut actual = reader.query_metrics(&MetricQuery {
+        tenant: "demo".into(),
+        limit: 8,
+        ..Default::default()
+    })?;
+    actual.sort_by_key(|p| p.record_ref.offset.get());
+    assert_eq!(actual.len(), 2 + usize::from(wins));
+    for (i, point) in actual.iter().enumerate() {
+        assert_eq!(point.record_ref.offset.get(), i as u64);
+        assert_eq!(
+            point.timestamp_unix_nanos,
+            now + if !wins && i == 1 { 2 } else { i as u64 }
+        );
+    }
+    drop(reader);
+    std::fs::remove_dir_all(path)?;
+    Ok(())
+}
+
+fn interrupted_other_signal(now: u64) -> Result<()> {
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    let mut cfg = config(server.config.clone());
+    cfg.seal_bytes = 1;
+    let writer = cfg.open()?;
+    confirmed(one(&writer, now, 0), 0);
+    server
+        .backend
+        .defer_next_payload
+        .store(true, Ordering::Release);
+    let mut batch = writer.batch("demo")?;
+    batch.push_metric(&gauge(now, "queued", 1))?;
+    assert!(matches!(
+        batch.submit()?.wait()[0].outcome,
+        ObjectDisposition::Refused(_)
+    ));
+    assert_eq!(writer.shutdown().wait()?.refused, 1);
+    server.backend.offline.store(false, Ordering::Release);
+    let (reader, path) = object_reader(server.config.clone(), now, "pinned-signal")?;
+    let logs = reader.query_native(&NativeQuery {
+        tenant: "demo".into(),
+        labels: Default::default(),
+        terms: vec![],
+        start_timestamp_unix_nanos: None,
+        end_timestamp_unix_nanos: None,
+        limit: 10,
+        direction: NativeQueryDirection::OldestFirst,
+    })?;
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].line, "line 0");
+    drop(reader);
+    std::fs::remove_dir_all(path)?;
+    Ok(())
+}
+
+fn late_page(now: u64) -> Result<()> {
+    let server = endpoint::Server::start(endpoint::Behavior::default())?;
+    let mut cfg = config(server.config.clone());
+    cfg.seal_bytes = 1;
+    cfg.transport.max_retries = 1;
+    let writer = cfg.open()?;
+    server
+        .backend
+        .defer_next_control
+        .store(true, Ordering::Release);
+    confirmed(one(&writer, now, 0), 0);
+    confirmed(one(&writer, now, 1), 1);
+    server.backend.deliver_after_retirement()?;
+    confirmed(one(&writer, now, 2), 2);
     Ok(())
 }
 
@@ -725,7 +962,7 @@ fn abort_fill(now: u64) -> Result<()> {
     let server = endpoint::Server::start(endpoint::Behavior::default())?;
     let writer = config(server.config.clone()).open()?;
     let mut batch = writer.batch("demo")?;
-    batch.push_log(OtlpLogEvent {
+    batch.push_log(&OtlpLogEvent {
         timestamp_unix_nanos: now,
         ..Default::default()
     })?;
@@ -733,13 +970,13 @@ fn abort_fill(now: u64) -> Result<()> {
         message: Arc::from("x".repeat(256 << 10)),
         ..Default::default()
     };
-    assert!(batch.push_log(over).is_err());
+    assert!(batch.push_log(&over).is_err());
     assert!(batch.submit().is_err());
     let r = writer.flush()?;
     assert_eq!((r.refused, r.pending, r.confirmed), (2, 0, 0));
     assert_eq!(server.backend.snapshot()?.0.puts, 0);
     let last = one(&writer, now, 0);
-    assert_eq!(writer.shutdown()?.confirmed, 1);
+    assert_eq!(writer.shutdown().wait()?.confirmed, 1);
     confirmed(last, 0);
     Ok(())
 }
@@ -753,9 +990,9 @@ fn partial_signals(now: u64) -> Result<()> {
         ..Default::default()
     };
     let mut batch = writer.batch("demo")?;
-    batch.push_log(log(0))?;
-    batch.push_metric(gauge(now, "busy", 1))?;
-    batch.push_metric(gauge(now, "busy", 2))?;
+    batch.push_log(&log(0))?;
+    batch.push_metric(&gauge(now, "busy", 1))?;
+    batch.push_metric(&gauge(now, "busy", 2))?;
     let receipt = batch.submit()?;
     let status = writer.flush()?;
     let outcomes = receipt.wait();
@@ -791,12 +1028,12 @@ fn partial_signals(now: u64) -> Result<()> {
     let mut receipts = Vec::new();
     for i in 0..2 {
         let mut batch = writer.batch("demo")?;
-        batch.push_log(log(i + 1))?;
-        batch.push_metric(gauge(now + i, "busy", 10 + i as i64))?;
-        batch.push_metric(gauge(now + i, "free", 20 + i as i64))?;
+        batch.push_log(&log(i + 1))?;
+        batch.push_metric(&gauge(now + i, "busy", 10 + i as i64))?;
+        batch.push_metric(&gauge(now + i, "free", 20 + i as i64))?;
         receipts.push(batch.submit()?);
     }
-    let status = writer.shutdown()?;
+    let status = writer.shutdown().wait()?;
     assert_eq!(
         (
             status.confirmed,
@@ -877,9 +1114,9 @@ fn conflicting_spans(now: u64) -> Result<()> {
     let mut changed = typed_span(now);
     changed.name = "replacement".into();
     let mut batch = writer.batch("demo")?;
-    batch.push_span(OtlpSpanEvent::from_durable(typed_span(now))?)?;
-    batch.push_span(OtlpSpanEvent::from_durable(changed.clone())?)?;
-    batch.push_log(OtlpLogEvent {
+    batch.push_span(OtlpSpanEvent::from_durable(&typed_span(now))?)?;
+    batch.push_span(OtlpSpanEvent::from_durable(&changed)?)?;
+    batch.push_log(&OtlpLogEvent {
         timestamp_unix_nanos: now,
         message: "unrelated".into(),
         ..Default::default()
@@ -915,7 +1152,7 @@ fn conflicting_spans(now: u64) -> Result<()> {
     let mut receipts = Vec::new();
     for span in [typed_span(now), changed.clone()] {
         let mut batch = writer.batch("demo")?;
-        batch.push_span(OtlpSpanEvent::from_durable(span)?)?;
+        batch.push_span(OtlpSpanEvent::from_durable(&span)?)?;
         receipts.push(batch.submit()?);
     }
     assert_eq!(writer.flush()?.refused, 4);
@@ -931,10 +1168,10 @@ fn conflicting_spans(now: u64) -> Result<()> {
     writer.flush()?;
     confirmed(initial, 0);
     let mut batch = writer.batch("demo")?;
-    batch.push_span(OtlpSpanEvent::from_durable(changed)?)?;
-    batch.push_metric(gauge(now, "queued", 55))?;
+    batch.push_span(OtlpSpanEvent::from_durable(&changed)?)?;
+    batch.push_metric(&gauge(now, "queued", 55))?;
     let later = batch.submit()?;
-    let end = writer.shutdown()?;
+    let end = writer.shutdown().wait()?;
     confirmed(later, 1);
     assert_eq!(
         (end.confirmed, end.refused, end.unknown, end.pending),
@@ -1028,7 +1265,7 @@ fn promoted_ids(now: u64) -> Result<()> {
         },
     ] {
         let mut batch = writer.batch("demo")?;
-        batch.push_log(bad)?;
+        batch.push_log(&bad)?;
         let receipt = batch.submit()?;
         writer.flush()?;
         let results = receipt.wait();
@@ -1039,7 +1276,7 @@ fn promoted_ids(now: u64) -> Result<()> {
         );
     }
     let mut batch = writer.batch("demo")?;
-    batch.push_log(OtlpLogEvent {
+    batch.push_log(&OtlpLogEvent {
         fields: Arc::new(vec![
             MetadataField::new("otel.trace_id", trace.to_string()),
             MetadataField::new("otel.span_id", span.to_string()),
@@ -1047,7 +1284,7 @@ fn promoted_ids(now: u64) -> Result<()> {
         ..log
     })?;
     let receipt = batch.submit()?;
-    let end = writer.shutdown()?;
+    let end = writer.shutdown().wait()?;
     confirmed(receipt, 0);
     assert_eq!(
         (end.confirmed, end.refused, end.pending, end.unknown),
@@ -1086,7 +1323,7 @@ fn next_catalog_page(now: u64) -> Result<()> {
     for i in 0..130 {
         confirmed(one(&writer, now, i), i);
     }
-    let end = writer.shutdown()?;
+    let end = writer.shutdown().wait()?;
     assert_eq!(
         (
             end.confirmed,
@@ -1156,13 +1393,13 @@ fn log_frame_limits(now: u64) -> Result<()> {
     cfg.seal_bytes = 1;
     let writer = cfg.open()?;
     let mut batch = writer.batch("demo")?;
-    batch.push_log(OtlpLogEvent {
+    batch.push_log(&OtlpLogEvent {
         timestamp_unix_nanos: now,
         message: "large body".into(),
         body: Some(TelemetryValue::String("x".repeat(65 << 20).into())),
         ..Default::default()
     })?;
-    batch.push_metric(gauge(now, "queued", 42))?;
+    batch.push_metric(&gauge(now, "queued", 42))?;
     mixed_log_refusal(batch.submit()?, 1, 0);
 
     // One timestamp beyond the signed limit rejects the log frame as a
@@ -1170,16 +1407,16 @@ fn log_frame_limits(now: u64) -> Result<()> {
     let max = i64::MAX as u64;
     let mut batch = writer.batch("demo")?;
     for timestamp_unix_nanos in [now, max + 1] {
-        batch.push_log(OtlpLogEvent {
+        batch.push_log(&OtlpLogEvent {
             timestamp_unix_nanos,
             message: "outside range".into(),
             ..Default::default()
         })?;
     }
-    batch.push_metric(gauge(now + 1, "queued", 43))?;
+    batch.push_metric(&gauge(now + 1, "queued", 43))?;
     mixed_log_refusal(batch.submit()?, 2, 1);
     confirmed(one(&writer, max - 1, 1), 0);
-    let status = writer.shutdown()?;
+    let status = writer.shutdown().wait()?;
     assert_eq!(
         (
             status.confirmed,

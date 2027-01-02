@@ -181,17 +181,31 @@ pub struct ObjectMetricSubmission {
 
 impl FastTelemetryObjectSource {
     /// Attach to an existing registry without adding work to counter updates.
-    pub fn new(runtime: Arc<Runtime>, config: FastTelemetryConfig) -> Result<Self, LokiApiError> {
+    /// Resource values allow at most 64 nested arrays or maps.
+    /// A successful source retains shared handles to the checked values.
+    /// An invalid resource remains entirely with the caller.
+    pub fn new(runtime: Arc<Runtime>, config: &FastTelemetryConfig) -> Result<Self, LokiApiError> {
+        // These are the only caller-supplied typed values in a snapshot.
+        // Validate before collect() can fingerprint the first series.
+        use crate::telemetry::object_depth::{self, Limit};
+        object_depth::snapshot(&config.resource_attributes).map_err(|limit| {
+            LokiApiError::configuration(match limit {
+                Limit::Nesting => "object snapshot resource value nesting exceeds 64 containers",
+                Limit::Bytes => "object snapshot resource exceeds metric sidecar limit",
+            })
+        })?;
         config.validate()?;
         Ok(Self {
             runtime,
-            snapshot: snapshot::Snapshot::new(&config),
-            config,
+            snapshot: snapshot::Snapshot::new(config),
+            config: config.clone(),
         })
     }
 
     /// Visit once on the host's export tick. The object writer has no local
     /// index, so the caller uses the returned receipt for durable completion.
+    /// On admission failure the writer counts every observed point as refused,
+    /// including those that would have appeared in the report as dropped.
     pub fn submit_at(
         &mut self,
         writer: &crate::ObjectWriter,
@@ -272,6 +286,14 @@ impl FastTelemetryExporter {
 }
 
 mod snapshot;
+
+/// First failure while projecting a snapshot for an object writer.
+#[derive(Clone, Copy)]
+pub(crate) enum SnapshotLimit {
+    Slot,
+    Projection,
+    Busy,
+}
 
 impl MetricVisitor for snapshot::Visitor<'_> {
     fn counter(&mut self, meta: MetricMeta<'_>, labels: MetricLabels<'_>, value: i64) {

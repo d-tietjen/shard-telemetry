@@ -16,7 +16,6 @@ use object_store::ClientOptions;
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpResponseBody, HttpService,
-    ReqwestConnector,
 };
 
 use super::*;
@@ -406,7 +405,7 @@ struct Connector(Weak<Capture>);
 impl HttpConnector for Connector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
         Ok(HttpClient::new(Client {
-            inner: ReqwestConnector::default().connect(options)?,
+            inner: super::owned_upload::Connector.connect(options)?,
             capture: self.0.clone(),
         }))
     }

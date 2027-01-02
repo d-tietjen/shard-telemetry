@@ -201,7 +201,7 @@ fn reopen_keeps_legacy_distribution_buckets_out_of_new_rollups() {
     {
         // Reproduce the 0.9 representation of a single observation of 1.
         let mut snapshot = Snapshot::new(&config);
-        snapshot.collect(&runtime, &config, t);
+        snapshot.collect(&runtime, &config, t, None, &mut None);
         let mut legacy = snapshot.batch.points.pop().expect("sample");
         Arc::make_mut(&mut legacy.identity).scope = Arc::new(ScopeContext {
             name: Arc::from("api"),
@@ -270,6 +270,8 @@ fn capped_visitor_never_materializes_a_rejected_value() {
         },
         timestamp: 12,
         report: &mut report,
+        writer: None,
+        failure: &mut None,
     };
     let meta = MetricMeta {
         name: "g",

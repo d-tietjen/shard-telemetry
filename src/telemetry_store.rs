@@ -76,12 +76,48 @@ mod signal_query;
 mod slabs;
 pub use slabs::object::{
     ObjectDisposition, ObjectPartitionResult, ObjectReceipt, ObjectWriter, ObjectWriterBatch,
-    ObjectWriterConfig, ObjectWriterStats,
+    ObjectWriterCapacity, ObjectWriterConfig, ObjectWriterShutdown, ObjectWriterStats,
 };
 pub(crate) use slabs::{Batch as WriterBatch, MIN_WRITER_SLOT_BYTES};
 mod startup;
 #[cfg(test)]
 mod tests;
+
+/// Rows refused at object writer admission, including rejected fill prefixes.
+/// Priority includes ordinary batches, logger groups and metric snapshots.
+/// Unrelated input errors and export failures only affect lifetime totals.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObjectAdmissionStats {
+    /// Best-effort rows refused to leave the last slot free on an owner.
+    pub best_effort_reserved: u64,
+    /// Best-effort rows refused when an owner had no slots left.
+    pub best_effort_full: u64,
+    /// Priority rows refused when an owner had no slots left.
+    pub priority_full: u64,
+    /// Best-effort rows refused for lack of temporary routing space.
+    pub best_effort_projection: u64,
+    /// Priority rows refused for lack of temporary routing or projection
+    /// space, including competing reservations and allocation failures.
+    pub priority_projection: u64,
+    /// Logger rows refused at the configured logical batch limit.
+    pub priority_logger_batch_limit: u64,
+    /// Logger rows whose projection exceeds the shared projection pool, even
+    /// with no other outstanding fills.
+    pub priority_logger_heap_limit: u64,
+    /// Best-effort rows refused because the typed slot exceeded its byte limit.
+    pub best_effort_slot_bytes: u64,
+    /// Priority rows refused for lack of slot or encoder space, including
+    /// logger frames retained alongside their projections.
+    pub priority_slot_bytes: u64,
+    /// Logger rows refused at a fixed encoding limit, such as the 64 MiB
+    /// ceiling on uncompressed typed metadata. A larger slot cannot lift it.
+    pub priority_format_limit: u64,
+    /// Best-effort rows refused because a typed value exceeded 64 containers.
+    pub best_effort_nesting: u64,
+    /// Priority rows refused because a typed value exceeded 64 containers.
+    pub priority_nesting: u64,
+}
 
 /// Keep writer cache and refresh behavior independent of reader discovery.
 pub(crate) struct StoreStartup {

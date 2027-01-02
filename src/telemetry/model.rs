@@ -85,7 +85,7 @@ impl TelemetryValue {
     }
 
     /// Appends a stable, type-tagged representation for hashing and identity.
-    pub(crate) fn append_canonical(&self, output: &mut Vec<u8>) {
+    pub(crate) fn append_canonical(&self, output: &mut impl IdentityWriter) {
         match self {
             Self::Empty => output.push(0),
             Self::String(value) => {
@@ -175,7 +175,7 @@ impl TelemetryAttribute {
         }
     }
 
-    pub(crate) fn append_canonical(&self, output: &mut Vec<u8>) {
+    pub(crate) fn append_canonical(&self, output: &mut impl IdentityWriter) {
         append_bytes(output, self.key.as_bytes());
         output.extend_from_slice(&self.key_strindex.to_le_bytes());
         match &self.value {
@@ -228,30 +228,44 @@ impl ResourceContext {
     /// telemetry signal.
     #[must_use]
     pub fn id(&self) -> ResourceContextId {
-        let mut canonical = Vec::new();
-        self.append_identity(&mut canonical);
-        ResourceContextId(fingerprint128(
-            b"shard-telemetry/resource-context/v1",
-            &canonical,
-        ))
+        self.try_id(usize::MAX)
+            .expect("in-memory resource identity fits")
     }
 
+    // The hash prefix includes the canonical length. Count and stream the
+    // same sorted keys without building another copy of the full context.
+    pub(crate) fn try_id(&self, scratch: usize) -> Option<ResourceContextId> {
+        let keys = sorted_attributes(&self.attributes, scratch)?;
+        let mut size = KeySize(0);
+        self.append_sorted_identity(&mut size, &keys);
+        Some(ResourceContextId(fingerprint_stream(
+            b"shard-telemetry/resource-context/v1",
+            size.0,
+            |out| self.append_sorted_identity(out, &keys),
+        )))
+    }
+
+    #[cfg(test)]
     pub(crate) fn append_identity(&self, output: &mut impl IdentityWriter) {
+        self.try_append_identity(output, usize::MAX)
+            .expect("in-memory context identity fits");
+    }
+
+    pub(crate) fn try_append_identity(
+        &self,
+        output: &mut impl IdentityWriter,
+        scratch: usize,
+    ) -> Option<()> {
+        self.append_sorted_identity(output, &sorted_attributes(&self.attributes, scratch)?);
+        Some(())
+    }
+
+    fn append_sorted_identity(&self, output: &mut impl IdentityWriter, attributes: &[Vec<u8>]) {
         append_bytes(output, self.schema_url.as_bytes());
         output.extend_from_slice(&self.dropped_attributes_count.to_le_bytes());
-        let mut attributes = self
-            .attributes
-            .iter()
-            .map(|attribute| {
-                let mut encoded = Vec::new();
-                attribute.append_canonical(&mut encoded);
-                encoded
-            })
-            .collect::<Vec<_>>();
-        attributes.sort_unstable();
         append_len(output, attributes.len());
         for attribute in attributes {
-            append_bytes(output, &attribute);
+            append_bytes(output, attribute);
         }
         append_len(output, self.entity_refs.len());
         for entity in self.entity_refs.iter() {
@@ -289,32 +303,44 @@ impl ScopeContext {
     /// shared by every telemetry signal.
     #[must_use]
     pub fn id(&self) -> ScopeContextId {
-        let mut canonical = Vec::new();
-        self.append_identity(&mut canonical);
-        ScopeContextId(fingerprint128(
-            b"shard-telemetry/scope-context/v1",
-            &canonical,
-        ))
+        self.try_id(usize::MAX)
+            .expect("in-memory scope identity fits")
     }
 
+    pub(crate) fn try_id(&self, scratch: usize) -> Option<ScopeContextId> {
+        let keys = sorted_attributes(&self.attributes, scratch)?;
+        let mut size = KeySize(0);
+        self.append_sorted_identity(&mut size, &keys);
+        Some(ScopeContextId(fingerprint_stream(
+            b"shard-telemetry/scope-context/v1",
+            size.0,
+            |out| self.append_sorted_identity(out, &keys),
+        )))
+    }
+
+    #[cfg(test)]
     pub(crate) fn append_identity(&self, output: &mut impl IdentityWriter) {
+        self.try_append_identity(output, usize::MAX)
+            .expect("in-memory context identity fits");
+    }
+
+    pub(crate) fn try_append_identity(
+        &self,
+        output: &mut impl IdentityWriter,
+        scratch: usize,
+    ) -> Option<()> {
+        self.append_sorted_identity(output, &sorted_attributes(&self.attributes, scratch)?);
+        Some(())
+    }
+
+    fn append_sorted_identity(&self, output: &mut impl IdentityWriter, attributes: &[Vec<u8>]) {
         append_bytes(output, self.name.as_bytes());
         append_bytes(output, self.version.as_bytes());
         append_bytes(output, self.schema_url.as_bytes());
         output.extend_from_slice(&self.dropped_attributes_count.to_le_bytes());
-        let mut attributes = self
-            .attributes
-            .iter()
-            .map(|attribute| {
-                let mut encoded = Vec::new();
-                attribute.append_canonical(&mut encoded);
-                encoded
-            })
-            .collect::<Vec<_>>();
-        attributes.sort_unstable();
         append_len(output, attributes.len());
         for attribute in attributes {
-            append_bytes(output, &attribute);
+            append_bytes(output, attribute);
         }
     }
 }

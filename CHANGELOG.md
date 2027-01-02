@@ -8,8 +8,24 @@ and protocol interfaces when called out in release notes.
 
 Added an [experimental S3-only writer](docs/guides/embedded-runtime.md#writing-directly-to-s3-without-local-storage)
 for logs, spans and metric snapshots. It uses bounded memory and reports
-catalog selection per partition. It requires a new archive prefix. Existing
-local WAL configurations and the archive format are unchanged.
+catalog selection per partition. Each writer needs a new archive prefix.
+Dropping the writer or calling `shutdown()` starts a background drain.
+Use `shutdown().wait()` for final counters and
+share `ObjectWriterCapacity` to bound concurrent and draining writers.
+When updating an experimental writer, pass `&log` to `push_log`, `&point`
+to `push_metric`, `&span` to `OtlpSpanEvent::from_durable` and `&config` to
+`FastTelemetryObjectSource::new`. The caller retains inputs on refusal.
+Enforce the 64-container limit when constructing native values so the
+producer can safely release them.
+Local WAL configurations and immutable group formats are unchanged.
+Upgrade readers before writers. Trace and metric catalogs can now use
+versioned release markers and conditional selection fences. Interrupted
+object uploads can retain [unsettled keys](docs/guides/embedded-runtime.md#interrupted-publications).
+
+Use `best_effort_batch()` to leave capacity for important telemetry. Exporters
+seal the classes separately and favor important batches. At capacity, queued
+best-effort rows blocking priority work can receive a refusal before export.
+Check the partition receipts and the `best_effort_preempted` row count.
 
 The optional snapshot bridge now takes a `fast-telemetry` 0.11.0 runtime.
 Update applications that pass a runtime to either writer to the same version.

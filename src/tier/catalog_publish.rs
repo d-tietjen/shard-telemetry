@@ -118,17 +118,50 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         sequence: u64,
         checkpoint: TierCheckpoint,
     ) -> TelemetryResult<bool> {
-        let Some(retry) = self.sealed_retry else {
-            return Ok(false);
-        };
+        let retry = self.sealed_retry.ok_or_else(|| {
+            TelemetryError::ObjectStoreUnavailable("missing sealed selection receipt".into())
+        })?;
+        // False is reserved for a proven fence of the unselected candidate.
+        // The caller verifies the exact durable range before confirming it.
+        if self.owned_stage.is_some() && unix_time_millis() >= retry.reclaim_after {
+            return self.recheck_owned_selection(sequence, checkpoint);
+        }
         let selected = self.resume_sealed_selection(retry, sequence, checkpoint)?;
-        Ok(selected
-            && self.durable_checkpoint() == Some(checkpoint)
-            && self
-                .root
-                .pages
-                .last()
-                .is_some_and(|p| p.last_group_sequence == sequence))
+        self.owned_stage = None;
+        Ok(selected)
+    }
+
+    /// The first receipt is already terminal. A later seal may observe its
+    /// exact winner or fence the comparison, but must never submit it again.
+    pub(crate) fn recheck_owned_selection(
+        &mut self,
+        sequence: u64,
+        checkpoint: TierCheckpoint,
+    ) -> TelemetryResult<bool> {
+        if !self
+            .sealed_retry
+            .is_some_and(|prior| prior.sequence == sequence && prior.checkpoint == checkpoint)
+        {
+            return Err(TelemetryError::CorruptTier(
+                "missing deferred selection boundary".into(),
+            ));
+        }
+        self.reconcile_deferred_selection()?;
+        if self.deferred_selection.is_some() {
+            // This compare must use the old CURRENT version. A late selection
+            // that wins the race leaves all state intact for the next probe.
+            self.fence_expired_signal()?;
+        }
+        let selected = self.durable_checkpoint() == Some(checkpoint);
+        if selected {
+            self.owned_stage = None;
+        } else {
+            // The fence may have succeeded during an earlier probe before a
+            // failed handoff or lost release reply. Complete only that work.
+            self.reconcile_owned_stage()?;
+        }
+        self.sealed_retry = None;
+        Ok(selected)
     }
 
     /// Each APPEND block has its own conditional publication. Only previous
@@ -185,6 +218,12 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         retired: Vec<String>,
         before_select: Option<refresh::BeforeSelect<'_>>,
     ) -> TelemetryResult<Option<SelectedGroup>> {
+        if self.owned_stage.is_some() && self.sealed_retry.is_some() {
+            return Err(TelemetryError::ObjectStoreUnavailable(
+                "a prior owned selection is still unresolved".into(),
+            ));
+        }
+        self.reconcile_owned_stage()?;
         let append_marker = if replacement.is_none() {
             if before_select.is_none() {
                 self.reclaim_retired_objects()?;
@@ -424,7 +463,15 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         // A first refresh and a replacement of an empty result can have
         // no old groups. Both must still finish uploading within the lease.
         let view_rewrite = before_select.is_some() || !retired.is_empty();
-        let (deadline, delete_after_unix_millis) = if view_rewrite {
+        // The immutable candidate must not carry a running retirement
+        // clock while an object-only CURRENT compare can still arrive.
+        let owned_grace = (index.is_some() && self.current_root_key.is_some()).then(|| {
+            u64::try_from(self.config.retirement_grace.as_nanos().div_ceil(1_000_000))
+                .unwrap_or(u64::MAX)
+        });
+        let (deadline, delete_after_unix_millis) = if owned_grace.is_some() {
+            (None, u64::MAX)
+        } else if view_rewrite {
             let (until, after) = self.config.view_retirement_window();
             (Some(until), after)
         } else {
@@ -473,7 +520,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             ));
         }
         next_root.validate(self.shard_id, self.partition)?;
-        let root_bytes = encode_json(&next_root, "catalog root")?;
+        let root_bytes = next_root.encode_candidate(owned_grace)?;
         ensure_control_size(
             root_bytes.len(),
             self.config.max_control_object_bytes,
@@ -521,7 +568,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             page_ref.page_key.clone(),
             root_key,
         ]);
-        let transaction = CatalogTransaction {
+        let mut transaction = CatalogTransaction {
             format_version: TIER_FORMAT_VERSION,
             transaction_id,
             target_generation: next_generation,
@@ -529,6 +576,8 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             reclaim_after_unix_millis: deadline
                 .unwrap_or_else(|| unix_time_millis().saturating_add(lease)),
             owned_objects,
+            owned_uploads: index.is_some(),
+            owned_settled: false,
             released: false,
         };
         let committed_version = if let Some(trial) = &replacement {
@@ -616,54 +665,75 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if replacement.as_ref().is_some_and(Replacement::busy) {
             return Ok(None);
         }
+        let owned = transaction.owned_uploads;
+        let expires = transaction.reclaim_after_unix_millis;
+        if owned {
+            transaction.reclaim_after_unix_millis = u64::MAX;
+        }
         let marker = self.begin_transaction(&transaction, recovery, committed_version)?;
+        self.start_uploads();
 
+        let mut uploads = owned_stage::Uploads::Settled;
         let staged = (|| -> TelemetryResult<()> {
-            for (key, path, expected) in &artifact_objects {
-                let stored = match payload.take() {
-                    Some(pack) => pack.upload(key, expected)?,
+            for (ordinal, (key, path, expected)) in artifact_objects.iter().enumerate() {
+                let stored = uploads.put(owned, ordinal, expected, || match payload.take() {
+                    Some(pack) => pack.upload(key, expected),
                     None => match index.as_deref() {
-                        Some(bytes) => self.store.put_bytes_if_absent(key, bytes)?,
-                        None => self.store.put_file_if_absent(key, path)?,
+                        Some(bytes) => self.store.put_bytes_if_absent(key, bytes),
+                        None => self.store.put_file_if_absent(key, path),
                     },
-                };
+                })?;
                 verify_object_metadata(&stored, expected, "group artifact")?;
             }
-            let stored_manifest = self
-                .store
-                .put_bytes_if_absent(&entry.manifest_key, &manifest_bytes)?;
+            let stored_manifest = uploads.put(owned, 2, &manifest_metadata, || {
+                self.store
+                    .put_bytes_if_absent(&entry.manifest_key, &manifest_bytes)
+            })?;
             verify_object_metadata(&stored_manifest, &manifest_metadata, "group manifest")?;
-            let stored_page = self
-                .store
-                .put_bytes_if_absent(&page_ref.page_key, &page_bytes)?;
+            let stored_page = uploads.put(owned, 3, &page_metadata, || {
+                self.store
+                    .put_bytes_if_absent(&page_ref.page_key, &page_bytes)
+            })?;
             verify_object_metadata(&stored_page, &page_metadata, "catalog page")?;
-            let stored_root = self
-                .store
-                .put_bytes_if_absent(&pointer.root_key, &root_bytes)?;
+            let stored_root = uploads.put(owned, 4, &root_metadata, || {
+                self.store
+                    .put_bytes_if_absent(&pointer.root_key, &root_bytes)
+            })?;
             verify_object_metadata(&stored_root, &root_metadata, "catalog root")?;
             if let Some(check) = before_select {
                 check(self.refresh_receipt(&pointer_bytes))?;
             }
             Ok(())
         })();
+        self.finish_uploads(&mut transaction, uploads, staged.is_ok())?;
         if let Err(error) = staged {
+            if owned {
+                return Err(error);
+            }
             return Err(self.abort_transaction(&transaction, &marker, error));
         }
-        if (self.log_partition() || view_rewrite)
+        transaction.reclaim_after_unix_millis = expires;
+        let marker = self.arm_selection(&transaction, marker)?;
+        if (self.signal_partition() || view_rewrite)
             && unix_time_millis() >= transaction.reclaim_after_unix_millis
         {
-            // No selection has been attempted. Delete even late uploads and
-            // release only our version, never another publisher's marker.
+            // No selection has been attempted. Preserve uncertain uploads
+            // and release only our version, never another publisher's marker.
             let error = TelemetryError::ObjectStoreUnavailable(
                 if view_rewrite {
                     "view rewrite lease expired before catalog selection"
                 } else {
-                    "log publication lease expired before catalog selection"
+                    "signal publication lease expired before catalog selection"
                 }
                 .into(),
             );
+            if owned {
+                self.reconcile_owned_stage()?;
+                return Err(error);
+            }
             return Err(self.abort_transaction(&transaction, &marker, error));
         }
+        // From this point on, only selection recovery can decide the outcome.
         let current_metadata = self
             .select_current(&selection, &pointer_bytes)
             .inspect_err(|_| {
@@ -675,6 +745,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                     });
                 }
             })?;
+        self.owned_stage = None;
+        if let Some(grace) = owned_grace {
+            next_root.start_retirement_grace(grace);
+        }
         let retired_root = Arc::clone(&self.root);
         self.root = Arc::new(next_root);
         self.current_root_key = Some(selection.pointer.root_key);

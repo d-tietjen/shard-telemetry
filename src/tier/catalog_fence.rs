@@ -1,5 +1,5 @@
 //! A detached log repacker and the edge owner can publish concurrently. Only
-//! CURRENT can fence an already dispatched selection. Log PENDING always changes
+//! CURRENT can fence an already dispatched selection. Signal PENDING changes
 //! by versioned replacement, including reclamation of an abandoned attempt.
 //! A view writer can also leave a CURRENT compare in flight after a timeout.
 use super::catalog_recovery_publication::{CatalogRecoveryReservation, published_root_charge};
@@ -37,6 +37,16 @@ impl CatalogSelection {
             projection_schema_revision: None,
         };
         Ok((selection, bytes))
+    }
+
+    pub(super) fn signal_partition(partition: TopicPartition) -> bool {
+        [
+            TelemetrySignal::Logs,
+            TelemetrySignal::Traces,
+            TelemetrySignal::Metrics,
+        ]
+        .iter()
+        .any(|signal| signal.topic_id() == partition.topic_id)
     }
 
     pub(super) fn projection_partition(partition: TopicPartition) -> bool {
@@ -82,12 +92,12 @@ fn same_coverage(old: &CatalogRoot, new: &CatalogRoot) -> bool {
 }
 
 impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
-    pub(super) fn log_partition(&self) -> bool {
-        self.partition.topic_id == TelemetrySignal::Logs.topic_id()
+    pub(super) fn signal_partition(&self) -> bool {
+        CatalogSelection::signal_partition(self.partition)
     }
 
     pub(super) fn control_budget(&self) -> TelemetryResult<Option<CatalogRecoveryBudget>> {
-        if !self.log_partition() {
+        if !self.signal_partition() {
             return Ok(None);
         }
         self.recovery_reservation
@@ -126,12 +136,12 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
 
     /// Reissue the verified selection with a different body *before* deleting
     /// any staged keys. A competing selection can win or be fenced, never both.
-    pub(super) fn fence_expired_log(&mut self) -> TelemetryResult<()> {
+    pub(super) fn fence_expired_signal(&mut self) -> TelemetryResult<()> {
         let base = self.checked_current_metadata()?;
-        self.fence_log_or_empty(base.as_ref())
+        self.fence_signal_or_empty(base.as_ref())
     }
 
-    fn fence_log_or_empty(&mut self, base: Option<&ObjectMetadata>) -> TelemetryResult<()> {
+    fn fence_signal_or_empty(&mut self, base: Option<&ObjectMetadata>) -> TelemetryResult<()> {
         let key = format!("{}/CURRENT", self.namespace);
         let nonce = self.transaction_id(self.root.generation);
         let (selection, empty_root) = if let Some(metadata) = base {
@@ -199,7 +209,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             }
             // Never select the retry's provisional schema or cursor. Only a
             // conditional create of the canonical EMPTY root can win here.
-            return self.fence_log_or_empty(None);
+            return self.fence_signal_or_empty(None);
         };
         let key = format!("{}/CURRENT", self.namespace);
         let budget = self
@@ -256,7 +266,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
     /// Recognize a fence or a physical rewrite of either the base we hold, or
     /// the exact root whose acknowledgement was lost. A matching checkpoint
     /// alone cannot identify a selected append from a different publisher.
-    pub(super) fn adopt_log_selection(&mut self) -> TelemetryResult<Option<ObjectMetadata>> {
+    pub(super) fn adopt_signal_selection(&mut self) -> TelemetryResult<Option<ObjectMetadata>> {
         let key = format!("{}/CURRENT", self.namespace);
         let Some(metadata) = self.store.head(&key)? else {
             return Ok(None);
@@ -266,7 +276,9 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         }
         let budget = self.control_budget()?;
         let (selection, bytes) = self.read_selection(&key, &metadata, budget.as_ref())?;
-        if !selection.repacked && selection.fence.is_none() {
+        if (selection.repacked && self.partition.topic_id != TelemetrySignal::Logs.topic_id())
+            || (!selection.repacked && selection.fence.is_none())
+        {
             return Ok(None);
         }
         let pointer = &selection.pointer;
@@ -334,7 +346,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             return Ok(None);
         }
         if let (Some(reservation), Some(charge)) = (&mut self.recovery_reservation, charge) {
-            reservation.reserve(charge, None)?;
+            reservation.reserve_adopted_root(charge, !base)?;
             reservation.settle(true)?;
         }
         if !same_root {
@@ -354,7 +366,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         Ok(Some(metadata))
     }
 
-    /// A failed log transaction leaves a small, backward-readable record.
+    /// A failed signal transaction leaves a small versioned release record.
     /// A delayed release must lose if a new publisher already owns PENDING.
     pub(super) fn release_transaction(
         &self,
@@ -362,10 +374,19 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         token: &str,
     ) -> TelemetryResult<Option<String>> {
         let key = self.pending_key();
-        if !self.log_partition() {
+        if !self.signal_partition() {
             self.store.delete(&key)?;
             return Ok(None);
         }
+        self.release_marker(transaction, Some(token)).map(Some)
+    }
+
+    pub(super) fn release_marker(
+        &self,
+        transaction: &CatalogTransaction,
+        token: Option<&str>,
+    ) -> TelemetryResult<String> {
+        let key = self.pending_key();
         let released = CatalogTransaction {
             format_version: transaction.format_version,
             transaction_id: transaction.transaction_id.clone(),
@@ -373,6 +394,8 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             target_root_key: transaction.target_root_key.clone(),
             reclaim_after_unix_millis: 1,
             owned_objects: vec![transaction.target_root_key.clone()],
+            owned_uploads: false,
+            owned_settled: false,
             released: true,
         };
         let bytes = encode_json(&released, "released catalog PENDING")?;
@@ -381,13 +404,13 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             self.config.max_control_object_bytes,
             "released catalog PENDING",
         )?;
-        let result = self.store.compare_and_swap(&key, Some(token), &bytes)?;
+        let result = self.store.compare_and_swap(&key, token, &bytes)?;
         verify_bytes_metadata(&bytes, &result, "released catalog PENDING")?;
-        if result.version_token.is_empty() || result.version_token == token {
+        if result.version_token.is_empty() || Some(result.version_token.as_str()) == token {
             return Err(TelemetryError::ObjectStoreUnavailable(
-                "released log marker did not advance its version".into(),
+                "released signal marker did not advance its version".into(),
             ));
         }
-        Ok(Some(result.version_token))
+        Ok(result.version_token)
     }
 }

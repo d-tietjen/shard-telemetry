@@ -53,12 +53,15 @@ impl Encoded {
     // the logger slot. An object archive never needs a WAL envelope.
     #[cfg(feature = "eden-logger")]
     pub(super) fn projected(
-        count: usize,
-        payload: Vec<u8>,
-        context: Vec<u8>,
-    ) -> Result<Self, LokiApiError> {
+        records: &[impl crate::StructuralRecordView],
+        cohort: crate::CompressionCohortId,
+        limit: usize,
+    ) -> Result<Self, WorkerError> {
+        let mut payload = Vec::new();
+        let context =
+            crate::ingest_pack::append_object_projection(&mut payload, records, cohort, limit)?;
         Ok(Self {
-            count: u32::try_from(count).map_err(|_| full())?,
+            count: u32::try_from(records.len()).map_err(|_| WorkerError::LoggerFormat)?,
             bytes: payload.capacity().saturating_add(context.capacity()),
             payload: payload.into(),
             context: (!context.is_empty()).then(|| context.into()),

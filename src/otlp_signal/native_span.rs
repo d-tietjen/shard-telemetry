@@ -1,16 +1,24 @@
-//! A typed producer can transfer its existing span without a protobuf round trip.
+//! A typed producer can share an existing span without a protobuf round trip.
 
 use super::*;
 use crate::{TelemetryAttribute, TelemetryValue};
 
 impl OtlpSpanEvent {
-    /// Take ownership of a typed span without serializing it or copying its fields.
+    pub(crate) fn check_object_slot(
+        &self,
+        bytes: usize,
+    ) -> Result<(), crate::telemetry::object_depth::Limit> {
+        crate::telemetry::object_depth::span(&self.span, Some(bytes))
+    }
+
+    /// Check a typed span before sharing its fields without serialization.
+    /// The caller retains ownership of the input, including on rejection.
     /// The new writer replaces the previous shard, partition and logical offset.
     ///
     /// Requires the trace signal, a tenant, an operation name, valid identifiers,
     /// a representable end time and unique literal attribute keys. Attribute
     /// containers can be nested up to 64 levels.
-    pub fn from_durable(span: DurableSpan) -> TelemetryResult<Self> {
+    pub fn from_durable(span: &DurableSpan) -> TelemetryResult<Self> {
         if span.record_ref.signal != TelemetrySignal::Traces
             || span.tenant.is_empty()
             || span.name.is_empty()
@@ -26,22 +34,29 @@ impl OtlpSpanEvent {
         if let Some(id) = span.parent_span_id {
             SpanId::from_bytes(*id.as_bytes())?;
         }
-        attributes(&span.attributes, 0)?;
-        attributes(&span.resource.attributes, 0)?;
-        attributes(&span.scope.attributes, 0)?;
+        use crate::telemetry::object_depth::{self, Limit};
+        object_depth::span(span, None).map_err(|limit| match limit {
+            Limit::Nesting => {
+                TelemetryError::InvalidOtlpPayload("span attribute nesting exceeds 64".into())
+            }
+            Limit::Bytes => TelemetryError::RecordTooLarge,
+        })?;
+        attributes(&span.attributes)?;
+        attributes(&span.resource.attributes)?;
+        attributes(&span.scope.attributes)?;
         for event in span.events.iter() {
-            attributes(&event.attributes, 0)?;
+            attributes(&event.attributes)?;
         }
         for link in span.links.iter() {
             TraceId::from_bytes(*link.trace_id.as_bytes())?;
             SpanId::from_bytes(*link.span_id.as_bytes())?;
-            attributes(&link.attributes, 0)?;
+            attributes(&link.attributes)?;
         }
-        Ok(Self { span })
+        Ok(Self { span: span.clone() })
     }
 }
 
-fn attributes(fields: &[TelemetryAttribute], depth: usize) -> TelemetryResult<()> {
+fn attributes(fields: &[TelemetryAttribute]) -> TelemetryResult<()> {
     // Most projections have just a handful of fields. Compare those keys in
     // place. Use a borrowed set for wider records to avoid quadratic work.
     let mut keys = (fields.len() > 16).then(HashSet::new);
@@ -64,19 +79,17 @@ fn attributes(fields: &[TelemetryAttribute], depth: usize) -> TelemetryResult<()
             }
         }
         if let Some(value) = &field.value {
-            validate(value, depth)?;
+            validate(value)?;
         }
     }
     Ok(())
 }
 
-fn validate(value: &TelemetryValue, depth: usize) -> TelemetryResult<()> {
+// Depth and expansion have already been checked on this immutable span.
+fn validate(value: &TelemetryValue) -> TelemetryResult<()> {
     match value {
-        TelemetryValue::Map(_) | TelemetryValue::Array(_) if depth >= 64 => Err(
-            TelemetryError::InvalidOtlpPayload("span attribute nesting exceeds 64".into()),
-        ),
-        TelemetryValue::Map(fields) => attributes(fields, depth + 1),
-        TelemetryValue::Array(values) => values.iter().try_for_each(|v| validate(v, depth + 1)),
+        TelemetryValue::Map(fields) => attributes(fields),
+        TelemetryValue::Array(values) => values.iter().try_for_each(validate),
         _ => Ok(()),
     }
 }
