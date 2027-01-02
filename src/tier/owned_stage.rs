@@ -285,10 +285,10 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 let Some(object) = transaction.owned_objects.get(single.ordinal) else {
                     return Ok(false);
                 };
-                if !self
+                if self
                     .store
                     .head(object)?
-                    .is_some_and(|m| m.bytes == single.bytes)
+                    .is_none_or(|m| m.bytes != single.bytes)
                 {
                     return Ok(false);
                 }
