@@ -84,6 +84,7 @@ pub(super) struct Backend {
     permits: Semaphore,
     behavior: Behavior,
     pub hold_next_get: AtomicBool,
+    pub pause_uploads: AtomicBool,
     pub hold_before_select: AtomicBool,
     pub hold_claim: AtomicBool,
     pub hold_payload: AtomicBool,
@@ -108,8 +109,11 @@ pub(super) struct Backend {
 
 impl Backend {
     async fn rendezvous(&self) -> std::result::Result<(), &'static str> {
+        // Register before announcing arrival so a broadcast can release
+        // several paused owners even before the last future is polled.
+        let released = self.release.notified();
         self.notice.try_send(()).map_err(|_| "fixture rendezvous")?;
-        tokio::time::timeout(Duration::from_secs(10), self.release.notified())
+        tokio::time::timeout(Duration::from_secs(10), released)
             .await
             .map_err(|_| "fixture gate timeout")?;
         Ok(())
@@ -440,6 +444,7 @@ impl Server {
             permits: Semaphore::new(CONNECTIONS as usize),
             behavior,
             hold_next_get: AtomicBool::new(false),
+            pause_uploads: AtomicBool::new(false),
             hold_before_select: AtomicBool::new(false),
             hold_claim: AtomicBool::new(false),
             hold_payload: AtomicBool::new(false),
@@ -624,6 +629,7 @@ async fn request_inner(
         server.rendezvous().await?;
     }
     if (first_payload && server.behavior.hold_upload)
+        || (payload && server.pause_uploads.load(Ordering::Acquire))
         || (method == Method::PUT
             && (intent || leaf(key) == "PENDING")
             && server.hold_claim.swap(false, Ordering::AcqRel))
