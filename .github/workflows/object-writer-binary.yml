@@ -63,61 +63,72 @@ jobs:
               return subprocess.check_output(args, env=env, text=True, stderr=subprocess.PIPE).strip()
 
           rustc = output("rustc", "-vV")
-          command = "cargo test --locked --all-features --test object_writer --no-run --message-format=json"
+          targets = ("object_writer", "object_owner_pressure")
+          command = ("cargo test --locked --all-features --test object_writer "
+                     "--test object_owner_pressure --no-run --message-format=json")
           messages = [json.loads(line) for line in output(*command.split()).splitlines()]
-          artifact, = (m for m in messages if m["reason"] == "compiler-artifact"
-                       and m["target"]["kind"] == ["test"] and m["target"]["name"] == "object_writer")
-          if (artifact["target"]["src_path"] != str(root / "tests/object_writer.rs")
-                  or not artifact["profile"]["test"] or artifact["profile"]["opt_level"] != "0"):
-              sys.exit("Unexpected integration test or profile")
+          artifacts = [m for m in messages if m["reason"] == "compiler-artifact"
+                       and m["target"]["kind"] == ["test"]]
+          if sorted(m["target"]["name"] for m in artifacts) != sorted(targets):
+              sys.exit("Expected exactly one executable per integration test")
+          package_id, = {m["package_id"] for m in artifacts}
           scripts = [m for m in messages if m["reason"] == "build-script-executed"
-                     and m["package_id"] == artifact["package_id"]]
+                     and m["package_id"] == package_id]
           cfg = "telemetry_bounded_pco_layout"
           if not scripts or not all(cfg in m["cfgs"] for m in scripts):
               sys.exit("Expected bounded Pco layout")
 
-          exe = Path(artifact["executable"])
-          if (exe.is_symlink() or not exe.is_file() or not os.access(exe, os.X_OK)
-                  or exe.resolve().parent != root / "target/debug/deps"
-                  or not re.fullmatch(r"object_writer-[0-9a-f]+", exe.name)):
-              sys.exit("Unexpected executable")
           dest = temp / "writer-test"
           dest.mkdir()
-          binary = dest / "object_writer"
-          shutil.copy(exe, binary)
+          binaries = {}
+          for artifact in artifacts:
+              name = artifact["target"]["name"]
+              if (artifact["target"]["src_path"] != str(root / "tests" / f"{name}.rs")
+                      or not artifact["profile"]["test"] or artifact["profile"]["opt_level"] != "0"):
+                  sys.exit("Unexpected integration test or profile")
+              exe = Path(artifact["executable"])
+              if (exe.is_symlink() or not exe.is_file() or not os.access(exe, os.X_OK)
+                      or exe.resolve().parent != root / "target/debug/deps"
+                      or not re.fullmatch(rf"{name}-[0-9a-f]+", exe.name)):
+                  sys.exit("Unexpected executable")
+              binary = dest / name
+              shutil.copy(exe, binary)
+              with binary.open("rb") as f:
+                  digest = hashlib.file_digest(f, "sha256").hexdigest()
+              binaries[name] = {"executable": exe.name, "bytes": binary.stat().st_size, "sha256": digest}
+
           manifest = dest / "manifest.json"
-          with binary.open("rb") as f:
-              digest = hashlib.file_digest(f, "sha256").hexdigest()
           manifest.write_text(json.dumps({
               "head_sha": os.environ["PR_HEAD"], "tree": output("git", "rev-parse", "HEAD^{tree}"),
               "workflow_sha256": hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest(),
               "platform": platform.freedesktop_os_release()["PRETTY_NAME"] + " " + platform.machine(),
               "rustc": rustc, "cargo": output("cargo", "-V"), "command": command,
-              "profile": "test", "rustflags": [], "cfg": cfg, "executable": exe.name,
-              "file": binary.name, "bytes": binary.stat().st_size, "sha256": digest,
+              "profile": "test", "rustflags": [], "cfg": cfg, "binaries": binaries,
           }, indent=2) + "\n")
 
-          # Treat both files as public. Never print matched data or upload Cargo logs.
+          # Treat all files as public. Never print matched data or upload Cargo logs.
           private = re.compile(
               rb"(?i:linear\.app/|eden[-_][0-9]+|/home/(?!runner/)|/Users/|/root/\.aws/|/Volumes/)"
               rb"|arn:aws:[a-z0-9-]+:[a-z0-9-]*:[0-9]{12}:"
               rb"|(?:AKIA|ASIA)[A-Z0-9]{16}|(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{30,}"
               rb"|-----BEGIN [A-Z ]*PRIVATE KEY-----\r?\n[A-Za-z0-9+/]{32,}"
           )
-          for path in (binary, manifest):
+          for path in [manifest, *(dest / name for name in targets)]:
               with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
                   if private.search(data):
                       sys.exit("Public artifact inspection failed")
-          print(f"object_writer SHA-256 {digest}")
+          for name in targets:
+              print(f"{name} SHA-256 {binaries[name]['sha256']}")
           PY
           test "$(git rev-parse HEAD)" = "$PR_HEAD"
           git diff --quiet HEAD --
-      - name: Upload the test executable and provenance
+      - name: Upload the test executables and provenance
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: object-writer-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/writer-test/object_writer
+            ${{ runner.temp }}/writer-test/object_owner_pressure
             ${{ runner.temp }}/writer-test/manifest.json
           if-no-files-found: error
           retention-days: 1
