@@ -1097,6 +1097,16 @@ pub(crate) mod tests {
         symlink(&directory.0, &parent_link).expect("parent symlink");
         assert!(budget().read_file(&parent_link.join("actual")).is_err());
         let fifo = directory.0.join("fifo");
+        #[cfg(target_os = "macos")]
+        {
+            let status = std::process::Command::new("/usr/bin/mkfifo")
+                .args(["-m", "600"])
+                .arg(&fifo)
+                .status()
+                .expect("actual FIFO command");
+            assert!(status.success(), "actual FIFO");
+        }
+        #[cfg(not(target_os = "macos"))]
         rustix::fs::mkfifoat(
             rustix::fs::CWD,
             &fifo,

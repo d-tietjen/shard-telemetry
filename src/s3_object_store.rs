@@ -7,6 +7,8 @@ pub(crate) use observation::with_selection;
 use prefetch::Submitted;
 pub(crate) use prefetch::{PendingSpan, SpanTiming, Transfer};
 mod transport;
+#[cfg(test)]
+pub(crate) use transport::tests::loopback_pack_store;
 mod transport_publication;
 
 use std::future::Future;
@@ -55,6 +57,8 @@ macro_rules! provider {
 }
 
 mod catalog;
+mod owned_upload;
+pub(crate) use owned_upload::measure as measure_upload;
 mod prefetch;
 mod sealed;
 use sealed::{Body, MultipartSource};
@@ -62,6 +66,7 @@ use sealed::{Body, MultipartSource};
 /// Caller knowledge about the consistency of this reader's effective S3 endpoint.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CatalogDiscovery {
+    Owned,
     Exact,
     DefaultEndpoint,
     ConsistentListing,
@@ -348,6 +353,7 @@ impl S3ObjectStore {
         let dispatch = capture
             .as_ref()
             .and_then(|sink| read_profile::Dispatch::queued(sink, read.as_deref()));
+        let attempts = owned_upload::active();
         self.sender
             .send(Box::new(move |store| {
                 Box::pin(async move {
@@ -372,7 +378,7 @@ impl S3ObjectStore {
                                 outcome.map_err(|_| read_deadline_error()).and_then(std::convert::identity)
                             }
                         },
-                        None => operation(store).await,
+                        None => owned_upload::dispatch(attempts,operation(store)).await,
                     };
                     // A settled caller may immediately close the last store handle.
                     #[cfg(feature = "s3-client-observations")]
@@ -738,6 +744,7 @@ async fn upload_multipart(
             return Err(abort_upload(upload.as_mut(), error, key).await);
         }
     };
+    owned_upload::multipart_committed();
     if let MultipartSource::File(path_on_disk) = source {
         let observed = hash_file(&path_on_disk)?;
         if observed.bytes != expected_bytes || observed.content_digest != digest {

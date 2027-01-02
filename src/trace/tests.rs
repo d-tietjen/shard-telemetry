@@ -300,7 +300,7 @@ fn grouped_trace_and_parent_references_compact_common_topologies() {
     }
     records.extend(star);
     let refs = records.iter().collect::<Vec<_>>();
-    let encoded = encode_span_ids(&refs).unwrap();
+    let encoded = encode_span_ids(&refs, false).unwrap();
     let decoded = decode_span_ids(&encoded, records.len()).unwrap();
     let expected = records
         .iter()
@@ -508,4 +508,32 @@ fn late_retry_state_stays_within_the_trace_head_budget() {
         assert!(stripe.head_bytes() <= budget);
     }
     assert!(stripe.recently_sealed.len() <= 2);
+}
+
+#[test]
+fn object_codec_preserves_span_fields_and_refuses_before_growth() {
+    let mut rows = (1..=40)
+        .map(|i| {
+            let mut row = span(i, i as u8, i as u8);
+            row.name = format!("span-{i}").into();
+            row
+        })
+        .collect::<Vec<_>>();
+    rows[3].name = "x".repeat(140 << 10).into();
+    let limit = 512 << 10;
+    let mut encoded = Vec::new();
+    let observed = allocation_counter::measure(|| {
+        append_object_block(&mut encoded, &rows, limit).expect("object block");
+    });
+    assert!(observed.bytes_max <= limit as u64, "{observed:?}");
+    assert_eq!(decode_trace_block(&encoded).expect("ordinary reader"), rows);
+    let mut smaller = Vec::new();
+    let observed = allocation_counter::measure(|| {
+        assert!(matches!(
+            append_object_block(&mut smaller, &rows, limit / 4),
+            Err(TelemetryError::RecordTooLarge)
+        ));
+    });
+    assert!(observed.bytes_max <= (limit / 4) as u64, "{observed:?}");
+    assert!(smaller.is_empty());
 }

@@ -239,6 +239,37 @@ measurements do not cover typed templates, metrics or spans.
   probes have their own counters. These are local measurements. Measure
   live S3 separately with an explicitly selected disposable fixture.
 
+### Matched loopback publication
+
+Run the two cases directly in separate processes on the same CPU and
+filesystem. Each emits one JSON record. Check that `source_digest`, `cpu_ids`,
+the build and the input dimensions agree before comparing samples.
+
+~~~sh
+cargo bench --locked --bench durability -- --case wal-publish --rows 4096 --batch-rows 64 --slab-kib 256
+cargo bench --locked --bench durability -- --case object-publish --rows 4096 --batch-rows 64 --slab-kib 256
+~~~
+
+Both writers use one owner, four slots and a 256 MiB managed allowance.
+They publish every three batches, leaving one slot free, then drain the
+last group. The example produces 22 selections and drains 64 rows.
+`wal-publish` checks each local WAL acknowledgement without an index wait
+and runs retention maintenance between groups. `object-publish` checks
+volatile admission, flushes between groups and requires a selected range
+for every receipt. Both verify the entire stream from a fresh reader.
+
+Compare `details.selected_rows_per_second` from first event preparation
+through the final loopback `CURRENT` update. This includes earlier barriers.
+`drain_to_selection_ns` covers just the final barrier through selection.
+The `publish-drain` stage measures the full WAL drain or object shutdown
+including its worker wait. `publication_requests`, `publication_put_bytes`
+and `publication_get_bytes` exclude startup and reader traffic. The byte
+counts cover bodies only. `encoded_bytes` counts successful payload bodies.
+The writers use different encoders. `writer_process_peak_bytes` is process
+peak RSS before reader startup, including the fixture and allocator.
+`plan_bytes` reports the managed charge. These cases measure ordinary logs
+on a bounded loopback service. Live S3 needs a separate run.
+
 ## Reader benchmarks
 
 Run the [reader driver](../scripts/bench-readers.py) on Linux with Python 3.10+

@@ -1,5 +1,4 @@
-//! Optional in-memory source for exactly the payload of a sealed group.
-//! The query index (including streamed metric recovery) remains file backed.
+//! A sealed payload can accompany a file-backed index or an entirely owned pair.
 
 use super::*;
 use bytes::Bytes;
@@ -7,6 +6,52 @@ use bytes::Bytes;
 pub(crate) struct StagedGroup {
     pub(crate) source: TierGroupSource,
     pub(crate) payload: Option<SealedPack>,
+    // An owned index requires an owned payload. No path is opened for this pair.
+    pub(super) index: Option<Vec<u8>>,
+}
+
+impl StagedGroup {
+    pub(crate) fn with_payload(source: TierGroupSource, payload: Option<SealedPack>) -> Self {
+        Self {
+            source,
+            payload,
+            index: None,
+        }
+    }
+
+    pub(crate) fn in_memory(
+        signal: TelemetrySignal,
+        sequence: u64,
+        checkpoint: TierCheckpoint,
+        blocks: Vec<TierBlockEntry>,
+        payload: SealedPack,
+        index: Vec<u8>,
+    ) -> Self {
+        let (data_name, index_name) = if signal == TelemetrySignal::Logs {
+            ("payload.pack", "query-index.sltqix")
+        } else {
+            ("signal.payload", "signal.index")
+        };
+        let descriptor = |kind, name: &str| TierArtifactSource {
+            kind,
+            name: name.to_owned(),
+            path: PathBuf::new(),
+        };
+        let source = TierGroupSource {
+            group_sequence: sequence,
+            checkpoint,
+            blocks,
+            artifacts: vec![
+                descriptor(TierArtifactKind::PayloadPack, data_name),
+                descriptor(TierArtifactKind::QueryIndex, index_name),
+            ],
+        };
+        Self {
+            source,
+            payload: Some(payload),
+            index: Some(index),
+        }
+    }
 }
 
 impl From<TierGroupSource> for StagedGroup {
@@ -14,6 +59,7 @@ impl From<TierGroupSource> for StagedGroup {
         Self {
             source,
             payload: None,
+            index: None,
         }
     }
 }

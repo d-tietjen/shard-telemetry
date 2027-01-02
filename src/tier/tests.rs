@@ -14,6 +14,7 @@ mod compact_manifest_tests;
 mod legacy_catalog;
 mod range_cache;
 mod repack_maintenance;
+mod signal_selection;
 
 static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -402,6 +403,8 @@ struct FaultingStore {
 struct StoreFaults {
     fail_delete: AtomicBool,
     fail_page_put: AtomicBool,
+    reject_journal: AtomicBool,
+    advance_on_pending_get: AtomicU64,
     reject_current_compare: AtomicBool,
     lose_current_ack: AtomicBool,
     fail_current_get_after_compare: AtomicBool,
@@ -420,6 +423,10 @@ impl FaultingStore {
 
 impl TelemetryObjectStore for FaultingStore {
     fn put_bytes_if_absent(&self, key: &str, bytes: &[u8]) -> TelemetryResult<ObjectMetadata> {
+        if key.ends_with("/UNSETTLED") && self.faults.reject_journal.swap(false, Ordering::Relaxed)
+        {
+            return Err(TelemetryError::RecordTooLarge);
+        }
         if key.contains("/pages/") && self.faults.fail_page_put.swap(false, Ordering::Relaxed) {
             return Err(TelemetryError::ObjectStoreUnavailable(
                 "injected page put failure".into(),
@@ -433,6 +440,15 @@ impl TelemetryObjectStore for FaultingStore {
     }
 
     fn get(&self, key: &str, max_bytes: u64) -> TelemetryResult<Vec<u8>> {
+        if key.ends_with("/PENDING") {
+            let next = self
+                .faults
+                .advance_on_pending_get
+                .swap(0, Ordering::Relaxed);
+            if next != 0 {
+                CATALOG_TEST_TIME.set(Some(next));
+            }
+        }
         if key.ends_with("/CURRENT") && self.faults.fail_current_get.load(Ordering::Relaxed) {
             return Err(TelemetryError::ObjectStoreUnavailable(
                 "injected CURRENT readback failure".into(),
@@ -1051,6 +1067,8 @@ fn startup_relinquishes_every_uncommitted_transaction_key_without_listing() {
         target_root_key: root.clone(),
         reclaim_after_unix_millis: 1,
         owned_objects: vec![first.clone(), root.clone()],
+        owned_uploads: false,
+        owned_settled: false,
         released: false,
     };
     let pending_key = tier.pending_key();
@@ -1121,6 +1139,8 @@ fn startup_preserves_every_key_owned_by_an_active_writer_lease() {
         target_root_key: root.clone(),
         reclaim_after_unix_millis: u64::MAX,
         owned_objects: vec![payload.clone(), root.clone()],
+        owned_uploads: false,
+        owned_settled: false,
         released: false,
     };
     let pending_key = tier.pending_key();
@@ -1185,6 +1205,8 @@ fn startup_preserves_a_committed_transaction_when_pending_cleanup_was_interrupte
         target_root_key: root.clone(),
         reclaim_after_unix_millis: u64::MAX,
         owned_objects: vec![root.clone()],
+        owned_uploads: false,
+        owned_settled: false,
         released: false,
     };
     let pending_key = tier.pending_key();
@@ -1242,6 +1264,8 @@ fn startup_catalog_probes_preserve_transaction_selected_after_probe() {
         target_root_key: root.clone(),
         reclaim_after_unix_millis: 1,
         owned_objects: vec![root.clone()],
+        owned_uploads: false,
+        owned_settled: false,
         released: false,
     };
     let pending_key = writer.pending_key();

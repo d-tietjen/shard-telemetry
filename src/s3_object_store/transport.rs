@@ -80,7 +80,7 @@ impl CatalogDiscovery {
         // Both the generic endpoint and the service override may be supplied
         // by the environment. Use the actual builder after all overrides.
         match self {
-            Self::Exact => false,
+            Self::Exact | Self::Owned => false,
             Self::ConsistentListing => true,
             Self::DefaultEndpoint => {
                 builder
@@ -94,7 +94,33 @@ impl CatalogDiscovery {
     }
 }
 
+struct RuntimeOptions {
+    threads: usize,
+    guard: Option<Box<dyn Send>>,
+}
+
 impl S3ObjectStore {
+    /// Track each owned upload attempt and keep the writer's reservation
+    /// through shutdown, even if transport work outlives the last reply.
+    pub(crate) fn open_with_publication_guard(
+        config: S3ObjectStoreConfig,
+        threads: usize,
+        limits: S3ObjectStoreTransportLimits,
+        publication: S3ObjectStorePublicationLimits,
+        guard: impl Send + 'static,
+    ) -> TelemetryResult<Self> {
+        Self::open_runtime(
+            config,
+            RuntimeOptions {
+                threads,
+                guard: Some(Box::new(guard)),
+            },
+            Some(limits),
+            Some(publication),
+            CatalogDiscovery::Owned,
+        )
+    }
+
     pub(crate) fn open_configured(
         config: S3ObjectStoreConfig,
         configured_threads: Option<usize>,
@@ -102,9 +128,27 @@ impl S3ObjectStore {
         publication: Option<S3ObjectStorePublicationLimits>,
         discovery: CatalogDiscovery,
     ) -> TelemetryResult<Self> {
+        Self::open_runtime(
+            config,
+            RuntimeOptions {
+                threads: configured_threads.unwrap_or(DEFAULT_RUNTIME_WORKER_THREADS),
+                guard: None,
+            },
+            limits,
+            publication,
+            discovery,
+        )
+    }
+
+    fn open_runtime(
+        config: S3ObjectStoreConfig,
+        runtime: RuntimeOptions,
+        limits: Option<S3ObjectStoreTransportLimits>,
+        publication: Option<S3ObjectStorePublicationLimits>,
+        discovery: CatalogDiscovery,
+    ) -> TelemetryResult<Self> {
         config.validate()?;
-        let worker_threads = configured_threads.unwrap_or(DEFAULT_RUNTIME_WORKER_THREADS);
-        if !(1..=MAX_RUNTIME_WORKER_THREADS).contains(&worker_threads) {
+        if !(1..=MAX_RUNTIME_WORKER_THREADS).contains(&runtime.threads) {
             return Err(TelemetryError::InvalidConfiguration(
                 "S3 runtime worker threads must be in 1..=64".into(),
             ));
@@ -124,11 +168,14 @@ impl S3ObjectStore {
         if let Some(endpoint) = &config.endpoint {
             builder = builder.with_endpoint(endpoint);
         }
+        if discovery == CatalogDiscovery::Owned {
+            builder = builder.with_http_connector(owned_upload::Connector);
+        }
         let builder = apply_transport_limits(builder, limits);
         let fresh_catalog = discovery.enabled(&builder);
         Self::start_with_builder(
             config,
-            worker_threads,
+            runtime,
             builder,
             publication,
             fresh_catalog,
@@ -145,9 +192,9 @@ impl S3ObjectStore {
 
     // An ordinary private composition boundary also lets tests exercise the real
     // provider against an owned local HTTP endpoint without changing process env.
-    pub(super) fn start_with_builder(
+    fn start_with_builder(
         config: S3ObjectStoreConfig,
-        worker_threads: usize,
+        options: RuntimeOptions,
         builder: AmazonS3Builder,
         publication: Option<PublicationBudget>,
         fresh_catalog: bool,
@@ -174,8 +221,9 @@ impl S3ObjectStore {
         std::thread::Builder::new()
             .name("shard-telemetry-s3".into())
             .spawn(move || {
+                let _guard = options.guard;
                 let runtime = match tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(worker_threads)
+                    .worker_threads(options.threads)
                     .enable_all()
                     .thread_name("shard-telemetry-s3-io")
                     .build()
@@ -206,4 +254,4 @@ impl S3ObjectStore {
 
 #[cfg(test)]
 #[path = "transport_tests.rs"]
-mod tests;
+pub(super) mod tests;

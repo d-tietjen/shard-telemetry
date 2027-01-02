@@ -36,7 +36,9 @@ mod legacy_control;
 mod legacy_json;
 mod object_store;
 mod owned;
+mod owned_stage;
 pub(crate) use owned::{PackPlan, SealedPack, StagedGroup};
+pub(crate) use owned_stage::{OWNED_STAGE_BYTES, delayed_bytes};
 mod refresh;
 pub(crate) mod repack;
 pub(crate) use refresh::RefreshReceipt;
@@ -421,58 +423,12 @@ pub(crate) fn stage_signal_files(
     recovery_state: Option<&[u8]>,
     plan: Option<PackPlan<'_>>,
 ) -> TelemetryResult<StagedGroup> {
-    if payloads.is_empty() || !matches!(signal, TelemetrySignal::Traces | TelemetrySignal::Metrics)
-    {
-        return Err(TelemetryError::ObjectStore(
-            "signal group requires trace or metric payloads".into(),
-        ));
-    }
+    let (blocks, payload_end) = signal_blocks(signal, first_block_id, checkpoint, payloads)?;
     validate_artifact_name(file_stem)?;
     let directory = spool_directory.as_ref();
     fs::create_dir_all(directory).map_err(|error| storage_io("create signal tier spool", error))?;
     let payload_path = directory.join(format!("{file_stem}.payload"));
     let index_path = directory.join(format!("{file_stem}.index"));
-    let mut payload_end = 0_u64;
-    let mut blocks = Vec::with_capacity(payloads.len());
-    let topic_partition = payloads[0].topic_partition;
-    for (ordinal, payload) in payloads.iter().enumerate() {
-        if payload.resident_id == 0
-            || payload.topic_partition != topic_partition
-            || payload.topic_partition.topic_id != signal.topic_id()
-            || payload.payload.is_empty()
-            || payload.record_count == 0
-            || payload.first_offset > payload.last_offset
-            || payload.max_timestamp_unix_nanos < payload.min_timestamp_unix_nanos
-            || payload.last_offset >= checkpoint.next_offset
-        {
-            return Err(TelemetryError::ObjectStore(
-                "signal tier payload has invalid bounds".into(),
-            ));
-        }
-        let payload_offset = payload_end;
-        let payload_bytes =
-            u64::try_from(payload.payload.len()).map_err(|_| TelemetryError::RecordTooLarge)?;
-        payload_end = payload_end
-            .checked_add(payload_bytes)
-            .ok_or(TelemetryError::RecordTooLarge)?;
-        blocks.push(TierBlockEntry::for_signal_payload(
-            signal,
-            first_block_id
-                .checked_add(u64::try_from(ordinal).map_err(|_| TelemetryError::RecordTooLarge)?)
-                .ok_or(TelemetryError::RecordTooLarge)?,
-            payload.min_signal_identity,
-            payload.max_signal_identity,
-            payload.first_offset,
-            payload.last_offset,
-            payload.record_count,
-            payload.min_timestamp_unix_nanos,
-            payload.max_timestamp_unix_nanos,
-            payload_offset,
-            payload_bytes,
-            checksum_bytes(&payload.payload),
-            payload.correlation_filter.clone(),
-        )?);
-    }
     let mut direct = plan.and_then(|plan| plan.begin(payloads.len()));
     if let Some(pack) = &mut direct {
         for payload in payloads {
@@ -514,10 +470,91 @@ pub(crate) fn stage_signal_files(
             },
         ],
     };
-    Ok(StagedGroup {
-        source,
-        payload: direct,
-    })
+    Ok(StagedGroup::with_payload(source, direct))
+}
+
+fn signal_blocks(
+    signal: TelemetrySignal,
+    first_block_id: u64,
+    checkpoint: TierCheckpoint,
+    payloads: &[SignalTierPayload],
+) -> TelemetryResult<(Vec<TierBlockEntry>, u64)> {
+    if payloads.is_empty() || !matches!(signal, TelemetrySignal::Traces | TelemetrySignal::Metrics)
+    {
+        return Err(TelemetryError::ObjectStore(
+            "signal group requires trace or metric payloads".into(),
+        ));
+    }
+    let mut payload_end = 0_u64;
+    let mut blocks = Vec::with_capacity(payloads.len());
+    let topic_partition = payloads[0].topic_partition;
+    for (ordinal, payload) in payloads.iter().enumerate() {
+        if payload.resident_id == 0
+            || payload.topic_partition != topic_partition
+            || payload.topic_partition.topic_id != signal.topic_id()
+            || payload.payload.is_empty()
+            || payload.record_count == 0
+            || payload.first_offset > payload.last_offset
+            || payload.max_timestamp_unix_nanos < payload.min_timestamp_unix_nanos
+            || payload.last_offset >= checkpoint.next_offset
+        {
+            return Err(TelemetryError::ObjectStore(
+                "signal tier payload has invalid bounds".into(),
+            ));
+        }
+        let payload_offset = payload_end;
+        let payload_bytes =
+            u64::try_from(payload.payload.len()).map_err(|_| TelemetryError::RecordTooLarge)?;
+        payload_end = payload_end
+            .checked_add(payload_bytes)
+            .ok_or(TelemetryError::RecordTooLarge)?;
+        blocks.push(TierBlockEntry::for_signal_payload(
+            signal,
+            first_block_id
+                .checked_add(u64::try_from(ordinal).map_err(|_| TelemetryError::RecordTooLarge)?)
+                .ok_or(TelemetryError::RecordTooLarge)?,
+            payload.min_signal_identity,
+            payload.max_signal_identity,
+            payload.first_offset,
+            payload.last_offset,
+            payload.record_count,
+            payload.min_timestamp_unix_nanos,
+            payload.max_timestamp_unix_nanos,
+            payload_offset,
+            payload_bytes,
+            checksum_bytes(&payload.payload),
+            payload.correlation_filter.clone(),
+        )?);
+    }
+    Ok((blocks, payload_end))
+}
+
+// The writer has no file fallback. Charge the retained signal bytes as well
+// as the request handles because there is no resident stripe funding them.
+pub(crate) fn stage_signal_memory(
+    signal: TelemetrySignal,
+    sequence: u64,
+    first_block_id: u64,
+    checkpoint: TierCheckpoint,
+    payloads: &[SignalTierPayload],
+    state: &[u8],
+    plan: PackPlan<'_>,
+) -> TelemetryResult<StagedGroup> {
+    let (blocks, _) = signal_blocks(signal, first_block_id, checkpoint, payloads)?;
+    let mut pack = plan
+        .begin(payloads.len())
+        .ok_or(TelemetryError::RecordTooLarge)?;
+    for payload in payloads {
+        if !pack.retain(payload.payload.len(), || {
+            bytes::Bytes::from_owner(Arc::clone(&payload.payload))
+        }) {
+            return Err(TelemetryError::RecordTooLarge);
+        }
+    }
+    let index = encode_signal_index(signal, state)?;
+    Ok(StagedGroup::in_memory(
+        signal, sequence, checkpoint, blocks, pack, index,
+    ))
 }
 
 fn encode_signal_index(signal: TelemetrySignal, recovery_state: &[u8]) -> TelemetryResult<Vec<u8>> {
@@ -1033,6 +1070,8 @@ pub struct RetiredObject {
     /// Exact key formerly owned by the retired generation.
     pub object_key: String,
     /// Earliest wall-clock millisecond when cross-process readers cannot remain.
+    /// An object-only candidate keeps this at `u64::MAX` until its selection
+    /// is verified and the stored grace interval can start.
     pub delete_after_unix_millis: u64,
 }
 
@@ -1102,7 +1141,7 @@ impl CatalogRoot {
             if !retired.object_key.starts_with(&namespace_prefix)
                 || retired.object_key.ends_with("/CURRENT")
                 || retired.object_key.ends_with("/PENDING")
-                || (partition.topic_id == TelemetrySignal::Logs.topic_id()
+                || (CatalogSelection::signal_partition(partition)
                     && retired.object_key.strip_prefix(&namespace_prefix) == Some("EMPTY"))
                 || self.retired_objects[index + 1..]
                     .iter()
@@ -1262,7 +1301,15 @@ struct CatalogTransaction {
     target_root_key: String,
     reclaim_after_unix_millis: u64,
     owned_objects: Vec<String>,
-    // A conditional replacement relinquishes a failed log transaction without
+    // An object-only upload may have an earlier provider retry in flight
+    // even after the final attempt returned a successful response.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    owned_uploads: bool,
+    // The armed object-only marker replaces owned_uploads with this flag
+    // only once every committing attempt has a definitive outcome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    owned_settled: bool,
+    // A conditional replacement relinquishes a failed signal transaction without
     // allowing a delayed unconditional DELETE to drop a successor's marker.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     released: bool,
@@ -1281,6 +1328,9 @@ impl CatalogTransaction {
             || self.reclaim_after_unix_millis == 0
             || (self.released
                 && (self.reclaim_after_unix_millis != 1 || self.owned_objects.len() != 1))
+            || (self.owned_uploads && self.owned_settled)
+            || ((self.owned_uploads || self.owned_settled)
+                && (self.released || self.owned_objects.len() != 5))
             || self.owned_objects.is_empty()
             || self.owned_objects.len() > max_objects
             || !self
@@ -1571,6 +1621,9 @@ pub struct TelemetryObjectTier<S> {
     // Only the owner of this exact resident group may finish a deferred
     // selection. Retention must not move its root behind the owner's back.
     sealed_retry: Option<SealedRetry>,
+    owned_stage: Option<Box<owned_stage::OwnedStage>>,
+    unsettled_stages: u64,
+    delayed_uploads: std::collections::VecDeque<owned_stage::Delayed>,
     recovery_reservation: Option<catalog_recovery_publication::CatalogRecoveryReservation>,
 }
 

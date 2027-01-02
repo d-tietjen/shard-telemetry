@@ -181,6 +181,21 @@ impl CatalogRecoveryReservation {
         Ok(())
     }
 
+    // A fence can confirm a previously uncertain metric publication. Keep
+    // its selected accumulator allowance when adopting the fenced pointer.
+    pub(super) fn reserve_adopted_root(
+        &mut self,
+        root: RecoveryCharge,
+        candidate: bool,
+    ) -> TelemetryResult<()> {
+        let metric = if candidate {
+            self.candidate.map(|(_, metric)| metric)
+        } else {
+            None
+        };
+        self.reserve(root, metric)
+    }
+
     pub(super) fn reserve_checkpoint(&mut self, pointer: &[u8]) -> TelemetryResult<()> {
         let selected = self.selected.with_control_bytes(pointer)?;
         self.reserve(selected, None)
@@ -298,10 +313,14 @@ pub(super) fn published_root_charge(
     root_bytes: &[u8],
 ) -> TelemetryResult<RecoveryCharge> {
     let retired = array_allocation::<RetiredObject>(root.retired_objects.len());
+    // Adoption can re-encode a shorter root once it resolves retirement
+    // deadlines. Charge the full immutable representation during recovery.
+    let stored = usize::try_from(pointer.root_bytes).unwrap_or(usize::MAX);
+    let extra = stored.saturating_sub(root_bytes.len());
     Ok(RecoveryCharge {
-        retained: root_retained(namespace_bytes, root, pointer, root_bytes.len()),
+        retained: root_retained(namespace_bytes, root, pointer, root_bytes.len().max(stored)),
         scratch: encoded_json_scratch(pointer_bytes)?
-            .max(encoded_json_scratch(root_bytes)?)
+            .max(encoded_json_scratch(root_bytes)?.saturating_add(extra.saturating_mul(5)))
             .max(retired),
     })
 }

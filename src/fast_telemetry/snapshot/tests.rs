@@ -165,6 +165,98 @@ fn verify_snapshot(placed: bool) {
 }
 
 #[test]
+fn reopen_keeps_legacy_distribution_buckets_out_of_new_rollups() {
+    use ::fast_telemetry::Distribution;
+
+    struct Sizes(Distribution);
+    impl ExportMetrics for Sizes {
+        fn visit_metrics<V: MetricVisitor + ?Sized>(&self, visitor: &mut V) {
+            visitor.distribution(
+                MetricMeta {
+                    name: "size",
+                    help: "size",
+                    kind: FastKind::Distribution,
+                    unit: Some("By"),
+                },
+                MetricLabels::none(),
+                &self.0,
+            );
+        }
+    }
+
+    let t = unix_nanos_now();
+    let path = std::env::temp_dir().join(format!("layout-{}-{t}", std::process::id()));
+    let open = || {
+        EmbeddedTelemetryRuntime::open(EmbeddedTelemetryConfig::bounded_local(
+            &path,
+            Duration::from_secs(300),
+        ))
+        .expect("open")
+    };
+    let runtime = Runtime::new(RuntimeConfig::default());
+    let size = runtime.register_metrics(MetricScope::new("api"), Sizes(Distribution::new(1)));
+    size.0.record(1);
+    let mut config = FastTelemetryConfig::new("tenant", "svc");
+    config.scope_version = Arc::from("app-v5");
+    {
+        // Reproduce the 0.9 representation of a single observation of 1.
+        let mut snapshot = Snapshot::new(&config);
+        snapshot.collect(&runtime, &config, t, None, &mut None);
+        let mut legacy = snapshot.batch.points.pop().expect("sample");
+        Arc::make_mut(&mut legacy.identity).scope = Arc::new(ScopeContext {
+            name: Arc::from("api"),
+            version: Arc::clone(&config.scope_version),
+            ..ScopeContext::default()
+        });
+        let MetricValue::ExponentialHistogram(v) = &mut legacy.value else {
+            panic!("expected distribution");
+        };
+        v.min_bits = Some(1.0_f64.to_bits());
+        v.max_bits = v.min_bits;
+        let positive = v.positive.as_mut().expect("legacy buckets");
+        Arc::make_mut(&mut positive.spans)[0].offset = 0;
+        let db = open();
+        db.mark_ready().expect("ready");
+        db.append_metric_point(legacy, true).expect("legacy point");
+        db.drain().expect("legacy checkpoint");
+    }
+    {
+        let db = Arc::new(open());
+        let export = db
+            .attach(|| FastTelemetryExporter::new(runtime, Arc::clone(&db), config))
+            .expect("attach");
+        db.mark_ready().expect("ready");
+        for tick in [t + 1, t + 2] {
+            let report = export.export_once_at(tick).expect("snapshot");
+            assert_eq!((report.admitted_series, report.appended_points), (1, 1));
+        }
+        db.compact_retention().expect("upgraded checkpoint");
+        db.drain().expect("upgraded drain");
+    }
+    {
+        let db = open();
+        db.mark_ready().expect("ready");
+        let mut rollups = db
+            .query_lifetime_metric_rollups("tenant", Some("size"))
+            .expect("reload both layouts");
+        rollups.sort_by_key(|r| r.first_timestamp_unix_nanos);
+        assert_eq!(rollups.len(), 2);
+        assert_ne!(rollups[0].series, rollups[1].series);
+        for (rollup, index, n) in [(&rollups[0], 0, 1), (&rollups[1], -1, 2)] {
+            assert_eq!(rollup.identity.scope.version.as_ref(), "app-v5");
+            assert_eq!(rollup.observed_points, n);
+            let MetricValue::ExponentialHistogram(v) = &rollup.outcome else {
+                panic!("expected distribution rollup");
+            };
+            assert_eq!(v.count, HistogramCount::Integer(1));
+            assert_eq!(v.positive.as_ref().expect("buckets").spans[0].offset, index);
+        }
+        db.drain().expect("shutdown");
+    }
+    std::fs::remove_dir_all(path).expect("cleanup");
+}
+
+#[test]
 fn capped_visitor_never_materializes_a_rejected_value() {
     let config = FastTelemetryConfig::new("tenant", "service").with_max_series(1);
     let mut snapshot = Snapshot::new(&config);
@@ -172,9 +264,14 @@ fn capped_visitor_never_materializes_a_rejected_value() {
     let mut visitor = Visitor {
         batch: &mut snapshot.batch,
         config: &config,
-        scope: &Arc::new(ScopeContext::default()),
+        scope: &mut ExportScope {
+            base: Arc::new(ScopeContext::default()),
+            distribution: None,
+        },
         timestamp: 12,
         report: &mut report,
+        writer: None,
+        failure: &mut None,
     };
     let meta = MetricMeta {
         name: "g",

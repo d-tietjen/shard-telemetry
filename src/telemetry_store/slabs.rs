@@ -10,6 +10,7 @@ use crate::{
 
 mod buffer;
 mod encode;
+pub(crate) mod object;
 use buffer::{Rows, Slab};
 use encode::Encoded;
 
@@ -33,13 +34,28 @@ pub(super) struct Owner {
 
 impl Submissions {
     pub(super) fn local(plan: &crate::EmbeddedWriterPlan) -> Result<Self, LokiApiError> {
+        Self::local_with_guard(plan, None)
+    }
+
+    fn local_with_guard(
+        plan: &crate::EmbeddedWriterPlan,
+        lifetime: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<Self, LokiApiError> {
         let mut lanes = Vec::with_capacity(plan.owner_cpus.len());
         for index in 0..plan.owner_cpus.len() {
             // One registry per CPU. Work stealing across owners would break
             // both first-touch locality and progress behind a paused shard.
-            let worker = ThreadPoolBuilder::new()
+            let mut builder = ThreadPoolBuilder::new()
                 .num_threads(1)
-                .thread_name(move |_| format!("shard-telemetry-append-{index}"))
+                .thread_name(move |_| format!("shard-telemetry-append-{index}"));
+            if let Some(guard) = lifetime.clone() {
+                // A Rayon pool may outlive its handle. Keep the reservation
+                // in its registry until the owner thread actually exits.
+                builder = builder.exit_handler(move |_| {
+                    let _keep_alive = &guard;
+                });
+            }
+            let worker = builder
                 .build()
                 .map_err(|e| LokiApiError::configuration(e.to_string()))?;
             let free = worker.install(|| {
@@ -95,6 +111,7 @@ impl Submissions {
             Self::Shared(_) => None,
             Self::Local(owners) => Some(Batch {
                 owners,
+                admission: Admission::default(),
                 positions: [u8::MAX; MAX_APPEND_SUBMISSION_THREADS],
                 first: None,
                 rest: Vec::new(),
@@ -104,18 +121,57 @@ impl Submissions {
 }
 
 struct Lease<'a> {
-    owner: &'a Owner,
+    owner: Option<&'a Owner>,
     slab: Slab,
-    outcome: Result<(), LokiApiError>,
+    outcome: Result<(), WorkerError>,
+}
+
+// Keep the cause on the same lease as the failed operation. Different
+// owners can fail independently, but only the returned failure counts for
+// the rejected fill. A bad-request status alone cannot distinguish them.
+#[derive(Debug)]
+enum WorkerError {
+    SlotBytes(LokiApiError),
+    #[cfg(feature = "eden-logger")]
+    LoggerFormat,
+    Other(LokiApiError),
+}
+
+impl From<LokiApiError> for WorkerError {
+    fn from(error: LokiApiError) -> Self {
+        Self::Other(error)
+    }
+}
+
+#[cfg(feature = "eden-logger")]
+impl From<crate::encoding_work::EncodeError> for WorkerError {
+    fn from(error: crate::encoding_work::EncodeError) -> Self {
+        use crate::encoding_work::EncodeError;
+        match error {
+            EncodeError::Capacity => Self::SlotBytes(LokiApiError::bad_request(
+                "logger group exceeds available encoding space",
+            )),
+            EncodeError::FormatLimit => Self::LoggerFormat,
+            EncodeError::Other(error) => Self::Other(invalid(error)),
+        }
+    }
 }
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        // Release payloads before taking the short checkout lock. Keep the
-        // typed backing allocations on this owner for the next fill.
-        self.slab.reset();
-        if let Ok(mut free) = self.owner.free.lock() {
-            free.push(std::mem::take(&mut self.slab));
+        if let Some(owner) = self.owner {
+            owner.recycle(std::mem::take(&mut self.slab));
+        }
+    }
+}
+
+impl Owner {
+    fn recycle(&self, mut slab: Slab) {
+        // Keep typed vector capacities on their originating owner. Reset first
+        // so releasing the previous events cannot hold up a checkout.
+        slab.reset();
+        if let Ok(mut free) = self.free.lock() {
+            free.push(slab);
         }
     }
 }
@@ -129,8 +185,30 @@ impl DurableTelemetryStore {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Pressure {
+    Reserved,
+    Full,
+    Projection,
+    #[cfg(feature = "eden-logger")]
+    LoggerBatchLimit,
+    #[cfg(feature = "eden-logger")]
+    LoggerHeapLimit,
+    SlotBytes,
+    Nesting,
+    #[cfg(feature = "eden-logger")]
+    LoggerFormat,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Admission {
+    best_effort: bool,
+    pressure: Option<Pressure>,
+}
+
 pub(crate) struct Batch<'a> {
     owners: &'a [Owner],
+    admission: Admission,
     positions: [u8; MAX_APPEND_SUBMISSION_THREADS],
     first: Option<Lease<'a>>,
     rest: Vec<Lease<'a>>,
@@ -149,6 +227,14 @@ impl Batch<'_> {
                     .free
                     .lock()
                     .map_err(|_| LokiApiError::internal("writer slot pool poisoned"))?;
+                // Check and take under the same lock. Only best-effort object
+                // fills leave the final slot free on each touched owner.
+                if self.admission.best_effort && free.len() == 1 {
+                    self.admission.pressure = Some(Pressure::Reserved);
+                    return Err(LokiApiError::unavailable(
+                        "last writer slot reserved for higher priority",
+                    ));
+                }
                 // Keep a warm typed vector on the common alternating-signal path.
                 let first = free.len().saturating_sub(3);
                 let same = free[first..]
@@ -158,13 +244,14 @@ impl Batch<'_> {
                 match same {
                     Some(i) => free.swap_remove(i + first),
                     None => free.pop().ok_or_else(|| {
+                        self.admission.pressure = Some(Pressure::Full);
                         LokiApiError::unavailable("writer owner has no free slots")
                     })?,
                 }
             };
             slab.begin(owner.bytes);
             let lease = Lease {
-                owner,
+                owner: Some(owner),
                 slab,
                 outcome: Ok(()),
             };
@@ -195,9 +282,20 @@ impl Batch<'_> {
         events: impl IntoIterator<Item = OtlpLogEvent>,
         tenant: &str,
     ) -> Result<(), LokiApiError> {
+        self.logs_with_scratch(router, events, tenant, usize::MAX)
+    }
+
+    fn logs_with_scratch(
+        &mut self,
+        router: crate::TelemetryRouter,
+        events: impl IntoIterator<Item = OtlpLogEvent>,
+        tenant: &str,
+        scratch: usize,
+    ) -> Result<(), LokiApiError> {
         for event in events {
             let heap = encode::log_heap(&event, tenant);
             if heap.saturating_add(size_of::<OtlpLogEvent>()) > self.owners[0].bytes {
+                self.admission.pressure = Some(Pressure::SlotBytes);
                 return Err(full());
             }
             let partition = match event.trace_id {
@@ -205,9 +303,17 @@ impl Batch<'_> {
                 None if router.logical_partition_count(crate::TelemetrySignal::Logs) == 1 => {
                     router.log(tenant, None, &[])
                 }
-                None => router.log(tenant, None, &event.resource.id().get().to_le_bytes()),
+                None => {
+                    let resource = event.resource.try_id(scratch).ok_or_else(|| {
+                        self.admission.pressure = Some(Pressure::Projection);
+                        LokiApiError::bad_request("resource sort keys exceed routing space")
+                    })?;
+                    router.log(tenant, None, &resource.get().to_le_bytes())
+                }
             };
-            self.checkout(partition)?.log(partition, event, heap)?;
+            self.checkout(partition)?
+                .log(partition, event, heap)
+                .inspect_err(|_| self.admission.pressure = Some(Pressure::SlotBytes))?;
         }
         Ok(())
     }
@@ -219,7 +325,9 @@ impl Batch<'_> {
     ) -> Result<(), LokiApiError> {
         for event in events {
             let partition = router.trace(event.tenant(), event.trace_id());
-            self.checkout(partition)?.span(partition, event)?;
+            self.checkout(partition)?
+                .span(partition, event)
+                .inspect_err(|_| self.admission.pressure = Some(Pressure::SlotBytes))?;
         }
         Ok(())
     }
@@ -232,29 +340,32 @@ impl Batch<'_> {
     ) -> Result<(), LokiApiError> {
         let size = point.estimated_head_bytes();
         if size > self.owners[0].bytes {
+            self.admission.pressure = Some(Pressure::SlotBytes);
             return Err(full());
         }
         let event = crate::OtlpMetricEvent::from_snapshot(point, fingerprint).map_err(invalid)?;
         let partition = router.metric(event.tenant(), event.series_fingerprint());
-        self.checkout(partition)?.point(
-            partition,
-            event,
-            size.saturating_sub(size_of::<DurableMetricPoint>()),
-        )
+        self.checkout(partition)?
+            .point(
+                partition,
+                event,
+                size.saturating_sub(size_of::<DurableMetricPoint>()),
+            )
+            .inspect_err(|_| self.admission.pressure = Some(Pressure::SlotBytes))
     }
 
     fn run(
         &mut self,
-        f: impl Fn(&mut Slab) -> Result<(), LokiApiError> + Sync,
+        f: impl Fn(&mut Slab) -> Result<(), WorkerError> + Sync,
     ) -> Result<(), LokiApiError> {
         // Each in-place scope submits to its own registry and keeps entering
         // the others on the calling thread. No worker waits for a sibling.
         fn dispatch<'a>(
             lease: &mut Lease<'a>,
             rest: &mut [Lease<'a>],
-            f: &(impl Fn(&mut Slab) -> Result<(), LokiApiError> + Sync),
+            f: &(impl Fn(&mut Slab) -> Result<(), WorkerError> + Sync),
         ) {
-            let worker = &lease.owner.worker;
+            let worker = &lease.owner.expect("attached during dispatch").worker;
             let mut work = || {
                 lease.outcome = f(&mut lease.slab);
             };
@@ -271,7 +382,21 @@ impl Batch<'_> {
             dispatch(first, &mut self.rest, &f);
         }
         for lane in self.first.iter_mut().chain(&mut self.rest) {
-            std::mem::replace(&mut lane.outcome, Ok(()))?;
+            match std::mem::replace(&mut lane.outcome, Ok(())) {
+                Ok(()) => {}
+                Err(WorkerError::SlotBytes(error)) => {
+                    self.admission.pressure = Some(Pressure::SlotBytes);
+                    return Err(error);
+                }
+                #[cfg(feature = "eden-logger")]
+                Err(WorkerError::LoggerFormat) => {
+                    self.admission.pressure = Some(Pressure::LoggerFormat);
+                    return Err(LokiApiError::bad_request(
+                        "logger group exceeds a fixed encoding format limit",
+                    ));
+                }
+                Err(WorkerError::Other(error)) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -420,7 +545,10 @@ impl Batch<'_> {
         settings: crate::InsertSettings,
     ) -> Result<NativeTelemetryAppendAck, LokiApiError> {
         self.validate(store)?;
-        self.run(|slot| slot.commit(store, wait, settings))?;
+        self.run(|slot| {
+            slot.commit(store, wait, settings)
+                .map_err(WorkerError::Other)
+        })?;
         let mut partitions: Vec<_> = self.leases().flat_map(|lane| lane.slab.acks()).collect();
         partitions.sort_by_key(|ack| ack.topic_partition);
         Ok(NativeTelemetryAppendAck { partitions })

@@ -40,7 +40,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         sized_generation: Option<u64>,
     ) -> TelemetryResult<TierRetentionReport> {
         self.reclaim_retired_objects()?;
-        let log_marker = if self.log_partition() && self.sealed_retry.is_none() {
+        let signal_marker = if self.signal_partition() && self.sealed_retry.is_none() {
             self.reconcile_deferred_selection()?;
             let _ = self.current_write_base()?;
             self.recover_pending_transaction()?
@@ -164,7 +164,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
             next_pages,
             replacement_objects,
             retired_keys,
-            log_marker,
+            signal_marker,
             None,
         )?;
         self.reclaim_retired_objects()?;
@@ -294,7 +294,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         next_pages: Vec<CatalogPageRef>,
         replacement_objects: Vec<(String, Vec<u8>, ObjectMetadata)>,
         mut retired_keys: Vec<String>,
-        log_marker: Option<String>,
+        signal_marker: Option<String>,
         before_select: Option<refresh::BeforeSelect<'_>>,
     ) -> TelemetryResult<u64> {
         if let Some(key) = &self.current_root_key {
@@ -394,6 +394,8 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 )
             }),
             owned_objects,
+            owned_uploads: false,
+            owned_settled: false,
             released: false,
         };
         let recovery = if self.recovery_reservation.is_some() {
@@ -410,7 +412,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         } else {
             None
         };
-        let marker = self.begin_transaction(&transaction, recovery, log_marker)?;
+        let marker = self.begin_transaction(&transaction, recovery, signal_marker)?;
         let staged = (|| -> TelemetryResult<()> {
             for (key, bytes, expected) in &replacement_objects {
                 let stored = self.store.put_bytes_if_absent(key, bytes)?;
@@ -428,14 +430,14 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
         if let Err(error) = staged {
             return Err(self.abort_transaction(&transaction, &marker, error));
         }
-        if (self.log_partition() || window.is_some())
+        if (self.signal_partition() || window.is_some())
             && unix_time_millis() >= transaction.reclaim_after_unix_millis
         {
             let error = TelemetryError::ObjectStoreUnavailable(
                 if window.is_some() {
                     "view rewrite lease expired before catalog selection"
                 } else {
-                    "log retention lease expired before catalog selection"
+                    "signal retention lease expired before catalog selection"
                 }
                 .into(),
             );
@@ -472,7 +474,7 @@ impl<S: TelemetryObjectStore> TelemetryObjectTier<S> {
                 "object-tier payload budget must be nonzero",
             ));
         }
-        if self.log_partition() && self.sealed_retry.is_none() {
+        if self.signal_partition() && self.sealed_retry.is_none() {
             self.reconcile_deferred_selection()?;
             let _ = self.current_write_base()?;
         } else if self.deferred_selection.is_some() {

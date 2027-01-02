@@ -371,7 +371,7 @@ pub(super) fn encode_fields(
 pub(super) fn metadata_room<R: StructuralRecordView>(
     records: &[R],
     limit: usize,
-) -> TelemetryResult<usize> {
+) -> Result<usize, EncodeError> {
     if limit == usize::MAX {
         return Ok(limit);
     }
@@ -404,7 +404,7 @@ pub(super) fn metadata_room<R: StructuralRecordView>(
                 .saturating_add(meta.event_name.len())
                 .saturating_add(meta.severity_text.len());
         }
-        left = crate::encoding_work::remaining(left, charge)?;
+        left = crate::encoding_work::remaining(left, charge).map_err(EncodeError::workspace)?;
     }
     Ok(left)
 }
@@ -412,7 +412,7 @@ pub(super) fn metadata_room<R: StructuralRecordView>(
 pub(super) fn encode_typed_metadata<R: StructuralRecordView>(
     records: &[R],
     limit: usize,
-) -> TelemetryResult<Vec<u8>> {
+) -> Result<Vec<u8>, EncodeError> {
     if records
         .iter()
         .all(|record| record.structural_log_metadata().is_none())
@@ -495,9 +495,26 @@ pub(super) fn encode_typed_metadata<R: StructuralRecordView>(
         strings: strings.into_values(),
         rows,
     };
-    TYPED_METADATA_COMPRESSOR.with_borrow_mut(|codec| {
-        crate::encoding_work::packed(&packed, codec, limit, crate::encoding_work::Prefix::Length)
-    })
+    // The reader bounds the uncompressed MessagePack, even for writers with
+    // very large slabs. Charge the output against the remaining work budget.
+    // At equality the reader ceiling still applies even if the slot grows.
+    let raw = if limit < MAX_TYPED_METADATA_BYTES {
+        crate::encoding_work::messagepack(&packed, limit).map_err(EncodeError::workspace)?
+    } else {
+        crate::encoding_work::messagepack(&packed, MAX_TYPED_METADATA_BYTES)?
+    };
+    let available =
+        crate::encoding_work::remaining(limit, raw.capacity()).map_err(EncodeError::workspace)?;
+    TYPED_METADATA_COMPRESSOR
+        .with_borrow_mut(|codec| {
+            crate::encoding_work::compressed(
+                &raw,
+                codec,
+                available,
+                crate::encoding_work::Prefix::Length,
+            )
+        })
+        .map_err(EncodeError::workspace)
 }
 
 pub(super) fn compress_typed_metadata(raw: &[u8]) -> TelemetryResult<Vec<u8>> {

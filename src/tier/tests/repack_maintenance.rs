@@ -562,7 +562,7 @@ fn expired_repack_recovery_fences_even_an_in_flight_first_create() {
         ));
         assert_eq!(open(&store).root.generation, sequence);
         // Rewriting an identical body would preserve LocalObjectStore's token.
-        recovered.fence_expired_log().expect("second fence");
+        recovered.fence_expired_signal().expect("second fence");
         assert_ne!(fence, recovered.current_version);
         assert!(
             owner
@@ -877,4 +877,52 @@ fn repack_rejects_unbudgeted_remote_roots_and_invalid_empty_fences() {
         Err(TelemetryError::CorruptTier(_))
     ));
     assert_eq!(owner.current_version, reader.current_version);
+}
+
+#[test]
+fn repacker_wins_before_the_owned_claim_or_after_an_unobserved_release() {
+    for lost_release in [false, true] {
+        let dir = TestDirectory::new("repack-pending");
+        let store = FaultingStore::open(&dir.path.join("objects"));
+        let mut owner = open(&store);
+        let expected = publish(&mut owner, &dir.path);
+        let key = owner.pending_key();
+        let token = || {
+            store
+                .head(&key)
+                .expect("head")
+                .expect("present")
+                .version_token
+        };
+        let prior = token();
+        let claim = super::signal_selection::owned_candidate(&owner);
+        if lost_release {
+            let marker = owner
+                .begin_transaction(&claim, None, Some(prior.clone()))
+                .expect("claim");
+            owner
+                .release_marker(&claim, Some(&marker))
+                .expect("release installed but reply lost");
+        }
+        let mut maintenance = discover(&store);
+        let original = verify(&maintenance, &expected);
+        assert_eq!(trial(&mut maintenance, &dir.path, &original).published, 1);
+        let winner = token();
+        assert_ne!(winner, prior);
+        if !lost_release {
+            assert!(owner.begin_transaction(&claim, None, Some(prior)).is_err());
+        }
+        owner
+            .reconcile_owned_stage()
+            .expect("successor fenced claim");
+        assert!(owner.owned_stage.is_none());
+        assert_eq!(token(), winner);
+        assert_eq!(owner.unsettled_stages, 0);
+        let next = next_group(&owner, &dir.path);
+        let checkpoint = next.checkpoint;
+        owner
+            .publish_sealed_group(next, None)
+            .expect("fresh edge append");
+        assert_eq!(discover(&store).durable_checkpoint(), Some(checkpoint));
+    }
 }

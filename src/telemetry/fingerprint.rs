@@ -1,34 +1,53 @@
 use super::*;
 
-const ARC_ALLOCATION_OVERHEAD: usize = 2 * size_of::<usize>();
+use std::alloc::Layout;
+use std::sync::atomic::AtomicUsize;
+
+// Arc stores the strong and weak counts ahead of its payload. Both the
+// payload offset and the final allocation size must respect alignment.
+fn arc_layout(payload: Layout) -> usize {
+    Layout::new::<[AtomicUsize; 2]>()
+        .extend(payload)
+        .map_or(usize::MAX, |(layout, _)| layout.pad_to_align().size())
+}
+
+pub(crate) fn arc_storage<T>() -> usize {
+    arc_layout(Layout::new::<T>())
+}
+
+pub(crate) fn arc_slice_bytes(len: usize) -> usize {
+    Layout::array::<u8>(len).map_or(usize::MAX, arc_layout)
+}
 
 /// Estimates the storage occupied by one Arc-backed string without encoding it.
 pub(crate) fn estimated_arc_str_bytes(value: &Arc<str>) -> usize {
-    ARC_ALLOCATION_OVERHEAD.saturating_add(value.len())
+    arc_layout(Layout::for_value(value.as_ref()))
 }
 
 /// Estimates the Arc, Vec header, and element-buffer storage for a vector.
 pub(crate) fn estimated_arc_vec_storage<T>(capacity: usize) -> usize {
-    ARC_ALLOCATION_OVERHEAD
-        .saturating_add(size_of::<Vec<T>>())
-        .saturating_add(capacity.saturating_mul(size_of::<T>()))
+    arc_storage::<Vec<T>>().saturating_add(capacity.saturating_mul(size_of::<T>()))
 }
 
 pub(crate) fn estimated_telemetry_value_heap_bytes(value: &TelemetryValue) -> usize {
     match value {
         TelemetryValue::String(value) => estimated_arc_str_bytes(value),
-        TelemetryValue::Bytes(value) => ARC_ALLOCATION_OVERHEAD.saturating_add(value.len()),
+        TelemetryValue::Bytes(value) => arc_layout(Layout::for_value(value.as_ref())),
         TelemetryValue::Array(values) => {
             estimated_arc_vec_storage::<TelemetryValue>(values.capacity()).saturating_add(
                 values
                     .iter()
                     .map(estimated_telemetry_value_heap_bytes)
-                    .sum(),
+                    .fold(0, usize::saturating_add),
             )
         }
         TelemetryValue::Map(values) => {
-            estimated_arc_vec_storage::<TelemetryAttribute>(values.capacity())
-                .saturating_add(values.iter().map(estimated_telemetry_attribute_bytes).sum())
+            estimated_arc_vec_storage::<TelemetryAttribute>(values.capacity()).saturating_add(
+                values
+                    .iter()
+                    .map(estimated_telemetry_attribute_bytes)
+                    .fold(0, usize::saturating_add),
+            )
         }
         TelemetryValue::Empty
         | TelemetryValue::Boolean(_)
@@ -56,7 +75,7 @@ pub(crate) fn estimated_telemetry_attributes_bytes(
         attributes
             .iter()
             .map(estimated_telemetry_attribute_bytes)
-            .sum(),
+            .fold(0, usize::saturating_add),
     )
 }
 
@@ -69,12 +88,16 @@ pub(super) fn estimated_entity_ref_bytes(entity: &TelemetryEntityRef) -> usize {
 }
 
 pub(super) fn estimated_arc_str_vec_bytes(values: &Arc<Vec<Arc<str>>>) -> usize {
-    estimated_arc_vec_storage::<Arc<str>>(values.capacity())
-        .saturating_add(values.iter().map(estimated_arc_str_bytes).sum())
+    estimated_arc_vec_storage::<Arc<str>>(values.capacity()).saturating_add(
+        values
+            .iter()
+            .map(estimated_arc_str_bytes)
+            .fold(0, usize::saturating_add),
+    )
 }
 
 pub(crate) fn estimated_resource_context_bytes(context: &Arc<ResourceContext>) -> usize {
-    size_of::<ResourceContext>()
+    arc_storage::<ResourceContext>()
         .saturating_add(estimated_telemetry_attributes_bytes(&context.attributes))
         .saturating_add(estimated_arc_str_bytes(&context.schema_url))
         .saturating_add(estimated_arc_vec_storage::<TelemetryEntityRef>(
@@ -85,12 +108,12 @@ pub(crate) fn estimated_resource_context_bytes(context: &Arc<ResourceContext>) -
                 .entity_refs
                 .iter()
                 .map(estimated_entity_ref_bytes)
-                .sum(),
+                .fold(0, usize::saturating_add),
         )
 }
 
 pub(crate) fn estimated_scope_context_bytes(context: &Arc<ScopeContext>) -> usize {
-    size_of::<ScopeContext>()
+    arc_storage::<ScopeContext>()
         .saturating_add(estimated_arc_str_bytes(&context.name))
         .saturating_add(estimated_arc_str_bytes(&context.version))
         .saturating_add(estimated_telemetry_attributes_bytes(&context.attributes))
@@ -255,6 +278,56 @@ impl SeriesFingerprint {
 // need the complete length before their domain-specific prefix.
 pub(crate) trait IdentityWriter {
     fn extend_from_slice(&mut self, bytes: &[u8]);
+
+    fn push(&mut self, byte: u8) {
+        self.extend_from_slice(&[byte]);
+    }
+}
+
+// Attribute sort keys are the only heap scratch needed to fingerprint a
+// metric. Count with the canonical writer itself before allocating keys,
+// including nested arrays, maps and length prefixes. The resource, scope
+// and point sorts run in turn and can reuse the same allowance.
+pub(super) struct KeySize(pub(super) usize);
+
+impl IdentityWriter for KeySize {
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.0 = self.0.saturating_add(bytes.len());
+    }
+}
+
+// Reserve all keys together before sorting. They coexist with the source
+// context, then their space can be reused for subsequent rows.
+#[cfg(feature = "eden-logger")]
+pub(crate) fn attribute_sort_bytes(attributes: &[TelemetryAttribute]) -> usize {
+    let mut bytes = KeySize(attributes.len().saturating_mul(size_of::<Vec<u8>>()));
+    for attribute in attributes {
+        attribute.append_canonical(&mut bytes);
+    }
+    bytes.0
+}
+
+pub(crate) fn sorted_attributes(
+    attributes: &[TelemetryAttribute],
+    scratch: usize,
+) -> Option<Vec<Vec<u8>>> {
+    let headers = attributes.len().checked_mul(size_of::<Vec<u8>>())?;
+    let mut left = scratch.checked_sub(headers)?;
+    let mut sorted = Vec::new();
+    sorted.try_reserve_exact(attributes.len()).ok()?;
+    for attribute in attributes {
+        let mut key = Vec::new();
+        if scratch != usize::MAX {
+            let mut size = KeySize(0);
+            attribute.append_canonical(&mut size);
+            left = left.checked_sub(size.0)?;
+            key.try_reserve_exact(size.0).ok()?;
+        }
+        attribute.append_canonical(&mut key);
+        sorted.push(key);
+    }
+    sorted.sort_unstable();
+    Some(sorted)
 }
 
 impl IdentityWriter for Vec<u8> {
@@ -279,11 +352,21 @@ pub(super) fn append_bytes(output: &mut impl IdentityWriter, bytes: &[u8]) {
 }
 
 pub(super) fn fingerprint128(domain: &[u8], canonical: &[u8]) -> u128 {
+    fingerprint_stream(domain, canonical.len(), |out| {
+        out.update(canonical);
+    })
+}
+
+pub(super) fn fingerprint_stream(
+    domain: &[u8],
+    len: usize,
+    write: impl FnOnce(&mut blake3::Hasher),
+) -> u128 {
     let mut hasher = blake3::Hasher::new();
     hasher.update(domain);
     hasher.update(&[0]);
-    hasher.update(&(canonical.len() as u64).to_le_bytes());
-    hasher.update(canonical);
+    hasher.update(&(len as u64).to_le_bytes());
+    write(&mut hasher);
     let digest = hasher.finalize();
     u128::from_le_bytes(
         digest.as_bytes()[..16]

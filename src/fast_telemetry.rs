@@ -158,6 +158,64 @@ pub struct FastTelemetryExportReport {
     pub skipped_busy: bool,
 }
 
+/// A reusable, caller-owned visitor for an object writer. Keep this with the
+/// application's metric registry. The visitor's point and series limits cap
+/// its own descriptor cache independently of the writer's fixed-size slots.
+pub struct FastTelemetryObjectSource {
+    runtime: Arc<Runtime>,
+    config: FastTelemetryConfig,
+    snapshot: snapshot::Snapshot,
+}
+
+/// Counts for one metric observation. Queue admission is not durability.
+pub struct ObjectMetricSubmission {
+    /// Points observed after empty-cumulative filtering.
+    pub observed_points: usize,
+    /// Points excluded by configured point or series limits.
+    pub dropped_points: usize,
+    /// Points handed to the writer, pending catalog selection.
+    pub queued_points: usize,
+    /// No receipt is necessary for an empty snapshot.
+    pub receipt: Option<crate::ObjectReceipt>,
+}
+
+impl FastTelemetryObjectSource {
+    /// Attach to an existing registry without adding work to counter updates.
+    /// Resource values allow at most 64 nested arrays or maps.
+    /// A successful source retains shared handles to the checked values.
+    /// An invalid resource remains entirely with the caller.
+    pub fn new(runtime: Arc<Runtime>, config: &FastTelemetryConfig) -> Result<Self, LokiApiError> {
+        // These are the only caller-supplied typed values in a snapshot.
+        // Validate before collect() can fingerprint the first series.
+        use crate::telemetry::object_depth::{self, Limit};
+        object_depth::snapshot(&config.resource_attributes).map_err(|limit| {
+            LokiApiError::configuration(match limit {
+                Limit::Nesting => "object snapshot resource value nesting exceeds 64 containers",
+                Limit::Bytes => "object snapshot resource exceeds metric sidecar limit",
+            })
+        })?;
+        config.validate()?;
+        Ok(Self {
+            runtime,
+            snapshot: snapshot::Snapshot::new(config),
+            config: config.clone(),
+        })
+    }
+
+    /// Visit once on the host's export tick. The object writer has no local
+    /// index, so the caller uses the returned receipt for durable completion.
+    /// On admission failure the writer counts every observed point as refused,
+    /// including those that would have appeared in the report as dropped.
+    pub fn submit_at(
+        &mut self,
+        writer: &crate::ObjectWriter,
+        timestamp_unix_nanos: u64,
+    ) -> Result<ObjectMetricSubmission, LokiApiError> {
+        self.snapshot
+            .object(&self.runtime, writer, &self.config, timestamp_unix_nanos)
+    }
+}
+
 /// Background-driven bridge from a `fast-telemetry` runtime to local durable
 /// storage.
 pub struct FastTelemetryExporter {
@@ -228,6 +286,14 @@ impl FastTelemetryExporter {
 }
 
 mod snapshot;
+
+/// First failure while projecting a snapshot for an object writer.
+#[derive(Clone, Copy)]
+pub(crate) enum SnapshotLimit {
+    Slot,
+    Projection,
+    Busy,
+}
 
 impl MetricVisitor for snapshot::Visitor<'_> {
     fn counter(&mut self, meta: MetricMeta<'_>, labels: MetricLabels<'_>, value: i64) {
@@ -355,8 +421,9 @@ impl MetricVisitor for snapshot::Visitor<'_> {
                     zero_count: HistogramCount::Integer(distribution.zero_count()),
                     positive,
                     negative: None,
-                    min_bits: distribution.min().map(|value| (value as f64).to_bits()),
-                    max_bits: distribution.max().map(|value| (value as f64).to_bits()),
+                    // The visitor only reports bucket bounds. Exact sample extrema are unknown.
+                    min_bits: None,
+                    max_bits: None,
                     zero_threshold_bits: 0.0_f64.to_bits(),
                     reset_hint: 0,
                 })
@@ -474,9 +541,10 @@ mod tests {
         let registered = runtime.register_metrics(MetricScope::new("api"), TestMetrics::new());
         registered.requests.add(3);
         registered.in_flight.set(1);
-        registered.latency.record(5);
-        registered.payload.record(0);
-        registered.payload.record(16);
+        registered.latency.record(10);
+        for bytes in [0, 1, 2, 3, 4, 5, 16, 17] {
+            registered.payload.record(bytes);
+        }
 
         let exporter = embedded
             .attach(|| {
@@ -489,7 +557,7 @@ mod tests {
             .expect("exporter attachment");
         assert!(exporter.export_once().is_err());
         registered.in_flight.set(7);
-        registered.latency.record(50);
+        registered.latency.record(100);
         registered.latency.record(200);
         embedded.mark_ready().expect("ready");
         let report = exporter.export_once().expect("snapshot export");
@@ -533,7 +601,7 @@ mod tests {
             panic!("expected explicit histogram");
         };
         assert_eq!(value.count, HistogramCount::Integer(3));
-        assert_eq!(value.sum_bits, Some(255.0_f64.to_bits()));
+        assert_eq!(value.sum_bits, Some(310.0_f64.to_bits()));
         // The visitor exposes its final u64::MAX bucket. The stored layout
         // keeps that bound and the extra open-ended OTLP bucket for rollups.
         assert_eq!(
@@ -557,14 +625,26 @@ mod tests {
             .iter()
             .find(|point| point.identity.name.as_ref() == "payload_bytes")
             .expect("distribution");
-        assert!(matches!(
-            distribution.value,
-            MetricValue::ExponentialHistogram(ExponentialHistogramValue {
-                scale: 0,
-                zero_count: HistogramCount::Integer(1),
-                ..
-            })
-        ));
+        let MetricValue::ExponentialHistogram(value) = &distribution.value else {
+            panic!("expected exponential histogram");
+        };
+        assert_eq!(value.scale, 0);
+        assert_eq!(value.count, HistogramCount::Integer(8));
+        assert_eq!(value.sum_bits, Some(48.0_f64.to_bits()));
+        assert_eq!(value.zero_count, HistogramCount::Integer(1));
+        assert_eq!((value.min_bits, value.max_bits), (None, None));
+        let positive = value.positive.as_ref().expect("positive buckets");
+        assert_eq!(
+            positive.spans.as_slice(),
+            &[HistogramBucketSpan {
+                offset: -1,
+                length: 6,
+            }]
+        );
+        assert_eq!(
+            positive.bucket_counts.as_slice(),
+            &[1, 1, 2, 1, 1, 1].map(HistogramCount::Integer)
+        );
 
         registered.requests.add(2);
         registered.payload.record(4_096);

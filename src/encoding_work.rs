@@ -3,6 +3,44 @@
 use std::io::{self, Cursor, Write};
 
 use crate::{TelemetryError, TelemetryResult};
+pub(crate) mod object;
+
+// Keep the first limiting check through logger admission. The public codecs
+// have always reported both limits as RecordTooLarge. No second encoding or
+// unbounded size probe is needed to distinguish them.
+#[derive(Debug)]
+pub(crate) enum EncodeError {
+    Capacity,
+    FormatLimit,
+    Other(TelemetryError),
+}
+
+impl EncodeError {
+    // Use for calls constrained by a caller's remaining byte allowance.
+    pub(crate) fn workspace(error: TelemetryError) -> Self {
+        match error {
+            TelemetryError::RecordTooLarge => Self::Capacity,
+            other => Self::Other(other),
+        }
+    }
+
+    pub(crate) fn into_telemetry(self) -> TelemetryError {
+        match self {
+            Self::Capacity | Self::FormatLimit => TelemetryError::RecordTooLarge,
+            Self::Other(other) => other,
+        }
+    }
+}
+
+impl From<TelemetryError> for EncodeError {
+    // Unbudgeted codec checks enforce format widths and fixed size limits.
+    fn from(error: TelemetryError) -> Self {
+        match error {
+            TelemetryError::RecordTooLarge => Self::FormatLimit,
+            other => Self::Other(other),
+        }
+    }
+}
 
 pub(crate) fn remaining(limit: usize, live: usize) -> TelemetryResult<usize> {
     if limit == usize::MAX {

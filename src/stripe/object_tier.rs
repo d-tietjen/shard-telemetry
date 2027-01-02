@@ -666,7 +666,7 @@ impl LogPublication {
                 },
             ],
         };
-        Ok(crate::tier::StagedGroup { source, payload })
+        Ok(crate::tier::StagedGroup::with_payload(source, payload))
     }
 
     pub(crate) fn publish(&mut self, spare: impl Fn() -> usize) -> TelemetryResult<usize> {

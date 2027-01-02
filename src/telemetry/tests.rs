@@ -105,3 +105,62 @@ fn context_and_attribute_identities_are_exact_and_order_independent() {
         .fingerprint()
     );
 }
+
+#[test]
+fn streamed_context_identities_obey_exact_nested_sort_limit() {
+    let attrs = Arc::new(vec![
+        TelemetryAttribute::new(
+            "outer",
+            TelemetryValue::Map(Arc::new(vec![TelemetryAttribute::new(
+                "values",
+                TelemetryValue::Array(Arc::new(vec![
+                    TelemetryValue::Bytes(vec![0xfe; 16383].into()),
+                    TelemetryValue::String("nested".into()),
+                ])),
+            )])),
+        ),
+        TelemetryAttribute::new("a", TelemetryValue::Boolean(true)),
+    ]);
+    let long: Arc<str> = "x".repeat(128 << 10).into();
+    let resource = ResourceContext {
+        attributes: Arc::clone(&attrs),
+        schema_url: Arc::clone(&long),
+        dropped_attributes_count: 4,
+        ..Default::default()
+    };
+    let scope = ScopeContext {
+        attributes: Arc::clone(&attrs),
+        name: long,
+        version: "v".into(),
+        dropped_attributes_count: 3,
+        ..Default::default()
+    };
+    let scratch = attrs
+        .iter()
+        .map(|a| {
+            let mut key = Vec::new();
+            a.append_canonical(&mut key);
+            size_of::<Vec<u8>>() + key.len()
+        })
+        .sum::<usize>();
+    let mut canonical = Vec::new();
+    resource.append_identity(&mut canonical);
+    let resource_id = fingerprint128(b"shard-telemetry/resource-context/v1", &canonical);
+    canonical.clear();
+    scope.append_identity(&mut canonical);
+    let scope_id = fingerprint128(b"shard-telemetry/scope-context/v1", &canonical);
+    for bytes in [scratch - 1, scratch] {
+        let observed = allocation_counter::measure(|| {
+            assert_eq!(
+                resource.try_id(bytes).map(ResourceContextId::get),
+                (bytes == scratch).then_some(resource_id)
+            );
+            assert_eq!(
+                scope.try_id(bytes).map(ScopeContextId::get),
+                (bytes == scratch).then_some(scope_id)
+            );
+        });
+        assert!(observed.bytes_max <= bytes as u64, "{observed:?}");
+        assert_eq!(observed.bytes_current, 0);
+    }
+}
