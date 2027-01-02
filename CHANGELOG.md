@@ -4,6 +4,12 @@ All notable changes to ShardTelemetry will be documented here. The project follo
 Semantic Versioning after `1.0.0`; pre-1.0 releases may change unstable storage
 and protocol interfaces when called out in release notes.
 
+## [0.33.1] - Unreleased
+
+Fixed an intermittent hang when shutting down an embedded writer with
+[refreshable views](docs/guides/refreshable-views.md). The worker now
+remembers shutdown requests that arrive while a refresh is running.
+
 ## [0.33.0] - Unreleased
 
 Added an [experimental S3-only writer](docs/guides/embedded-runtime.md#writing-directly-to-s3-without-local-storage)
