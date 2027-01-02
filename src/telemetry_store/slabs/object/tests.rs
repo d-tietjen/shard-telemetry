@@ -34,6 +34,8 @@ fn zero_or_impossible_object_writer_limits_are_refused() {
 #[test]
 fn startup_configuration_and_live_capacity_have_distinct_outcomes() {
     let mut cfg = writer_config();
+    // Destination reservations are process-wide, including the concurrent worker panic test.
+    cfg.destination.prefix = "startup-capacity".into();
     let bytes = cfg.plan().expect("valid plan").charged_bytes();
     cfg.capacity = ObjectWriterCapacity::new(bytes - 1);
     let invalid = cfg.clone().open().err().expect("invalid capacity");
