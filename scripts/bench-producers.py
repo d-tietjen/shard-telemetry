@@ -61,8 +61,7 @@ def arguments():
     return args, grid, varying[0] if varying else "batch_rows"
 
 
-def cargo_binaries():
-    names = ("producers", "producer-allocations")
+def cargo_binaries(names=("producers", "producer-allocations")):
     cmd = ["cargo", "build", "--release", "--locked", "--bench", names[0], "--bench", names[1],
            "--message-format=json-render-diagnostics", "--features", FEATURES]
     artifacts = {}
@@ -73,7 +72,7 @@ def cargo_binaries():
             if (record.get("reason") == "compiler-artifact" and target.get("name") in names
                     and "bench" in target["kind"] and record.get("executable")):
                 artifacts[target["name"]] = Path(record["executable"])
-        require(proc.wait() == 0 and len(artifacts) == 2, "producer build failed")
+        require(proc.wait() == 0 and len(artifacts) == 2, f"{names[0]} build failed")
     return tuple(artifacts[n] for n in names)
 
 
