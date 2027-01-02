@@ -1,4 +1,4 @@
-//! Three-signal publication through the production S3 client on loopback.
+//! Three-signal publication on loopback and, by explicit opt-in, Amazon S3.
 //! The writer has no telemetry directory. Open the reader only after it exits.
 use shard_stream_core::{LogicalOffset, LogicalPartitionId, ShardId, TopicPartition};
 use shard_telemetry::{
@@ -22,6 +22,9 @@ mod depth;
 #[path = "../benches/support/endpoint.rs"]
 #[allow(dead_code)]
 mod endpoint;
+#[cfg(target_os = "linux")]
+#[path = "object_writer/live_s3.rs"]
+mod live_s3;
 #[path = "object_writer/priority.rs"]
 mod priority;
 
@@ -34,16 +37,19 @@ fn config(s3: S3ObjectStoreConfig) -> ObjectWriterConfig {
     cfg
 }
 
-fn one(writer: &ObjectWriter, now: u64, n: u64) -> ObjectReceipt {
-    let mut b = writer.batch("demo").expect("fill");
-    b.push_log(&OtlpLogEvent {
+fn line(now: u64, n: u64) -> OtlpLogEvent {
+    OtlpLogEvent {
         timestamp_unix_nanos: now + n,
         message: Arc::from(format!("line {n}")),
         trace_id: Some(TraceId::from_bytes([7; 16]).expect("trace")),
         span_id: Some(SpanId::from_bytes([8; 8]).expect("span")),
         ..Default::default()
-    })
-    .expect("log");
+    }
+}
+
+fn one(writer: &ObjectWriter, now: u64, n: u64) -> ObjectReceipt {
+    let mut b = writer.batch("demo").expect("fill");
+    b.push_log(&line(now, n)).expect("log");
     b.submit().expect("queue")
 }
 

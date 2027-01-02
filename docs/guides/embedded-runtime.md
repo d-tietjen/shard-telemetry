@@ -373,6 +373,39 @@ the same shard and logical partition counts. Check `is_read_only()` before
 querying. The [loopback test](../../tests/object_writer.rs) starts the reader
 after the writer exits and checks logs, spans and metric points.
 
+### Checking a signed publication on Amazon S3
+
+The [opt-in Linux test](../../tests/object_writer/live_s3.rs) makes billable
+HTTPS requests. Use an exclusive, disposable general-purpose bucket with a
+dot-free name, public access blocked, encryption at rest and versioning never
+enabled. Set `SHARD_TELEMETRY_S3_TEST_BUCKET` and
+`SHARD_TELEMETRY_S3_TEST_REGION` explicitly. Remove endpoint, proxy and
+other client overrides, including container credential settings. Leave
+`ST_S3_PUBLISH_TIME` and `ST_S3_VERIFY_TIME` unset. Use short-lived AWS
+environment credentials, web identity or an instance role with permission
+to check bucket versioning, list multipart uploads and list, get, put and
+delete objects under the run prefix. Keep the prefix private and unique.
+
+```sh
+export SHARD_TELEMETRY_S3_TEST_DISPOSABLE=1
+export SHARD_TELEMETRY_S3_TEST_PREFIX="object-writer/$(tr -d - </proc/sys/kernel/random/uuid)"
+cargo test --locked --all-features --test object_writer -- \
+  --ignored --exact live_s3::signed_roundtrip --nocapture --test-threads=1
+```
+
+The writer has unwritable working, home and temporary directories. A fresh
+reader uses its own temporary directory after the writer exits. The test
+checks one selected group per signal with retries disabled on the writer.
+It verifies each log's partition, offset, timestamp, message and trace and
+span IDs, plus the complete span and gauge.
+It does not simulate an outage or measure throughput.
+
+Only a verified run with an exact inventory of settled transactions can
+start conditional deletion. The test deletes ownership markers last.
+A failure can leave objects behind. Preserve
+the prefix for reconciliation under [Interrupted publications](#interrupted-publications)
+and use a new run ID for any retry. The test never deletes the bucket.
+
 ## Bounded embedded recent history
 
 The optional [Eden Logger adapter](eden-logger.md) accepts producer-local
