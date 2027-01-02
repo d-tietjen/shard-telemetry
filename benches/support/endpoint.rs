@@ -102,6 +102,7 @@ impl Backend {
         Ok(())
     }
 
+    #[allow(dead_code, reason = "used only by tests/object_writer.rs")]
     pub fn deliver_deferred_selection(&self, wins: bool) -> Result<()> {
         let mut data = self.data.lock().expect("fixture state");
         let (key, headers, bytes) = data
@@ -120,6 +121,7 @@ impl Backend {
         Ok(())
     }
 
+    #[allow(dead_code, reason = "used only by tests/object_writer.rs")]
     pub fn deliver_after_retirement(&self) -> Result<()> {
         let mut data = self.data.lock().expect("fixture state");
         let (key, headers, bytes) = data
@@ -151,6 +153,7 @@ impl Backend {
         Ok(())
     }
 
+    #[allow(dead_code, reason = "used only by tests/object_writer.rs")]
     pub fn deliver_deferred_payload(&self) -> Result<()> {
         let mut data = self.data.lock().expect("fixture state");
         let (key, headers, bytes) = data
