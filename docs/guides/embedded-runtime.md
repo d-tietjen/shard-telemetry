@@ -125,7 +125,11 @@ For each successful submission, `observed_points` equals `queued_points` plus
 Check the receipt for the fate of the queued points. If admission fails,
 `submit_at` returns an error and the writer counts **all** observed points as
 refused. Only points that reached the writer count toward admission pressure.
-A successful report accounts for its dropped points separately.
+For the lifetime counts, read `writer.loss_stats(TelemetrySignal::Metrics)`.
+On failed ticks, `refused_point_limit` and `refused_series_limit` count
+filtered points within `refused`. On successful ticks, `dropped_point_limit`
+and `dropped_series_limit` count the drops in the returned report separately.
+All four counters are priority metric points. Each point counts once.
 
 An object snapshot checks the shared resource against the current writer's
 slot size on every tick. New series borrow one slot's worth of projection
@@ -194,6 +198,8 @@ Dropping the writer or calling `shutdown()` closes admission immediately.
 The existing exporters finish accepted work in the background. Retain each
 receipt and poll `try_next()` through disconnection. The shutdown handle
 also offers `stats()` during the drain and `try_finish()` for final counters.
+Keep the handle to read `loss_stats(signal)` after `wait()` returns, including
+any refusals during the drain.
 Dropping either handle leaves publication running. Process exit can lose
 unconfirmed work. Keep synchronous startup, `flush()` and both `wait()`
 methods off host threads that cannot wait for storage.
@@ -319,7 +325,22 @@ including the 64 MiB ceiling on uncompressed typed metadata. A larger slot
 cannot raise a format limit. Split the group or reduce the oversized row.
 When a limit rejects a fill, the first reported cause counts every row in
 that fill, including the invalidated prefix. These counts are subsets of
-`writer.stats().refused`. Unrelated input errors affect only the total.
+`writer.stats().refused`.
+
+Use `writer.loss_stats(signal)` to break down losses by signal, priority
+and reason. For example, if a span takes a slot and a log in the same
+priority fill reaches a full owner, both `TelemetrySignal::Traces` and
+`TelemetrySignal::Logs` gain one `admission.priority_full` row.
+A failed push counts once. Further calls on that rejected fill and
+discarded caller-owned fills add no rows.
+
+Invalid input, such as a tenant mismatch, counts under `priority_input`
+or `best_effort_input`. Other failures outside admission pressure use
+`priority_internal` or `best_effort_internal`. After enqueue, check
+`priority_export` and `best_effort_export` for each receipt reason.
+For example, `best_effort_export.preempted` counts displaced rows for
+that signal even when the caller drops the receipt. Pending, confirmed
+and unknown rows stay outside these counters.
 
 Typed log and metric inputs follow the typed span limit of 64 nested
 arrays or maps per value. This includes the log body, all record, resource

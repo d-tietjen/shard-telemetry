@@ -75,8 +75,9 @@ mod retention_qualification;
 mod signal_query;
 mod slabs;
 pub use slabs::object::{
-    ObjectDisposition, ObjectPartitionResult, ObjectReceipt, ObjectWriter, ObjectWriterBatch,
-    ObjectWriterCapacity, ObjectWriterConfig, ObjectWriterShutdown, ObjectWriterStats,
+    ObjectDisposition, ObjectExportRefusals, ObjectLossStats, ObjectPartitionResult, ObjectReceipt,
+    ObjectWriter, ObjectWriterBatch, ObjectWriterCapacity, ObjectWriterConfig,
+    ObjectWriterShutdown, ObjectWriterStats,
 };
 pub(crate) use slabs::{Batch as WriterBatch, MIN_WRITER_SLOT_BYTES};
 mod startup;
@@ -85,7 +86,7 @@ mod tests;
 
 /// Rows refused at object writer admission, including rejected fill prefixes.
 /// Priority includes ordinary batches, logger groups and metric snapshots.
-/// Unrelated input errors and export failures only affect lifetime totals.
+/// See [ObjectWriter::loss_stats] for input errors and export refusals.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ObjectAdmissionStats {

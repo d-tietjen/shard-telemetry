@@ -137,11 +137,7 @@ impl Snapshot {
             && let Some(limit) = failure
         {
             self.batch.points.clear();
-            return Err(writer.refuse_snapshot(
-                report.observed_points,
-                report.dropped_points,
-                limit,
-            ));
+            return Err(writer.refuse_snapshot(&report, limit));
         }
         let queued_points = self.batch.points.len();
         let receipt = if queued_points == 0 {
@@ -154,12 +150,10 @@ impl Snapshot {
                 .drain(..)
                 .enumerate()
                 .map(|(i, point)| (point, slots[i].fingerprint));
-            Some(writer.submit_snapshot(
-                Arc::clone(&config.tenant),
-                samples,
-                report.dropped_points,
-            )?)
+            Some(writer.submit_snapshot(Arc::clone(&config.tenant), samples, &report)?)
         };
+        // A failed tick already accounted for all observations as refused.
+        writer.record_snapshot_drops(&report);
         Ok(ObjectMetricSubmission {
             observed_points: report.observed_points,
             dropped_points: report.dropped_points,

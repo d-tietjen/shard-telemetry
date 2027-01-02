@@ -365,7 +365,7 @@ fn snapshot_expansion(now: u64) -> Result<()> {
     assert_eq!(writer.admission_stats().priority_slot_bytes, 2);
     assert_eq!(writer.admission_stats().priority_projection, 0);
 
-    let mut source = FastTelemetryObjectSource::new(runtime, &config)?;
+    let mut source = FastTelemetryObjectSource::new(Arc::clone(&runtime), &config)?;
     let error = source
         .submit_at(&writer, now)
         .err()
@@ -385,11 +385,43 @@ fn snapshot_expansion(now: u64) -> Result<()> {
         ),
         (3, 2, 1)
     );
-    let end = writer.shutdown().wait()?;
+    writer.flush()?;
     confirmed(report.receipt.expect("queued"), 0);
+    let mut expected = shard_telemetry::ObjectLossStats::default();
+    expected.admission.priority_slot_bytes = 2;
+    expected.admission.priority_projection = 2;
+    expected.refused_point_limit = 2;
+    expected.dropped_point_limit = 1;
+    assert_eq!(writer.loss_stats(TelemetrySignal::Metrics), expected);
+
+    // Only the first identity passes the series cap. On the failed tick
+    // that point alone reaches the full owner. Retry with room to queue it.
+    let mut capped = FastTelemetryObjectSource::new(runtime, &config.with_max_series(1))?;
+    let mut held = Vec::new();
+    for _ in 0..writer.plan().slabs_per_owner {
+        let mut fill = writer.batch("demo")?;
+        fill.push_log(&OtlpLogEvent::default())?;
+        held.push(fill);
+    }
+    assert!(capped.submit_at(&writer, now + 1).is_err());
+    expected.admission.priority_full = 1;
+    expected.refused_series_limit = 2;
+    assert_eq!(writer.loss_stats(TelemetrySignal::Metrics), expected);
+    drop(held);
+    let report = capped.submit_at(&writer, now + 1)?;
+    assert_eq!((report.queued_points, report.dropped_points), (1, 2));
+    let shutdown = writer.shutdown();
+    let end = shutdown.wait()?;
+    confirmed(report.receipt.expect("queued"), 2);
+    expected.dropped_series_limit = 2;
+    assert_eq!(shutdown.loss_stats(TelemetrySignal::Metrics), expected);
+    assert_eq!(
+        shutdown.loss_stats(TelemetrySignal::Logs),
+        Default::default()
+    );
     assert_eq!(
         (end.confirmed, end.refused, end.pending, end.unknown),
-        (2, 6, 0, 0)
+        (3, 9, 0, 0)
     );
     Ok(())
 }

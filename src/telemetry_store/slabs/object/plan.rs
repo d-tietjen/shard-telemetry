@@ -91,7 +91,13 @@ impl ObjectWriterConfig {
         let wave = held.min(self.seal_bytes.saturating_add(size));
         // The client shares a single upload allowance across all owner threads.
         let publication = S3ObjectStorePublicationLimits::MIN_UPLOAD_BYTES.max(total / 6);
-        let per_owner = total.checked_sub(publication).ok_or_else(invalid)? / count;
+        // All owners share a single fixed set of signal and reason counters.
+        let counters = size_of::<Stats>();
+        let per_owner = total
+            .checked_sub(publication)
+            .and_then(|v| v.checked_sub(counters))
+            .ok_or_else(invalid)?
+            / count;
         // A projection can allocate before routing is known. Charge a shared
         // pool independently of the slots and per-owner encoder. Each
         // owner contributes one slab for retained rows and sort scratch.
@@ -131,7 +137,7 @@ impl ObjectWriterConfig {
             store: crate::EmbeddedMemoryPlan {
                 publication: publication as u64,
                 catalog: all(3 * catalog),
-                queues: all(queue),
+                queues: all(queue) + counters as u64,
                 resident: all(pack),
                 append_work: all(work),
                 query_work: 0,

@@ -67,35 +67,14 @@ impl Publisher {
         debug_assert_ne!(rows, 0);
         let topic = partition(self.owner, SIGNALS[i]);
         let mut outcome = state.submit(worker, jobs, SIGNALS[i], topic, rows, self.budget);
-        if matches!(outcome, ObjectDisposition::Selected { .. }) {
+        if matches!(outcome, Publication::Selected { .. }) {
             jobs[0].stats.pack();
         }
-        for job in jobs.iter_mut() {
-            if job.remaining[i] == 0 {
-                continue;
-            }
-            if let ObjectDisposition::Selected {
-                group_sequence,
-                first_offset,
-                ..
-            } = outcome
-            {
-                let next_offset = first_offset + job.remaining[i];
-                job.finish(
-                    i,
-                    ObjectDisposition::Selected {
-                        group_sequence,
-                        first_offset,
-                        next_offset,
-                    },
-                );
-                outcome = ObjectDisposition::Selected {
-                    group_sequence,
-                    first_offset: next_offset,
-                    next_offset,
-                };
-            } else {
-                job.finish(i, outcome);
+        for job in jobs {
+            let rows = job.remaining[i];
+            job.finish(i, outcome);
+            if let Publication::Selected { first_offset, .. } = &mut outcome {
+                *first_offset += rows;
             }
         }
     }
@@ -161,25 +140,25 @@ impl Partition {
         topic: TopicPartition,
         rows: u64,
         budget: Budget,
-    ) -> ObjectDisposition {
-        use ObjectDisposition::{Refused, Selected, Unknown};
+    ) -> Publication {
+        use Publication::{Refused, Selected, Unknown};
         if self.resume().is_err() {
-            return Refused("previous selection unresolved");
+            return Refused(Refusal::PreviousUnresolved);
         }
         let Some(bounds) = self.boundary(topic, rows, budget) else {
-            return Refused("offset space exhausted");
+            return Refused(Refusal::OffsetExhausted);
         };
         let Some(plan) = self.tier.object_store().plan_pack(false, || budget.pack) else {
-            return Refused("owned payload transport unavailable");
+            return Refused(Refusal::TransportUnavailable);
         };
         let prev = &self.previous;
         let built = worker.install(|| bounds.build(jobs, signal, plan, prev));
         let pack = match built {
             Ok(pack) => pack,
             Err(TelemetryError::RecordTooLarge) => {
-                return Refused("pack or index exceeds its allowance");
+                return Refused(Refusal::PackLimit);
             }
-            Err(_) => return Refused("invalid signal batch"),
+            Err(_) => return Refused(Refusal::InvalidBatch),
         };
         let seq = bounds.sequence;
         let checkpoint = bounds.checkpoint;
@@ -191,13 +170,13 @@ impl Partition {
             // update with an uncertain reply can require selection recovery.
             if self.tier.sealed_retry_checkpoint().is_none() {
                 if self.tier.unsettled_limit_reached() {
-                    return Refused("unsettled upload ownership limit reached");
+                    return Refused(Refusal::UnsettledLimit);
                 }
-                return Refused("publication failed before selection");
+                return Refused(Refusal::PublicationFailed);
             }
             match self.tier.resolve_owned_selection(seq, checkpoint) {
                 Ok(true) => {}
-                Ok(false) => return Refused("catalog selection was fenced"),
+                Ok(false) => return Refused(Refusal::Fenced),
                 Err(_) => {
                     self.deferred = Some(Deferred {
                         sequence: seq,
@@ -222,7 +201,6 @@ impl Partition {
         Selected {
             group_sequence: seq,
             first_offset: bounds.first,
-            next_offset: checkpoint.next_offset,
         }
     }
 }

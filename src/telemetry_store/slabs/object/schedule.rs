@@ -210,7 +210,7 @@ mod tests {
                         priority += 1;
                     }
                 }
-                jobs[0].finish(i, ObjectDisposition::Refused("simulated failed seal"));
+                jobs[0].finish(i, Publication::Refused(Refusal::PublicationFailed));
             });
         });
         // Keep test channel disconnection outside the measured scheduler allocation.

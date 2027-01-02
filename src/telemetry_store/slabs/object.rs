@@ -24,14 +24,25 @@ pub use batch::ObjectWriterBatch;
 pub use lifecycle::{ObjectWriterCapacity, ObjectWriterShutdown};
 use plan::Budget;
 pub use plan::ObjectWriterConfig;
-use receipt::Stats;
-pub use receipt::{ObjectDisposition, ObjectPartitionResult, ObjectReceipt, ObjectWriterStats};
+use receipt::{Filtered, Publication, Refusal, Stats};
+pub use receipt::{
+    ObjectDisposition, ObjectExportRefusals, ObjectLossStats, ObjectPartitionResult, ObjectReceipt,
+    ObjectWriterStats,
+};
 
 const SIGNALS: [TelemetrySignal; 3] = [
     TelemetrySignal::Logs,
     TelemetrySignal::Traces,
     TelemetrySignal::Metrics,
 ];
+
+fn signal_index(signal: TelemetrySignal) -> usize {
+    SIGNALS
+        .iter()
+        .position(|&s| s == signal)
+        .expect("writer signal")
+}
+
 type Tier = TelemetryObjectTier<SharedTelemetryObjectStore>;
 
 /// Experimental S3-only embedded writer. Producers never wait for network I/O.
@@ -61,7 +72,7 @@ struct Job {
     owner: usize,
     pool: Arc<Submissions>,
     slot: Slab,
-    remaining: [u64; 3],
+    remaining: [u64; SIGNALS.len()],
     results: mpsc::SyncSender<ObjectPartitionResult>,
     stats: Arc<Stats>,
 }
@@ -71,20 +82,12 @@ fn partition(owner: usize, signal: TelemetrySignal) -> TopicPartition {
 }
 
 impl Job {
-    fn finish(&mut self, i: usize, outcome: ObjectDisposition) {
-        self.report(i, outcome, false);
-    }
-
     fn preempt(&mut self, i: usize) {
         debug_assert!(self.best_effort);
-        self.report(
-            i,
-            ObjectDisposition::Refused("best-effort partition preempted at capacity"),
-            true,
-        );
+        self.finish(i, Publication::Refused(Refusal::Preempted));
     }
 
-    fn report(&mut self, i: usize, outcome: ObjectDisposition, preempted: bool) {
+    fn finish(&mut self, i: usize, outcome: Publication) {
         let rows = std::mem::take(&mut self.remaining[i]);
         if rows == 0 {
             return;
@@ -92,17 +95,16 @@ impl Job {
         let report = ObjectPartitionResult {
             partition: partition(self.owner, SIGNALS[i]),
             rows,
-            outcome,
+            outcome: self.stats.finish(i, self.best_effort, rows, outcome),
         };
-        self.stats.finish(&report, preempted);
         // The receiver may have been dropped. It has one entry per touched
         // signal and owner, and is never part of the durability decision.
         let _ = self.results.try_send(report);
     }
 
-    fn refuse(&mut self, reason: &'static str) {
+    fn refuse(&mut self, reason: Refusal) {
         for i in 0..SIGNALS.len() {
-            self.finish(i, ObjectDisposition::Refused(reason));
+            self.finish(i, Publication::Refused(reason));
         }
     }
 }
@@ -111,7 +113,7 @@ impl Drop for Job {
     fn drop(&mut self) {
         // A worker failure must not turn an incomplete receipt into success.
         for i in 0..SIGNALS.len() {
-            self.finish(i, ObjectDisposition::Unknown);
+            self.finish(i, Publication::Unknown);
         }
         if let Submissions::Local(owners) = &*self.pool {
             owners[self.owner].recycle(std::mem::take(&mut self.slot));

@@ -1,4 +1,5 @@
 use super::*;
+use shard_telemetry::ObjectLossStats;
 
 pub(super) fn stalled(now: u64) -> Result<()> {
     #[cfg(feature = "eden-logger")]
@@ -66,6 +67,16 @@ pub(super) fn stalled(now: u64) -> Result<()> {
     assert_eq!(pressure.best_effort_full, 32);
     assert_eq!(pressure.priority_full, 32);
     assert_eq!(pressure.priority_projection, 1);
+    let mut logs = ObjectLossStats::default();
+    logs.admission.best_effort_full = 32;
+    logs.admission.priority_full = 32;
+    let mut traces = ObjectLossStats::default();
+    traces.admission.best_effort_reserved = 1;
+    let mut metrics = ObjectLossStats::default();
+    metrics.admission.priority_projection = 1;
+    assert_eq!(writer.loss_stats(TelemetrySignal::Logs), logs);
+    assert_eq!(writer.loss_stats(TelemetrySignal::Traces), traces);
+    assert_eq!(writer.loss_stats(TelemetrySignal::Metrics), metrics);
     assert!(matches!(
         important.try_next(),
         Err(std::sync::mpsc::TryRecvError::Empty)
@@ -105,6 +116,34 @@ pub(super) fn stalled(now: u64) -> Result<()> {
     );
     assert!(too_large.submit().is_err());
     assert_eq!(writer.admission_stats().best_effort_slot_bytes, 3);
+    logs.admission.best_effort_slot_bytes = 2;
+    metrics.admission.best_effort_slot_bytes = 1;
+    assert_eq!(writer.loss_stats(TelemetrySignal::Logs), logs);
+    assert_eq!(writer.loss_stats(TelemetrySignal::Metrics), metrics);
+
+    // A priority prefix can contain all three signals. The failed push
+    // counts once even if the caller reuses the invalidated handle.
+    let mut mixed = writer.batch("demo")?;
+    mixed.push_span(OtlpSpanEvent::from_durable(&typed_span(now))?)?;
+    mixed.push_log(&OtlpLogEvent::default())?;
+    assert!(mixed.push_metric(&oversized).is_err());
+    assert!(mixed.push_log(&OtlpLogEvent::default()).is_err());
+    assert!(mixed.submit().is_err());
+    logs.admission.priority_slot_bytes = 1;
+    traces.admission.priority_slot_bytes = 1;
+    metrics.admission.priority_slot_bytes = 1;
+    assert_eq!(writer.admission_stats().priority_slot_bytes, 3);
+
+    // A tenant mismatch rejects the prefix without charging pressure.
+    for mut batch in [writer.batch("other")?, writer.best_effort_batch("other")?] {
+        batch.push_log(&OtlpLogEvent::default())?;
+        assert!(batch.push_metric(&gauge(now, "mismatch", 1)).is_err());
+        assert!(batch.submit().is_err());
+    }
+    logs.priority_input = 1;
+    logs.best_effort_input = 1;
+    metrics.priority_input = 1;
+    metrics.best_effort_input = 1;
     let mut resumed = writer.best_effort_batch("demo")?;
     resumed.push_span(OtlpSpanEvent::from_durable(&typed_span(now))?)?;
     // Descriptions are not part of a series sort key.
@@ -115,8 +154,12 @@ pub(super) fn stalled(now: u64) -> Result<()> {
     drop(background);
     let last = resumed.submit()?;
     assert_eq!(writer.admission_stats().best_effort_projection, 0);
-    let status = writer.shutdown().wait()?;
+    let shutdown = writer.shutdown();
+    let status = shutdown.wait()?;
     confirmed(last, 0);
+    assert_eq!(shutdown.loss_stats(TelemetrySignal::Logs), logs);
+    assert_eq!(shutdown.loss_stats(TelemetrySignal::Traces), traces);
+    assert_eq!(shutdown.loss_stats(TelemetrySignal::Metrics), metrics);
     assert_eq!(
         (
             status.pending,
@@ -124,7 +167,7 @@ pub(super) fn stalled(now: u64) -> Result<()> {
             status.refused,
             status.unknown
         ),
-        (0, 5, 69, 0)
+        (0, 5, 76, 0)
     );
     Ok(())
 }
@@ -234,8 +277,13 @@ fn two_owners(now: u64) -> Result<()> {
     first.push_log(&on(1))?;
     second.push_log(&on(1))?;
 
+    let mut span = typed_span(now);
+    span.trace_id = (1_u128..500)
+        .map(|n| TraceId::from_bytes(n.to_be_bytes()).expect("nonzero"))
+        .find(|&id| router.trace("demo", id).partition_id.get() == 0)
+        .expect("trace route");
     let mut mixed = writer.best_effort_batch("demo")?;
-    mixed.push_log(&on(0))?;
+    mixed.push_span(OtlpSpanEvent::from_durable(&span)?)?;
     assert!(mixed.push_log(&on(1)).is_err());
     assert_eq!(writer.admission_stats().best_effort_reserved, 2);
     // Invalidation immediately returns the first owner's lease. Keep the
@@ -248,6 +296,25 @@ fn two_owners(now: u64) -> Result<()> {
     }
     assert!(mixed.submit().is_err());
     drop(free);
+
+    // Priority may use the reserve. Once it does, reject a mixed priority
+    // fill at the full owner, counting the trace on the other owner too.
+    let mut last = writer.batch("demo")?;
+    last.push_log(&on(1))?;
+    let mut blocked = writer.batch("demo")?;
+    blocked.push_span(OtlpSpanEvent::from_durable(&span)?)?;
+    assert!(blocked.push_log(&on(1)).is_err());
+    assert!(blocked.submit().is_err());
+    drop(last);
+    let mut expected = ObjectLossStats::default();
+    expected.admission.best_effort_reserved = 1;
+    expected.admission.priority_full = 1;
+    assert_eq!(writer.loss_stats(TelemetrySignal::Logs), expected);
+    assert_eq!(writer.loss_stats(TelemetrySignal::Traces), expected);
+    assert_eq!(
+        writer.loss_stats(TelemetrySignal::Metrics),
+        Default::default()
+    );
 
     // Each contender holds its result until every checkout has run.
     let barrier = std::sync::Barrier::new(8);
@@ -270,8 +337,11 @@ fn two_owners(now: u64) -> Result<()> {
             .sum::<usize>()
     });
     assert_eq!(admitted, 1);
-    assert_eq!(writer.admission_stats().priority_full, 7);
-    assert_eq!(writer.stats().refused, 9);
+    assert_eq!(writer.admission_stats().priority_full, 9);
+    assert_eq!(writer.stats().refused, 11);
+    assert_eq!(writer.loss_stats(TelemetrySignal::Traces), expected);
+    expected.admission.priority_full += 7;
+    assert_eq!(writer.loss_stats(TelemetrySignal::Logs), expected);
     drop((first, second));
     #[cfg(feature = "eden-logger")]
     logger_projection(&writer, now)?;
@@ -497,7 +567,8 @@ fn logger_projection(writer: &ObjectWriter, now: u64) -> Result<()> {
             .is_err()
     );
     assert_eq!(writer.admission_stats(), pressure);
-    assert_eq!(writer.stats().refused, 18);
+    assert_eq!(writer.stats().refused, 20);
+    assert_eq!(writer.loss_stats(TelemetrySignal::Logs).priority_input, 1);
     Ok(())
 }
 
@@ -533,6 +604,17 @@ fn separate_seals(now: u64) -> Result<()> {
 
     let totals = writer.flush()?;
     assert_eq!((totals.confirmed, totals.refused, totals.packs), (5, 1, 5));
+    let mut expected = ObjectLossStats::default();
+    expected.best_effort_export.invalid_batch = 1;
+    assert_eq!(writer.loss_stats(TelemetrySignal::Logs), expected);
+    assert_eq!(
+        writer.loss_stats(TelemetrySignal::Traces),
+        Default::default()
+    );
+    assert_eq!(
+        writer.loss_stats(TelemetrySignal::Metrics),
+        Default::default()
+    );
     assert_eq!(
         (totals.pending, totals.unknown, totals.best_effort_preempted),
         (0, 0, 0)
@@ -634,9 +716,18 @@ fn export_at_capacity(now: u64) -> Result<()> {
         (0, 0, 3)
     );
     assert_eq!((totals.refused, totals.best_effort_preempted), (2, 2));
+    let mut expected = ObjectLossStats::default();
+    expected.best_effort_export.preempted = 2;
+    assert_eq!(writer.loss_stats(TelemetrySignal::Logs), expected);
+    assert_eq!(
+        writer.loss_stats(TelemetrySignal::Metrics),
+        Default::default()
+    );
     assert_eq!(writer.admission_stats(), Default::default());
     let resumed = one(&writer, now, 4);
-    assert_eq!(writer.shutdown().wait()?.confirmed, 4);
+    let shutdown = writer.shutdown();
+    assert_eq!(shutdown.wait()?.confirmed, 4);
+    assert_eq!(shutdown.loss_stats(TelemetrySignal::Logs), expected);
     confirmed(resumed, 2);
     assert_eq!(server.backend.snapshot()?.0.selections, 4);
     Ok(())

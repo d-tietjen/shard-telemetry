@@ -29,6 +29,15 @@ fn reject(slots: &mut Batch<'_>, limit: Limit) -> LokiApiError {
     }
 }
 
+// Adapter groups know the full attempted count, including rows after the
+// failure. A caller-driven fill can only count pushes actually attempted.
+#[cfg(any(feature = "fast-telemetry", feature = "eden-logger"))]
+fn group_rows(signal: TelemetrySignal, count: usize) -> [u64; SIGNALS.len()] {
+    let mut rows = [0; SIGNALS.len()];
+    rows[signal_index(signal)] = count as u64;
+    rows
+}
+
 /// A caller-owned fill. Dropping a fill without submitting returns every
 /// slot to its original pool without exporting any rows.
 pub struct ObjectWriterBatch<'a> {
@@ -36,12 +45,13 @@ pub struct ObjectWriterBatch<'a> {
     tenant: &'a str,
     slots: Option<Batch<'a>>,
     projection: Option<conversion::Grant<'a>>,
-    rows: u64,
+    rows: [u64; SIGNALS.len()],
 }
 
 impl ObjectWriterBatch<'_> {
     fn fill(
         &mut self,
+        signal: TelemetrySignal,
         project: bool,
         add: impl FnOnce(&mut Batch<'_>, TelemetryRouter, &str) -> Result<(), LokiApiError>,
     ) -> Result<(), LokiApiError> {
@@ -49,7 +59,9 @@ impl ObjectWriterBatch<'_> {
             .slots
             .as_mut()
             .ok_or_else(|| LokiApiError::bad_request("object batch already rejected"))?;
-        self.rows += 1;
+        // Include the failing push exactly once, even if it never reached
+        // checkout. Later calls on an invalidated fill stop above.
+        self.rows[signal_index(signal)] += 1;
         let fill = || {
             if project && self.projection.is_none() {
                 let bytes = self.writer.plan.slab_bytes;
@@ -68,7 +80,9 @@ impl ObjectWriterBatch<'_> {
             add(slots, self.writer.router, self.tenant)
         };
         if let Err(e) = fill() {
-            self.writer.stats.refuse(self.rows, 0, slots.admission);
+            self.writer
+                .stats
+                .refuse(self.rows, Filtered::default(), slots.admission, &e);
             self.slots = None;
             self.projection = None;
             return Err(e);
@@ -76,11 +90,15 @@ impl ObjectWriterBatch<'_> {
         Ok(())
     }
 
-    fn check(&mut self, walk: impl FnOnce(usize) -> Result<(), Limit>) -> Result<(), LokiApiError> {
+    fn check(
+        &mut self,
+        signal: TelemetrySignal,
+        walk: impl FnOnce(usize) -> Result<(), Limit>,
+    ) -> Result<(), LokiApiError> {
         if let Some(slots) = &self.slots
             && let Err(limit) = walk(traversal_room(slots))
         {
-            return self.fill(false, |slots, _, _| Err(reject(slots, limit)));
+            return self.fill(signal, false, |slots, _, _| Err(reject(slots, limit)));
         }
         Ok(())
     }
@@ -93,7 +111,7 @@ impl ObjectWriterBatch<'_> {
         // A busy routing pool must not turn a permanent size refusal into
         // a retry. Bound expansion first, then account for the whole row.
         let tenant = self.tenant;
-        self.check(|left| {
+        self.check(TelemetrySignal::Logs, |left| {
             object_depth::log(log, left)?;
             if encode::log_heap(log, tenant)
                 .checked_add(size_of::<OtlpLogEvent>())
@@ -104,15 +122,15 @@ impl ObjectWriterBatch<'_> {
             Ok(())
         })?;
         let project = log.trace_id.is_none() && self.writer.lanes.len() > 1;
-        self.fill(project, |b, r, t| {
+        self.fill(TelemetrySignal::Logs, project, |b, r, t| {
             b.logs_with_scratch(r, [log.clone()], t, b.owners[0].bytes)
         })
     }
 
     /// Move a span into the same trace partition used by embedded ingestion.
     pub fn push_span(&mut self, span: OtlpSpanEvent) -> Result<(), LokiApiError> {
-        self.check(|left| span.check_object_slot(left))?;
-        self.fill(false, |b, r, t| {
+        self.check(TelemetrySignal::Traces, |left| span.check_object_slot(left))?;
+        self.fill(TelemetrySignal::Traces, false, |b, r, t| {
             if span.tenant() != t {
                 return Err(LokiApiError::bad_request("span tenant differs from batch"));
             }
@@ -125,13 +143,15 @@ impl ObjectWriterBatch<'_> {
     /// Identity, metadata and exemplar values allow at most 64 nested
     /// arrays or maps. An excessive depth rejects the whole fill.
     pub fn push_metric(&mut self, point: &DurableMetricPoint) -> Result<(), LokiApiError> {
-        self.check(|left| object_depth::metric(point, left))?;
+        self.check(TelemetrySignal::Metrics, |left| {
+            object_depth::metric(point, left)
+        })?;
         // With one owner we know the destination before fingerprinting.
         // Budget best-effort scratch in that exclusive slot so a held fill
         // cannot tie up the writer's sole shared conversion allowance.
         let local = self.writer.lanes.len() == 1
             && self.slots.as_ref().is_some_and(|b| b.admission.best_effort);
-        self.fill(!local, |b, r, t| {
+        self.fill(TelemetrySignal::Metrics, !local, |b, r, t| {
             if point.identity.tenant.as_ref() != t {
                 return Err(LokiApiError::bad_request(
                     "metric tenant differs from batch",
@@ -212,7 +232,7 @@ impl ObjectWriter {
             tenant,
             slots: Some(slots),
             projection: None,
-            rows: 0,
+            rows: [0; SIGNALS.len()],
         })
     }
 
@@ -229,7 +249,7 @@ impl ObjectWriter {
         let admitted = Instant::now();
         self.stats.admit(rows);
         for mut lease in slots.first.into_iter().chain(slots.rest) {
-            let mut remaining = [0; 3];
+            let mut remaining = [0; SIGNALS.len()];
             let mut owner = 0;
             for (topic, n) in lease.slab.selected_rows() {
                 owner = topic.partition_id.get() as usize;
@@ -257,7 +277,7 @@ impl ObjectWriter {
                     mpsc::TrySendError::Full(c) | mpsc::TrySendError::Disconnected(c) => c,
                 };
                 if let Command::Slot(mut job) = command {
-                    job.refuse("object exporter unavailable");
+                    job.refuse(Refusal::Unavailable);
                 }
             }
         }
@@ -268,8 +288,8 @@ impl ObjectWriter {
     fn submit_group(
         &self,
         tenant: Arc<str>,
-        attempted: usize,
-        filtered: usize,
+        rows: [u64; SIGNALS.len()],
+        filtered: Filtered,
         fill: impl FnOnce(&mut Batch<'_>) -> Result<(), LokiApiError>,
     ) -> Result<ObjectReceipt, LokiApiError> {
         let mut admission = Admission::default();
@@ -278,10 +298,7 @@ impl ObjectWriter {
             fill(&mut slots).inspect_err(|_| admission = slots.admission)?;
             self.enqueue(tenant, slots)
         };
-        submit().inspect_err(|_| {
-            let rows = attempted as u64;
-            self.stats.refuse(rows, filtered as u64, admission);
-        })
+        submit().inspect_err(|error| self.stats.refuse(rows, filtered, admission, error))
     }
 
     // The snapshot visitor retains its descriptors independently. A new
@@ -308,8 +325,7 @@ impl ObjectWriter {
     #[cfg(feature = "fast-telemetry")]
     pub(crate) fn refuse_snapshot(
         &self,
-        observed: usize,
-        filtered: usize,
+        report: &crate::FastTelemetryExportReport,
         limit: crate::fast_telemetry::SnapshotLimit,
     ) -> LokiApiError {
         use crate::fast_telemetry::SnapshotLimit;
@@ -328,9 +344,18 @@ impl ObjectWriter {
             best_effort: false,
             pressure: Some(pressure),
         };
+        let rows = group_rows(
+            TelemetrySignal::Metrics,
+            report.observed_points - report.dropped_points,
+        );
         self.stats
-            .refuse((observed - filtered) as u64, filtered as u64, admission);
+            .refuse(rows, Filtered::snapshot(report), admission, &error);
         error
+    }
+
+    #[cfg(feature = "fast-telemetry")]
+    pub(crate) fn record_snapshot_drops(&self, report: &crate::FastTelemetryExportReport) {
+        self.stats.dropped(Filtered::snapshot(report));
     }
 
     #[cfg(feature = "fast-telemetry")]
@@ -338,9 +363,10 @@ impl ObjectWriter {
         &self,
         tenant: Arc<str>,
         points: impl ExactSizeIterator<Item = (DurableMetricPoint, SeriesFingerprint)>,
-        filtered: usize,
+        report: &crate::FastTelemetryExportReport,
     ) -> Result<ObjectReceipt, LokiApiError> {
-        self.submit_group(tenant, points.len(), filtered, |slots| {
+        let rows = group_rows(TelemetrySignal::Metrics, points.len());
+        self.submit_group(tenant, rows, Filtered::snapshot(report), |slots| {
             for (point, series) in points {
                 object_depth::metric(&point, traversal_room(slots))
                     .map_err(|limit| reject(slots, limit))?;
@@ -363,8 +389,9 @@ impl ObjectWriter {
         id: u128,
         input: crate::EdenLogGroup<'_>,
     ) -> Result<ObjectReceipt, LokiApiError> {
-        let count = input.record_count();
-        self.submit_group(Arc::clone(&config.tenant), count, 0, |slots| {
+        let rows = group_rows(TelemetrySignal::Logs, input.record_count());
+        let tenant = Arc::clone(&config.tenant);
+        self.submit_group(tenant, rows, Filtered::default(), |slots| {
             input.validate_projection(config)?;
             slots.admission.pressure = Some(Pressure::LoggerBatchLimit);
             let mut projection = self.conversion.logger();

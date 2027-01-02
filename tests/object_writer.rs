@@ -795,7 +795,8 @@ fn unresolved(now: u64) -> Result<()> {
     ));
     server.backend.offline.store(false, Ordering::Release);
     confirmed(one(&writer, now, 2), 1);
-    let status = writer.shutdown().wait()?;
+    let shutdown = writer.shutdown();
+    let status = shutdown.wait()?;
     assert_eq!(
         (
             status.pending,
@@ -805,6 +806,9 @@ fn unresolved(now: u64) -> Result<()> {
         ),
         (0, 1, 1, 1)
     );
+    let mut losses = shard_telemetry::ObjectLossStats::default();
+    losses.priority_export.previous_unresolved = 1;
+    assert_eq!(shutdown.loss_stats(TelemetrySignal::Logs), losses);
     let traffic = server.backend.snapshot()?.0;
     assert_eq!((traffic.selections, traffic.payload_puts), (2, 2));
     Ok(())

@@ -145,6 +145,12 @@ impl ObjectWriterShutdown {
         self.stats.snapshot()
     }
 
+    /// Read the same breakdown as [ObjectWriter::loss_stats], including
+    /// late export refusals once [Self::wait] or [Self::try_finish] completes.
+    pub fn loss_stats(&self, signal: TelemetrySignal) -> ObjectLossStats {
+        self.stats.losses(signal)
+    }
+
     /// Return final counters once every worker has retired, or `None` while
     /// draining. A worker panic is reported as a terminal error.
     pub fn try_finish(&self) -> Result<Option<ObjectWriterStats>, LokiApiError> {
@@ -157,7 +163,7 @@ impl ObjectWriterShutdown {
 
     /// Explicit blocking barrier, including transport retries. Use
     /// [Self::try_finish] on latency-sensitive host threads.
-    pub fn wait(self) -> Result<ObjectWriterStats, LokiApiError> {
+    pub fn wait(&self) -> Result<ObjectWriterStats, LokiApiError> {
         let finished = self.exit.finished.lock().unwrap_or_else(|e| e.into_inner());
         let _done = self
             .exit

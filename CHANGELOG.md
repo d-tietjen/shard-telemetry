@@ -26,6 +26,9 @@ Use `best_effort_batch()` to leave capacity for important telemetry. Exporters
 seal the classes separately and favor important batches. At capacity, queued
 best-effort rows blocking priority work can receive a refusal before export.
 Check the partition receipts and the `best_effort_preempted` row count.
+Use `loss_stats(signal)` on the writer or shutdown handle for refusals and
+snapshot drops by signal, priority and reason. The shutdown handle's
+`wait()` now borrows the handle so final counts remain available.
 
 The optional snapshot bridge now takes a `fast-telemetry` 0.11.0 runtime.
 Update applications that pass a runtime to either writer to the same version.

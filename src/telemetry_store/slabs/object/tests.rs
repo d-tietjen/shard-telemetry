@@ -57,3 +57,22 @@ fn worker_panic_waits_for_last_owner_before_reporting_failure() {
     assert!(shutdown.wait().is_err());
     assert_eq!(cfg.capacity.charged_bytes(), 0);
 }
+
+#[test]
+fn mixed_refusal_accounting_needs_no_allocations() {
+    let stats = Stats::default();
+    let admission = Admission {
+        best_effort: false,
+        pressure: Some(Pressure::Full),
+    };
+    let error = LokiApiError::unavailable("owner is full");
+    let measured = allocation_counter::measure(|| {
+        stats.refuse([2, 3, 5], Filtered::default(), admission, &error);
+        assert_eq!(stats.snapshot().refused, 10);
+        let full = |signal| stats.losses(signal).admission.priority_full;
+        assert_eq!(full(TelemetrySignal::Logs), 2);
+        assert_eq!(full(TelemetrySignal::Traces), 3);
+        assert_eq!(full(TelemetrySignal::Metrics), 5);
+    });
+    assert_eq!(measured.bytes_total, 0);
+}
