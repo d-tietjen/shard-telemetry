@@ -17,6 +17,10 @@ use shard_telemetry::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 
+#[cfg(target_os = "linux")]
+#[path = "live_s3/recovery.rs"]
+mod recovery;
+
 const SIGNALS: [(TelemetrySignal, u64); 3] = [
     (TelemetrySignal::Logs, 8),
     (TelemetrySignal::Traces, 1),
@@ -101,22 +105,18 @@ fn destination() -> Result<S3ObjectStoreConfig> {
     })
 }
 
-fn publish(s3: S3ObjectStoreConfig, now: u64) -> Result<()> {
-    let writer = config(s3)
-        .open()
-        .map_err(|_| "could not open the signed S3 writer")?;
-    assert!(writer.plan().charged_bytes() <= 64 << 20);
+fn publication(writer: &ObjectWriter, now: u64) -> Result<shard_telemetry::ObjectWriterBatch<'_>> {
     let mut batch = writer.batch("demo")?;
     for i in 0..8 {
         batch.push_log(&line(now, i))?;
     }
     batch.push_span(OtlpSpanEvent::from_durable(&typed_span(now))?)?;
     batch.push_metric(&gauge(now, "queued", 42))?;
-    let receipt = batch.submit()?;
+    Ok(batch)
+}
+
+fn selected(receipt: ObjectReceipt) {
     assert_eq!(receipt.rows(), 10);
-    let status = writer.shutdown().wait()?;
-    assert_eq!((status.confirmed, status.packs), (10, 3));
-    assert_eq!((status.pending, status.refused, status.unknown), (0, 0, 0));
     let reports = receipt.wait();
     assert_eq!(reports.len(), SIGNALS.len());
     for (signal, rows) in SIGNALS {
@@ -130,6 +130,18 @@ fn publish(s3: S3ObjectStoreConfig, now: u64) -> Result<()> {
                     next_offset: rows
                 }));
     }
+}
+
+fn publish(s3: S3ObjectStoreConfig, now: u64) -> Result<()> {
+    let writer = config(s3)
+        .open()
+        .map_err(|_| "could not open the signed S3 writer")?;
+    assert!(writer.plan().charged_bytes() <= 64 << 20);
+    let receipt = publication(&writer, now)?.submit()?;
+    let status = writer.shutdown().wait()?;
+    assert_eq!((status.confirmed, status.packs), (10, 3));
+    assert_eq!((status.pending, status.refused, status.unknown), (0, 0, 0));
+    selected(receipt);
     Ok(())
 }
 
@@ -376,6 +388,30 @@ fn listing_requires_a_complete_run_inventory() -> Result<()> {
     Ok(())
 }
 
+// JSON object order matters for the cursor proof. Preserve the wire order of
+// the nested key and range fields. Only a non-null selected range is accepted.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayKey {
+    id: [u8; 16],
+    digest: [u8; 32],
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayRange {
+    sequence: u64,
+    first: u64,
+    next: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplayEntry {
+    key: ReplayKey,
+    selected: ReplayRange,
+}
+
 // Mirror the private diskless cursor's serialized proof fields. The proof is
 // over this ordered tuple, not over CURRENT's JSON object or its S3 ETag.
 #[derive(Clone, Serialize, Deserialize)]
@@ -390,7 +426,7 @@ struct WriterCursor {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     initializing: bool,
     position: Option<TierCheckpoint>,
-    entries: [Option<serde_json::Value>; 3],
+    entries: [Option<ReplayEntry>; 3],
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     staged: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -432,7 +468,46 @@ fn cursor_proof(pointer: &CatalogPointer, cursor: &WriterCursor) -> Result<[u8; 
     Ok(*digest.finalize().as_bytes())
 }
 
-fn current(bytes: &[u8]) -> Result<(CatalogPointer, WriterCursor)> {
+#[derive(Clone, Copy)]
+enum Submission {
+    Unkeyed,
+    Keyed { id: u128, generation: u64 },
+}
+
+impl Submission {
+    fn matches(self, cursor: &WriterCursor, rows: u64) -> bool {
+        match self {
+            Self::Unkeyed => {
+                cursor.generation == 1
+                    && cursor.fence.is_none()
+                    && cursor.entries.iter().all(Option::is_none)
+            }
+            Self::Keyed { id, generation } => {
+                let [Some(entry), None, None] = &cursor.entries else {
+                    return false;
+                };
+                let range = &entry.selected;
+                let fenced = if generation == 1 {
+                    cursor.fence.is_none()
+                } else {
+                    cursor.fence.as_ref().is_some_and(|fence| {
+                        fence.len() == 32 && fence.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                };
+                fenced
+                    && cursor.generation == generation
+                    && entry.key.id == id.to_be_bytes()
+                    && (range.sequence, range.first, range.next) == (0, 0, rows)
+            }
+        }
+    }
+}
+
+fn current(
+    bytes: &[u8],
+    submission: Submission,
+    rows: u64,
+) -> Result<(CatalogPointer, WriterCursor)> {
     let wire: CurrentWire = serde_json::from_slice(bytes)?;
     let pointer = CatalogPointer {
         format_version: wire.format_version,
@@ -442,8 +517,8 @@ fn current(bytes: &[u8]) -> Result<(CatalogPointer, WriterCursor)> {
         root_checksum: wire.root_checksum,
     };
     let cursor = wire.object_writer;
-    // publish() uses unkeyed submit(), so this cursor carries no replay IDs.
-    // The root/page/checkpoint prove the selected range instead.
+    // Resuming rotates the writer generation. The selected root must remain
+    // generation one, with the original group and no outstanding claims.
     if pointer.format_version != 1
         || pointer.generation != 1
         || pointer.root_bytes == 0
@@ -451,12 +526,10 @@ fn current(bytes: &[u8]) -> Result<(CatalogPointer, WriterCursor)> {
         || cursor.archive.len() != 32
         || !cursor.archive.bytes().all(|b| b.is_ascii_hexdigit())
         || cursor.owners != 1
-        || cursor.generation != 1
         || cursor.initializing
-        || cursor.fence.is_some()
+        || !submission.matches(&cursor, rows)
         || !cursor.staged.is_empty()
         || !cursor.unsettled.is_empty()
-        || cursor.entries.iter().any(Option::is_some)
         || cursor.proof != cursor_proof(&pointer, &cursor)?
     {
         return Err("CURRENT does not prove one settled selected group".into());
@@ -605,13 +678,14 @@ fn verify_partition(
     signal: TelemetrySignal,
     rows: u64,
     objects: &PartitionObjects,
+    submission: Submission,
 ) -> Result<(BTreeSet<String>, String)> {
     let topic = signal.topic_id().get();
     let namespace = format!("catalog/shard-0/topic-{topic:032x}/partition-0");
     let base = format!("{run}/{namespace}");
     let current_key = format!("{base}/CURRENT");
     let empty_key = format!("{base}/EMPTY");
-    let (pointer, cursor) = current(&objects.current)?;
+    let (pointer, cursor) = current(&objects.current, submission, rows)?;
     let transaction = pointer
         .root_key
         .strip_prefix(&format!("{namespace}/transactions/"))
@@ -743,7 +817,7 @@ fn verify_snapshot(snapshot: &Snapshot, run: &str) -> Result<()> {
         let namespace = format!("catalog/shard-0/topic-{topic:032x}/partition-0");
         let base = format!("{run}/{namespace}");
         let current_body = body(&format!("{base}/CURRENT"))?;
-        let (pointer, _) = current(&current_body)?;
+        let (pointer, _) = current(&current_body, Submission::Unkeyed, rows)?;
         let empty = body(&format!("{base}/EMPTY"))?;
         let root = body(&format!("{run}/{}", pointer.root_key))?;
         let root_view: CatalogRoot = serde_json::from_slice(&root)?;
@@ -767,7 +841,8 @@ fn verify_snapshot(snapshot: &Snapshot, run: &str) -> Result<()> {
             page,
             manifest,
         };
-        let (keys, identity) = verify_partition(&files, run, signal, rows, &objects)?;
+        let (keys, identity) =
+            verify_partition(&files, run, signal, rows, &objects, Submission::Unkeyed)?;
         if archive.as_ref().is_some_and(|prior| prior != &identity) {
             return Err("signal partitions belong to different writer archives".into());
         }
@@ -889,6 +964,14 @@ fn loopback_publish_child() -> Result<()> {
     Ok(())
 }
 
+#[derive(PartialEq, Eq)]
+struct Verified {
+    files: Inventory,
+    archive: String,
+    digest: Option<[u8; 32]>,
+    fences: Vec<Option<String>>,
+}
+
 impl Fixture {
     fn open(s3: S3ObjectStoreConfig) -> Result<Self> {
         let store = AmazonS3Builder::from_env()
@@ -990,19 +1073,27 @@ impl Fixture {
         Ok(body.to_vec())
     }
 
-    async fn cleanup(&self) -> Result<()> {
+    async fn inspect(&self, submission: Submission) -> Result<Verified> {
         // All checks precede the first delete. An unresolved retry or staged
         // claim stays under CURRENT and is never safe to infer from listing.
         let files = self.inventory().await?;
         assert_eq!(files.len(), INVENTORY_SIZE, "unexpected run inventory");
         let mut owned = BTreeSet::new();
         let mut archive = None;
+        let mut fences = Vec::new();
+        let mut digest = None;
         for (signal, rows) in SIGNALS {
             let topic = signal.topic_id().get();
             let ns = format!("catalog/shard-0/topic-{topic:032x}/partition-0");
             let base = format!("{}/{ns}", self.s3.prefix);
             let current_body = self.read_bytes(&files, &format!("{base}/CURRENT")).await?;
-            let (pointer, _) = current(&current_body)?;
+            let (pointer, cursor) = current(&current_body, submission, rows)?;
+            fences.push(cursor.fence);
+            if let Some(entry) = &cursor.entries[0]
+                && *digest.get_or_insert(entry.key.digest) != entry.key.digest
+            {
+                return Err("different replay digests across partitions".into());
+            }
             let empty = self.read_bytes(&files, &format!("{base}/EMPTY")).await?;
             let root = self
                 .read_bytes(&files, &format!("{}/{}", self.s3.prefix, pointer.root_key))
@@ -1033,7 +1124,7 @@ impl Fixture {
                 manifest,
             };
             let (keys, identity) =
-                verify_partition(&files, &self.s3.prefix, signal, rows, &objects)?;
+                verify_partition(&files, &self.s3.prefix, signal, rows, &objects, submission)?;
             if archive.as_ref().is_some_and(|prior| prior != &identity) {
                 return Err("signal partitions belong to different writer archives".into());
             }
@@ -1046,6 +1137,20 @@ impl Fixture {
         assert!(
             self.inventory().await? == files,
             "run changed during verification"
+        );
+        Ok(Verified {
+            files,
+            archive: archive.ok_or("missing archive")?,
+            digest,
+            fences,
+        })
+    }
+
+    async fn cleanup(&self, verified: Verified) -> Result<()> {
+        let files = verified.files;
+        assert!(
+            self.inventory().await? == files,
+            "run changed before cleanup"
         );
         // Stop on the first failed conditional delete. CURRENT is the final
         // ownership record removed from each namespace.
@@ -1090,6 +1195,18 @@ fn signed_child() -> Result<()> {
 #[cfg(target_os = "linux")]
 #[ignore = "requires explicit disposable Amazon S3 bucket, region, run prefix and workload identity"]
 fn signed_roundtrip() -> Result<()> {
+    signed_run(false)
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires explicit disposable Amazon S3 bucket, region, run prefix and workload identity"]
+fn signed_recovery() -> Result<()> {
+    signed_run(true)
+}
+
+#[cfg(target_os = "linux")]
+fn signed_run(recover: bool) -> Result<()> {
     if env::var_os("ST_S3_PUBLISH_TIME").is_some() || env::var_os("ST_S3_VERIFY_TIME").is_some() {
         return Err(
             "unset ST_S3_PUBLISH_TIME and ST_S3_VERIFY_TIME before starting the test".into(),
@@ -1104,7 +1221,7 @@ fn signed_roundtrip() -> Result<()> {
         "run prefix must be empty"
     );
     // Keep provider errors, request details and environment values out of logs.
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos())?;
     let child = || -> Result<Command> {
         let mut c = Command::new(env::current_exe()?);
         c.args([
@@ -1119,16 +1236,22 @@ fn signed_roundtrip() -> Result<()> {
         output.status.success()
             && String::from_utf8_lossy(&output.stdout).contains("signed S3 child completed")
     };
-    let writer = child()?
-        .current_dir("/proc/self")
-        .env("HOME", "/proc/self")
-        .env("TMPDIR", "/proc/self")
-        .env("ST_S3_PUBLISH_TIME", now.to_string())
-        .output()?;
-    assert!(
-        completed(&writer),
-        "signed publication failed. Preserve the run prefix for reconciliation"
-    );
+    let (submission, prior) = if recover {
+        let verified = recovery::exercise(&fixture, &runtime, now)?;
+        (recovery::FINAL, Some(verified))
+    } else {
+        let writer = child()?
+            .current_dir("/proc/self")
+            .env("HOME", "/proc/self")
+            .env("TMPDIR", "/proc/self")
+            .env("ST_S3_PUBLISH_TIME", now.to_string())
+            .output()?;
+        assert!(
+            completed(&writer),
+            "signed publication failed. Preserve the run prefix for reconciliation"
+        );
+        (Submission::Unkeyed, None)
+    };
     let tmp = env::temp_dir().join(format!("s3-reader-{}-{now}", std::process::id()));
     std::fs::create_dir(&tmp)?;
     let reader = child()?
@@ -1140,7 +1263,12 @@ fn signed_roundtrip() -> Result<()> {
         completed(&reader?),
         "fresh reader failed. Preserve the run prefix"
     );
-    runtime.block_on(fixture.cleanup())?;
+    let verified = runtime.block_on(fixture.inspect(submission))?;
+    assert!(
+        prior.is_none_or(|before| before == verified),
+        "inventory changed during readback. Preserve the run prefix"
+    );
+    runtime.block_on(fixture.cleanup(verified))?;
     eprintln!(
         "Amazon S3 verified 8 logs, 1 span and 1 gauge in 3 selected groups. Run prefix empty."
     );
